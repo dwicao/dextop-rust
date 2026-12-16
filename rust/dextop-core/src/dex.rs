@@ -15,11 +15,11 @@ pub mod keycode {
     pub const A: i32 = 29;
     pub const B: i32 = 30;
     pub const D: i32 = 32;
-    pub const F: i32 = 33;
-    pub const H: i32 = 35;
-    pub const J: i32 = 37;
-    pub const L: i32 = 39;
-    pub const N: i32 = 41;
+    pub const F: i32 = 34;
+    pub const H: i32 = 36;
+    pub const J: i32 = 38;
+    pub const L: i32 = 40;
+    pub const N: i32 = 42;
     pub const R: i32 = 46;
     pub const T: i32 = 48;
     pub const W: i32 = 51;
