@@ -514,7 +514,9 @@ mod tests {
             cat_standard: 4,
         };
         let standard = resolve_content_blocking_spec(false, false, &c);
-        assert_eq!(standard.anti_tracking & c.at_content, 0);
+        // Non-strict passes Gecko's DEFAULT mask through untouched (the
+        // CONTENT exclusion applies only to the strict composite below).
+        assert_eq!(standard.anti_tracking, c.at_default | c.at_fingerprinting);
         assert_eq!(standard.etp_level, c.etp_default);
         assert_eq!(standard.etp_category, c.cat_standard);
         assert_ne!(standard.anti_tracking & c.at_fingerprinting, 0);
