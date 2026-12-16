@@ -1010,6 +1010,7 @@ mod jni_bridge {
 
     /// RustCore object: `external fun nativeCall(method: String, argsJson: String): String`
     /// JNI name for com.dextop.rust.RustCore.nativeCall
+    #[allow(deprecated)] // jni 0.22: get_string is deprecated in favor of JString::*; still the direct Env API here
     #[no_mangle]
     pub extern "system" fn Java_com_dextop_rust_RustCore_nativeCall(
         mut env: JNIEnv,

@@ -115,9 +115,11 @@ dependencies {
 //   real Rust implementations through the JNI bridge.
 // * APK builds compile the release cdylib for aarch64-linux-android and
 //   copy it into src/main/jniLibs/arm64-v8a before native-lib merging.
-// Both tasks are skipped (onlyIf) when cargo is not installed; the APK then
-// builds without the Rust core and RustCore.available stays false at
-// runtime (CI installs a Rust toolchain — see .github/workflows/build.yml).
+// When cargo (or the NDK) is not installed, stub tasks are registered
+// under the same names instead: the APK then builds without the Rust core
+// and RustCore.available stays false at runtime. Registration-time
+// branching (no onlyIf lambdas) keeps the build configuration-cache safe.
+// CI installs a Rust toolchain — see .github/workflows/build.yml.
 // ---------------------------------------------------------------------------
 
 val rustCoreDir = rootProject.file("rust/dextop-core")
@@ -159,52 +161,74 @@ fun findNdkDir(): File? {
 
 val cargoExecutable = findCargoExecutable()
 val ndkDir = findNdkDir()
+val hasCargo = cargoExecutable != null
+val hasAndroidRustToolchain = hasCargo && ndkDir != null
 
-val buildRustHostForTests = tasks.register<Exec>("buildRustHostForTests") {
-    group = "build"
-    description = "Builds host libdextop_core.so for JVM unit tests"
-    workingDir = rustCoreDir
-    environment("CARGO_TARGET_DIR", rustHostTargetDir.absolutePath)
-    commandLine("cargo", "build")
-    onlyIf("cargo not found; skipping host Rust build") { cargoExecutable != null }
-    inputs.dir(rustCoreDir.resolve("src"))
-    inputs.file(rustCoreDir.resolve("Cargo.toml"))
-    outputs.file(rustHostTargetDir.resolve("debug/libdextop_core.so"))
-}
-
-val buildRustAndroid = tasks.register<Exec>("buildRustAndroid") {
-    group = "build"
-    description = "Builds aarch64-linux-android release libdextop_core.so"
-    workingDir = rustCoreDir
-    environment("CARGO_TARGET_DIR", rustAndroidTargetDir.absolutePath)
-    environment(
-        "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER",
-        rootProject.file("rust/android-clang.sh").absolutePath
-    )
-    if (ndkDir != null) {
-        environment("ANDROID_NDK_HOME", ndkDir.absolutePath)
+val buildRustHostForTests = if (hasCargo) {
+    tasks.register<Exec>("buildRustHostForTests") {
+        group = "build"
+        description = "Builds host libdextop_core.so for JVM unit tests"
+        workingDir = rustCoreDir
+        environment("CARGO_TARGET_DIR", rustHostTargetDir.absolutePath)
+        commandLine("cargo", "build")
+        inputs.dir(rustCoreDir.resolve("src"))
+        inputs.file(rustCoreDir.resolve("Cargo.toml"))
+        outputs.file(rustHostTargetDir.resolve("debug/libdextop_core.so"))
     }
-    commandLine("cargo", "build", "--target", "aarch64-linux-android", "--release")
-    onlyIf("cargo or NDK not found; skipping Android Rust build") {
-        cargoExecutable != null && ndkDir != null
+} else {
+    tasks.register("buildRustHostForTests") {
+        group = "build"
+        description = "Stub: cargo not found, host Rust build skipped"
     }
-    inputs.dir(rustCoreDir.resolve("src"))
-    inputs.file(rustCoreDir.resolve("Cargo.toml"))
-    inputs.file(rootProject.file("rust/android-clang.sh"))
-    outputs.file(rustAndroidTargetDir.resolve("aarch64-linux-android/release/libdextop_core.so"))
 }
 
-val copyRustCoreLib = tasks.register<Copy>("copyRustCoreLib") {
-    group = "build"
-    description = "Copies libdextop_core.so into src/main/jniLibs/arm64-v8a"
-    dependsOn(buildRustAndroid)
-    from(rustAndroidTargetDir.resolve("aarch64-linux-android/release/libdextop_core.so"))
-    into(layout.projectDirectory.dir("src/main/jniLibs/arm64-v8a"))
-    onlyIf("Rust Android build was skipped") { cargoExecutable != null && ndkDir != null }
+val buildRustAndroid = if (hasAndroidRustToolchain) {
+    tasks.register<Exec>("buildRustAndroid") {
+        group = "build"
+        description = "Builds aarch64-linux-android release libdextop_core.so"
+        workingDir = rustCoreDir
+        environment("CARGO_TARGET_DIR", rustAndroidTargetDir.absolutePath)
+        environment(
+            "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER",
+            rootProject.file("rust/android-clang.sh").absolutePath
+        )
+        environment("ANDROID_NDK_HOME", ndkDir!!.absolutePath)
+        commandLine("cargo", "build", "--target", "aarch64-linux-android", "--release")
+        inputs.dir(rustCoreDir.resolve("src"))
+        inputs.file(rustCoreDir.resolve("Cargo.toml"))
+        inputs.file(rootProject.file("rust/android-clang.sh"))
+        outputs.file(rustAndroidTargetDir.resolve("aarch64-linux-android/release/libdextop_core.so"))
+    }
+} else {
+    tasks.register("buildRustAndroid") {
+        group = "build"
+        description = "Stub: cargo or NDK not found, Android Rust build skipped"
+    }
 }
 
+val copyRustCoreLib = if (hasAndroidRustToolchain) {
+    tasks.register<Copy>("copyRustCoreLib") {
+        group = "build"
+        description = "Copies libdextop_core.so into src/main/jniLibs/arm64-v8a"
+        dependsOn(buildRustAndroid)
+        from(rustAndroidTargetDir.resolve("aarch64-linux-android/release/libdextop_core.so"))
+        into(layout.projectDirectory.dir("src/main/jniLibs/arm64-v8a"))
+        outputs.file(
+            layout.projectDirectory.file("src/main/jniLibs/arm64-v8a/libdextop_core.so")
+        )
+    }
+} else {
+    tasks.register("copyRustCoreLib") {
+        group = "build"
+        description = "Stub: Android Rust build skipped"
+        dependsOn(buildRustAndroid)
+    }
+}
+
+// mergeReleaseJniLibFolders (MergeSourceSetFolders) is the task that reads
+// src/main/jniLibs; merge*NativeLibs consume its output. Depend from both.
 tasks.withType<Task>().configureEach {
-    if (name == "mergeReleaseNativeLibs" || name == "mergeDebugNativeLibs") {
+    if (name.startsWith("merge") && name.contains("JniLib")) {
         dependsOn(copyRustCoreLib)
     }
 }
