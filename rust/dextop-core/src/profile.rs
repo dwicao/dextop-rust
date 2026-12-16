@@ -378,7 +378,7 @@ pub fn country_locale(country_code: Option<&str>) -> String {
     mapped.to_string()
 }
 
-#[derive(Debug, Clone]
+#[derive(Debug, Clone)]
 pub struct GeoResult {
     pub ok: bool,
     pub exit_ip: String,
