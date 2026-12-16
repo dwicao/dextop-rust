@@ -1104,7 +1104,8 @@ mod tests {
         let have = have_message(0x01020304);
         assert_eq!(have, vec![0, 0, 0, 5, 4, 1, 2, 3, 4]);
         let ext = extended_handshake_frame();
-        assert_eq!(&ext[4], &[MSG_EXTENDED, 0u8][..]);
+        assert_eq!(ext[4], MSG_EXTENDED);
+        assert_eq!(ext[5], 0);
         let m = extended_message_frame(3, &[9, 9]);
         assert_eq!(m, vec![0, 0, 0, 4, MSG_EXTENDED, 3, 9, 9]);
     }

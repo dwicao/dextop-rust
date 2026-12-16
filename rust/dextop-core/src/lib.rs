@@ -1248,7 +1248,7 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         "proxy.parse" => {
             let default_type = arg_str(args, "defaultType").unwrap_or_else(|_| "HTTP".to_string());
             Ok(json!({
-                "proxy": profile::parse_proxy(&arg_str(args, "raw")?, &default_type).map(proxy_to_json)
+                "proxy": profile::parse_proxy(&arg_str(args, "raw")?, &default_type).as_ref().map(proxy_to_json)
             }))
         }
         "proxy.parseBulk" => {
