@@ -1,8 +1,11 @@
 package com.dextop.rust.profiles
 
+import com.dextop.rust.RustCore
 import com.dextop.rust.adblock.GeckoPrefSpec
 import com.dextop.rust.adblock.GeckoPrefValue
 import com.dextop.rust.crash.WebDebugLogger
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
@@ -46,10 +49,42 @@ class LocalProxyBridge {
         private const val BUFFER_SIZE = 16_384
 
         fun buildBasicProxyAuthHeader(username: String, password: String): String {
+            if (RustCore.available) {
+                return RustCore.callString(
+                    "proxy.basicAuthHeader",
+                    JSONObject().put("username", username).put("password", password),
+                    "result"
+                )
+            }
             val raw = "$username:$password".toByteArray(Charsets.UTF_8)
             val encoded = Base64.getEncoder().encodeToString(raw)
             return "Basic $encoded"
         }
+
+        private fun rustBytes(method: String, args: JSONObject): ByteArray =
+            Base64.getDecoder().decode(RustCore.callString(method, args, "bytes"))
+
+        private fun rustNullableBytes(method: String, args: JSONObject): ByteArray? {
+            val result = RustCore.call(method, args)
+            if (result.isNull("bytes")) return null
+            return Base64.getDecoder().decode(result.optString("bytes"))
+        }
+
+        private fun prefsFromRustArray(arr: JSONArray): List<GeckoPrefSpec> =
+            List(arr.length()) { idx ->
+                val entry = arr.getJSONObject(idx)
+                val value = if (entry.isNull("value")) null else entry.getJSONObject("value")
+                GeckoPrefSpec(
+                    name = entry.optString("name"),
+                    value = value?.let { v ->
+                        when (v.optString("t")) {
+                            "s" -> GeckoPrefValue.Str(v.optString("v"))
+                            "b" -> GeckoPrefValue.Bool(v.optBoolean("v"))
+                            else -> GeckoPrefValue.IntVal(v.optInt("v"))
+                        }
+                    }
+                )
+            }
 
         /**
          * Opens a raw TCP socket to [targetHost]:[targetPort] tunneled strictly through [proxy]
@@ -124,7 +159,14 @@ class LocalProxyBridge {
                 val output = socket.getOutputStream()
 
                 // 1. Method negotiation
-                if (proxy.hasAuth) {
+                if (RustCore.available) {
+                    output.write(
+                        rustBytes(
+                            "proxy.socks5Greeting",
+                            JSONObject().put("hasAuth", proxy.hasAuth)
+                        )
+                    )
+                } else if (proxy.hasAuth) {
                     output.write(byteArrayOf(0x05, 0x02, 0x00, 0x02))
                 } else {
                     output.write(byteArrayOf(0x05, 0x01, 0x00))
@@ -137,17 +179,27 @@ class LocalProxyBridge {
                 when (method) {
                     0x00 -> Unit // No auth required
                     0x02 -> {
-                        val userBytes = proxy.username.toByteArray(Charsets.UTF_8)
-                        val passBytes = proxy.password.toByteArray(Charsets.UTF_8)
-                        if (userBytes.size > 255 || passBytes.size > 255) {
-                            throw IOException("SOCKS5 credentials exceed 255 bytes")
+                        val authBuf = if (RustCore.available) {
+                            rustNullableBytes(
+                                "proxy.socks5Auth",
+                                JSONObject()
+                                    .put("username", proxy.username)
+                                    .put("password", proxy.password)
+                            ) ?: throw IOException("SOCKS5 credentials exceed 255 bytes")
+                        } else {
+                            val userBytes = proxy.username.toByteArray(Charsets.UTF_8)
+                            val passBytes = proxy.password.toByteArray(Charsets.UTF_8)
+                            if (userBytes.size > 255 || passBytes.size > 255) {
+                                throw IOException("SOCKS5 credentials exceed 255 bytes")
+                            }
+                            val buf = ByteArray(3 + userBytes.size + passBytes.size)
+                            buf[0] = 0x01
+                            buf[1] = userBytes.size.toByte()
+                            System.arraycopy(userBytes, 0, buf, 2, userBytes.size)
+                            buf[2 + userBytes.size] = passBytes.size.toByte()
+                            System.arraycopy(passBytes, 0, buf, 3 + userBytes.size, passBytes.size)
+                            buf
                         }
-                        val authBuf = ByteArray(3 + userBytes.size + passBytes.size)
-                        authBuf[0] = 0x01
-                        authBuf[1] = userBytes.size.toByte()
-                        System.arraycopy(userBytes, 0, authBuf, 2, userBytes.size)
-                        authBuf[2 + userBytes.size] = passBytes.size.toByte()
-                        System.arraycopy(passBytes, 0, authBuf, 3 + userBytes.size, passBytes.size)
                         output.write(authBuf)
                         output.flush()
 
@@ -162,17 +214,25 @@ class LocalProxyBridge {
                 }
 
                 // 2. CONNECT command with ATYP=0x03 (remote DNS resolution on proxy)
-                val hostBytes = targetHost.toByteArray(Charsets.US_ASCII)
-                if (hostBytes.size > 255) throw IOException("Target hostname too long for SOCKS5")
-                val req = ByteArray(7 + hostBytes.size)
-                req[0] = 0x05 // VER
-                req[1] = 0x01 // CMD = CONNECT
-                req[2] = 0x00 // RSV
-                req[3] = 0x03 // ATYP = DOMAINNAME
-                req[4] = hostBytes.size.toByte()
-                System.arraycopy(hostBytes, 0, req, 5, hostBytes.size)
-                req[5 + hostBytes.size] = ((targetPort ushr 8) and 0xFF).toByte()
-                req[6 + hostBytes.size] = (targetPort and 0xFF).toByte()
+                val req = if (RustCore.available) {
+                    rustNullableBytes(
+                        "proxy.socks5Connect",
+                        JSONObject().put("host", targetHost).put("port", targetPort)
+                    ) ?: throw IOException("Target hostname too long for SOCKS5")
+                } else {
+                    val hostBytes = targetHost.toByteArray(Charsets.US_ASCII)
+                    if (hostBytes.size > 255) throw IOException("Target hostname too long for SOCKS5")
+                    val buf = ByteArray(7 + hostBytes.size)
+                    buf[0] = 0x05 // VER
+                    buf[1] = 0x01 // CMD = CONNECT
+                    buf[2] = 0x00 // RSV
+                    buf[3] = 0x03 // ATYP = DOMAINNAME
+                    buf[4] = hostBytes.size.toByte()
+                    System.arraycopy(hostBytes, 0, buf, 5, hostBytes.size)
+                    buf[5 + hostBytes.size] = ((targetPort ushr 8) and 0xFF).toByte()
+                    buf[6 + hostBytes.size] = (targetPort and 0xFF).toByte()
+                    buf
+                }
                 output.write(req)
                 output.flush()
 
@@ -209,20 +269,31 @@ class LocalProxyBridge {
             try {
                 val input = socket.getInputStream()
                 val output = socket.getOutputStream()
-                val userBytes = proxy.username.toByteArray(Charsets.UTF_8)
-                val hostBytes = targetHost.toByteArray(Charsets.US_ASCII)
-                val out = ByteArrayOutputStream(10 + userBytes.size + hostBytes.size)
-                out.write(0x04) // VN
-                out.write(0x01) // CD = CONNECT
-                out.write((targetPort ushr 8) and 0xFF)
-                out.write(targetPort and 0xFF)
-                // 0.0.0.1 signals SOCKS4a remote DNS resolution
-                out.write(byteArrayOf(0x00, 0x00, 0x00, 0x01))
-                out.write(userBytes)
-                out.write(0x00)
-                out.write(hostBytes)
-                out.write(0x00)
-                output.write(out.toByteArray())
+                val outBytes = if (RustCore.available) {
+                    rustBytes(
+                        "proxy.socks4aRequest",
+                        JSONObject()
+                            .put("host", targetHost)
+                            .put("port", targetPort)
+                            .put("username", proxy.username)
+                    )
+                } else {
+                    val userBytes = proxy.username.toByteArray(Charsets.UTF_8)
+                    val hostBytes = targetHost.toByteArray(Charsets.US_ASCII)
+                    val out = ByteArrayOutputStream(10 + userBytes.size + hostBytes.size)
+                    out.write(0x04) // VN
+                    out.write(0x01) // CD = CONNECT
+                    out.write((targetPort ushr 8) and 0xFF)
+                    out.write(targetPort and 0xFF)
+                    // 0.0.0.1 signals SOCKS4a remote DNS resolution
+                    out.write(byteArrayOf(0x00, 0x00, 0x00, 0x01))
+                    out.write(userBytes)
+                    out.write(0x00)
+                    out.write(hostBytes)
+                    out.write(0x00)
+                    out.toByteArray()
+                }
+                output.write(outBytes)
                 output.flush()
 
                 val reply = readExact(input, 8)
@@ -247,19 +318,37 @@ class LocalProxyBridge {
             try {
                 val input = BufferedInputStream(socket.getInputStream(), 4096)
                 val output = socket.getOutputStream()
-                val authority = formatAuthority(targetHost, targetPort)
-                val reqText = buildString {
-                    append("CONNECT ").append(authority).append(" HTTP/1.1\r\n")
-                    append("Host: ").append(authority).append("\r\n")
-                    append("Proxy-Connection: keep-alive\r\n")
-                    if (proxy.hasAuth) {
-                        append("Proxy-Authorization: ")
-                            .append(buildBasicProxyAuthHeader(proxy.username, proxy.password))
-                            .append("\r\n")
+                val reqBytes = if (RustCore.available) {
+                    rustBytes(
+                        "proxy.httpConnect",
+                        JSONObject()
+                            .put("host", targetHost)
+                            .put("port", targetPort)
+                            .put(
+                                "authHeader",
+                                if (proxy.hasAuth) {
+                                    buildBasicProxyAuthHeader(proxy.username, proxy.password)
+                                } else {
+                                    JSONObject.NULL
+                                }
+                            )
+                    )
+                } else {
+                    val authority = formatAuthority(targetHost, targetPort)
+                    val reqText = buildString {
+                        append("CONNECT ").append(authority).append(" HTTP/1.1\r\n")
+                        append("Host: ").append(authority).append("\r\n")
+                        append("Proxy-Connection: keep-alive\r\n")
+                        if (proxy.hasAuth) {
+                            append("Proxy-Authorization: ")
+                                .append(buildBasicProxyAuthHeader(proxy.username, proxy.password))
+                                .append("\r\n")
+                        }
+                        append("\r\n")
                     }
-                    append("\r\n")
+                    reqText.toByteArray(Charsets.US_ASCII)
                 }
-                output.write(reqText.toByteArray(Charsets.US_ASCII))
+                output.write(reqBytes)
                 output.flush()
 
                 val statusLine = readAsciiLine(input) ?: throw EOFException("Upstream HTTP proxy closed connection")
@@ -284,6 +373,17 @@ class LocalProxyBridge {
          * (preventing UDP real-IP bypass), forces remote DNS over proxy, and disables prefetch leaks.
          */
         fun buildProxyGeckoPrefs(proxy: ProxyConfig, localBridgePort: Int): List<GeckoPrefSpec> {
+            if (RustCore.available) {
+                val arr = RustCore.callArray(
+                    "proxy.geckoPrefs",
+                    JSONObject()
+                        .put("type", proxy.type.name)
+                        .put("enabled", proxy.isEnabled)
+                        .put("port", localBridgePort),
+                    "prefs"
+                )
+                return prefsFromRustArray(arr)
+            }
             if (!proxy.isEnabled || localBridgePort !in 1..65535) {
                 return listOf(
                     GeckoPrefSpec("network.proxy.type", GeckoPrefValue.IntVal(0)),
@@ -339,10 +439,24 @@ class LocalProxyBridge {
             return prefs
         }
 
-        private fun formatAuthority(host: String, port: Int): String =
-            if (host.contains(':') && !host.startsWith("[")) "[$host]:$port" else "$host:$port"
+        private fun formatAuthority(host: String, port: Int): String {
+            if (RustCore.available) {
+                return RustCore.callString(
+                    "proxy.formatAuthority",
+                    JSONObject().put("host", host).put("port", port),
+                    "result"
+                )
+            }
+            return if (host.contains(':') && !host.startsWith("[")) "[$host]:$port" else "$host:$port"
+        }
 
         private fun isNumericIpLiteral(host: String): Boolean {
+            if (RustCore.available) {
+                return RustCore.callBool(
+                    "proxy.isNumericIpLiteral",
+                    JSONObject().put("host", host)
+                )
+            }
             val clean = host.removePrefix("[").removeSuffix("]")
             if (clean.contains(':')) return true
             return clean.all { it in '0'..'9' || it == '.' }

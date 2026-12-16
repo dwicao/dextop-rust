@@ -1,5 +1,6 @@
 package com.dextop.rust.profiles
 
+import com.dextop.rust.RustCore
 import com.dextop.rust.adblock.ColorSchemeOverride
 import com.dextop.rust.adblock.FingerprintProfileEngine
 import com.dextop.rust.adblock.FingerprintingMode
@@ -45,12 +46,32 @@ data class ProxyConfig(
     val lastCheckedLatencyMs: Long = -1L
 ) {
     val isEnabled: Boolean
-        get() = type != ProxyType.DIRECT && host.trim().isNotEmpty() && port in 1..65535
+        get() = if (RustCore.available) {
+            RustCore.callBool(
+                "proxy.isEnabled",
+                JSONObject().put("type", type.name).put("host", host).put("port", port)
+            )
+        } else {
+            type != ProxyType.DIRECT && host.trim().isNotEmpty() && port in 1..65535
+        }
 
     val hasAuth: Boolean
         get() = username.isNotEmpty() || password.isNotEmpty()
 
     fun displaySummary(): String {
+        if (RustCore.available) {
+            return RustCore.callString(
+                "proxy.displaySummary",
+                JSONObject()
+                    .put("type", type.name)
+                    .put("host", host)
+                    .put("port", port)
+                    .put("countryCode", lastCheckedCountryCode)
+                    .put("ip", lastCheckedIp)
+                    .put("latencyMs", lastCheckedLatencyMs),
+                "result"
+            )
+        }
         if (!isEnabled) return "Direct"
         val loc = buildList {
             if (lastCheckedCountryCode.isNotBlank()) add(lastCheckedCountryCode.uppercase(Locale.ROOT))
@@ -66,6 +87,17 @@ data class ProxyConfig(
     }
 
     fun compactBadgeLabel(): String {
+        if (RustCore.available) {
+            return RustCore.callString(
+                "proxy.compactBadge",
+                JSONObject()
+                    .put("type", type.name)
+                    .put("host", host)
+                    .put("port", port)
+                    .put("countryCode", lastCheckedCountryCode),
+                "result"
+            )
+        }
         if (!isEnabled) return ""
         val cc = lastCheckedCountryCode.trim().uppercase(Locale.ROOT)
         return if (cc.isNotEmpty()) "${type.shortLabel} $cc" else type.shortLabel
@@ -129,7 +161,23 @@ data class ProxyConfig(
  */
 object ProxyParser {
     private val SCHEME_REGEX = Regex("^([a-zA-Z0-9+.-]+)://(.+)$")
+    private fun proxyFromRustJson(obj: JSONObject): ProxyConfig = ProxyConfig(
+        type = ProxyType.fromStored(obj.optString("type", ProxyType.HTTP.name)),
+        host = obj.optString("host"),
+        port = obj.optInt("port"),
+        username = obj.optString("username"),
+        password = obj.optString("password")
+    )
+
     fun parse(rawInput: String, defaultType: ProxyType = ProxyType.HTTP): ProxyConfig? {
+        if (RustCore.available) {
+            val result = RustCore.call(
+                "proxy.parse",
+                JSONObject().put("raw", rawInput).put("defaultType", defaultType.name)
+            )
+            if (result.isNull("proxy")) return null
+            return proxyFromRustJson(result.getJSONObject("proxy"))
+        }
         val raw = rawInput.trim()
         if (raw.isEmpty()) return null
 
@@ -209,6 +257,14 @@ object ProxyParser {
      * Ignores blank lines and `#` comments; returns all valid parsed proxies.
      */
     fun parseBulk(rawLines: String, defaultType: ProxyType = ProxyType.SOCKS5): List<ProxyConfig> {
+        if (RustCore.available) {
+            val arr = RustCore.callArray(
+                "proxy.parseBulk",
+                JSONObject().put("raw", rawLines).put("defaultType", defaultType.name),
+                "proxies"
+            )
+            return List(arr.length()) { proxyFromRustJson(arr.getJSONObject(it)) }
+        }
         if (rawLines.isBlank()) return emptyList()
         return rawLines.lineSequence()
             .map { it.trim() }
@@ -245,13 +301,33 @@ data class GeolocationSpoof(
     val longitude: Double = 0.0,
     val accuracyMeters: Double = 100.0
 ) {
-    fun isValid(): Boolean =
-        enabled &&
+    fun isValid(): Boolean {
+        if (RustCore.available) {
+            return RustCore.callBool(
+                "geo.isValid",
+                JSONObject()
+                    .put("enabled", enabled)
+                    .put("lat", if (latitude.isNaN()) 0.0 else latitude)
+                    .put("lon", if (longitude.isNaN()) 0.0 else longitude)
+            )
+        }
+        return enabled &&
             !latitude.isNaN() && !longitude.isNaN() &&
             latitude in -90.0..90.0 &&
             longitude in -180.0..180.0
+    }
 
     fun toGeckoProviderDataUri(): String {
+        if (RustCore.available) {
+            return RustCore.callString(
+                "geo.dataUri",
+                JSONObject()
+                    .put("lat", if (latitude.isNaN()) 0.0 else latitude)
+                    .put("lon", if (longitude.isNaN()) 0.0 else longitude)
+                    .put("accuracy", accuracyMeters),
+                "result"
+            )
+        }
         val safeAcc = accuracyMeters.coerceIn(10.0, 50_000.0)
         val latStr = String.format(Locale.US, "%.6f", latitude)
         val lonStr = String.format(Locale.US, "%.6f", longitude)
@@ -339,6 +415,13 @@ object DesktopGpuCatalog {
     }
 
     fun shortLabelFor(preset: IdentityProfilePreset, renderer: String): String {
+        if (RustCore.available) {
+            return RustCore.callString(
+                "gpu.shortLabelFor",
+                JSONObject().put("preset", preset.name).put("renderer", renderer),
+                "result"
+            )
+        }
         if (renderer.isBlank()) return optionsForPreset(preset).first().shortLabel
         return optionsForPreset(preset).firstOrNull { it.renderer == renderer }?.shortLabel
             ?: renderer.take(28)
@@ -382,7 +465,16 @@ data class BrowserProfile(
     val isDefault: Boolean get() = id == DEFAULT_PROFILE_ID
 
     val effectiveHardwareConcurrency: Int
-        get() = if (hardwareConcurrencyOverride in 2..32) hardwareConcurrencyOverride else 8
+        get() = if (RustCore.available) {
+            RustCore.callInt(
+                "profile.effectiveCores",
+                JSONObject().put("override", hardwareConcurrencyOverride)
+            )
+        } else if (hardwareConcurrencyOverride in 2..32) {
+            hardwareConcurrencyOverride
+        } else {
+            8
+        }
 
     val effectiveGpuLabel: String
         get() = if (!spoofWebGlEnabled) "Native GPU"
@@ -390,6 +482,17 @@ data class BrowserProfile(
 
     fun hardwareSummary(): String {
         val screen = if (screenPreset == ScreenProfilePreset.DEVICE_DEX) "Auto" else "${screenPreset.width}×${screenPreset.height}"
+        if (RustCore.available) {
+            return RustCore.callString(
+                "profile.hardwareSummary",
+                JSONObject()
+                    .put("presetShortLabel", identityPreset.shortLabel)
+                    .put("gpuLabel", effectiveGpuLabel)
+                    .put("cores", effectiveHardwareConcurrency)
+                    .put("screenLabel", screen),
+                "result"
+            )
+        }
         return "${identityPreset.shortLabel} · $effectiveGpuLabel · ${effectiveHardwareConcurrency}c · $screen"
     }
 
@@ -425,8 +528,16 @@ data class BrowserProfile(
     companion object {
         const val DEFAULT_PROFILE_ID = "default"
 
-        fun newContextId(profileId: String): String =
-            "dextop_profile_${profileId.replace("-", "").take(16)}"
+        fun newContextId(profileId: String): String {
+            if (RustCore.available) {
+                return RustCore.callString(
+                    "profile.newContextId",
+                    JSONObject().put("profileId", profileId),
+                    "result"
+                )
+            }
+            return "dextop_profile_${profileId.replace("-", "").take(16)}"
+        }
 
         fun fromJson(obj: JSONObject): BrowserProfile {
             val id = obj.optString("id", UUID.randomUUID().toString()).ifBlank { UUID.randomUUID().toString() }
@@ -476,6 +587,18 @@ data class SavedProxyItem(
     val createdAt: Long = System.currentTimeMillis()
 ) {
     fun displayTitle(): String {
+        if (RustCore.available) {
+            return RustCore.callString(
+                "savedProxy.displayTitle",
+                JSONObject()
+                    .put("label", label)
+                    .put("type", proxy.type.name)
+                    .put("host", proxy.host)
+                    .put("port", proxy.port)
+                    .put("countryCode", proxy.lastCheckedCountryCode),
+                "result"
+            )
+        }
         val base = label.trim().ifBlank { "${proxy.type.shortLabel} · ${proxy.host}:${proxy.port}" }
         val cc = proxy.lastCheckedCountryCode.trim().uppercase(Locale.ROOT)
         return if (cc.isNotEmpty() && !base.contains(cc)) "$base [$cc]" else base
@@ -675,6 +798,13 @@ object CountryLocaleMapper {
     )
 
     fun localeForCountryCode(countryCode: String?): String {
+        if (RustCore.available) {
+            return RustCore.callString(
+                "locale.forCountryCode",
+                JSONObject().put("countryCode", countryCode ?: JSONObject.NULL),
+                "result"
+            )
+        }
         val code = countryCode?.trim()?.uppercase(Locale.ROOT).orEmpty()
         if (code.isEmpty()) return ""
         return MAP[code] ?: "en-US"

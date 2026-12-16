@@ -1,8 +1,11 @@
 package com.dextop.rust.torrent
 
+import com.dextop.rust.RustCore
+import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.EOFException
 import java.io.OutputStream
+import java.util.Base64
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
@@ -124,7 +127,18 @@ class PeerConnection(
 
     // --- handshake -------------------------------------------------------
 
+    private fun rustBytes(method: String, args: JSONObject): ByteArray =
+        Base64.getDecoder().decode(RustCore.callString(method, args, "bytes"))
+
     private fun buildHandshake(): ByteArray {
+        if (RustCore.available) {
+            return rustBytes(
+                "peer.buildHandshake",
+                JSONObject()
+                    .put("infoHash", Base64.getEncoder().encodeToString(infoHash))
+                    .put("peerId", Base64.getEncoder().encodeToString(peerId))
+            )
+        }
         val reserved = ByteArray(8)
         reserved[5] = 0x10 // BEP10 extension protocol bit
         val out = ByteArray(68)
@@ -140,6 +154,17 @@ class PeerConnection(
     private fun readHandshake(inp: DataInputStream) {
         val header = ByteArray(68)
         inp.readFully(header)
+        if (RustCore.available) {
+            val result = RustCore.call(
+                "peer.parseHandshake",
+                JSONObject()
+                    .put("header", Base64.getEncoder().encodeToString(header))
+                    .put("infoHash", Base64.getEncoder().encodeToString(infoHash))
+            )
+            remotePeerIdText = result.optString("peerIdText")
+            remoteSupportsExtensions = result.optBoolean("supportsExtensions")
+            return
+        }
         require(header[0].toInt() == 19) { "Bad peer handshake" }
         val proto = String(header, 1, 19, Charsets.US_ASCII)
         require(proto == "BitTorrent protocol") { "Bad peer protocol string" }
@@ -162,6 +187,17 @@ class PeerConnection(
     }
 
     private fun sendMessage(id: Int, payload: ByteArray) {
+        if (RustCore.available) {
+            writeRaw(
+                rustBytes(
+                    "peer.frameMessage",
+                    JSONObject()
+                        .put("id", id)
+                        .put("payload", Base64.getEncoder().encodeToString(payload))
+                )
+            )
+            return
+        }
         val buffer = ByteBuffer.allocate(5 + payload.size).order(ByteOrder.BIG_ENDIAN)
         buffer.putInt(1 + payload.size)
         buffer.put(id.toByte())
@@ -170,18 +206,35 @@ class PeerConnection(
     }
 
     private fun sendKeepAlive() {
+        if (RustCore.available) {
+            writeRaw(rustBytes("peer.keepAlive", JSONObject()))
+            return
+        }
         writeRaw(byteArrayOf(0, 0, 0, 0))
     }
 
     fun sendHave(piece: Int) {
         if (closed) return
         runCatching {
+            if (RustCore.available) {
+                writeRaw(
+                    rustBytes(
+                        "peer.haveMessage",
+                        JSONObject().put("piece", piece)
+                    )
+                )
+                return@runCatching
+            }
             val payload = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(piece).array()
             sendMessage(MSG_HAVE, payload)
         }
     }
 
     private fun sendExtendedHandshake() {
+        if (RustCore.available) {
+            writeRaw(rustBytes("peer.extendedHandshake", JSONObject()))
+            return
+        }
         val dict = mapOf<String, Any>(
             "m" to mapOf<String, Any>("ut_metadata" to 1L)
         )
@@ -196,6 +249,17 @@ class PeerConnection(
     }
 
     private fun sendExtendedMessage(extendedId: Int, payloadAfterId: ByteArray) {
+        if (RustCore.available) {
+            writeRaw(
+                rustBytes(
+                    "peer.extendedMessage",
+                    JSONObject()
+                        .put("id", extendedId)
+                        .put("payload", Base64.getEncoder().encodeToString(payloadAfterId))
+                )
+            )
+            return
+        }
         val framed = ByteArray(2 + payloadAfterId.size)
         framed[0] = MSG_EXTENDED.toByte()
         framed[1] = extendedId.toByte()

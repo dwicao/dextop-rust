@@ -2,6 +2,8 @@ package com.dextop.rust.adblock
 
 import android.os.Build
 import com.dextop.rust.BuildConfig
+import com.dextop.rust.RustCore
+import org.json.JSONObject
 import java.security.SecureRandom
 import java.util.Locale
 import java.util.TimeZone
@@ -147,6 +149,13 @@ object FingerprintProfileEngine {
     fun resolveBuildIdFromGeckoViewVersion(
         geckoViewVersion: String = BuildConfig.GECKOVIEW_VERSION
     ): String {
+        if (RustCore.available) {
+            return RustCore.callString(
+                "fingerprint.buildId",
+                JSONObject().put("geckoViewVersion", geckoViewVersion),
+                "result"
+            )
+        }
         val timestamp = geckoViewVersion.substringAfterLast('.', "").trim()
         return if (timestamp.length == 14 && timestamp.all { it.isDigit() }) {
             timestamp
@@ -189,17 +198,40 @@ object FingerprintProfileEngine {
         return bytes.joinToString("") { "%02x".format(Locale.ROOT, it) }
     }
 
-    fun isValidSeed(seed: String?): Boolean =
-        !seed.isNullOrBlank() && seed.length >= 16 && seed.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+    fun isValidSeed(seed: String?): Boolean {
+        if (RustCore.available) {
+            return RustCore.callBool(
+                "fingerprint.isValidSeed",
+                JSONObject().put("seed", seed ?: JSONObject.NULL)
+            )
+        }
+        return !seed.isNullOrBlank() && seed.length >= 16 && seed.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+    }
 
     fun normalizeTimezoneId(raw: String?): String {
         val trimmed = raw?.trim().orEmpty()
         if (trimmed.isEmpty()) return ""
+        if (RustCore.available) {
+            return RustCore.callString(
+                "fingerprint.normalizeTimezone",
+                JSONObject()
+                    .put("raw", raw ?: JSONObject.NULL)
+                    .put("available", org.json.JSONArray(TimeZone.getAvailableIDs().toList())),
+                "result"
+            )
+        }
         val available = TimeZone.getAvailableIDs()
         return available.firstOrNull { it.equals(trimmed, ignoreCase = true) } ?: ""
     }
 
     fun normalizeLocaleTag(raw: String?): String {
+        if (RustCore.available) {
+            return RustCore.callString(
+                "fingerprint.normalizeLocale",
+                JSONObject().put("raw", raw ?: JSONObject.NULL),
+                "result"
+            )
+        }
         val trimmed = raw?.trim()?.replace('_', '-').orEmpty()
         if (trimmed.isEmpty()) return ""
         val parts = trimmed.split('-').filter { it.isNotEmpty() }
@@ -216,6 +248,16 @@ object FingerprintProfileEngine {
         config: FingerprintShieldConfig,
         systemLocaleTag: String = Locale.getDefault().toLanguageTag()
     ): String {
+        if (RustCore.available) {
+            return RustCore.callString(
+                "fingerprint.effectiveLocale",
+                JSONObject()
+                    .put("mode", config.fingerprintingMode.name)
+                    .put("localeOverride", config.localeOverride)
+                    .put("systemTag", systemLocaleTag),
+                "result"
+            )
+        }
         if (config.fingerprintingMode == FingerprintingMode.STRICT) {
             return "en-US"
         }
@@ -254,6 +296,22 @@ object FingerprintProfileEngine {
         requestedPreset: IdentityProfilePreset,
         fingerprintingMode: FingerprintingMode = FingerprintingMode.STANDARD
     ): IdentityProfilePreset? {
+        if (RustCore.available) {
+            val result = RustCore.call(
+                "fingerprint.effectivePreset",
+                JSONObject()
+                    .put("desktop", desktopMode)
+                    .put("stealth", stealthModeEnabled)
+                    .put("preset", requestedPreset.name)
+                    .put("mode", fingerprintingMode.name)
+            )
+            if (result.isNull("preset")) return null
+            return runCatching { IdentityProfilePreset.valueOf(result.optString("preset")) }
+                .getOrDefault(requestedPreset)
+                .takeIf {
+                    !(desktopMode.not() || fingerprintingMode == FingerprintingMode.OFF)
+                }
+        }
         if (!desktopMode || fingerprintingMode == FingerprintingMode.OFF) return null
         if (!stealthModeEnabled && requestedPreset == IdentityProfilePreset.NATIVE_STEALTH_LINUX) {
             return IdentityProfilePreset.DESKTOP_WINDOWS_11
@@ -270,6 +328,35 @@ object FingerprintProfileEngine {
         fingerprintingMode: FingerprintingMode = FingerprintingMode.STANDARD,
         customUserAgent: String = ""
     ): ResolvedDesktopIdentity? {
+        if (RustCore.available) {
+            val result = RustCore.call(
+                "fingerprint.identity",
+                JSONObject()
+                    .put("desktop", desktopMode)
+                    .put("stealth", stealthModeEnabled)
+                    .put("preset", requestedPreset.name)
+                    .put("firefoxVersion", firefoxVersion)
+                    .put("geckoViewVersion", BuildConfig.GECKOVIEW_VERSION)
+                    .put("mode", fingerprintingMode.name)
+                    .put("customUserAgent", customUserAgent)
+            )
+            if (result.isNull("identity")) return null
+            val id = result.getJSONObject("identity")
+            return ResolvedDesktopIdentity(
+                preset = runCatching { IdentityProfilePreset.valueOf(id.optString("preset")) }
+                    .getOrDefault(requestedPreset),
+                userAgent = id.optString("userAgent"),
+                appVersion = id.optString("appVersion"),
+                platform = id.optString("platform"),
+                oscpu = id.optString("oscpu"),
+                buildId = id.optString("buildId"),
+                webglVendor = if (id.isNull("webglVendor")) null else id.optString("webglVendor"),
+                webglRenderer = if (id.isNull("webglRenderer")) null else id.optString("webglRenderer"),
+                hardwareConcurrency = id.optInt("hardwareConcurrency"),
+                storageQuotaKb = id.optInt("storageQuotaKb"),
+                maxTouchPoints = id.optInt("maxTouchPoints")
+            )
+        }
         val effectivePreset = resolveEffectivePreset(
             desktopMode = desktopMode,
             stealthModeEnabled = stealthModeEnabled,
@@ -334,7 +421,15 @@ object FingerprintProfileEngine {
      * In NATIVE_HARDENED, turns on Gecko's C++ randomization/hardening targets without touching UTC/theme.
      * In STRICT, enables Tor-style full RFP targets except color scheme.
      */
-    fun buildRfpOverrides(mode: FingerprintingMode): String = when (mode) {
+    fun buildRfpOverrides(mode: FingerprintingMode): String {
+        if (RustCore.available) {
+            return RustCore.callString(
+                "fingerprint.rfpOverrides",
+                JSONObject().put("mode", mode.name),
+                "result"
+            )
+        }
+        return when (mode) {
         FingerprintingMode.OFF -> ""
         FingerprintingMode.STANDARD -> ""
         FingerprintingMode.NATIVE_HARDENED -> listOf(
@@ -360,6 +455,7 @@ object FingerprintProfileEngine {
             "-JSDateTimeUTC"
         ).joinToString(",")
         FingerprintingMode.STRICT -> "+AllTargets,-CSSPrefersColorScheme"
+        }
     }
 
     /**
@@ -372,6 +468,54 @@ object FingerprintProfileEngine {
         primaryAbi: String = Build.SUPPORTED_ABIS?.firstOrNull().orEmpty(),
         systemLocaleTag: String = Locale.getDefault().toLanguageTag()
     ): List<GeckoPrefSpec> {
+        if (RustCore.available) {
+            val cfgJson = JSONObject()
+                .put("desktopMode", config.desktopMode)
+                .put("stealthModeEnabled", config.stealthModeEnabled)
+                .put("fingerprintingMode", config.fingerprintingMode.name)
+                .put("identityPreset", config.identityPreset.name)
+                .put("screenPreset", config.screenPreset.name)
+                .put("colorSchemeOverride", config.colorSchemeOverride.name)
+                .put("webRtcPolicy", config.webRtcPolicy.name)
+                .put("localeOverride", config.localeOverride)
+                .put("preventLanguageFingerprinting", config.preventLanguageFingerprinting)
+                .put("spoofWebGlEnabled", config.spoofWebGlEnabled)
+                .put("webglRendererOverride", config.webglRendererOverride)
+                .put("spoofDeviceSpecsEnabled", config.spoofDeviceSpecsEnabled)
+                .put("hardwareConcurrencyOverride", config.hardwareConcurrencyOverride)
+                .put("blockSensorsAndBattery", config.blockSensorsAndBattery)
+                .put(
+                    "geolocationEnabled",
+                    config.geolocationEnabled && !config.geolocationLat.isNaN() && !config.geolocationLon.isNaN()
+                )
+                .put("geolocationLat", if (config.geolocationLat.isNaN()) 0.0 else config.geolocationLat)
+                .put("geolocationLon", if (config.geolocationLon.isNaN()) 0.0 else config.geolocationLon)
+                .put("geolocationAccuracyMeters", config.geolocationAccuracyMeters)
+                .put("proxyActive", config.proxyActive)
+                .put("customUserAgent", config.customUserAgent)
+            val arr = RustCore.call(
+                "fingerprint.nativePrefs",
+                JSONObject()
+                    .put("config", cfgJson)
+                    .put("firefoxVersion", firefoxVersion)
+                    .put("geckoViewVersion", BuildConfig.GECKOVIEW_VERSION)
+                    .put("systemTag", systemLocaleTag)
+            ).optJSONArray("prefs") ?: org.json.JSONArray()
+            return List(arr.length()) { idx ->
+                val entry = arr.getJSONObject(idx)
+                val value = if (entry.isNull("value")) null else entry.getJSONObject("value")
+                GeckoPrefSpec(
+                    name = entry.optString("name"),
+                    value = value?.let { v ->
+                        when (v.optString("t")) {
+                            "s" -> GeckoPrefValue.Str(v.optString("v"))
+                            "b" -> GeckoPrefValue.Bool(v.optBoolean("v"))
+                            else -> GeckoPrefValue.IntVal(v.optInt("v"))
+                        }
+                    }
+                )
+            }
+        }
         val identity = resolveDesktopIdentity(
             desktopMode = config.desktopMode,
             stealthModeEnabled = config.stealthModeEnabled,

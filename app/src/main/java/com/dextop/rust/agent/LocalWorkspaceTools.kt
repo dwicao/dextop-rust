@@ -1,7 +1,9 @@
 package com.dextop.rust.agent
 
+import com.dextop.rust.RustCore
 import org.json.JSONObject
 import java.io.File
+import java.util.Base64
 import java.util.concurrent.TimeUnit
 
 /**
@@ -32,12 +34,39 @@ class LocalWorkspaceTools(
                 file.inputStream().use { input ->
                     val buf = ByteArray(512)
                     val read = input.read(buf)
-                    for (i in 0 until read) {
-                        if (buf[i].toInt() == 0) return@use true
+                    val head = if (read > 0) buf.copyOf(read) else ByteArray(0)
+                    if (RustCore.available) {
+                        return@use RustCore.callBool(
+                            "ws.isBinaryBytes",
+                            JSONObject().put("bytes", Base64.getEncoder().encodeToString(head))
+                        )
+                    }
+                    for (b in head) {
+                        if (b.toInt() == 0) return@use true
                     }
                     false
                 }
             }.getOrDefault(false)
+        }
+
+        private fun isDestructiveCommand(cmd: String): Boolean {
+            if (RustCore.available) {
+                return RustCore.callBool(
+                    "ws.isDestructiveCommand",
+                    JSONObject().put("command", cmd)
+                )
+            }
+            return DESTRUCTIVE_PATTERNS.any { it.containsMatchIn(cmd) }
+        }
+
+        private fun kotlinLineCount(text: String): Int {
+            if (RustCore.available) {
+                return RustCore.callInt(
+                    "ws.kotlinLineCount",
+                    JSONObject().put("text", text)
+                )
+            }
+            return text.lines().size
         }
 
         val BUILT_IN_TOOL_INFOS = listOf(
@@ -112,7 +141,15 @@ class LocalWorkspaceTools(
         }
         val rootPath = rootDir.path
         val targetPath = target.path
-        if (targetPath != rootPath && !targetPath.startsWith("$rootPath${File.separator}")) {
+        val withinRoot = if (RustCore.available) {
+            RustCore.callBool(
+                "ws.pathWithinRoot",
+                JSONObject().put("root", rootPath).put("target", targetPath)
+            )
+        } else {
+            targetPath == rootPath || targetPath.startsWith("$rootPath${File.separator}")
+        }
+        if (!withinRoot) {
             throw SecurityException("Path escapes workspace root ($rootPath): $cleaned")
         }
         return target
@@ -158,6 +195,19 @@ class LocalWorkspaceTools(
         }
         if (isLikelyBinary(file)) {
             return McpCallResponse(false, "Binary file skipped: ${file.path} (${file.length()} bytes)")
+        }
+
+        if (RustCore.available) {
+            val slice = RustCore.callString(
+                "ws.formatReadSlice",
+                JSONObject()
+                    .put("path", file.path)
+                    .put("text", file.readText(Charsets.UTF_8))
+                    .put("startLine", args.optInt("startLine", 1))
+                    .put("explicitEnd", args.optInt("endLine", -1)),
+                "result"
+            )
+            return McpCallResponse(true, capOutput(slice))
         }
 
         val start = args.optInt("startLine", 1).coerceAtLeast(1)
@@ -216,7 +266,7 @@ class LocalWorkspaceTools(
 
         val updated = original.substring(0, firstIdx) + newText + original.substring(firstIdx + oldText.length)
         file.writeText(updated)
-        return McpCallResponse(true, "Updated ${file.path} (-${oldText.lines().size} / +${newText.lines().size} lines)")
+        return McpCallResponse(true, "Updated ${file.path} (-${kotlinLineCount(oldText)} / +${kotlinLineCount(newText)} lines)")
     }
 
     private fun writeFile(rootDir: File, args: JSONObject): McpCallResponse {
@@ -271,7 +321,7 @@ class LocalWorkspaceTools(
     private fun runCommand(rootDir: File, args: JSONObject): McpCallResponse {
         val cmd = args.optString("command").trim()
         if (cmd.isEmpty()) return McpCallResponse(false, "Missing required argument: command")
-        if (DESTRUCTIVE_PATTERNS.any { it.containsMatchIn(cmd) }) {
+        if (isDestructiveCommand(cmd)) {
             return McpCallResponse(false, "Blocked destructive command by Dextop safety guard.")
         }
         val cwd = resolveSafePath(rootDir, args.optString("cwd", ""))
@@ -320,6 +370,13 @@ class LocalWorkspaceTools(
     }
 
     private fun capOutput(raw: String): String {
+        if (RustCore.available) {
+            return RustCore.callString(
+                "ws.capOutput",
+                JSONObject().put("raw", raw),
+                "result"
+            )
+        }
         if (raw.length <= MAX_OUTPUT_CHARS) return raw
         return raw.take(MAX_OUTPUT_CHARS) + "\n…[truncated ${raw.length - MAX_OUTPUT_CHARS} chars]"
     }

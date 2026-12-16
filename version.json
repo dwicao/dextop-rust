@@ -1,10 +1,10 @@
 {
-  "versionName": "1.0.1",
-  "versionCode": 2,
-  "tag": "v1.0.1",
+  "versionName": "1.1.0",
+  "versionCode": 3,
+  "tag": "v1.1.0",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.0.1/DextopRust-v1.0.1-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.0.1/DextopRust-v1.0.1-release.apk.sha256",
-  "releaseNotes": "Dextop Rust v1.0.1 — more logic moves to Rust: the Adblock Plus filter compiler (network TSV buckets, generic + domain-indexed cosmetic rules, exception maps) and the TabManager pure decision layer (hibernation victim ordering, bulk-close targets, pin-toggle/reorder partitioning, tab search filter, auto-sync/recover guards, popup-burst throttling, load-error page HTML, GeckoView ContentBlocking spec resolution) now run in libdextop_core.so. Kotlin keeps only GeckoView delegate glue. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.1.0/DextopRust-v1.1.0-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.1.0/DextopRust-v1.1.0-release.apk.sha256",
+  "releaseNotes": "Dextop Rust v1.1.0 — Tier 1+2 Rust expansion: fingerprint identity engine (presets, locale/timezone normalization, RFP overrides, full native Gecko prefs list), crash/web-debug log formatting and redaction, profile & proxy logic (proxy parsing, geo-IP parsing, GPU catalog, proxy Gecko prefs, SOCKS5/SOCKS4a/HTTP-CONNECT request builders, basic auth), workspace-tool safety guards and read slicing, MCP endpoint URL safety, filter-list repository helpers, torrent peer handshake/framing codec, and the MCP server JSON-RPC dispatch core with loopback/auth header guards now run in libdextop_core.so. Kotlin keeps Android/GeckoView glue and IO. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-17"
 }

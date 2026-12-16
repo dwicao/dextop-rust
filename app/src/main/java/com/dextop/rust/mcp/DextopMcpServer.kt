@@ -3,6 +3,7 @@ package com.dextop.rust.mcp
 import android.content.Context
 import android.content.SharedPreferences
 import com.dextop.rust.BuildConfig
+import com.dextop.rust.RustCore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -414,11 +415,56 @@ class DextopMcpServer(
         /**
          * Pure JSON-RPC 2.0 MCP request dispatcher (returns null for JSON-RPC notifications without an `id`).
          */
+        private fun classifyRequest(
+            req: JSONObject,
+            serverVersion: String
+        ): JSONObject = RustCore.call(
+            "mcpserver.classify",
+            JSONObject()
+                .put("req", req)
+                .put("serverVersion", serverVersion)
+                .put("tools", toolDefinitions())
+        )
+
+        private fun callResultResponse(
+            id: Any?,
+            content: JSONArray,
+            isError: Boolean
+        ): JSONObject = RustCore.call(
+            "mcpserver.callResult",
+            JSONObject()
+                .put(
+                    "idJson",
+                    when (id) {
+                        null -> "null"
+                        is String -> JSONObject.quote(id)
+                        else -> id.toString()
+                    }
+                )
+                .put("contentJson", content.toString())
+                .put("isError", isError)
+        ).getJSONObject("response")
+
         fun dispatchJsonRpc(
             req: JSONObject,
             serverVersion: String = BuildConfig.VERSION_NAME,
             toolExecutor: (name: String, args: JSONObject) -> ToolExecutionResult
         ): JSONObject? {
+            if (RustCore.available) {
+                val classified = classifyRequest(req, serverVersion)
+                return when (classified.optString("kind")) {
+                    "none" -> null
+                    "call" -> {
+                        val toolName = classified.optString("name")
+                        val args = classified.optJSONObject("arguments") ?: JSONObject()
+                        val exec = runCatching { toolExecutor(toolName, args) }.getOrElse { err ->
+                            ToolExecutionResult.text(err.message ?: err.toString(), isError = true)
+                        }
+                        callResultResponse(classified.opt("id"), exec.content, exec.isError)
+                    }
+                    else -> classified.optJSONObject("response")
+                }
+            }
             val id = req.opt("id")
             val hasId = req.has("id") && id != null && id !== JSONObject.NULL
             val method = req.optString("method", "")
@@ -525,6 +571,21 @@ class DextopMcpServer(
             serverVersion: String = BuildConfig.VERSION_NAME,
             toolExecutor: suspend (name: String, args: JSONObject) -> ToolExecutionResult
         ): JSONObject? {
+            if (RustCore.available) {
+                val classified = classifyRequest(req, serverVersion)
+                return when (classified.optString("kind")) {
+                    "none" -> null
+                    "call" -> {
+                        val toolName = classified.optString("name")
+                        val args = classified.optJSONObject("arguments") ?: JSONObject()
+                        val exec = runCatching { toolExecutor(toolName, args) }.getOrElse { err ->
+                            ToolExecutionResult.text(err.message ?: err.toString(), isError = true)
+                        }
+                        callResultResponse(classified.opt("id"), exec.content, exec.isError)
+                    }
+                    else -> classified.optJSONObject("response")
+                }
+            }
             val id = req.opt("id")
             val hasId = req.has("id") && id != null && id !== JSONObject.NULL
             val method = req.optString("method", "")
@@ -623,6 +684,16 @@ class DextopMcpServer(
         }
 
         fun buildAntigravityConfigSnippet(state: McpServerState): String {
+            if (RustCore.available) {
+                return RustCore.callString(
+                    "mcpserver.antigravitySnippet",
+                    JSONObject()
+                        .put("endpointUrl", state.endpointUrl)
+                        .put("requireAuth", state.requireAuth)
+                        .put("authToken", state.authToken),
+                    "result"
+                )
+            }
             val serverObj = JSONObject()
                 .put("disabled", false)
                 .put("type", "http")
@@ -646,6 +717,12 @@ class DextopMcpServer(
         }
 
         fun isLoopbackHostHeader(hostHeader: String?): Boolean {
+            if (RustCore.available) {
+                return RustCore.callBool(
+                    "mcpserver.isLoopbackHostHeader",
+                    JSONObject().put("host", hostHeader ?: JSONObject.NULL)
+                )
+            }
             if (hostHeader.isNullOrBlank()) return true
             val cleaned = hostHeader.trim().lowercase(Locale.ROOT)
             val bare = if (cleaned.startsWith("[")) {
@@ -657,6 +734,12 @@ class DextopMcpServer(
         }
 
         fun isAllowedOriginHeader(originHeader: String?): Boolean {
+            if (RustCore.available) {
+                return RustCore.callBool(
+                    "mcpserver.isAllowedOriginHeader",
+                    JSONObject().put("origin", originHeader ?: JSONObject.NULL)
+                )
+            }
             if (originHeader.isNullOrBlank()) return true
             val lower = originHeader.trim().lowercase(Locale.ROOT)
             if (lower == "null") return false
@@ -669,6 +752,14 @@ class DextopMcpServer(
         }
 
         fun constantTimeBearerMatches(authHeader: String?, expectedToken: String): Boolean {
+            if (RustCore.available) {
+                return RustCore.callBool(
+                    "mcpserver.constantTimeBearerMatches",
+                    JSONObject()
+                        .put("auth", authHeader ?: JSONObject.NULL)
+                        .put("token", expectedToken)
+                )
+            }
             if (authHeader.isNullOrBlank() || expectedToken.isBlank()) return false
             val expectedBytes = "Bearer $expectedToken".toByteArray(Charsets.UTF_8)
             val actualBytes = authHeader.toByteArray(Charsets.UTF_8)

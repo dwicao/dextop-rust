@@ -987,8 +987,128 @@ pub fn parse_http_announce_response(body: &[u8]) -> Result<AnnounceResult, Strin
     })
 }
 
+// --- peer wire codec (PeerConnection.kt pure framing) --------------------------
+
+pub const MSG_CHOKE: u8 = 0;
+pub const MSG_UNCHOKE: u8 = 1;
+pub const MSG_INTERESTED: u8 = 2;
+pub const MSG_NOT_INTERESTED: u8 = 3;
+pub const MSG_HAVE: u8 = 4;
+pub const MSG_BITFIELD: u8 = 5;
+pub const MSG_REQUEST: u8 = 6;
+pub const MSG_PIECE: u8 = 7;
+pub const MSG_CANCEL: u8 = 8;
+pub const MSG_EXTENDED: u8 = 20;
+
+pub fn build_peer_handshake(info_hash: &[u8], peer_id: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; 68];
+    out[0] = 19;
+    out[1..20].copy_from_slice(b"BitTorrent protocol");
+    out[25] = 0x10; // BEP10 extension protocol bit (reserved[5])
+    out[28..48].copy_from_slice(&info_hash[..20]);
+    out[48..68].copy_from_slice(&peer_id[..20]);
+    out
+}
+
+pub struct ParsedHandshake {
+    pub peer_id_text: String,
+    pub supports_extensions: bool,
+}
+
+pub fn parse_peer_handshake(
+    header: &[u8],
+    expected_info_hash: &[u8],
+) -> Result<ParsedHandshake, String> {
+    if header.len() < 68 {
+        return Err("Bad peer handshake".to_string());
+    }
+    if header[0] != 19 {
+        return Err("Bad peer handshake".to_string());
+    }
+    if &header[1..20] != b"BitTorrent protocol" {
+        return Err("Bad peer protocol string".to_string());
+    }
+    if &header[28..48] != &expected_info_hash[..20] {
+        return Err("Infohash mismatch with peer".to_string());
+    }
+    let peer_id_text: String = header[48..68]
+        .iter()
+        .filter(|&&b| !(b < 0x20 || b == 0x7f))
+        .map(|&b| if b < 0x80 { b as char } else { '\u{FFFD}' })
+        .collect();
+    Ok(ParsedHandshake {
+        peer_id_text,
+        supports_extensions: header[25] & 0x10 != 0,
+    })
+}
+
+pub fn frame_peer_message(id: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + payload.len());
+    out.extend_from_slice(&((1 + payload.len()) as i32).to_be_bytes());
+    out.push(id);
+    out.extend_from_slice(payload);
+    out
+}
+
+pub fn keep_alive_frame() -> [u8; 4] {
+    [0, 0, 0, 0]
+}
+
+pub fn have_message(piece: i32) -> Vec<u8> {
+    frame_peer_message(MSG_HAVE, &piece.to_be_bytes())
+}
+
+pub fn extended_handshake_frame() -> Vec<u8> {
+    let dict = BencodeValue::Dict(vec![(
+        "m".to_string(),
+        BencodeValue::Dict(vec![("ut_metadata".to_string(), BencodeValue::Int(1))]),
+    )]);
+    let mut framed = vec![MSG_EXTENDED, 0u8];
+    framed.extend_from_slice(&bencode_encode(&dict));
+    let mut out = (framed.len() as i32).to_be_bytes().to_vec();
+    out.extend_from_slice(&framed);
+    out
+}
+
+pub fn extended_message_frame(extended_id: u8, payload_after_id: &[u8]) -> Vec<u8> {
+    let mut framed = Vec::with_capacity(2 + payload_after_id.len());
+    framed.push(MSG_EXTENDED);
+    framed.push(extended_id);
+    framed.extend_from_slice(payload_after_id);
+    let mut out = (framed.len() as i32).to_be_bytes().to_vec();
+    out.extend_from_slice(&framed);
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn peer_handshake_roundtrip() {
+        let hash = [7u8; 20];
+        let pid = *b"-qB0000-123456789012";
+        let hs = build_peer_handshake(&hash, &pid);
+        assert_eq!(hs.len(), 68);
+        assert_eq!(hs[0], 19);
+        assert_eq!(hs[25], 0x10);
+        let parsed = parse_peer_handshake(&hs, &hash).unwrap();
+        assert!(parsed.supports_extensions);
+        assert_eq!(parsed.peer_id_text, "-qB0000-123456789012");
+        assert!(parse_peer_handshake(&hs, &[9u8; 20]).is_err());
+        let bad = { let mut b = hs.clone(); b[0] = 1; b };
+        assert_eq!(parse_peer_handshake(&bad, &hash).err().unwrap(), "Bad peer handshake");
+    }
+
+    #[test]
+    fn peer_framing() {
+        assert_eq!(keep_alive_frame(), [0, 0, 0, 0]);
+        let have = have_message(0x01020304);
+        assert_eq!(have, vec![0, 0, 0, 5, 4, 1, 2, 3, 4]);
+        let ext = extended_handshake_frame();
+        assert_eq!(&ext[4], &[MSG_EXTENDED, 0u8][..]);
+        let m = extended_message_frame(3, &[9, 9]);
+        assert_eq!(m, vec![0, 0, 0, 4, MSG_EXTENDED, 3, 9, 9]);
+    }
+
     use super::*;
 
     fn dict(entries: Vec<(&str, BencodeValue)>) -> BencodeValue {

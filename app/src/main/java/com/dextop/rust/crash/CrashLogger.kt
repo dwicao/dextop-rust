@@ -10,7 +10,10 @@ import android.os.Process
 import android.provider.MediaStore
 import android.util.Log
 import com.dextop.rust.BuildConfig
+import com.dextop.rust.RustCore
 import com.dextop.rust.dex.DexEnvironment
+import org.json.JSONObject
+import java.util.TimeZone
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
@@ -104,13 +107,38 @@ object CrashLogger {
         }
     }
 
+    private fun shouldSuppressNonFatal(key: String, nowMs: Long): Boolean {
+        if (RustCore.available) {
+            return RustCore.callBool(
+                "log.shouldSuppressNonFatal",
+                JSONObject()
+                    .put("lastKey", lastNonFatalKey)
+                    .put("lastAtMs", lastNonFatalAtMs)
+                    .put("nowMs", nowMs)
+                    .put("key", key)
+            )
+        }
+        return key == lastNonFatalKey && nowMs - lastNonFatalAtMs < NON_FATAL_DEDUPE_WINDOW_MS
+    }
+
     fun logNonFatal(context: Context, tag: String, throwable: Throwable?, message: String? = null) {
         if (isIsolatedProcess()) return
-        val dedupeKey = tag + "|" + (throwable?.javaClass?.name ?: "") + "|" +
-            (throwable?.message ?: message ?: "").take(120)
+        val dedupeKey = if (RustCore.available) {
+            RustCore.callString(
+                "log.dedupeKey",
+                JSONObject()
+                    .put("tag", tag)
+                    .put("throwableClass", throwable?.javaClass?.name ?: JSONObject.NULL)
+                    .put("message", throwable?.message ?: message ?: ""),
+                "result"
+            )
+        } else {
+            tag + "|" + (throwable?.javaClass?.name ?: "") + "|" +
+                (throwable?.message ?: message ?: "").take(120)
+        }
         val suppressedCount = synchronized(nonFatalDedupeLock) {
             val now = System.currentTimeMillis()
-            if (dedupeKey == lastNonFatalKey && now - lastNonFatalAtMs < NON_FATAL_DEDUPE_WINDOW_MS) {
+            if (shouldSuppressNonFatal(dedupeKey, now)) {
                 suppressedNonFatalCount++
                 return
             }
@@ -145,10 +173,25 @@ object CrashLogger {
 
     fun extractReportVersionCode(report: String?): Int? {
         if (report.isNullOrBlank()) return null
+        if (RustCore.available) {
+            val result = RustCore.call(
+                "log.extractReportVersionCode",
+                JSONObject().put("report", report)
+            )
+            return if (result.isNull("code")) null else result.optInt("code")
+        }
         return REPORT_VERSION_CODE_REGEX.find(report)?.groupValues?.getOrNull(1)?.toIntOrNull()
     }
 
     fun isReportForVersion(report: String?, versionCode: Int): Boolean {
+        if (RustCore.available) {
+            return RustCore.callBool(
+                "log.isReportForVersion",
+                JSONObject()
+                    .put("report", report ?: JSONObject.NULL)
+                    .put("versionCode", versionCode)
+            )
+        }
         val reportCode = extractReportVersionCode(report) ?: return false
         return reportCode == versionCode
     }
@@ -220,6 +263,32 @@ object CrashLogger {
             }.toString()
         } else {
             "(no throwable)"
+        }
+
+        if (RustCore.available) {
+            val nowMs = System.currentTimeMillis()
+            return RustCore.callString(
+                "log.buildCrashReport",
+                JSONObject()
+                    .put("kind", kind)
+                    .put("nowMs", nowMs)
+                    .put("nowOffsetMs", TimeZone.getDefault().getOffset(nowMs).toLong())
+                    .put("applicationId", BuildConfig.APPLICATION_ID)
+                    .put("versionName", BuildConfig.VERSION_NAME)
+                    .put("versionCode", BuildConfig.VERSION_CODE)
+                    .put("manufacturer", Build.MANUFACTURER)
+                    .put("model", Build.MODEL)
+                    .put("androidRelease", Build.VERSION.RELEASE)
+                    .put("sdkInt", Build.VERSION.SDK_INT)
+                    .put("processName", proc)
+                    .put("threadName", threadName)
+                    .put("dexInfo", dexInfo)
+                    .put("extraMessage", extraMessage ?: JSONObject.NULL)
+                    .put("exceptionClass", throwable?.javaClass?.name ?: JSONObject.NULL)
+                    .put("exceptionMessage", throwable?.message ?: JSONObject.NULL)
+                    .put("stackTrace", stackTrace),
+                "result"
+            )
         }
 
         return buildString {
@@ -308,6 +377,16 @@ object CrashLogger {
     }
 
     private fun timestampForFilename(): String {
+        if (RustCore.available) {
+            val nowMs = System.currentTimeMillis()
+            return RustCore.callString(
+                "log.formatFilenameTs",
+                JSONObject()
+                    .put("epochMs", nowMs)
+                    .put("offsetMs", TimeZone.getDefault().getOffset(nowMs).toLong()),
+                "result"
+            )
+        }
         return SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
     }
 }

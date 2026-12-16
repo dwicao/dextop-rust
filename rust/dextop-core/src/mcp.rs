@@ -402,8 +402,275 @@ pub fn build_agent_system_prompt(
     )
 }
 
+// --- DextopMcpServer pure dispatch & header guards -----------------------------
+
+fn uri_host_lower(raw: &str) -> Option<String> {
+    let sep = raw.find("://")?;
+    let authority = raw[sep + 3..].split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let inner = &rest[..close];
+        if !inner.is_empty()
+            && inner
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.' | '%'))
+        {
+            return Some(inner.to_lowercase());
+        }
+        return None;
+    }
+    let bare = host_port.split(':').next().unwrap_or("");
+    if !bare.is_empty()
+        && bare
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+    {
+        Some(bare.to_lowercase())
+    } else {
+        None
+    }
+}
+
+pub fn is_loopback_host_header(host_header: Option<&str>) -> bool {
+    let Some(raw) = host_header else {
+        return true;
+    };
+    if raw.trim().is_empty() {
+        return true;
+    }
+    let cleaned = raw.trim().to_lowercase();
+    let bare: &str = if let Some(rest) = cleaned.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        cleaned.split(':').next().unwrap_or("")
+    };
+    bare == "127.0.0.1" || bare == "localhost" || bare == "::1"
+}
+
+pub fn is_allowed_origin_header(origin_header: Option<&str>) -> bool {
+    let Some(raw) = origin_header else {
+        return true;
+    };
+    if raw.trim().is_empty() {
+        return true;
+    }
+    let lower = raw.trim().to_lowercase();
+    if lower == "null" {
+        return false;
+    }
+    if lower.starts_with("moz-extension://") || lower.starts_with("chrome-extension://") {
+        return true;
+    }
+    match uri_host_lower(&lower) {
+        Some(host) => host == "127.0.0.1" || host == "localhost" || host == "::1",
+        None => false,
+    }
+}
+
+pub fn constant_time_bearer_matches(auth_header: Option<&str>, expected_token: &str) -> bool {
+    let Some(auth) = auth_header else {
+        return false;
+    };
+    if auth.is_empty() || expected_token.trim().is_empty() {
+        return false;
+    }
+    let expected = format!("Bearer {expected_token}");
+    let a = auth.as_bytes();
+    let b = expected.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+pub fn build_antigravity_config_snippet(
+    endpoint_url: &str,
+    require_auth: bool,
+    auth_token: &str,
+) -> String {
+    let mut server = serde_json::Map::new();
+    server.insert("disabled".to_string(), serde_json::json!(false));
+    server.insert("type".to_string(), serde_json::json!("http"));
+    server.insert("serverUrl".to_string(), serde_json::json!(endpoint_url));
+    server.insert("url".to_string(), serde_json::json!(endpoint_url));
+    if require_auth && !auth_token.is_empty() {
+        server.insert(
+            "headers".to_string(),
+            serde_json::json!({ "Authorization": format!("Bearer {auth_token}") }),
+        );
+    }
+    let root = serde_json::json!({ "mcpServers": { "dextop-browser": server } });
+    serde_json::to_string_pretty(&root).unwrap_or_default()
+}
+
+/// Outcome of classifying a JSON-RPC request: either fully answered,
+/// a notification to drop, or a `tools/call` for the host to execute.
+pub enum DispatchOutcome {
+    None,
+    Respond(serde_json::Value),
+    Call {
+        id: serde_json::Value,
+        name: String,
+        arguments: serde_json::Value,
+    },
+}
+
+/// Dispatcher core (see `DextopMcpServer.dispatchJsonRpc` /
+/// `dispatchJsonRpcSuspend`): everything except actual tool execution,
+/// which stays with the Kotlin host (sync or suspend).
+pub fn dispatch_classify(
+    req: &serde_json::Value,
+    server_version: &str,
+    tools: &serde_json::Value,
+) -> DispatchOutcome {
+    use serde_json::json;
+    let Some(id) = req.get("id").filter(|v| !v.is_null()).cloned() else {
+        return DispatchOutcome::None;
+    };
+    let method = req
+        .get("method")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let empty_obj = serde_json::Value::Object(serde_json::Map::new());
+    let params = req.get("params").filter(|v| v.is_object()).unwrap_or(&empty_obj);
+
+    let result = |value: serde_json::Value| json!({ "jsonrpc": "2.0", "id": id, "result": value });
+    let error = |code: i64, message: String| {
+        json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+    };
+
+    match method.as_str() {
+        "initialize" => {
+            let req_proto = params
+                .get("protocolVersion")
+                .and_then(|v| v.as_str())
+                .unwrap_or("2025-03-26");
+            let proto = if req_proto.starts_with("202") {
+                req_proto
+            } else {
+                "2025-03-26"
+            };
+            DispatchOutcome::Respond(result(json!({
+                "protocolVersion": proto,
+                "capabilities": { "tools": { "listChanged": false } },
+                "serverInfo": { "name": "dextop-browser", "version": server_version }
+            })))
+        }
+        "ping" => DispatchOutcome::Respond(result(json!({}))),
+        "resources/list" => DispatchOutcome::Respond(result(json!({ "resources": [] }))),
+        "prompts/list" => DispatchOutcome::Respond(result(json!({ "prompts": [] }))),
+        "tools/list" => DispatchOutcome::Respond(result(json!({ "tools": tools }))),
+        "tools/call" => {
+            let tool_name = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if tool_name.trim().is_empty() {
+                DispatchOutcome::Respond(error(-32602, "Missing tool name".to_string()))
+            } else {
+                let args = params
+                    .get("arguments")
+                    .filter(|v| v.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+                DispatchOutcome::Call {
+                    id,
+                    name: tool_name,
+                    arguments: args,
+                }
+            }
+        }
+        _ => DispatchOutcome::Respond(error(-32601, format!("Method not found: {method}"))),
+    }
+}
+
+pub fn build_call_result(
+    id: &serde_json::Value,
+    content: &serde_json::Value,
+    is_error: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": { "content": content, "isError": is_error }
+    })
+}
+
+/// Sync JSON-RPC dispatcher (see `DextopMcpServer.dispatchJsonRpc`).
+/// `executor` maps (tool name, arguments) to (content JSON, isError);
+/// it is only invoked for a well-formed `tools/call`.
+pub fn dispatch_json_rpc<F>(
+    req: &serde_json::Value,
+    server_version: &str,
+    tools: &serde_json::Value,
+    executor: F,
+) -> Option<serde_json::Value>
+where
+    F: Fn(&str, &serde_json::Value) -> (serde_json::Value, bool),
+{
+    match dispatch_classify(req, server_version, tools) {
+        DispatchOutcome::None => None,
+        DispatchOutcome::Respond(v) => Some(v),
+        DispatchOutcome::Call {
+            id,
+            name,
+            arguments,
+        } => {
+            let (content, is_error) = executor(&name, &arguments);
+            Some(build_call_result(&id, &content, is_error))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn server_dispatch_core() {
+        use serde_json::json;
+        let tools = json!([{"name": "t"}]);
+        let exec = |name: &str, _args: &serde_json::Value| (json!([{"type": "text", "text": name}]), false);
+        let init = dispatch_json_rpc(
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}),
+            "9.9", &tools, exec,
+        ).unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
+        assert_eq!(init["result"]["serverInfo"]["name"], "dextop-browser");
+        let ping = dispatch_json_rpc(&json!({"id": "x", "method": "ping"}), "9.9", &tools, exec).unwrap();
+        assert_eq!(ping["result"], json!({}));
+        assert!(dispatch_json_rpc(&json!({"method": "ping"}), "9.9", &tools, exec).is_none());
+        let call = dispatch_json_rpc(&json!({"id": 2, "method": "tools/call", "params": {"name": "t"}}), "9.9", &tools, exec).unwrap();
+        assert_eq!(call["result"]["content"][0]["text"], "t");
+        let missing = dispatch_json_rpc(&json!({"id": 3, "method": "tools/call", "params": {}}), "9.9", &tools, exec).unwrap();
+        assert_eq!(missing["error"]["code"], -32602);
+        let unknown = dispatch_json_rpc(&json!({"id": 4, "method": "nope"}), "9.9", &tools, exec).unwrap();
+        assert_eq!(unknown["error"]["code"], -32601);
+        assert_eq!(unknown["error"]["message"], "Method not found: nope");
+    }
+
+    #[test]
+    fn header_guards() {
+        assert!(is_loopback_host_header(None));
+        assert!(is_loopback_host_header(Some("127.0.0.1:8911")));
+        assert!(is_loopback_host_header(Some("[::1]:8911")));
+        assert!(!is_loopback_host_header(Some("example.com:8911")));
+        assert!(is_allowed_origin_header(Some("moz-extension://abc")));
+        assert!(!is_allowed_origin_header(Some("null")));
+        assert!(!is_allowed_origin_header(Some("https://example.com")));
+        assert!(constant_time_bearer_matches(Some("Bearer tok123"), "tok123"));
+        assert!(!constant_time_bearer_matches(Some("Bearer tok124"), "tok123"));
+        assert!(!constant_time_bearer_matches(None, "tok123"));
+        let snippet = build_antigravity_config_snippet("http://127.0.0.1:8911/mcp", true, "tok123");
+        let parsed: serde_json::Value = serde_json::from_str(&snippet).unwrap();
+        assert_eq!(parsed["mcpServers"]["dextop-browser"]["headers"]["Authorization"], "Bearer tok123");
+    }
+
     use super::*;
 
     // Ported from McpProtocolTest.kt (protocol cases; server/bridge guard

@@ -1,6 +1,8 @@
 package com.dextop.rust.adblock
 
+import com.dextop.rust.RustCore
 import com.dextop.rust.crash.WebDebugLogger
+import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
@@ -50,6 +52,15 @@ class ObliviousHttpRelayBridge(
         private const val READ_TIMEOUT_MS = 8_000
 
         fun buildRelayUserAgent(firefoxVersion: String, androidVersion: String): String {
+            if (RustCore.available) {
+                return RustCore.callString(
+                    "relay.userAgent",
+                    JSONObject()
+                        .put("firefoxVersion", firefoxVersion)
+                        .put("androidVersion", androidVersion),
+                    "result"
+                )
+            }
             val cleanAndroid = androidVersion.trim().ifEmpty { "16" }
             val cleanFf = firefoxVersion.trim().ifEmpty { "161.0" }
             return "Mozilla/5.0 (Android $cleanAndroid; Mobile; rv:$cleanFf) Gecko/$cleanFf Firefox/$cleanFf"

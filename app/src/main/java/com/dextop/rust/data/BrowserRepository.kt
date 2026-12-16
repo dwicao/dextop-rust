@@ -2,6 +2,7 @@ package com.dextop.rust.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.dextop.rust.RustCore
 import com.dextop.rust.dex.DesktopModePreference
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -63,12 +64,20 @@ class BrowserRepository(
         fun resolveUpdateHealNeeded(lastSeenVersionCode: Int?, currentVersionCode: Int): Boolean =
             lastSeenVersionCode != null && lastSeenVersionCode != currentVersionCode
 
-        internal fun scopedKey(profileId: String, baseKey: String): String =
-            if (profileId.isBlank() || profileId == com.dextop.rust.profiles.BrowserProfile.DEFAULT_PROFILE_ID) {
+        internal fun scopedKey(profileId: String, baseKey: String): String {
+            if (RustCore.available) {
+                return RustCore.callString(
+                    "repo.scopedKey",
+                    JSONObject().put("profileId", profileId).put("baseKey", baseKey),
+                    "result"
+                )
+            }
+            return if (profileId.isBlank() || profileId == com.dextop.rust.profiles.BrowserProfile.DEFAULT_PROFILE_ID) {
                 baseKey
             } else {
                 "p_${profileId}_$baseKey"
             }
+        }
     }
 
     private val prefs: SharedPreferences =

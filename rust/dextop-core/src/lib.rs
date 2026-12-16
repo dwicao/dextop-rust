@@ -10,7 +10,10 @@ pub mod abp_engine;
 pub mod adblock;
 pub mod dex;
 pub mod download_planner;
+pub mod fingerprint;
+pub mod logging;
 pub mod mcp;
+pub mod profile;
 pub mod sha1;
 pub mod sha256;
 pub mod sponsorblock;
@@ -19,8 +22,9 @@ pub mod torrent;
 pub mod update;
 pub mod url_resolver;
 pub mod url_rewriter;
+pub mod workspace;
 
-pub const CORE_VERSION: &str = "1.0.0";
+pub const CORE_VERSION: &str = "1.1.0";
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -1080,7 +1084,591 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             }))
         }
 
+        // Fingerprint engine
+        "fingerprint.buildId" => Ok(json!({
+            "result": fingerprint::resolve_build_id_from_gecko_view_version(&arg_str(args, "geckoViewVersion")?)
+        })),
+        "fingerprint.isValidSeed" => Ok(json!({
+            "result": fingerprint::is_valid_seed(arg_opt_str(args, "seed").as_deref())
+        })),
+        "fingerprint.normalizeTimezone" => {
+            let available: Vec<String> = args
+                .get("available")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            Ok(json!({
+                "result": fingerprint::normalize_timezone_id(arg_opt_str(args, "raw").as_deref(), &available)
+            }))
+        }
+        "fingerprint.normalizeLocale" => Ok(json!({
+            "result": fingerprint::normalize_locale_tag(arg_opt_str(args, "raw").as_deref())
+        })),
+        "fingerprint.effectiveLocale" => Ok(json!({
+            "result": fingerprint::resolve_effective_locale_tag(
+                &arg_str(args, "mode").unwrap_or_else(|_| "STANDARD".to_string()),
+                &arg_str(args, "localeOverride").unwrap_or_default(),
+                &arg_str(args, "systemTag").unwrap_or_default()
+            )
+        })),
+        "fingerprint.effectivePreset" => Ok(json!({
+            "preset": fingerprint::resolve_effective_preset(
+                arg_bool(args, "desktop"),
+                arg_bool(args, "stealth"),
+                &arg_str(args, "preset")?,
+                &arg_str(args, "mode")?
+            )
+        })),
+        "fingerprint.identity" => {
+            let identity = fingerprint::resolve_desktop_identity(
+                arg_bool(args, "desktop"),
+                arg_bool(args, "stealth"),
+                &arg_str(args, "preset")?,
+                &arg_str(args, "firefoxVersion")?,
+                &arg_str(args, "geckoViewVersion")?,
+                &arg_str(args, "mode")?,
+                &arg_str(args, "customUserAgent").unwrap_or_default(),
+            );
+            Ok(json!({
+                "identity": identity.map(|id| json!({
+                    "preset": id.preset,
+                    "userAgent": id.user_agent,
+                    "appVersion": id.app_version,
+                    "platform": id.platform,
+                    "oscpu": id.oscpu,
+                    "buildId": id.build_id,
+                    "webglVendor": id.webgl_vendor,
+                    "webglRenderer": id.webgl_renderer,
+                    "hardwareConcurrency": id.hardware_concurrency,
+                    "storageQuotaKb": id.storage_quota_kb,
+                    "maxTouchPoints": id.max_touch_points
+                }))
+            }))
+        }
+        "fingerprint.rfpOverrides" => Ok(json!({
+            "result": fingerprint::build_rfp_overrides(&arg_str(args, "mode")?)
+        })),
+        "fingerprint.nativePrefs" => {
+            let cfg_value = arg_obj(args, "config")?;
+            let cfg = shield_config_from_json(&cfg_value);
+            let prefs = fingerprint::build_native_gecko_prefs(
+                &cfg,
+                &arg_str(args, "firefoxVersion")?,
+                &arg_str(args, "geckoViewVersion")?,
+                &arg_str(args, "systemTag")?,
+            );
+            Ok(json!({"prefs": prefs_to_json(&prefs)}))
+        }
+
+        // Logging formatting
+        "log.sanitize" => Ok(json!({
+            "result": logging::sanitize_message(&arg_str(args, "raw")?)
+        })),
+        "log.truncate" => Ok(json!({
+            "result": logging::truncate_chars(&arg_str(args, "raw")?, arg_i64_default(args, "max", 1200) as usize)
+        })),
+        "log.formatHms" => Ok(json!({
+            "result": logging::format_hms(arg_i64(args, "epochMs")?, arg_i64(args, "offsetMs")?)
+        })),
+        "log.formatDateTimeZ" => Ok(json!({
+            "result": logging::format_datetime_z(arg_i64(args, "epochMs")?, arg_i64(args, "offsetMs")?)
+        })),
+        "log.formatFilenameTs" => Ok(json!({
+            "result": logging::format_filename_ts(arg_i64(args, "epochMs")?, arg_i64(args, "offsetMs")?)
+        })),
+        "log.formatEntries" => {
+            let entries = parse_log_entries(args);
+            Ok(json!({"result": logging::format_entries(&entries)}))
+        }
+        "log.buildWebDebugReport" => {
+            let entries = parse_log_entries(args);
+            Ok(json!({
+                "result": logging::build_webdebug_report(
+                    arg_i64(args, "nowMs")?,
+                    arg_i64(args, "nowOffsetMs")?,
+                    &arg_str(args, "applicationId")?,
+                    &arg_str(args, "versionName")?,
+                    arg_i64(args, "versionCode")?,
+                    &arg_str(args, "geckviewVersion")?,
+                    arg_bool(args, "captureEnabled"),
+                    arg_opt_str(args, "activeUrl").as_deref(),
+                    arg_bool(args, "isDesktopMode"),
+                    &arg_str(args, "envSummary").unwrap_or_default(),
+                    &entries
+                )
+            }))
+        }
+        "log.extractReportVersionCode" => Ok(json!({
+            "code": logging::extract_report_version_code(arg_opt_str(args, "report").as_deref())
+        })),
+        "log.isReportForVersion" => Ok(json!({
+            "result": logging::is_report_for_version(
+                arg_opt_str(args, "report").as_deref(),
+                arg_i64(args, "versionCode")?
+            )
+        })),
+        "log.buildCrashReport" => Ok(json!({
+            "result": logging::build_crash_report(
+                &arg_str(args, "kind")?,
+                arg_i64(args, "nowMs")?,
+                arg_i64(args, "nowOffsetMs")?,
+                &arg_str(args, "applicationId")?,
+                &arg_str(args, "versionName")?,
+                arg_i64(args, "versionCode")?,
+                &arg_str(args, "manufacturer")?,
+                &arg_str(args, "model")?,
+                &arg_str(args, "androidRelease")?,
+                arg_i64(args, "sdkInt")?,
+                &arg_str(args, "processName")?,
+                &arg_str(args, "threadName")?,
+                &arg_str(args, "dexInfo")?,
+                arg_opt_str(args, "extraMessage").as_deref(),
+                arg_opt_str(args, "exceptionClass").as_deref(),
+                arg_opt_str(args, "exceptionMessage").as_deref(),
+                &arg_str(args, "stackTrace")?
+            )
+        })),
+        "log.dedupeKey" => Ok(json!({
+            "result": logging::build_dedupe_key(
+                &arg_str(args, "tag")?,
+                arg_opt_str(args, "throwableClass").as_deref(),
+                &arg_str(args, "message")?
+            )
+        })),
+        "log.shouldSuppressNonFatal" => Ok(json!({
+            "result": logging::should_suppress_non_fatal(
+                &arg_str(args, "lastKey")?,
+                arg_i64(args, "lastAtMs")?,
+                arg_i64(args, "nowMs")?,
+                &arg_str(args, "key")?
+            )
+        })),
+
+        // Profiles & proxies
+        "proxy.parse" => {
+            let default_type = arg_str(args, "defaultType").unwrap_or_else(|_| "HTTP".to_string());
+            Ok(json!({
+                "proxy": profile::parse_proxy(&arg_str(args, "raw")?, &default_type).map(proxy_to_json)
+            }))
+        }
+        "proxy.parseBulk" => {
+            let default_type = arg_str(args, "defaultType").unwrap_or_else(|_| "SOCKS5".to_string());
+            let proxies = profile::parse_proxy_bulk(&arg_str(args, "raw")?, &default_type);
+            Ok(json!({
+                "proxies": proxies.iter().map(proxy_to_json).collect::<Vec<_>>()
+            }))
+        }
+        "proxy.isEnabled" => Ok(json!({
+            "result": profile::proxy_is_enabled(
+                &arg_str(args, "type")?,
+                &arg_str(args, "host")?,
+                arg_i64(args, "port")?
+            )
+        })),
+        "proxy.displaySummary" => Ok(json!({
+            "result": profile::proxy_display_summary(
+                &arg_str(args, "type")?,
+                &arg_str(args, "host")?,
+                arg_i64(args, "port")?,
+                &arg_str(args, "countryCode").unwrap_or_default(),
+                &arg_str(args, "ip").unwrap_or_default(),
+                arg_i64_default(args, "latencyMs", -1)
+            )
+        })),
+        "proxy.compactBadge" => Ok(json!({
+            "result": profile::proxy_compact_badge(
+                &arg_str(args, "type")?,
+                &arg_str(args, "host")?,
+                arg_i64(args, "port")?,
+                &arg_str(args, "countryCode").unwrap_or_default()
+            )
+        })),
+        "savedProxy.displayTitle" => Ok(json!({
+            "result": profile::saved_proxy_display_title(
+                &arg_str(args, "label").unwrap_or_default(),
+                &arg_str(args, "type")?,
+                &arg_str(args, "host")?,
+                arg_i64(args, "port")?,
+                &arg_str(args, "countryCode").unwrap_or_default()
+            )
+        })),
+        "geo.dataUri" => Ok(json!({
+            "result": profile::geolocation_data_uri(
+                arg_f64(args, "lat", 0.0),
+                arg_f64(args, "lon", 0.0),
+                arg_f64(args, "accuracy", 100.0)
+            )
+        })),
+        "geo.isValid" => Ok(json!({
+            "result": profile::geolocation_valid(
+                arg_bool(args, "enabled"),
+                arg_f64(args, "lat", 0.0),
+                arg_f64(args, "lon", 0.0)
+            )
+        })),
+        "locale.forCountryCode" => Ok(json!({
+            "result": profile::country_locale(arg_opt_str(args, "countryCode").as_deref())
+        })),
+        "geo.parseJson" => {
+            let r = profile::parse_geo_json(
+                &arg_str(args, "raw")?,
+                &arg_str(args, "provider")?,
+                arg_i64(args, "latencyMs")?,
+            );
+            Ok(json!({
+                "result": {
+                    "ok": r.ok,
+                    "exitIp": r.exit_ip,
+                    "country": r.country,
+                    "countryCode": r.country_code,
+                    "city": r.city,
+                    "timezone": r.timezone,
+                    "suggestedLocale": r.suggested_locale,
+                    "isp": r.isp,
+                    "latitude": r.latitude,
+                    "longitude": r.longitude,
+                    "latencyMs": r.latency_ms,
+                    "errorMessage": r.error_message
+                }
+            }))
+        }
+        "gpu.optionsForPreset" => Ok(json!({
+            "options": profile::gpu_options_for_preset(&arg_str(args, "preset")?)
+                .iter()
+                .map(|(a, b)| json!([a, b]))
+                .collect::<Vec<_>>()
+        })),
+        "gpu.shortLabelFor" => Ok(json!({
+            "result": profile::gpu_short_label_for(
+                &arg_str(args, "preset")?,
+                &arg_str(args, "renderer")?
+            )
+        })),
+        "profile.newContextId" => Ok(json!({
+            "result": profile::new_context_id(&arg_str(args, "profileId")?)
+        })),
+        "profile.effectiveCores" => Ok(json!({
+            "result": profile::effective_hardware_concurrency(arg_i64(args, "override")?)
+        })),
+        "profile.hardwareSummary" => Ok(json!({
+            "result": profile::hardware_summary(
+                &arg_str(args, "presetShortLabel")?,
+                &arg_str(args, "gpuLabel")?,
+                arg_i64(args, "cores")?,
+                &arg_str(args, "screenLabel")?
+            )
+        })),
+        "proxy.basicAuthHeader" => Ok(json!({
+            "result": profile::basic_auth_header(
+                &arg_str(args, "username")?,
+                &arg_str(args, "password")?
+            )
+        })),
+        "proxy.formatAuthority" => Ok(json!({
+            "result": profile::format_authority(&arg_str(args, "host")?, arg_i64(args, "port")?)
+        })),
+        "proxy.isNumericIpLiteral" => Ok(json!({
+            "result": profile::is_numeric_ip_literal(&arg_str(args, "host")?)
+        })),
+        "proxy.socks5Greeting" => Ok(json!({
+            "bytes": b64_encode(&profile::socks5_greeting_bytes(arg_bool(args, "hasAuth")))
+        })),
+        "proxy.socks5Auth" => Ok(json!({
+            "bytes": profile::socks5_auth_bytes(
+                &arg_str(args, "username")?,
+                &arg_str(args, "password")?
+            )
+            .map(|b| b64_encode(&b))
+        })),
+        "proxy.socks5Connect" => Ok(json!({
+            "bytes": profile::socks5_connect_request(
+                &arg_str(args, "host")?,
+                arg_i64(args, "port")?
+            )
+            .map(|b| b64_encode(&b))
+        })),
+        "proxy.socks4aRequest" => Ok(json!({
+            "bytes": b64_encode(&profile::socks4a_request(
+                &arg_str(args, "host")?,
+                arg_i64(args, "port")?,
+                &arg_str(args, "username").unwrap_or_default()
+            ))
+        })),
+        "proxy.httpConnect" => Ok(json!({
+            "bytes": b64_encode(&profile::http_connect_request(
+                &arg_str(args, "host")?,
+                arg_i64(args, "port")?,
+                arg_opt_str(args, "authHeader").as_deref()
+            ))
+        })),
+        "proxy.geckoPrefs" => {
+            let prefs = profile::build_proxy_gecko_prefs(
+                &arg_str(args, "type")?,
+                arg_bool(args, "enabled"),
+                arg_i64(args, "port")?,
+            );
+            Ok(json!({"prefs": prefs_to_json(&prefs)}))
+        }
+        "relay.userAgent" => Ok(json!({
+            "result": profile::relay_user_agent(
+                &arg_str(args, "firefoxVersion")?,
+                &arg_str(args, "androidVersion")?
+            )
+        })),
+
+        // Workspace tools & agent/filter-repo helpers
+        "ws.capOutput" => Ok(json!({
+            "result": workspace::cap_output(&arg_str(args, "raw")?)
+        })),
+        "ws.isBinaryBytes" => Ok(json!({
+            "result": workspace::is_binary_bytes(&base64_arg(args, "bytes")?)
+        })),
+        "ws.isDestructiveCommand" => Ok(json!({
+            "result": workspace::is_destructive_command(&arg_str(args, "command")?)
+        })),
+        "ws.pathWithinRoot" => Ok(json!({
+            "result": workspace::path_within_root(&arg_str(args, "root")?, &arg_str(args, "target")?)
+        })),
+        "ws.kotlinLineCount" => Ok(json!({
+            "result": workspace::kotlin_line_count(&arg_str(args, "text")?) as i64
+        })),
+        "ws.formatReadSlice" => Ok(json!({
+            "result": workspace::format_read_slice(
+                &arg_str(args, "path")?,
+                &arg_str(args, "text")?,
+                arg_i64(args, "startLine")?,
+                arg_i64(args, "explicitEnd")?
+            )
+        })),
+        "agent.isSafeMcpEndpointUrl" => Ok(json!({
+            "result": workspace::is_safe_mcp_endpoint_url(&arg_str(args, "raw")?)
+        })),
+        "agent.redactBearerTokens" => Ok(json!({
+            "result": workspace::redact_bearer_tokens(&arg_str(args, "text")?)
+        })),
+        "filterrepo.looksLikeHtmlErrorPage" => Ok(json!({
+            "result": workspace::looks_like_html_error_page(&arg_str(args, "text")?)
+        })),
+        "filterrepo.deriveCustomLabel" => Ok(json!({
+            "result": workspace::derive_custom_label(&arg_str(args, "rawUrl")?)
+        })),
+        "filterrepo.sha256Short" => Ok(json!({
+            "result": workspace::sha256_short(&arg_str(args, "input")?)
+        })),
+        "filterrepo.metaRev" => {
+            let parts: Vec<(String, bool, Option<(i64, i64)>, i64)> = args
+                .get("parts")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|o| {
+                            let cached = o.get("cachedLen").and_then(|x| x.as_i64()).map(|len| {
+                                (len, o.get("cachedMtime").and_then(|x| x.as_i64()).unwrap_or(0))
+                            });
+                            (
+                                o.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                o.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false),
+                                cached,
+                                o.get("hint").and_then(|x| x.as_i64()).unwrap_or(0),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(json!({
+                "result": workspace::meta_rev(&parts, arg_bool(args, "abpindoEnabled"))
+            }))
+        }
+        "repo.scopedKey" => Ok(json!({
+            "result": workspace::scoped_key(&arg_str(args, "profileId")?, &arg_str(args, "baseKey")?)
+        })),
+
+        // Torrent peer wire codec
+        "peer.buildHandshake" => Ok(json!({
+            "bytes": b64_encode(&torrent::build_peer_handshake(
+                &base64_arg(args, "infoHash")?,
+                &base64_arg(args, "peerId")?
+            ))
+        })),
+        "peer.parseHandshake" => {
+            let parsed = torrent::parse_peer_handshake(
+                &base64_arg(args, "header")?,
+                &base64_arg(args, "infoHash")?,
+            )?;
+            Ok(json!({
+                "peerIdText": parsed.peer_id_text,
+                "supportsExtensions": parsed.supports_extensions
+            }))
+        }
+        "peer.frameMessage" => Ok(json!({
+            "bytes": b64_encode(&torrent::frame_peer_message(
+                (arg_i64(args, "id")? & 0xFF) as u8,
+                &base64_arg(args, "payload")?
+            ))
+        })),
+        "peer.keepAlive" => Ok(json!({
+            "bytes": b64_encode(&torrent::keep_alive_frame())
+        })),
+        "peer.haveMessage" => Ok(json!({
+            "bytes": b64_encode(&torrent::have_message(arg_i64(args, "piece")? as i32))
+        })),
+        "peer.extendedHandshake" => Ok(json!({
+            "bytes": b64_encode(&torrent::extended_handshake_frame())
+        })),
+        "peer.extendedMessage" => Ok(json!({
+            "bytes": b64_encode(&torrent::extended_message_frame(
+                (arg_i64(args, "id")? & 0xFF) as u8,
+                &base64_arg(args, "payload")?
+            ))
+        })),
+
+        // MCP server dispatch core & header guards
+        "mcpserver.isLoopbackHostHeader" => Ok(json!({
+            "result": mcp::is_loopback_host_header(arg_opt_str(args, "host").as_deref())
+        })),
+        "mcpserver.isAllowedOriginHeader" => Ok(json!({
+            "result": mcp::is_allowed_origin_header(arg_opt_str(args, "origin").as_deref())
+        })),
+        "mcpserver.constantTimeBearerMatches" => Ok(json!({
+            "result": mcp::constant_time_bearer_matches(
+                arg_opt_str(args, "auth").as_deref(),
+                &arg_str(args, "token")?
+            )
+        })),
+        "mcpserver.antigravitySnippet" => Ok(json!({
+            "result": mcp::build_antigravity_config_snippet(
+                &arg_str(args, "endpointUrl")?,
+                arg_bool(args, "requireAuth"),
+                &arg_str(args, "authToken").unwrap_or_default()
+            )
+        })),
+        "mcpserver.classify" => {
+            let req = arg_obj(args, "req")?;
+            let tools = args.get("tools").cloned().unwrap_or_else(|| json!([]));
+            let empty_tools = json!([]);
+            let tools_ref = if tools.is_null() { &empty_tools } else { &tools };
+            match mcp::dispatch_classify(
+                &req,
+                &arg_str(args, "serverVersion")?,
+                tools_ref,
+            ) {
+                mcp::DispatchOutcome::None => Ok(json!({"kind": "none"})),
+                mcp::DispatchOutcome::Respond(resp) => {
+                    Ok(json!({"kind": "respond", "response": resp}))
+                }
+                mcp::DispatchOutcome::Call { id, name, arguments } => Ok(json!({
+                    "kind": "call", "id": id, "name": name, "arguments": arguments
+                })),
+            }
+        }
+        "mcpserver.callResult" => {
+            let id: Value = serde_json::from_str(&arg_str(args, "idJson")?)
+                .unwrap_or(Value::Null);
+            let content: Value = serde_json::from_str(&arg_str(args, "contentJson")?)
+                .unwrap_or(Value::Null);
+            Ok(json!({
+                "response": mcp::build_call_result(&id, &content, arg_bool(args, "isError"))
+            }))
+        }
+
         other => Err(format!("unknown method: {other}")),
+    }
+}
+
+fn base64_arg(args: &Value, key: &str) -> Result<Vec<u8>, String> {
+    b64_decode(&arg_str(args, key)?)
+}
+
+fn proxy_to_json(p: &profile::ParsedProxy) -> Value {
+    json!({
+        "type": p.type_name,
+        "host": p.host,
+        "port": p.port,
+        "username": p.username,
+        "password": p.password
+    })
+}
+
+fn parse_log_entries(args: &Value) -> Vec<logging::LogEntry> {
+    args.get("entries")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|o| logging::LogEntry {
+                    timestamp_ms: o.get("ts").and_then(|x| x.as_i64()).unwrap_or(0),
+                    offset_ms: o.get("offset").and_then(|x| x.as_i64()).unwrap_or(0),
+                    category: o
+                        .get("category")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    message: o
+                        .get("message")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn arg_f64(args: &Value, key: &str, default: f64) -> f64 {
+    args.get(key).and_then(|v| v.as_f64()).unwrap_or(default)
+}
+
+fn prefs_to_json(prefs: &[fingerprint::PrefSpec]) -> Value {
+    Value::Array(
+        prefs
+            .iter()
+            .map(|p| {
+                let value = match &p.value {
+                    Some(fingerprint::PrefValue::Str(s)) => json!({"t": "s", "v": s}),
+                    Some(fingerprint::PrefValue::Bool(b)) => json!({"t": "b", "v": b}),
+                    Some(fingerprint::PrefValue::Int(n)) => json!({"t": "i", "v": n}),
+                    None => Value::Null,
+                };
+                json!({"name": p.name, "value": value})
+            })
+            .collect(),
+    )
+}
+
+fn shield_config_from_json(cfg: &Value) -> fingerprint::ShieldConfig {
+    let get_str = |k: &str, d: &str| {
+        cfg.get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or(d)
+            .to_string()
+    };
+    let get_bool = |k: &str, d: bool| cfg.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
+    fingerprint::ShieldConfig {
+        desktop_mode: get_bool("desktopMode", true),
+        stealth_mode_enabled: get_bool("stealthModeEnabled", true),
+        fingerprinting_mode: get_str("fingerprintingMode", "STANDARD"),
+        identity_preset: get_str("identityPreset", "NATIVE_STEALTH_LINUX"),
+        screen_preset: get_str("screenPreset", "DEVICE_DEX"),
+        color_scheme_override: get_str("colorSchemeOverride", "SYSTEM"),
+        web_rtc_policy: get_str("webRtcPolicy", "PUBLIC_INTERFACE_ONLY"),
+        locale_override: get_str("localeOverride", ""),
+        prevent_language_fingerprinting: get_bool("preventLanguageFingerprinting", true),
+        spoof_web_gl_enabled: get_bool("spoofWebGlEnabled", true),
+        webgl_renderer_override: get_str("webglRendererOverride", ""),
+        spoof_device_specs_enabled: get_bool("spoofDeviceSpecsEnabled", true),
+        hardware_concurrency_override: cfg
+            .get("hardwareConcurrencyOverride")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0),
+        block_sensors_and_battery: get_bool("blockSensorsAndBattery", true),
+        geolocation_enabled: get_bool("geolocationEnabled", false),
+        geolocation_lat: cfg.get("geolocationLat").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        geolocation_lon: cfg.get("geolocationLon").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        geolocation_accuracy_meters: cfg
+            .get("geolocationAccuracyMeters")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(100.0),
+        proxy_active: get_bool("proxyActive", false),
+        custom_user_agent: get_str("customUserAgent", ""),
     }
 }
 

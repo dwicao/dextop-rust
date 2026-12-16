@@ -113,11 +113,24 @@ class FilterListRepository(
         private const val MAX_REDIRECTS = 4
 
         internal fun looksLikeHtmlErrorPage(text: String): Boolean {
+            if (com.dextop.rust.RustCore.available) {
+                return com.dextop.rust.RustCore.callBool(
+                    "filterrepo.looksLikeHtmlErrorPage",
+                    JSONObject().put("text", text)
+                )
+            }
             val head = text.trimStart().take(256).lowercase(Locale.ROOT)
             return head.startsWith("<!doctype html") || head.startsWith("<html")
         }
 
         internal fun deriveCustomLabel(rawUrl: String): String {
+            if (com.dextop.rust.RustCore.available) {
+                return com.dextop.rust.RustCore.callString(
+                    "filterrepo.deriveCustomLabel",
+                    JSONObject().put("rawUrl", rawUrl),
+                    "result"
+                )
+            }
             return runCatching {
                 val u = URL(rawUrl)
                 val file = u.path.substringAfterLast('/').ifBlank { u.host }
@@ -369,6 +382,28 @@ class FilterListRepository(
     }
 
     private fun buildMetaRev(items: List<FilterListItemStatus>): String {
+        if (com.dextop.rust.RustCore.available) {
+            val parts = org.json.JSONArray()
+            var abpindoEnabled = false
+            for (item in items) {
+                if (item.enabled && item.id == BuiltinFilterList.ABPINDO.id) abpindoEnabled = true
+                val file = cacheFileForId(item.id)
+                val part = JSONObject()
+                    .put("id", item.id)
+                    .put("enabled", item.enabled)
+                if (file.exists() && file.length() > 0L) {
+                    part.put("cachedLen", file.length()).put("cachedMtime", file.lastModified())
+                } else {
+                    part.put("hint", bundledAssetByteHint(item.id))
+                }
+                parts.put(part)
+            }
+            return com.dextop.rust.RustCore.callString(
+                "filterrepo.metaRev",
+                JSONObject().put("parts", parts).put("abpindoEnabled", abpindoEnabled),
+                "result"
+            )
+        }
         val sb = StringBuilder()
         var anyEnabled = false
         var abpindoEnabled = false
@@ -629,6 +664,13 @@ class FilterListRepository(
     }
 
     private fun sha256Short(input: String): String {
+        if (com.dextop.rust.RustCore.available) {
+            return com.dextop.rust.RustCore.callString(
+                "filterrepo.sha256Short",
+                JSONObject().put("input", input),
+                "result"
+            )
+        }
         val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
         return digest.take(8).joinToString("") { "%02x".format(it) }
     }

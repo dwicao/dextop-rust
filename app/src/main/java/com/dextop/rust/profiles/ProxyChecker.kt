@@ -1,5 +1,6 @@
 package com.dextop.rust.profiles
 
+import com.dextop.rust.RustCore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -76,6 +77,29 @@ object ProxyChecker {
     }
 
     internal fun parseGeoJson(rawJson: String, provider: String, latencyMs: Long): ProxyCheckResult {
+        if (RustCore.available) {
+            val r = RustCore.call(
+                "geo.parseJson",
+                JSONObject()
+                    .put("raw", rawJson)
+                    .put("provider", provider)
+                    .put("latencyMs", latencyMs)
+            ).getJSONObject("result")
+            return ProxyCheckResult(
+                ok = r.optBoolean("ok"),
+                exitIp = r.optString("exitIp"),
+                country = r.optString("country"),
+                countryCode = r.optString("countryCode"),
+                city = r.optString("city"),
+                timezone = r.optString("timezone"),
+                suggestedLocale = r.optString("suggestedLocale"),
+                isp = r.optString("isp"),
+                latitude = if (r.isNull("latitude")) null else r.optDouble("latitude"),
+                longitude = if (r.isNull("longitude")) null else r.optDouble("longitude"),
+                latencyMs = r.optLong("latencyMs", -1L),
+                errorMessage = r.optString("errorMessage")
+            )
+        }
         return runCatching {
             val obj = JSONObject(rawJson)
             if (provider == "ipwho.is") {

@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.dextop.rust.RustCore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -63,6 +64,12 @@ class GeminiMcpBridge(context: Context) {
         private const val MAX_RESPONSE_CHARS = 8_000_000
 
         fun isSafeMcpEndpointUrl(rawUrl: String): Boolean {
+            if (RustCore.available) {
+                return RustCore.callBool(
+                    "agent.isSafeMcpEndpointUrl",
+                    JSONObject().put("raw", rawUrl)
+                )
+            }
             val trimmed = rawUrl.trim()
             if (trimmed.isEmpty()) return true
             val uri = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return false
@@ -361,7 +368,15 @@ class GeminiMcpBridge(context: Context) {
                 sb.toString()
             }.orEmpty()
             if (code !in 200..299) {
-                val cleanBody = body.replace(BEARER_TOKEN_REGEX, "Bearer ••••")
+                val cleanBody = if (RustCore.available) {
+                    RustCore.callString(
+                        "agent.redactBearerTokens",
+                        JSONObject().put("text", body),
+                        "result"
+                    )
+                } else {
+                    body.replace(BEARER_TOKEN_REGEX, "Bearer ••••")
+                }
                 throw IOException("HTTP $code: ${cleanBody.take(300)}")
             }
             if (!expectResponse || body.isBlank()) return null
