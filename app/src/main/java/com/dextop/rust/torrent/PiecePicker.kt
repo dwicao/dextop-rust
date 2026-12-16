@@ -1,0 +1,216 @@
+package com.dextop.rust.torrent
+
+import com.dextop.rust.RustCore
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Rarest-first piece selection with endgame support.
+ *
+ * State lives in the Rust core (`dextop-core::torrent::PiecePicker`, behind
+ * a Mutex mirroring the old `@Synchronized` contract); this class holds the
+ * opaque JNI handle and forwards every operation. Call [close] when the
+ * owning session is disposed to free the native picker promptly.
+ */
+class PiecePicker(
+    val pieceCount: Int,
+    wantedPieces: BooleanArray
+) : AutoCloseable {
+
+    private var handle: Long = 0
+
+    init {
+        require(wantedPieces.size == pieceCount) { "Wanted bitmap size mismatch" }
+        check(RustCore.available) { "Rust core unavailable" }
+        handle = RustCore.call(
+            "picker.create",
+            JSONObject()
+                .put("pieceCount", pieceCount)
+                .put("wanted", wantedPieces.toJsonArray())
+        ).optLong("handle")
+        require(handle != 0L) { "Rust picker create returned no handle" }
+    }
+
+    @Volatile
+    private var closed = false
+
+    private fun counts(): JSONObject {
+        check(!closed) { "PiecePicker closed" }
+        return RustCore.call("picker.counts", JSONObject().put("handle", handle))
+    }
+
+    val completedWantedCount: Int
+        get() = counts().optInt("completedWantedCount")
+
+    val wantedCount: Int
+        get() = counts().optInt("wantedCount")
+
+    fun isWanted(piece: Int): Boolean =
+        RustCore.callBool("picker.isWanted", JSONObject().put("handle", handle).put("piece", piece))
+
+    fun isComplete(piece: Int): Boolean =
+        RustCore.callBool("picker.isComplete", JSONObject().put("handle", handle).put("piece", piece))
+
+    fun allWantedComplete(): Boolean = counts().optBoolean("allWantedComplete")
+
+    fun setWantedPieces(newWanted: BooleanArray) {
+        require(newWanted.size == pieceCount) { "Wanted bitmap size mismatch" }
+        runCatching {
+            RustCore.call(
+                "picker.setWanted",
+                JSONObject().put("handle", handle).put("wanted", newWanted.toJsonArray())
+            )
+        }.getOrElse { throw IllegalArgumentException(it.message) }
+    }
+
+    fun markCompleted(piece: Int) {
+        RustCore.call("picker.markCompleted", JSONObject().put("handle", handle).put("piece", piece))
+    }
+
+    fun onPeerBitfield(bitfield: BooleanArray) {
+        RustCore.call(
+            "picker.onPeerBitfield",
+            JSONObject().put("handle", handle).put("bitfield", bitfield.toJsonArray())
+        )
+    }
+
+    fun onHave(piece: Int) {
+        RustCore.call("picker.onHave", JSONObject().put("handle", handle).put("piece", piece))
+    }
+
+    fun onPeerPiecesGone(pieces: Set<Int>) {
+        RustCore.call(
+            "picker.onPeerPiecesGone",
+            JSONObject().put("handle", handle).put("pieces", JSONArray(pieces.toList()))
+        )
+    }
+
+    fun onPeerGone(bitfield: BooleanArray?) {
+        RustCore.call(
+            "picker.onPeerGone",
+            JSONObject()
+                .put("handle", handle)
+                .put("bitfield", bitfield?.toJsonArray() ?: JSONObject.NULL)
+        )
+    }
+
+    fun acquireInFlight(piece: Int) {
+        RustCore.call("picker.acquireInFlight", JSONObject().put("handle", handle).put("piece", piece))
+    }
+
+    fun releaseInFlight(piece: Int) {
+        RustCore.call("picker.releaseInFlight", JSONObject().put("handle", handle).put("piece", piece))
+    }
+
+    fun clearInFlight(piece: Int) {
+        RustCore.call("picker.clearInFlight", JSONObject().put("handle", handle).put("piece", piece))
+    }
+
+    /** Set-based variant of [pick] used by the peer wire protocol. */
+    fun pick(havePieces: Set<Int>): Int? {
+        val piece = RustCore.call(
+            "picker.pickSet",
+            JSONObject().put("handle", handle).put("pieces", JSONArray(havePieces.toList()))
+        ).optInt("piece", -1)
+        return piece.takeIf { it >= 0 }
+    }
+
+    /**
+     * Picks the next piece for a peer holding [peerHas]: rarest available
+     * wanted piece first; pieces already in-flight elsewhere are only
+     * duplicated in endgame (when nothing else is available).
+     */
+    fun pick(peerHas: BooleanArray): Int? {
+        val piece = RustCore.call(
+            "picker.pickBitfield",
+            JSONObject().put("handle", handle).put("peerHas", peerHas.toJsonArray())
+        ).optInt("piece", -1)
+        return piece.takeIf { it >= 0 }
+    }
+
+    /** Snapshot of completed flags (for resume persistence). */
+    fun completedSnapshot(): BooleanArray {
+        val arr = RustCore.callArray(
+            "picker.completedSnapshot",
+            JSONObject().put("handle", handle),
+            "completed"
+        )
+        return BooleanArray(arr.length()) { arr.optBoolean(it) }
+    }
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        val h = handle
+        handle = 0
+        if (h != 0L && RustCore.available) {
+            runCatching { RustCore.call("picker.free", JSONObject().put("handle", h)) }
+        }
+    }
+
+    protected fun finalize() {
+        runCatching { close() }
+    }
+
+    companion object {
+        /** Wanted-piece bitmap for the given wanted file indices. */
+        fun wantedPiecesForFiles(metainfo: TorrentMetainfo, wantedFiles: Set<Int>): BooleanArray {
+            check(RustCore.available) { "Rust core unavailable" }
+            val metaJson = JSONObject()
+                .put("pieceLength", metainfo.pieceLength)
+                .put("files", JSONArray().apply {
+                    metainfo.files.forEach { f ->
+                        put(
+                            JSONObject()
+                                .put("path", JSONArray(f.path))
+                                .put("length", f.length)
+                                .put("offset", f.offset)
+                        )
+                    }
+                })
+                .put("pieceHashesHex", JSONArray().apply {
+                    metainfo.pieceHashes.forEach { put(it.toHex()) }
+                })
+            val arr = RustCore.callArray(
+                "picker.wantedForFiles",
+                JSONObject()
+                    .put("metainfo", metaJson)
+                    .put("wantedFiles", JSONArray(wantedFiles.toList())),
+                "wanted"
+            )
+            return BooleanArray(arr.length()) { arr.optBoolean(it) }
+        }
+    }
+}
+
+private fun BooleanArray.toJsonArray(): JSONArray = JSONArray().apply {
+    forEach { put(it) }
+}
+
+/** Tiny synchronized rate limiter shared by all peers of one torrent session. */
+class RateLimiter(@Volatile var bytesPerSecond: Long) {
+    private var nextFreeNanos = 0L
+
+    /** Blocks until [byteCount] may be transferred at the configured rate. */
+    fun acquire(byteCount: Int) {
+        val rate = bytesPerSecond
+        if (rate <= 0L || byteCount <= 0) return
+        val waitNanos: Long
+        synchronized(this) {
+            val now = System.nanoTime()
+            val start = maxOf(now, nextFreeNanos)
+            val duration = (byteCount.toDouble() * 1_000_000_000.0 / rate.toDouble()).toLong()
+            nextFreeNanos = start + duration
+            waitNanos = (start - now).coerceAtLeast(0L)
+            // Prevent unbounded credit accumulation while idle.
+            if (nextFreeNanos < now - 1_000_000_000L) nextFreeNanos = now
+        }
+        if (waitNanos > 0L) {
+            try {
+                Thread.sleep(waitNanos / 1_000_000L, (waitNanos % 1_000_000L).toInt())
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+    }
+}

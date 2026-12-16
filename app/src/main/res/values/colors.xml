@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="dextop_bg">#F3F5F8</color>
+    <color name="dextop_surface">#FFFFFF</color>
+    <color name="dextop_surface_variant">#E7EBF1</color>
+    <color name="dextop_tab_strip_bg">#DCE2EC</color>
+    <color name="dextop_tab_active">#FFFFFF</color>
+    <color name="dextop_tab_private">#2B213A</color>
+    <color name="dextop_text_primary">#121721</color>
+    <color name="dextop_text_secondary">#566074</color>
+    <color name="dextop_accent">#2563EB</color>
+    <color name="dextop_accent_soft">#DBEAFE</color>
+    <color name="dextop_shield_active">#16A34A</color>
+    <color name="dextop_shield_active_bg">#DCFCE7</color>
+    <color name="dextop_shield_paused">#D97706</color>
+    <color name="dextop_shield_paused_bg">#FEF3C7</color>
+    <color name="dextop_divider">#CBD5E1</color>
+    <color name="dextop_private_accent">#9333EA</color>
+</resources>

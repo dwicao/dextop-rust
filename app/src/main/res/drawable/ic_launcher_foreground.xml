@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Desktop window frame -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M24,30 C24,26.686 26.686,24 30,24 L78,24 C81.314,24 84,26.686 84,30 L84,72 C84,75.314 81.314,78 78,78 L30,78 C26.686,78 24,75.314 24,72 Z" />
+    <path
+        android:fillColor="#1D4ED8"
+        android:pathData="M28,36 L80,36 L80,72 C80,73.105 79.105,74 78,74 L30,74 C28.895,74 28,73.105 28,72 Z" />
+    <!-- Shield emblem inside desktop viewport -->
+    <path
+        android:fillColor="#4ADE80"
+        android:pathData="M54,41 L66,46 L66,55 C66,62.5 60.8,68.8 54,71 C47.2,68.8 42,62.5 42,55 L42,46 Z" />
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M52.2,60.5 L47.5,55.8 L49.6,53.7 L52.2,56.3 L58.4,50.1 L60.5,52.2 Z" />
+</vector>

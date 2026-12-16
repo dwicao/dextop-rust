@@ -1,0 +1,132 @@
+name: Update GeckoView & Release APK
+
+on:
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "GeckoView Maven channel (release or nightly)"
+        required: true
+        default: "release"
+        type: choice
+        options:
+          - release
+          - nightly
+
+permissions:
+  contents: write
+
+jobs:
+  update-engine:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Resolve latest Mozilla Maven GeckoView version
+        id: gv
+        run: |
+          if [ "${{ inputs.channel }}" = "nightly" ]; then
+            ARTIFACT="geckoview-nightly-omni"
+          else
+            ARTIFACT="geckoview-omni"
+          fi
+          META_URL="https://maven.mozilla.org/maven2/org/mozilla/geckoview/${ARTIFACT}/maven-metadata.xml"
+          LATEST=$(curl -fsSL "$META_URL" | grep -oE '<release>[^<]+' | head -1 | sed 's/<release>//')
+          if [ -z "$LATEST" ]; then
+            LATEST=$(curl -fsSL "$META_URL" | grep -oE '<latest>[^<]+' | head -1 | sed 's/<latest>//')
+          fi
+          CURRENT=$(grep -E '^geckoview\s*=' gradle/libs.versions.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "artifact=$ARTIFACT" >> "$GITHUB_OUTPUT"
+          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
+          echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
+
+      - name: Apply engine bump if newer
+        id: bump
+        if: steps.gv.outputs.latest != '' && steps.gv.outputs.latest != steps.gv.outputs.current
+        run: |
+          python3 - <<'PY'
+          import json, re
+          from datetime import date
+
+          latest = "${{ steps.gv.outputs.latest }}"
+          artifact = "${{ steps.gv.outputs.artifact }}"
+
+          toml_path = "gradle/libs.versions.toml"
+          toml = open(toml_path).read()
+          toml = re.sub(r'geckoview\s*=\s*"[^"]+"', f'geckoview = "{latest}"', toml)
+          toml = re.sub(r'name\s*=\s*"geckoview(?:-nightly)?-omni"', f'name = "{artifact}"', toml)
+          open(toml_path, "w").write(toml)
+
+          gradle_path = "app/build.gradle.kts"
+          gradle = open(gradle_path).read()
+          vc = int(re.search(r'versionCode\s*=\s*(\d+)', gradle).group(1)) + 1
+          vn_match = re.search(r'versionName\s*=\s*"(\d+)\.(\d+)\.(\d+)"', gradle)
+          vn = f"{vn_match.group(1)}.{vn_match.group(2)}.{int(vn_match.group(3)) + 1}"
+          gradle = re.sub(r'versionCode\s*=\s*\d+', f'versionCode = {vc}', gradle)
+          gradle = re.sub(r'versionName\s*=\s*"[^"]+"', f'versionName = "{vn}"', gradle)
+          open(gradle_path, "w").write(gradle)
+
+          mf_path = "app/src/main/assets/extensions/dextop_adblock/manifest.json"
+          mf = json.load(open(mf_path))
+          mf["version"] = vn
+          json.dump(mf, open(mf_path, "w"), indent=2)
+
+          vj_path = "version.json"
+          vj = json.load(open(vj_path))
+          vj["versionName"] = vn
+          vj["versionCode"] = vc
+          vj["tag"] = f"v{vn}"
+          vj["geckoviewVersion"] = latest
+          vj["apkUrl"] = f"https://github.com/dwicao/dextop-rust/releases/download/v{vn}/DextopRust-v{vn}-release.apk"
+          vj["sha256Url"] = f"https://github.com/dwicao/dextop-rust/releases/download/v{vn}/DextopRust-v{vn}-release.apk.sha256"
+          vj["releaseNotes"] = f"Upgrade GeckoEngine to GeckoView {latest}."
+          vj["publishedAt"] = str(date.today())
+          json.dump(vj, open(vj_path, "w"), indent=2)
+          print(f"NEXT_TAG=v{vn}")
+          PY
+          TAG=$(python3 -c 'import json; print(json.load(open("version.json"))["tag"])')
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 21
+        if: steps.bump.outputs.tag != ''
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Set up Android SDK + NDK
+        if: steps.bump.outputs.tag != ''
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-37.2 build-tools;36.0.0 ndk;27.0.12077973'
+
+      - name: Set up Rust (host + aarch64-linux-android)
+        if: steps.bump.outputs.tag != ''
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Test Rust core
+        if: steps.bump.outputs.tag != ''
+        working-directory: rust/dextop-core
+        run: cargo test
+
+      - name: Run tests & verify build
+        if: steps.bump.outputs.tag != ''
+        run: chmod +x gradlew && chmod +x rust/android-clang.sh && ./gradlew testDebugUnitTest assembleRelease
+
+      - name: Commit, push, and tag updated release
+        if: steps.bump.outputs.tag != ''
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Upgrade GeckoEngine to ${{ steps.gv.outputs.latest }} (${{ steps.bump.outputs.tag }})"
+          git push origin main
+          git tag "${{ steps.bump.outputs.tag }}"
+          git push origin "${{ steps.bump.outputs.tag }}"

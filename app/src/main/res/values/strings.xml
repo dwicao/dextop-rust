@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Dextop Rust</string>
+    <string name="omnibox_hint">Search or enter URL (Ctrl+L)</string>
+    <string name="find_hint">Find in page…</string>
+    <string name="new_tab">New tab (Ctrl+T)</string>
+    <string name="new_private_tab">New private tab (Ctrl+Shift+N)</string>
+    <string name="new_window">New DeX window (Ctrl+N)</string>
+    <string name="search_tabs">Search tabs (Ctrl+Shift+A)</string>
+    <string name="scroll_tabs_left">Scroll tabs left</string>
+    <string name="scroll_tabs_right">Scroll tabs right</string>
+    <string name="back">Back (Alt+Left)</string>
+    <string name="forward">Forward (Alt+Right)</string>
+    <string name="reload">Reload (Ctrl+R)</string>
+    <string name="stop">Stop loading</string>
+    <string name="bookmark_page">Bookmark page (Ctrl+D)</string>
+    <string name="adshield">AdShield status</string>
+    <string name="extensions">Firefox Extensions</string>
+    <string name="downloads">Downloads (Ctrl+J)</string>
+    <string name="more_options">Browser menu</string>
+    <string name="desktop_mode">Toggle Desktop / Mobile site</string>
+    <string name="dex_badge_active">DeX</string>
+    <string name="dex_badge_desktop">Desktop</string>
+    <string name="dex_badge_mobile">Mobile</string>
+</resources>

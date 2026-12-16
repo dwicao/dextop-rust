@@ -1,0 +1,302 @@
+package com.dextop.rust
+
+import com.dextop.rust.tabs.BulkCloseDirection
+import com.dextop.rust.tabs.TabManager
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.mozilla.geckoview.GeckoSessionSettings
+import org.mozilla.geckoview.WebRequestError
+
+class TabManagementTest {
+
+    private data class FakeTab(
+        val id: String,
+        val pinned: Boolean = false
+    )
+
+    @Test
+    fun computeBulkCloseTargets_leftRightOthersRespectPinnedTabs() {
+        val tabs = listOf(
+            FakeTab("p1", pinned = true),
+            FakeTab("u1", pinned = false),
+            FakeTab("anchor", pinned = false),
+            FakeTab("p2", pinned = true),
+            FakeTab("u2", pinned = false),
+            FakeTab("u3", pinned = false)
+        )
+
+        val leftTargets = TabManager.computeBulkCloseTargets(
+            tabs, anchorIdx = 2, direction = BulkCloseDirection.LEFT
+        ) { it.pinned }
+        assertEquals(listOf("u1"), leftTargets.map { it.id })
+
+        val rightTargets = TabManager.computeBulkCloseTargets(
+            tabs, anchorIdx = 2, direction = BulkCloseDirection.RIGHT
+        ) { it.pinned }
+        assertEquals(listOf("u2", "u3"), rightTargets.map { it.id })
+
+        val otherTargets = TabManager.computeBulkCloseTargets(
+            tabs, anchorIdx = 2, direction = BulkCloseDirection.OTHERS
+        ) { it.pinned }
+        assertEquals(listOf("u1", "u2", "u3"), otherTargets.map { it.id })
+    }
+
+    @Test
+    fun reorderTabsAfterPinToggle_keepsPinnedTabsGroupedAtFront() {
+        val initial = listOf(
+            FakeTab("p1", pinned = true),
+            FakeTab("u1", pinned = false),
+            FakeTab("u2", pinned = false)
+        )
+        val afterPinU2 = TabManager.reorderTabsAfterPinToggle(
+            items = initial,
+            toggledItem = FakeTab("u2", pinned = true),
+            isPinned = { it.pinned },
+            isMatch = { it.id == "u2" }
+        )
+        assertEquals(listOf("p1", "u2", "u1"), afterPinU2.map { it.id })
+
+        val afterUnpinP1 = TabManager.reorderTabsAfterPinToggle(
+            items = afterPinU2,
+            toggledItem = FakeTab("p1", pinned = false),
+            isPinned = { it.pinned },
+            isMatch = { it.id == "p1" }
+        )
+        assertEquals(listOf("u2", "p1", "u1"), afterUnpinP1.map { it.id })
+    }
+
+    @Test
+    fun reorderByIds_appliesDragOrderAndKeepsPinnedGrouped() {
+        val tabs = listOf(
+            FakeTab("p1", pinned = true),
+            FakeTab("p2", pinned = true),
+            FakeTab("u1"),
+            FakeTab("u2"),
+            FakeTab("u3")
+        )
+        val reordered = TabManager.reorderByIds(
+            tabs,
+            orderedIds = listOf("u3", "p2", "u1", "p1", "u2"),
+            idOf = { it.id },
+            isPinned = { it.pinned }
+        )
+        // Drag order preserved within each group; pinned stays a front prefix.
+        assertEquals(listOf("p2", "p1", "u3", "u1", "u2"), reordered.map { it.id })
+    }
+
+    @Test
+    fun reorderByIds_ignoresUnknownAndAppendsMissingTabs() {
+        val tabs = listOf(FakeTab("a"), FakeTab("b"), FakeTab("c"))
+        val reordered = TabManager.reorderByIds(
+            tabs,
+            orderedIds = listOf("c", "ghost", "a"),
+            idOf = { it.id },
+            isPinned = { it.pinned }
+        )
+        assertEquals(listOf("c", "a", "b"), reordered.map { it.id })
+    }
+
+    @Test
+    fun desktopViewportAndUserAgentOverride_forceDesktopViewportAtAnyWidthAndNativeStealth() {
+        assertEquals(
+            GeckoSessionSettings.VIEWPORT_MODE_DESKTOP,
+            TabManager.resolveDesktopViewportMode(desktopMode = true)
+        )
+        assertEquals(
+            GeckoSessionSettings.VIEWPORT_MODE_MOBILE,
+            TabManager.resolveDesktopViewportMode(desktopMode = false)
+        )
+
+        // NATIVE_STEALTH_LINUX enforces coherent Linux x86_64 C++ Navigator + WorkerNavigator prefs
+        // so Dedicated WebWorkers never leak "Android; Mobile" while window reports Desktop Linux.
+        val expectedLinuxProfile = TabManager.DesktopIdentityProfile(
+            userAgent = "Mozilla/5.0 (X11; Linux x86_64; rv:161.0) Gecko/20100101 Firefox/161.0",
+            appVersion = "5.0 (X11)",
+            platform = "Linux x86_64",
+            oscpu = "Linux x86_64"
+        )
+        assertEquals(
+            expectedLinuxProfile,
+            TabManager.resolveDesktopIdentityProfile(
+                desktopMode = true,
+                stealthModeEnabled = true,
+                firefoxVersion = "161.0",
+                primaryAbi = "x86_64"
+            )
+        )
+        assertEquals(
+            expectedLinuxProfile,
+            TabManager.resolveDesktopIdentityProfile(
+                desktopMode = true,
+                stealthModeEnabled = true,
+                firefoxVersion = "161.0",
+                primaryAbi = "arm64-v8a"
+            )
+        )
+        assertEquals(
+            expectedLinuxProfile.userAgent,
+            TabManager.resolveDesktopUserAgentOverride(
+                desktopMode = true,
+                stealthModeEnabled = true,
+                firefoxVersion = "161.0",
+                primaryAbi = "arm64-v8a"
+            )
+        )
+        // Explicit Linux x86_64 Desktop preset provides coherent x86_64 desktop identity
+        assertEquals(
+            TabManager.DesktopIdentityProfile(
+                userAgent = "Mozilla/5.0 (X11; Linux x86_64; rv:161.0) Gecko/20100101 Firefox/161.0",
+                appVersion = "5.0 (X11)",
+                platform = "Linux x86_64",
+                oscpu = "Linux x86_64"
+            ),
+            TabManager.resolveDesktopIdentityProfile(
+                desktopMode = true,
+                stealthModeEnabled = true,
+                firefoxVersion = "161.0",
+                primaryAbi = "arm64-v8a",
+                identityPreset = com.dextop.rust.adblock.IdentityProfilePreset.DESKTOP_LINUX_X64
+            )
+        )
+        // FingerprintingMode.OFF clears even explicit desktop identity overrides
+        org.junit.Assert.assertNull(
+            TabManager.resolveDesktopUserAgentOverride(
+                desktopMode = true,
+                stealthModeEnabled = true,
+                firefoxVersion = "161.0",
+                primaryAbi = "arm64-v8a",
+                identityPreset = com.dextop.rust.adblock.IdentityProfilePreset.DESKTOP_WINDOWS_11,
+                fingerprintingMode = com.dextop.rust.adblock.FingerprintingMode.OFF
+            )
+        )
+        assertNull(
+            TabManager.resolveDesktopIdentityProfile(
+                desktopMode = false,
+                stealthModeEnabled = true,
+                firefoxVersion = "161.0",
+                primaryAbi = "arm64-v8a"
+            )
+        )
+        assertNull(
+            TabManager.resolveDesktopUserAgentOverride(
+                desktopMode = false,
+                stealthModeEnabled = false,
+                firefoxVersion = "161.0",
+                primaryAbi = "arm64-v8a"
+            )
+        )
+        assertEquals(
+            TabManager.DesktopIdentityProfile(
+                userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0",
+                appVersion = "5.0 (Windows)",
+                platform = "Win32",
+                oscpu = "Windows NT 10.0; Win64; x64"
+            ),
+            TabManager.resolveDesktopIdentityProfile(
+                desktopMode = true,
+                stealthModeEnabled = false,
+                firefoxVersion = "161.0",
+                primaryAbi = "arm64-v8a"
+            )
+        )
+        assertEquals(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0",
+            TabManager.resolveDesktopUserAgentOverride(
+                desktopMode = true,
+                stealthModeEnabled = false,
+                firefoxVersion = "161.0",
+                primaryAbi = "arm64-v8a"
+            )
+        )
+    }
+
+    @Test
+    fun shouldAutoSyncTab_neverOverwritesManualDesktopOverride() {
+        org.junit.Assert.assertFalse(
+            TabManager.shouldAutoSyncTab(
+                hasManualOverride = true,
+                tabDesktopMode = true,
+                targetDesktopMode = false
+            )
+        )
+        org.junit.Assert.assertTrue(
+            TabManager.shouldAutoSyncTab(
+                hasManualOverride = false,
+                tabDesktopMode = true,
+                targetDesktopMode = false
+            )
+        )
+        org.junit.Assert.assertFalse(
+            TabManager.shouldAutoSyncTab(
+                hasManualOverride = false,
+                tabDesktopMode = true,
+                targetDesktopMode = true
+            )
+        )
+    }
+
+    @Test
+    fun crashRecoveryCircuitBreaker_tripsOnRapidRepeatCrash() {
+        assertTrue(TabManager.shouldAutoRecoverCrash(previousCrashCountInWindow = 0, elapsedSinceLastCrashMs = Long.MAX_VALUE))
+        assertFalse(TabManager.shouldAutoRecoverCrash(previousCrashCountInWindow = 1, elapsedSinceLastCrashMs = 2_000L))
+        assertTrue(TabManager.shouldAutoRecoverCrash(previousCrashCountInWindow = 2, elapsedSinceLastCrashMs = 20_000L))
+    }
+
+    @Test
+    fun popupBurstGuard_throttlesRapidWindowSpam() {
+        val now = 10_000L
+        assertFalse(TabManager.shouldThrottlePopupBurst(listOf(8_500L), now))
+        assertTrue(TabManager.shouldThrottlePopupBurst(listOf(8_500L, 9_200L), now))
+        assertFalse(TabManager.shouldThrottlePopupBurst(listOf(1_000L, 2_000L, 9_500L), now))
+    }
+
+    @Test
+    fun newSessionPopupGuard_exemptsGoogleSignInPopups() {
+        val now = 10_000L
+        val burst = listOf(8_500L, 9_200L)
+        // The user's explicit "Sign in with Google" popup must survive a
+        // burst of ad popups from the same page...
+        assertFalse(
+            TabManager.shouldThrottleNewSessionPopup(
+                "https://accounts.google.com/o/oauth2/v2/auth?client_id=x",
+                burst,
+                now
+            )
+        )
+        // ...while ordinary script popups are still throttled in a burst.
+        assertTrue(
+            TabManager.shouldThrottleNewSessionPopup("https://ads.example.com/popup", burst, now)
+        )
+        // Lookalike hosts do not get the exemption.
+        assertTrue(
+            TabManager.shouldThrottleNewSessionPopup(
+                "https://accounts.google.com.evil.com/auth",
+                burst,
+                now
+            )
+        )
+        assertTrue(TabManager.shouldThrottleNewSessionPopup(null, burst, now))
+    }
+
+    @Test
+    fun loadErrorHtml_escapesXssAndExplainsHttpsOnly() {
+        val html = TabManager.buildLoadErrorHtml(
+            uri = """https://example.com/?q="><script>alert(1)</script>""",
+            errorCode = WebRequestError.ERROR_HTTPS_ONLY,
+            errorCategory = WebRequestError.ERROR_CATEGORY_SECURITY
+        )
+        assertTrue(html.contains("HTTPS-Only Protection Blocked This Page"))
+        assertFalse(html.contains("<script>alert(1)</script>"))
+        assertTrue(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"))
+
+        val unsafeJs = TabManager.buildLoadErrorHtml(
+            uri = "javascript:alert(1)",
+            errorCode = WebRequestError.ERROR_UNKNOWN_HOST,
+            errorCategory = WebRequestError.ERROR_CATEGORY_NETWORK
+        )
+        assertFalse(unsafeJs.contains("""href="javascript:"""))
+    }
+}

@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/tabItemRoot"
+    android:layout_width="172dp"
+    android:layout_height="32dp"
+    android:layout_gravity="bottom"
+    android:layout_marginStart="2dp"
+    android:layout_marginEnd="2dp"
+    android:layout_marginTop="4dp"
+    android:background="@drawable/bg_tab_inactive"
+    android:clickable="true"
+    android:focusable="true"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:paddingStart="8dp"
+    android:paddingEnd="4dp">
+
+    <ImageView
+        android:id="@+id/ivTabPin"
+        android:layout_width="12dp"
+        android:layout_height="12dp"
+        android:layout_marginEnd="4dp"
+        android:contentDescription="Pinned tab"
+        android:src="@drawable/ic_pin"
+        android:visibility="gone" />
+
+    <ImageView
+        android:id="@+id/ivTabIcon"
+        android:layout_width="16dp"
+        android:layout_height="16dp"
+        android:layout_marginEnd="6dp"
+        android:scaleType="centerCrop"
+        android:src="@drawable/ic_globe" />
+
+    <TextView
+        android:id="@+id/tvTabTitle"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:ellipsize="end"
+        android:maxLines="1"
+        android:singleLine="true"
+        android:text="New Tab"
+        android:textColor="@color/dextop_text_primary"
+        android:textSize="12sp" />
+
+    <ImageButton
+        android:id="@+id/btnCloseTab"
+        android:layout_width="22dp"
+        android:layout_height="22dp"
+        android:layout_marginStart="4dp"
+        android:background="?attr/selectableItemBackgroundBorderless"
+        android:contentDescription="Close tab"
+        android:padding="4dp"
+        android:src="@drawable/ic_close" />
+</LinearLayout>

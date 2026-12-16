@@ -1,0 +1,18 @@
+*.iml
+.gradle
+/local.properties
+/.idea/
+.DS_Store
+/build
+*/build
+/captures
+.externalNativeBuild
+.cxx
+out/
+*.p12
+*.keystore
+*.apk
+.kotlin/
+# Rust build outputs (rebuilt by Gradle/CI)
+rust/**/target/
+app/src/main/jniLibs/arm64-v8a/libdextop_core.so

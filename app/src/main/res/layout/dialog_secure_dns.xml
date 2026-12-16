@@ -1,0 +1,189 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="18dp">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="DNS-over-HTTPS (DoH) Mode"
+            android:textColor="@color/dextop_text_secondary"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <RadioGroup
+            android:id="@+id/rgDohMode"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp">
+
+            <RadioButton
+                android:id="@+id/rbDohAuto"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Automatic (Secure DNS first, system fallback)" />
+
+            <RadioButton
+                android:id="@+id/rbDohStrict"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Strict (Secure DNS only)" />
+
+            <RadioButton
+                android:id="@+id/rbDohOff"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Off (Use OS/Network DNS)" />
+        </RadioGroup>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="Secure DNS Provider"
+            android:textColor="@color/dextop_text_secondary"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <RadioGroup
+            android:id="@+id/rgDohProvider"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp">
+
+            <RadioButton
+                android:id="@+id/rbProviderCloudflare"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Cloudflare (mozilla.cloudflare-dns.com)" />
+
+            <RadioButton
+                android:id="@+id/rbProviderQuad9"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Quad9 Security (dns.quad9.net)" />
+
+            <RadioButton
+                android:id="@+id/rbProviderAdGuard"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="AdGuard DNS (dns.adguard-dns.com)" />
+
+            <RadioButton
+                android:id="@+id/rbProviderNextDns"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="NextDNS (firefox.dns.nextdns.io)" />
+
+            <RadioButton
+                android:id="@+id/rbProviderGoogle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Google Public DNS (dns.google)" />
+
+            <RadioButton
+                android:id="@+id/rbProviderCustom"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Custom DoH Endpoint URL" />
+        </RadioGroup>
+
+        <EditText
+            android:id="@+id/etCustomDohUri"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:hint="https://dns.example.com/dns-query"
+            android:inputType="textUri"
+            android:singleLine="true"
+            android:textSize="13sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:text="Oblivious HTTP (DoOH / OHTTP)"
+            android:textColor="@color/dextop_text_secondary"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchObliviousHttp"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="Route DNS lookups through Oblivious HTTP" />
+
+        <TextView
+            android:id="@+id/tvOhttpDescription"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:text="Splits trust: the relay sees your IP but not the domain; the DNS gateway sees the query but not your IP."
+            android:textColor="@color/dextop_text_secondary"
+            android:textSize="11.5sp" />
+
+        <RadioGroup
+            android:id="@+id/rgOhttpPreset"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp">
+
+            <RadioButton
+                android:id="@+id/rbOhttpFastlyCloudflare"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Fastly Relay (dooh.waterfox.net) → Cloudflare DoOH" />
+
+            <RadioButton
+                android:id="@+id/rbOhttpCustom"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Custom OHTTP Relay, Config &amp; Target" />
+        </RadioGroup>
+
+        <LinearLayout
+            android:id="@+id/layoutCustomOhttp"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:orientation="vertical">
+
+            <EditText
+                android:id="@+id/etCustomOhttpRelayUri"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="Relay URI: https://relay.example.com/"
+                android:inputType="textUri"
+                android:singleLine="true"
+                android:textSize="13sp" />
+
+            <EditText
+                android:id="@+id/etCustomOhttpConfigUri"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:hint="Config URI: https://dns.example.com/.well-known/doohconfig"
+                android:inputType="textUri"
+                android:singleLine="true"
+                android:textSize="13sp" />
+
+            <EditText
+                android:id="@+id/etCustomOhttpTargetUri"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:hint="Target URI: https://dns.example.com/dns-query"
+                android:inputType="textUri"
+                android:singleLine="true"
+                android:textSize="13sp" />
+        </LinearLayout>
+
+    </LinearLayout>
+</ScrollView>

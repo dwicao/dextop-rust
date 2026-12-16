@@ -1,0 +1,1211 @@
+package com.dextop.rust.data
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.ContentValues
+import android.content.Context
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import androidx.core.app.NotificationCompat
+import com.dextop.rust.R
+import com.dextop.rust.crash.CrashLogger
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import org.mozilla.geckoview.GeckoResult
+import org.mozilla.geckoview.GeckoRuntime
+import org.mozilla.geckoview.GeckoWebExecutor
+import org.mozilla.geckoview.WebRequest
+import org.mozilla.geckoview.WebResponse
+import java.io.Closeable
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.RandomAccessFile
+import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.URL
+import com.dextop.rust.profiles.ProxyConfig
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Multi-connection HTTP Range download engine with Gecko session stream support and persisted pause/resume state.
+ */
+class MultiConnectionDownloader(
+    context: Context,
+    private val repository: BrowserRepository
+) {
+    companion object {
+        private const val CHANNEL_ID = "dextop_downloads"
+        private const val CONNECT_TIMEOUT_MS = 15_000
+        private const val READ_TIMEOUT_MS = 30_000
+        private const val BUFFER_SIZE = 128 * 1024
+        private const val MAX_REDIRECTS = 6
+        private const val UI_UPDATE_INTERVAL_MS = 400L
+        // Chunk-meta persistence cadence during active transfer; pause/finish always save.
+        // A crash loses at most this much recorded progress (resume re-fetches the tail).
+        private const val META_SAVE_INTERVAL_MS = 5_000L
+        private val INVALID_FILENAME_CHARS = Regex("[\\r\\n\\t:*?\"<>|]")
+    }
+
+    data class InitialStreamSource(
+        val stream: InputStream,
+        val statusCode: Int,
+        val totalBytes: Long,
+        val supportsRange: Boolean,
+        val etag: String,
+        val contentType: String
+    )
+
+    private data class StreamResponse(
+        val finalUrl: String,
+        val statusCode: Int,
+        val contentLength: Long,
+        val contentType: String,
+        val etag: String,
+        val acceptRanges: String,
+        val contentRange: String,
+        val body: InputStream,
+        private val closer: Closeable?
+    ) : Closeable {
+        override fun close() {
+            runCatching { body.close() }
+            runCatching { closer?.close() }
+        }
+    }
+
+    private data class ProbeResult(
+        val finalUrl: String,
+        val totalBytes: Long,
+        val supportsRange: Boolean,
+        val etag: String,
+        val contentType: String,
+        val openStream: StreamResponse? = null
+    )
+
+    private class ActiveControl {
+        val pauseRequested = AtomicBoolean(false)
+        val cancelRequested = AtomicBoolean(false)
+        var job: Job? = null
+        private val activeStreams = ConcurrentHashMap.newKeySet<Closeable>()
+        private val activeResults = ConcurrentHashMap.newKeySet<GeckoResult<*>>()
+
+        fun trackStream(resource: Closeable) {
+            activeStreams.add(resource)
+            if (pauseRequested.get() || cancelRequested.get()) {
+                activeStreams.remove(resource)
+                runCatching { resource.close() }
+            }
+        }
+
+        fun untrackStream(resource: Closeable) {
+            activeStreams.remove(resource)
+        }
+
+        fun trackResult(result: GeckoResult<*>) {
+            activeResults.add(result)
+            if (pauseRequested.get() || cancelRequested.get()) {
+                activeResults.remove(result)
+                runCatching { result.cancel() }
+            }
+        }
+
+        fun untrackResult(result: GeckoResult<*>) {
+            activeResults.remove(result)
+        }
+
+        fun cancelResources() {
+            val results = activeResults.toList()
+            activeResults.clear()
+            results.forEach { res -> runCatching { res.cancel() } }
+
+            val streams = activeStreams.toList()
+            activeStreams.clear()
+            streams.forEach { stream -> runCatching { stream.close() } }
+        }
+    }
+
+    private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val recordLock = Any()
+    private val workerExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        CrashLogger.logNonFatal(appContext, "MultiConnectionDownloader", throwable)
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + workerExceptionHandler)
+    @Volatile
+    private var geckoExecutor: GeckoWebExecutor? = null
+
+    /**
+     * Provides active profile proxy config and loopback port so fallback HTTP connections
+     * never bypass the profile proxy or leak the device's real IP.
+     */
+    @Volatile
+    var localProxyProvider: (() -> Pair<ProxyConfig, Int>)? = null
+
+    fun reloadForActiveProfile() {
+        synchronized(recordLock) {
+            _downloads.value = repository.downloads.value
+        }
+    }
+
+    private val baseDir: File by lazy {
+        val parent = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: appContext.filesDir
+        File(parent, "dextop_dl").apply { mkdirs() }
+    }
+
+    private val completedApkDir: File by lazy {
+        File(appContext.filesDir, "updates").apply { mkdirs() }
+    }
+
+    private val _downloads = MutableStateFlow(repository.downloads.value)
+    val downloads: StateFlow<List<DownloadRecord>> = _downloads.asStateFlow()
+
+    private val activeControls = ConcurrentHashMap<Long, ActiveControl>()
+    private val pendingStreams = ConcurrentHashMap<Long, InitialStreamSource>()
+    private val completionCallbacks = ConcurrentHashMap<Long, (DownloadRecord) -> Unit>()
+    private val lastId = AtomicLong(System.currentTimeMillis())
+
+    init {
+        ensureNotificationChannel()
+    }
+
+    fun attachRuntime(runtime: GeckoRuntime) {
+        geckoExecutor = GeckoWebExecutor(runtime)
+    }
+
+    fun enqueue(
+        url: String,
+        filename: String,
+        mimeType: String = "application/octet-stream",
+        headers: Map<String, String> = emptyMap(),
+        isPrivate: Boolean = false,
+        initialStream: InitialStreamSource? = null,
+        onComplete: ((DownloadRecord) -> Unit)? = null
+    ): DownloadRecord {
+        val safeName = sanitizeFilename(filename)
+        val id = generateUniqueId()
+        val partFile = File(baseDir, "$id.part")
+
+        val record = DownloadRecord(
+            id = id,
+            filename = safeName,
+            url = url,
+            mimeType = mimeType,
+            totalBytes = initialStream?.totalBytes ?: -1L,
+            downloadedBytes = 0L,
+            status = DownloadStatus.QUEUED,
+            connections = 1,
+            supportsRange = initialStream?.supportsRange ?: false,
+            speedBytesPerSec = 0L,
+            localPartPath = partFile.absolutePath,
+            requestHeaders = headers,
+            isPrivate = isPrivate
+        )
+
+        if (initialStream != null) {
+            pendingStreams[id] = initialStream
+        }
+        if (onComplete != null) {
+            completionCallbacks[id] = onComplete
+        }
+        persistAndEmit(record)
+        startWorker(id)
+        return record
+    }
+
+    fun pause(id: Long) {
+        activeControls[id]?.let { ctrl ->
+            ctrl.pauseRequested.set(true)
+            ctrl.cancelResources()
+            ctrl.job?.cancel()
+        }
+        val current = _downloads.value.firstOrNull { it.id == id } ?: return
+        if (current.status == DownloadStatus.RUNNING || current.status == DownloadStatus.QUEUED) {
+            persistAndEmit(current.copy(status = DownloadStatus.PAUSED, speedBytesPerSec = 0L))
+        }
+    }
+
+    fun resume(id: Long, onComplete: ((DownloadRecord) -> Unit)? = null) {
+        val existing = synchronized(recordLock) {
+            _downloads.value.firstOrNull { it.id == id }
+        } ?: return
+        if (existing.status == DownloadStatus.RUNNING || existing.status == DownloadStatus.COMPLETED) {
+            return
+        }
+        if (onComplete != null) {
+            completionCallbacks[id] = onComplete
+        }
+        persistAndEmit(
+            existing.copy(
+                status = DownloadStatus.QUEUED,
+                errorMessage = "",
+                speedBytesPerSec = 0L
+            )
+        )
+        startWorker(id)
+    }
+
+    fun remove(id: Long) {
+        activeControls[id]?.let { ctrl ->
+            ctrl.cancelRequested.set(true)
+            ctrl.cancelResources()
+            ctrl.job?.cancel()
+        }
+        activeControls.remove(id)
+        pendingStreams.remove(id)?.let { runCatching { it.stream.close() } }
+        completionCallbacks.remove(id)
+        synchronized(recordLock) {
+            val existing = _downloads.value.firstOrNull { it.id == id }
+            if (existing != null && existing.localPartPath.isNotBlank()) {
+                runCatching { File(existing.localPartPath).delete() }
+            }
+            runCatching { metaFileFor(id).delete() }
+            repository.removeDownload(id)
+            _downloads.value = _downloads.value.filterNot { it.id == id }
+        }
+    }
+
+    private fun startWorker(id: Long) {
+        val previousCtrl = activeControls[id]
+        previousCtrl?.cancelRequested?.set(true)
+        previousCtrl?.cancelResources()
+        val previousJob = previousCtrl?.job
+
+        val ctrl = ActiveControl()
+        activeControls[id] = ctrl
+
+        ctrl.job = scope.launch {
+            if (previousJob != null && previousJob.isActive) {
+                runCatching { previousJob.cancelAndJoin() }
+            }
+            try {
+                executeDownloadWithAutoRetry(id, ctrl)
+            } catch (ce: CancellationException) {
+                if (ctrl.cancelRequested.get()) {
+                    return@launch
+                }
+                if (ctrl.pauseRequested.get()) {
+                    runCatching {
+                        updateRecord(id) { it.copy(status = DownloadStatus.PAUSED, speedBytesPerSec = 0L) }
+                    }
+                }
+            } catch (err: Throwable) {
+                CrashLogger.logNonFatal(appContext, "MultiConnectionDownloader", err)
+                if (!ctrl.cancelRequested.get() && !ctrl.pauseRequested.get()) {
+                    val msg = err.message?.takeIf { it.isNotBlank() } ?: "Download failed"
+                    runCatching {
+                        updateRecord(id) {
+                            it.copy(
+                                status = DownloadStatus.FAILED,
+                                speedBytesPerSec = 0L,
+                                errorMessage = msg
+                            )
+                        }
+                    }
+                    postNotification(
+                        id = id.toInt(),
+                        title = "Download failed",
+                        text = msg
+                    )
+                }
+            } finally {
+                ctrl.cancelResources()
+                activeControls.remove(id, ctrl)
+            }
+        }
+    }
+
+    private suspend fun executeDownloadWithAutoRetry(id: Long, ctrl: ActiveControl) {
+        val maxAutoRetries = 2
+        var attempt = 0
+        while (true) {
+            try {
+                executeDownload(id, ctrl)
+                return
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                if (ctrl.cancelRequested.get() || ctrl.pauseRequested.get()) throw err
+                val current = _downloads.value.firstOrNull { it.id == id }
+                val isHttp = current?.url?.let {
+                    it.startsWith("http://", ignoreCase = true) ||
+                        it.startsWith("https://", ignoreCase = true)
+                } == true
+                if (attempt >= maxAutoRetries || !DownloadRangePlanner.isRetryableException(err, isHttp)) {
+                    throw err
+                }
+                delay(DownloadRangePlanner.retryDelayMs(attempt))
+                attempt++
+            }
+        }
+    }
+
+    private suspend fun executeDownload(id: Long, ctrl: ActiveControl) {
+        val initial = _downloads.value.firstOrNull { it.id == id } ?: return
+        val candidatePart = if (initial.localPartPath.isNotBlank()) {
+            File(initial.localPartPath)
+        } else {
+            File(baseDir, "$id.part")
+        }
+        val partFile = if (candidatePart.parentFile?.let { it.exists() || it.mkdirs() } == true) {
+            candidatePart
+        } else {
+            File(baseDir, "$id.part").apply { parentFile?.mkdirs() }
+        }
+
+        val metaFile = metaFileFor(id)
+        val pending = pendingStreams.remove(id)
+
+        val probe: ProbeResult
+        var chunks: MutableList<DownloadChunk>
+
+        if (pending != null) {
+            if (pending.statusCode >= 400) {
+                runCatching { pending.stream.close() }
+                throw IOException("HTTP ${pending.statusCode}")
+            }
+            val streamResp = StreamResponse(
+                finalUrl = initial.url,
+                statusCode = if (pending.statusCode == 0) HttpURLConnection.HTTP_OK else pending.statusCode,
+                contentLength = pending.totalBytes,
+                contentType = pending.contentType,
+                etag = pending.etag,
+                acceptRanges = if (pending.supportsRange) "bytes" else "",
+                contentRange = "",
+                body = pending.stream,
+                closer = null
+            )
+            probe = ProbeResult(
+                finalUrl = initial.url,
+                totalBytes = pending.totalBytes,
+                supportsRange = pending.supportsRange,
+                etag = pending.etag,
+                contentType = pending.contentType,
+                openStream = streamResp
+            )
+            if (partFile.exists()) {
+                partFile.delete()
+            }
+            val singleEnd = if (pending.totalBytes > 0L) pending.totalBytes - 1L else -1L
+            chunks = mutableListOf(
+                DownloadChunk(index = 0, startByte = 0L, endByte = singleEnd, currentByte = 0L)
+            )
+            if (pending.supportsRange && pending.totalBytes > 0L) {
+                RandomAccessFile(partFile, "rw").use { raf ->
+                    raf.setLength(pending.totalBytes)
+                }
+                saveChunkMeta(metaFile, probe.finalUrl, probe.etag, chunks)
+            }
+        } else {
+            val isHttpResume = initial.url.startsWith("http://", ignoreCase = true) ||
+                initial.url.startsWith("https://", ignoreCase = true)
+            if (!isHttpResume) {
+                throw IOException("Temporary page download cannot be resumed; start the download from the page again")
+            }
+            probe = probeUrl(
+                rawUrl = initial.url,
+                headers = initial.requestHeaders,
+                isPrivate = initial.isPrivate,
+                expectedFilename = initial.filename,
+                expectedMimeType = initial.mimeType,
+                ctrl = ctrl
+            )
+            val existingChunks = loadChunkMeta(metaFile, probe.finalUrl, probe.etag)
+            val isResumingValidChunks = probe.openStream == null &&
+                probe.supportsRange &&
+                partFile.exists() &&
+                probe.totalBytes > 0L &&
+                partFile.length() == probe.totalBytes &&
+                DownloadRangePlanner.isValidResumeChunkSet(existingChunks, probe.totalBytes)
+
+            if (isResumingValidChunks) {
+                chunks = existingChunks.toMutableList()
+            } else {
+                if (partFile.exists() && (!probe.supportsRange || probe.openStream != null || probe.totalBytes <= 0L)) {
+                    partFile.delete()
+                }
+                chunks = if (probe.openStream != null) {
+                    val end = if (probe.totalBytes > 0L) probe.totalBytes - 1L else -1L
+                    mutableListOf(DownloadChunk(index = 0, startByte = 0L, endByte = end, currentByte = 0L))
+                } else {
+                    DownloadRangePlanner.computeChunks(
+                        totalBytes = probe.totalBytes,
+                        supportsRange = probe.supportsRange
+                    ).toMutableList()
+                }
+                if (probe.openStream == null && probe.totalBytes > 0L) {
+                    RandomAccessFile(partFile, "rw").use { raf ->
+                        raf.setLength(probe.totalBytes)
+                    }
+                    saveChunkMeta(metaFile, probe.finalUrl, probe.etag, chunks)
+                }
+            }
+        }
+
+        val activeMime = initial.mimeType.takeIf {
+            it.isNotBlank() && it != "application/octet-stream"
+        } ?: probe.contentType
+
+        updateRecord(id) {
+            it.copy(
+                totalBytes = probe.totalBytes,
+                downloadedBytes = DownloadRangePlanner.sumDownloadedBytes(chunks),
+                status = DownloadStatus.RUNNING,
+                connections = chunks.size,
+                supportsRange = probe.supportsRange,
+                mimeType = activeMime,
+                localPartPath = partFile.absolutePath,
+                errorMessage = ""
+            )
+        }
+
+        val sessionBytesCounter = AtomicLong(0L)
+        val lastSampleTime = AtomicLong(System.currentTimeMillis())
+        val lastSampleBytes = AtomicLong(0L)
+        val lastEmitTime = AtomicLong(0L)
+        val lastMetaSaveMs = AtomicLong(0L)
+
+        fun publishProgress(force: Boolean = false) {
+            val now = System.currentTimeMillis()
+            val prev = lastEmitTime.get()
+            if (!force && (now - prev < UI_UPDATE_INTERVAL_MS || !lastEmitTime.compareAndSet(prev, now))) {
+                return
+            }
+            if (force) {
+                lastEmitTime.set(now)
+            }
+
+            val totalDone = synchronized(chunks) {
+                DownloadRangePlanner.sumDownloadedBytes(chunks)
+            }
+            val elapsedMs = (now - lastSampleTime.get()).coerceAtLeast(1L)
+            val deltaBytes = sessionBytesCounter.get() - lastSampleBytes.get()
+            val speed = if (elapsedMs >= 500L) {
+                lastSampleTime.set(now)
+                lastSampleBytes.set(sessionBytesCounter.get())
+                (deltaBytes * 1000L) / elapsedMs
+            } else {
+                _downloads.value.firstOrNull { it.id == id }?.speedBytesPerSec ?: 0L
+            }
+
+            if (probe.supportsRange && probe.totalBytes > 0L) {
+                val prevMetaSave = lastMetaSaveMs.get()
+                if (force || now - prevMetaSave >= META_SAVE_INTERVAL_MS) {
+                    if (force || lastMetaSaveMs.compareAndSet(prevMetaSave, now)) {
+                        // Snapshot counters under the lock, serialize/write outside it so
+                        // chunk workers are not stalled behind meta-file IO.
+                        val snapshot = synchronized(chunks) { chunks.map { it.copy() } }
+                        saveChunkMeta(metaFile, probe.finalUrl, probe.etag, snapshot)
+                    }
+                }
+            }
+            updateRecord(id) { rec ->
+                val resolvedTotal = if (probe.totalBytes > 0L) probe.totalBytes else rec.totalBytes
+                rec.copy(
+                    totalBytes = resolvedTotal,
+                    downloadedBytes = totalDone,
+                    speedBytesPerSec = speed,
+                    status = DownloadStatus.RUNNING
+                )
+            }
+        }
+
+        try {
+            val openStream = probe.openStream
+            if (openStream != null) {
+                val singleChunk = chunks.first()
+                streamResponseToPartFile(
+                    stream = openStream,
+                    partFile = partFile,
+                    chunk = singleChunk,
+                    ctrl = ctrl,
+                    onBytesWritten = { written ->
+                        sessionBytesCounter.addAndGet(written.toLong())
+                        publishProgress(false)
+                    }
+                )
+            } else {
+                coroutineScope {
+                    val jobs = chunks.map { chunk ->
+                        async(Dispatchers.IO) {
+                            if (chunk.isComplete) return@async
+                            downloadChunk(
+                                url = probe.finalUrl,
+                                headers = initial.requestHeaders,
+                                isPrivate = initial.isPrivate,
+                                expectedFilename = initial.filename,
+                                expectedMimeType = activeMime,
+                                partFile = partFile,
+                                chunk = chunk,
+                                supportsRange = probe.supportsRange,
+                                ctrl = ctrl,
+                                onBytesWritten = { written ->
+                                    sessionBytesCounter.addAndGet(written.toLong())
+                                    publishProgress(false)
+                                }
+                            )
+                        }
+                    }
+                    jobs.awaitAll()
+                }
+            }
+        } finally {
+            runCatching { probe.openStream?.close() }
+            if (probe.supportsRange && probe.totalBytes > 0L) {
+                val snapshot = synchronized(chunks) { chunks.map { it.copy() } }
+                // Final save (pause/cancel/finish): fsync-backed atomic write so the
+                // recorded offsets never point past data lost from the page cache.
+                saveChunkMeta(metaFile, probe.finalUrl, probe.etag, snapshot, syncData = true)
+            }
+        }
+
+        if (ctrl.cancelRequested.get()) return
+        if (ctrl.pauseRequested.get()) {
+            val doneNow = DownloadRangePlanner.sumDownloadedBytes(chunks)
+            updateRecord(id) {
+                it.copy(
+                    downloadedBytes = doneNow,
+                    status = DownloadStatus.PAUSED,
+                    speedBytesPerSec = 0L
+                )
+            }
+            return
+        }
+
+        val totalDownloaded = DownloadRangePlanner.sumDownloadedBytes(chunks)
+        if (probe.totalBytes > 0L && totalDownloaded < probe.totalBytes) {
+            throw IOException("Incomplete download ($totalDownloaded / ${probe.totalBytes} bytes)")
+        }
+
+        val finalSize = partFile.length()
+        val exportedLocation = exportCompletedFile(partFile, initial.filename, activeMime)
+        metaFile.delete()
+        partFile.delete()
+
+        val finished = updateRecord(id) { rec ->
+            rec.copy(
+                totalBytes = if (rec.totalBytes > 0L) rec.totalBytes else finalSize,
+                downloadedBytes = finalSize,
+                status = DownloadStatus.COMPLETED,
+                speedBytesPerSec = 0L,
+                savedPathOrUri = exportedLocation
+            )
+        }
+        if (finished != null) {
+            postNotification(
+                id = id.toInt(),
+                title = finished.filename,
+                text = "Download complete (${DownloadRangePlanner.formatBytes(finalSize)})"
+            )
+            completionCallbacks.remove(id)?.invoke(finished)
+        }
+    }
+
+    private suspend fun streamResponseToPartFile(
+        stream: StreamResponse,
+        partFile: File,
+        chunk: DownloadChunk,
+        ctrl: ActiveControl,
+        onBytesWritten: (Int) -> Unit
+    ) = coroutineScope {
+        ctrl.trackStream(stream)
+        try {
+            stream.use { resp ->
+                RandomAccessFile(partFile, "rw").use { raf ->
+                    raf.seek(chunk.currentByte.coerceAtLeast(0L))
+                    val buffer = ByteArray(BUFFER_SIZE)
+                    while (isActive && !ctrl.pauseRequested.get() && !ctrl.cancelRequested.get()) {
+                        val read = resp.body.read(buffer)
+                        if (read == -1) break
+                        if (read > 0) {
+                            raf.write(buffer, 0, read)
+                            chunk.currentByte += read
+                            onBytesWritten(read)
+                        }
+                    }
+                }
+            }
+        } finally {
+            ctrl.untrackStream(stream)
+        }
+    }
+
+    private suspend fun downloadChunk(
+        url: String,
+        headers: Map<String, String>,
+        isPrivate: Boolean,
+        expectedFilename: String,
+        expectedMimeType: String,
+        partFile: File,
+        chunk: DownloadChunk,
+        supportsRange: Boolean,
+        ctrl: ActiveControl,
+        onBytesWritten: (Int) -> Unit
+    ) = coroutineScope {
+        val rangeHeader = if (supportsRange && chunk.endByte >= chunk.currentByte) {
+            "bytes=${chunk.currentByte}-${chunk.endByte}"
+        } else {
+            null
+        }
+        val stream = openDownloadStream(
+            rawUrl = url,
+            headers = headers,
+            rangeHeader = rangeHeader,
+            isPrivate = isPrivate,
+            ctrl = ctrl
+        )
+        ctrl.trackStream(stream)
+        try {
+            stream.use { resp ->
+                val code = resp.statusCode
+                if (supportsRange && code != HttpURLConnection.HTTP_PARTIAL && code != HttpURLConnection.HTTP_OK) {
+                    throw IOException("HTTP $code")
+                }
+                if (!supportsRange && code !in 200..299) {
+                    throw IOException("HTTP $code")
+                }
+                if (DownloadRangePlanner.isUnexpectedHtmlResponse(expectedFilename, expectedMimeType, resp.contentType)) {
+                    throw IOException("Server returned HTML instead of downloadable file")
+                }
+                if (supportsRange && code == HttpURLConnection.HTTP_OK && chunk.index > 0) {
+                    // Server ignored Range header mid-resume
+                    return@coroutineScope
+                }
+
+                RandomAccessFile(partFile, "rw").use { raf ->
+                    raf.seek(chunk.currentByte.coerceAtLeast(0L))
+                    val buffer = ByteArray(BUFFER_SIZE)
+                    while (isActive && !ctrl.pauseRequested.get() && !ctrl.cancelRequested.get()) {
+                        val read = resp.body.read(buffer)
+                        if (read == -1) break
+                        if (read > 0) {
+                            raf.write(buffer, 0, read)
+                            chunk.currentByte += read
+                            onBytesWritten(read)
+                        }
+                    }
+                }
+            }
+        } finally {
+            ctrl.untrackStream(stream)
+        }
+    }
+
+    private suspend fun probeUrl(
+        rawUrl: String,
+        headers: Map<String, String>,
+        isPrivate: Boolean,
+        expectedFilename: String,
+        expectedMimeType: String,
+        ctrl: ActiveControl
+    ): ProbeResult {
+        var resp = openDownloadStream(
+            rawUrl = rawUrl,
+            headers = headers,
+            rangeHeader = "bytes=0-0",
+            isPrivate = isPrivate,
+            ctrl = ctrl
+        )
+        ctrl.trackStream(resp)
+        if (resp.statusCode == 416) {
+            ctrl.untrackStream(resp)
+            resp.close()
+            resp = openDownloadStream(
+                rawUrl = rawUrl,
+                headers = headers,
+                rangeHeader = null,
+                isPrivate = isPrivate,
+                ctrl = ctrl
+            )
+            ctrl.trackStream(resp)
+        }
+        var keepStreamOpen = false
+        try {
+            val code = resp.statusCode
+            if (code !in 200..299) {
+                throw IOException("HTTP $code")
+            }
+            if (DownloadRangePlanner.isUnexpectedHtmlResponse(expectedFilename, expectedMimeType, resp.contentType)) {
+                throw IOException("Server returned HTML instead of downloadable file")
+            }
+
+            if (code == HttpURLConnection.HTTP_PARTIAL) {
+                val totalFromRange = DownloadRangePlanner.parseContentRangeTotal(resp.contentRange)
+                if (totalFromRange > 0L) {
+                    return ProbeResult(
+                        finalUrl = resp.finalUrl,
+                        totalBytes = totalFromRange,
+                        supportsRange = true,
+                        etag = resp.etag,
+                        contentType = resp.contentType,
+                        openStream = null
+                    )
+                }
+                // Partial response with unknown total length ("bytes 0-0/*"): fall back to full GET stream.
+                val fullResp = openDownloadStream(
+                    rawUrl = resp.finalUrl,
+                    headers = headers,
+                    rangeHeader = null,
+                    isPrivate = isPrivate,
+                    ctrl = ctrl
+                )
+                return ProbeResult(
+                    finalUrl = fullResp.finalUrl,
+                    totalBytes = fullResp.contentLength,
+                    supportsRange = false,
+                    etag = fullResp.etag,
+                    contentType = fullResp.contentType,
+                    openStream = fullResp
+                )
+            }
+
+            // Server returned 200 OK (ignored Range: bytes=0-0): keep this live body instead of wasting a second request.
+            keepStreamOpen = true
+            return ProbeResult(
+                finalUrl = resp.finalUrl,
+                totalBytes = resp.contentLength,
+                supportsRange = false,
+                etag = resp.etag,
+                contentType = resp.contentType,
+                openStream = resp
+            )
+        } finally {
+            ctrl.untrackStream(resp)
+            if (!keepStreamOpen) {
+                resp.close()
+            }
+        }
+    }
+
+    private suspend fun openDownloadStream(
+        rawUrl: String,
+        headers: Map<String, String>,
+        rangeHeader: String?,
+        isPrivate: Boolean,
+        ctrl: ActiveControl
+    ): StreamResponse {
+        val executor = geckoExecutor
+        if (executor != null) {
+            try {
+                return fetchWithGecko(executor, rawUrl, headers, rangeHeader, isPrivate, ctrl)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (geckoErr: Throwable) {
+                if (ctrl.pauseRequested.get() || ctrl.cancelRequested.get()) {
+                    throw CancellationException("Download stopped")
+                }
+                if (isPrivate) {
+                    throw geckoErr
+                }
+                // Fallback to direct HTTP client for non-private public hosts if GeckoWebExecutor fails on Range/resume.
+                if (!rawUrl.startsWith("http://", ignoreCase = true) &&
+                    !rawUrl.startsWith("https://", ignoreCase = true)
+                ) {
+                    throw geckoErr
+                }
+            }
+        }
+        val conn = openConnectionWithRedirects(rawUrl, headers, rangeHeader)
+        val contentType = conn.contentType?.substringBefore(';')?.trim()
+            ?.ifBlank { "application/octet-stream" } ?: "application/octet-stream"
+        return StreamResponse(
+            finalUrl = conn.url.toString(),
+            statusCode = conn.responseCode,
+            contentLength = conn.contentLengthLong,
+            contentType = contentType,
+            etag = conn.getHeaderField("ETag").orEmpty(),
+            acceptRanges = conn.getHeaderField("Accept-Ranges").orEmpty(),
+            contentRange = conn.getHeaderField("Content-Range").orEmpty(),
+            body = conn.inputStream,
+            closer = Closeable { conn.disconnect() }
+        )
+    }
+
+    private suspend fun fetchWithGecko(
+        executor: GeckoWebExecutor,
+        rawUrl: String,
+        headers: Map<String, String>,
+        rangeHeader: String?,
+        isPrivate: Boolean,
+        ctrl: ActiveControl
+    ): StreamResponse {
+        val reqBuilder = WebRequest.Builder(rawUrl)
+            .cacheMode(WebRequest.CACHE_MODE_NO_STORE)
+        headers.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
+            ?.takeIf { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
+            ?.let { reqBuilder.referrer(it) }
+        headers.forEach { (k, v) ->
+            if (!k.equals("Range", ignoreCase = true) &&
+                !k.equals("Referer", ignoreCase = true) &&
+                !k.equals("User-Agent", ignoreCase = true)
+            ) {
+                reqBuilder.header(k, v)
+            }
+        }
+        if (rangeHeader != null) {
+            reqBuilder.header("Range", rangeHeader)
+        }
+        val flags = if (isPrivate) {
+            GeckoWebExecutor.FETCH_FLAGS_PRIVATE
+        } else {
+            GeckoWebExecutor.FETCH_FLAGS_NONE
+        }
+
+        val deferred = CompletableDeferred<WebResponse>()
+        val completedResp = AtomicReference<WebResponse?>(null)
+        val rawResultRef = AtomicReference<GeckoResult<WebResponse>?>(null)
+
+        withContext(Dispatchers.Main.immediate) {
+            val rawResult = executor.fetch(reqBuilder.build(), flags)
+            rawResultRef.set(rawResult)
+            ctrl.trackResult(rawResult)
+            rawResult.withHandler(mainHandler).accept(
+                { resp ->
+                    ctrl.untrackResult(rawResult)
+                    if (resp != null) {
+                        completedResp.set(resp)
+                        if (!deferred.complete(resp)) {
+                            runCatching { resp.body?.close() }
+                        }
+                    } else {
+                        deferred.completeExceptionally(IOException("Empty response from GeckoWebExecutor"))
+                    }
+                },
+                { err ->
+                    ctrl.untrackResult(rawResult)
+                    deferred.completeExceptionally(err ?: IOException("GeckoWebExecutor fetch failed"))
+                }
+            )
+        }
+
+        val webResponse = try {
+            deferred.await()
+        } catch (ce: CancellationException) {
+            rawResultRef.get()?.let { raw ->
+                ctrl.untrackResult(raw)
+                runCatching { raw.cancel() }
+            }
+            runCatching { completedResp.get()?.body?.close() }
+            throw ce
+        }
+
+        webResponse.setReadTimeoutMillis(60_000L)
+        val body = webResponse.body ?: throw IOException("Response body missing (HTTP ${webResponse.statusCode})")
+        val contentType = headerIgnoreCase(webResponse.headers, "content-type")
+            ?.substringBefore(';')
+            ?.trim()
+            ?.ifBlank { "application/octet-stream" }
+            ?: "application/octet-stream"
+        val contentLength = headerIgnoreCase(webResponse.headers, "content-length")
+            ?.trim()
+            ?.toLongOrNull()
+            ?: -1L
+        return StreamResponse(
+            finalUrl = webResponse.uri,
+            statusCode = webResponse.statusCode,
+            contentLength = contentLength,
+            contentType = contentType,
+            etag = headerIgnoreCase(webResponse.headers, "etag").orEmpty(),
+            acceptRanges = headerIgnoreCase(webResponse.headers, "accept-ranges").orEmpty(),
+            contentRange = headerIgnoreCase(webResponse.headers, "content-range").orEmpty(),
+            body = body,
+            closer = null
+        )
+    }
+
+    private fun headerIgnoreCase(headers: Map<String, String>, target: String): String? =
+        headers.entries.firstOrNull { it.key.equals(target, ignoreCase = true) }?.value
+
+    private fun openConnectionWithRedirects(
+        rawUrl: String,
+        headers: Map<String, String>,
+        rangeHeader: String?
+    ): HttpURLConnection {
+        var currentUrl = rawUrl
+        var redirects = 0
+        while (redirects < MAX_REDIRECTS) {
+            val parsed = URL(currentUrl)
+            val proxyPair = localProxyProvider?.invoke()
+            val activeProxy = proxyPair?.first
+            val localPort = proxyPair?.second ?: 0
+            val rawConn = if (activeProxy?.isEnabled == true) {
+                if (localPort !in 1..65535) {
+                    throw IOException("Active profile proxy bridge unavailable (fail-closed)")
+                }
+                val jType = if (activeProxy.type.isSocks) Proxy.Type.SOCKS else Proxy.Type.HTTP
+                parsed.openConnection(Proxy(jType, InetSocketAddress("127.0.0.1", localPort)))
+            } else {
+                parsed.openConnection()
+            }
+            val conn = (rawConn as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                requestMethod = "GET"
+                setRequestProperty("Accept-Encoding", "identity")
+                headers.forEach { (k, v) ->
+                    if (!k.equals("Range", ignoreCase = true)) {
+                        setRequestProperty(k, v)
+                    }
+                }
+                if (!headers.keys.any { it.equals("User-Agent", ignoreCase = true) }) {
+                    setRequestProperty(
+                        "User-Agent",
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:${com.dextop.rust.BuildConfig.FIREFOX_VERSION}) Gecko/20100101 Firefox/${com.dextop.rust.BuildConfig.FIREFOX_VERSION}"
+                    )
+                }
+                if (rangeHeader != null) {
+                    setRequestProperty("Range", rangeHeader)
+                }
+            }
+            val code = conn.responseCode
+            if (code in 300..399) {
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (location.isNullOrBlank()) {
+                    throw IOException("Redirect without Location ($code)")
+                }
+                val nextUrl = URL(parsed, location)
+                if (parsed.protocol.equals("https", ignoreCase = true) &&
+                    nextUrl.protocol.equals("http", ignoreCase = true)
+                ) {
+                    throw IOException("Blocked insecure HTTPS to HTTP downgrade redirect")
+                }
+                currentUrl = nextUrl.toString()
+                redirects++
+                continue
+            }
+            return conn
+        }
+        throw IOException("Too many redirects ($MAX_REDIRECTS)")
+    }
+
+    private fun exportCompletedFile(partFile: File, filename: String, mimeType: String): String {
+        val isApk = filename.endsWith(".apk", ignoreCase = true) ||
+            mimeType == "application/vnd.android.package-archive"
+        if (isApk) {
+            val targetApk = File(completedApkDir, "${System.currentTimeMillis()}-$filename")
+            partFile.copyTo(targetApk, overwrite = true)
+            // Also mirror to MediaStore Downloads best-effort on Android 10+
+            runCatching { writeToMediaStoreDownloads(partFile, filename, mimeType) }
+            return targetApk.absolutePath
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val uri = writeToMediaStoreDownloads(partFile, filename, mimeType)
+            if (uri != null) return uri.toString()
+        }
+
+        @Suppress("DEPRECATION")
+        val publicDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        publicDownloads.mkdirs()
+        val dest = uniqueFile(publicDownloads, filename)
+        FileInputStream(partFile).use { input ->
+            FileOutputStream(dest).use { output ->
+                input.copyTo(output)
+            }
+        }
+        return dest.absolutePath
+    }
+
+    private fun writeToMediaStoreDownloads(source: File, filename: String, mimeType: String): Uri? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val resolver = appContext.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, filename)
+            put(MediaStore.Downloads.MIME_TYPE, mimeType)
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+        return try {
+            resolver.openOutputStream(uri)?.use { out ->
+                FileInputStream(source).use { input -> input.copyTo(out) }
+            }
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            uri
+        } catch (err: Throwable) {
+            runCatching { resolver.delete(uri, null, null) }
+            null
+        }
+    }
+
+    private fun saveChunkMeta(
+        metaFile: File,
+        finalUrl: String,
+        etag: String,
+        chunks: List<DownloadChunk>,
+        syncData: Boolean = false
+    ) {
+        val obj = JSONObject().apply {
+            put("finalUrl", finalUrl)
+            put("etag", etag)
+            put("chunks", JSONArray().apply {
+                chunks.forEach { c ->
+                    put(JSONObject().apply {
+                        put("index", c.index)
+                        put("start", c.startByte)
+                        put("end", c.endByte)
+                        put("current", c.currentByte)
+                    })
+                }
+            })
+        }
+        val text = obj.toString()
+        runCatching {
+            // Atomic temp-file + rename: a crash mid-write can no longer corrupt the meta JSON.
+            val tmpFile = File(metaFile.parentFile, metaFile.name + ".tmp")
+            if (syncData) {
+                FileOutputStream(tmpFile).use { out ->
+                    out.write(text.toByteArray(Charsets.UTF_8))
+                    out.channel.force(false)
+                }
+            } else {
+                tmpFile.writeText(text)
+            }
+            if (!tmpFile.renameTo(metaFile)) {
+                metaFile.writeText(text)
+                tmpFile.delete()
+            }
+        }
+    }
+
+    private fun loadChunkMeta(
+        metaFile: File,
+        expectedFinalUrl: String,
+        expectedEtag: String
+    ): List<DownloadChunk> {
+        if (!metaFile.exists()) return emptyList()
+        return runCatching {
+            val obj = JSONObject(metaFile.readText())
+            val savedEtag = obj.optString("etag")
+            if (expectedEtag.isNotBlank() && savedEtag.isNotBlank() && savedEtag != expectedEtag) {
+                return emptyList()
+            }
+            if (obj.optString("finalUrl").isBlank() ||
+                (expectedFinalUrl.isNotBlank() && obj.optString("finalUrl") != expectedFinalUrl && savedEtag.isBlank())
+            ) {
+                return emptyList()
+            }
+            val arr = obj.getJSONArray("chunks")
+            buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val c = arr.getJSONObject(i)
+                    add(
+                        DownloadChunk(
+                            index = c.getInt("index"),
+                            startByte = c.getLong("start"),
+                            endByte = c.getLong("end"),
+                            currentByte = c.getLong("current")
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun persistAndEmit(record: DownloadRecord) {
+        synchronized(recordLock) {
+            repository.recordDownload(record)
+            _downloads.value = repository.downloads.value
+        }
+    }
+
+    private fun updateRecord(id: Long, transform: (DownloadRecord) -> DownloadRecord): DownloadRecord? {
+        synchronized(recordLock) {
+            val current = _downloads.value.firstOrNull { it.id == id } ?: return null
+            val updated = transform(current)
+            repository.updateDownload(updated)
+            _downloads.value = repository.downloads.value
+            return updated
+        }
+    }
+
+    private fun metaFileFor(id: Long): File = File(baseDir, "$id.meta.json")
+
+    private fun generateUniqueId(): Long {
+        while (true) {
+            val prev = lastId.get()
+            val candidate = maxOf(prev + 1L, System.currentTimeMillis())
+            if (lastId.compareAndSet(prev, candidate)) return candidate
+        }
+    }
+
+    private fun sanitizeFilename(raw: String): String {
+        val stripped = raw.substringAfterLast('/').substringAfterLast('\\')
+            .replace(INVALID_FILENAME_CHARS, "_")
+            .trim()
+        return stripped.ifBlank { "download.bin" }
+    }
+
+    private fun uniqueFile(dir: File, filename: String): File {
+        var candidate = File(dir, filename)
+        if (!candidate.exists()) return candidate
+        val dot = filename.lastIndexOf('.')
+        val stem = if (dot > 0) filename.substring(0, dot) else filename
+        val ext = if (dot > 0) filename.substring(dot) else ""
+        var idx = 1
+        while (candidate.exists()) {
+            candidate = File(dir, "$stem ($idx)$ext")
+            idx++
+        }
+        return candidate
+    }
+
+    private fun ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            val existing = nm.getNotificationChannel(CHANNEL_ID)
+            if (existing == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(
+                        CHANNEL_ID,
+                        "Dextop Downloads",
+                        NotificationManager.IMPORTANCE_LOW
+                    )
+                )
+            }
+        }
+    }
+
+    private fun postNotification(id: Int, title: String, text: String) {
+        runCatching {
+            val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            val notification = NotificationCompat.Builder(appContext, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_downloads)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(id, notification)
+        }
+    }
+}

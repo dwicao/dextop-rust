@@ -1,0 +1,635 @@
+package com.dextop.rust.data
+
+import android.content.Context
+import android.content.SharedPreferences
+import com.dextop.rust.dex.DesktopModePreference
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.UUID
+import java.util.concurrent.Executors
+
+/**
+ * Lightweight local persistence for bookmarks, browsing history, downloads, and DeX preferences.
+ */
+class BrowserRepository(
+    context: Context,
+    initialProfileId: String = com.dextop.rust.profiles.BrowserProfile.DEFAULT_PROFILE_ID
+) {
+
+    companion object {
+        private const val PREFS_NAME = "dextop_browser_data"
+        private const val KEY_BOOKMARKS = "bookmarks_json"
+        private const val KEY_HISTORY = "history_json"
+        private const val KEY_DOWNLOADS = "downloads_json"
+        private const val KEY_SEARCH_ENGINE = "search_engine"
+        private const val KEY_HOME_URL = "home_url"
+        private const val KEY_DESKTOP_MODE_PREF = "desktop_mode_pref"
+        private const val KEY_DESKTOP_DEFAULT_MIGRATED_V45 = "desktop_default_migrated_v45"
+        private const val KEY_LAST_SEEN_VERSION_CODE = "last_seen_version_code"
+        private const val KEY_SHOW_BOOKMARKS_BAR = "show_bookmarks_bar"
+        private const val KEY_SAVED_TABS = "saved_open_tabs_json"
+        private const val KEY_SITE_PERMISSIONS = "site_permissions_json"
+        private const val MAX_HISTORY_ITEMS = 300
+        private const val MAX_DOWNLOAD_ITEMS = 100
+        private const val MAX_SAVED_TABS = 40
+        private const val MAX_SESSION_STATE_CHARS = 32_768
+
+        internal fun resolveDesktopModeMigration(
+            storedRaw: String?,
+            alreadyMigrated: Boolean
+        ): DesktopModePreference {
+            val parsed = storedRaw?.let { raw ->
+                runCatching { DesktopModePreference.valueOf(raw) }.getOrNull()
+            }
+            if (alreadyMigrated) {
+                return parsed ?: DesktopModePreference.ALWAYS_DESKTOP
+            }
+            // One-time upgrade from legacy AUTO_DEX default so Dextop always opens in Desktop Mode
+            // immediately after installing or updating (preserving an explicit MOBILE choice).
+            return when (parsed) {
+                DesktopModePreference.MOBILE -> DesktopModePreference.MOBILE
+                else -> DesktopModePreference.ALWAYS_DESKTOP
+            }
+        }
+
+        /**
+         * True when the app version changed since the last cold start, meaning restored tabs
+         * may have first-loaded before the AdShield extension re-attached after the APK update.
+         * Fresh installs (null) never need the one-time desktop heal reload.
+         */
+        fun resolveUpdateHealNeeded(lastSeenVersionCode: Int?, currentVersionCode: Int): Boolean =
+            lastSeenVersionCode != null && lastSeenVersionCode != currentVersionCode
+
+        internal fun scopedKey(profileId: String, baseKey: String): String =
+            if (profileId.isBlank() || profileId == com.dextop.rust.profiles.BrowserProfile.DEFAULT_PROFILE_ID) {
+                baseKey
+            } else {
+                "p_${profileId}_$baseKey"
+            }
+    }
+
+    private val prefs: SharedPreferences =
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val downloadsLock = Any()
+    private val persistExecutor = Executors.newSingleThreadExecutor()
+
+    @Volatile
+    var activeProfileId: String = initialProfileId.ifBlank {
+        com.dextop.rust.profiles.BrowserProfile.DEFAULT_PROFILE_ID
+    }
+        private set
+
+    private fun bookmarksKey(profileId: String = activeProfileId) = scopedKey(profileId, KEY_BOOKMARKS)
+    private fun historyKey(profileId: String = activeProfileId) = scopedKey(profileId, KEY_HISTORY)
+    private fun downloadsKey(profileId: String = activeProfileId) = scopedKey(profileId, KEY_DOWNLOADS)
+    private fun savedTabsKey(profileId: String = activeProfileId) = scopedKey(profileId, KEY_SAVED_TABS)
+    private fun sitePermissionsKey(profileId: String = activeProfileId) = scopedKey(profileId, KEY_SITE_PERMISSIONS)
+
+    private val _bookmarks = MutableStateFlow(loadBookmarks())
+    val bookmarks: StateFlow<List<BookmarkItem>> = _bookmarks.asStateFlow()
+
+    private val _history = MutableStateFlow(loadHistory())
+    val history: StateFlow<List<HistoryEntry>> = _history.asStateFlow()
+
+    private val _downloads = MutableStateFlow(loadDownloads())
+    val downloads: StateFlow<List<DownloadRecord>> = _downloads.asStateFlow()
+
+    var searchEngine: SearchEngine
+        get() = runCatching {
+            SearchEngine.valueOf(prefs.getString(KEY_SEARCH_ENGINE, SearchEngine.DUCKDUCKGO.name)!!)
+        }.getOrDefault(SearchEngine.DUCKDUCKGO)
+        set(value) {
+            prefs.edit().putString(KEY_SEARCH_ENGINE, value.name).apply()
+        }
+
+    var homeUrl: String
+        get() = prefs.getString(KEY_HOME_URL, UrlResolver.DEFAULT_HOME_URL) ?: UrlResolver.DEFAULT_HOME_URL
+        set(value) {
+            prefs.edit().putString(KEY_HOME_URL, value.ifBlank { UrlResolver.DEFAULT_HOME_URL }).apply()
+        }
+
+    var desktopModePreference: DesktopModePreference
+        get() = runCatching {
+            DesktopModePreference.valueOf(
+                prefs.getString(KEY_DESKTOP_MODE_PREF, DesktopModePreference.ALWAYS_DESKTOP.name)!!
+            )
+        }.getOrDefault(DesktopModePreference.ALWAYS_DESKTOP)
+        set(value) {
+            // Use commit() so desktop/mobile preference survives immediate profile relaunches or updates.
+            prefs.edit()
+                .putString(KEY_DESKTOP_MODE_PREF, value.name)
+                .putBoolean(KEY_DESKTOP_DEFAULT_MIGRATED_V45, true)
+                .commit()
+        }
+
+    var showBookmarksBar: Boolean
+        get() = prefs.getBoolean(KEY_SHOW_BOOKMARKS_BAR, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_SHOW_BOOKMARKS_BAR, value).apply()
+        }
+
+    /**
+     * Records the running version code and reports whether it changed since the last start.
+     * Used once per cold start to trigger the one-time desktop heal reload after APK updates.
+     */
+    fun consumeVersionChange(currentVersionCode: Int): Boolean {
+        val lastSeen = if (prefs.contains(KEY_LAST_SEEN_VERSION_CODE)) {
+            prefs.getInt(KEY_LAST_SEEN_VERSION_CODE, currentVersionCode)
+        } else {
+            null
+        }
+        if (lastSeen == null || lastSeen != currentVersionCode) {
+            prefs.edit().putInt(KEY_LAST_SEEN_VERSION_CODE, currentVersionCode).apply()
+        }
+        return resolveUpdateHealNeeded(lastSeen, currentVersionCode)
+    }
+
+    init {
+        if (!prefs.getBoolean(KEY_DESKTOP_DEFAULT_MIGRATED_V45, false)) {
+            val resolved = resolveDesktopModeMigration(
+                storedRaw = prefs.getString(KEY_DESKTOP_MODE_PREF, null),
+                alreadyMigrated = false
+            )
+            prefs.edit()
+                .putString(KEY_DESKTOP_MODE_PREF, resolved.name)
+                .putBoolean(KEY_DESKTOP_DEFAULT_MIGRATED_V45, true)
+                .commit()
+        }
+        if (!prefs.contains(bookmarksKey())) {
+            seedDefaultBookmarks()
+        }
+    }
+
+    /**
+     * Switches repository isolation namespace to [profileId] (bookmarks, history, saved tabs, site permissions).
+     * Default profile preserves legacy SharedPreferences keys for zero-loss migration.
+     */
+    fun switchProfile(profileId: String) {
+        val nextId = profileId.ifBlank { com.dextop.rust.profiles.BrowserProfile.DEFAULT_PROFILE_ID }
+        if (nextId == activeProfileId) return
+        activeProfileId = nextId
+        lastSavedTabsPayload = null
+        if (!prefs.contains(bookmarksKey(nextId))) {
+            seedDefaultBookmarks()
+        } else {
+            _bookmarks.value = loadBookmarks(nextId)
+        }
+        _history.value = loadHistory(nextId)
+        synchronized(downloadsLock) {
+            _downloads.value = loadDownloads(nextId)
+        }
+        synchronized(sitePermissionsLock) {
+            sitePermissionsCache.clear()
+            sitePermissionsCache.putAll(loadSitePermissions(nextId))
+        }
+    }
+
+    fun clearProfileData(profileId: String) {
+        if (profileId.isBlank() || profileId == com.dextop.rust.profiles.BrowserProfile.DEFAULT_PROFILE_ID) return
+        prefs.edit()
+            .remove(bookmarksKey(profileId))
+            .remove(historyKey(profileId))
+            .remove(downloadsKey(profileId))
+            .remove(savedTabsKey(profileId))
+            .remove(sitePermissionsKey(profileId))
+            .apply()
+    }
+
+    private fun seedDefaultBookmarks() {
+        val defaults = listOf(
+            BookmarkItem(UUID.randomUUID().toString(), "DuckDuckGo", "https://duckduckgo.com/"),
+            BookmarkItem(UUID.randomUUID().toString(), "Wikipedia", "https://en.wikipedia.org/"),
+            BookmarkItem(UUID.randomUUID().toString(), "GitHub", "https://github.com/"),
+            BookmarkItem(UUID.randomUUID().toString(), "YouTube", "https://www.youtube.com/")
+        )
+        saveBookmarks(defaults)
+    }
+
+    fun isBookmarked(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        return _bookmarks.value.any { it.url.equals(url, ignoreCase = true) }
+    }
+
+    fun toggleBookmark(title: String, url: String): Boolean {
+        if (url.isBlank() || url.startsWith("about:")) return false
+        val current = _bookmarks.value.toMutableList()
+        val existingIdx = current.indexOfFirst { it.url.equals(url, ignoreCase = true) }
+        val added = if (existingIdx >= 0) {
+            current.removeAt(existingIdx)
+            false
+        } else {
+            current.add(
+                0,
+                BookmarkItem(
+                    id = UUID.randomUUID().toString(),
+                    title = title.ifBlank { UrlResolver.displayHost(url).ifBlank { url } },
+                    url = url
+                )
+            )
+            true
+        }
+        saveBookmarks(current)
+        return added
+    }
+
+    fun removeBookmark(id: String) {
+        val updated = _bookmarks.value.filterNot { it.id == id }
+        saveBookmarks(updated)
+    }
+
+    private fun saveBookmarks(items: List<BookmarkItem>) {
+        val targetKey = bookmarksKey()
+        _bookmarks.value = items
+        persistExecutor.execute {
+            val arr = JSONArray()
+            items.forEach { item ->
+                arr.put(JSONObject().apply {
+                    put("id", item.id)
+                    put("title", item.title)
+                    put("url", item.url)
+                    put("createdAt", item.createdAt)
+                })
+            }
+            prefs.edit().putString(targetKey, arr.toString()).apply()
+        }
+    }
+
+    private fun loadBookmarks(profileId: String = activeProfileId): List<BookmarkItem> {
+        val raw = prefs.getString(bookmarksKey(profileId), null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    add(
+                        BookmarkItem(
+                            id = obj.optString("id", UUID.randomUUID().toString()),
+                            title = obj.optString("title"),
+                            url = obj.optString("url"),
+                            createdAt = obj.optLong("createdAt", 0L)
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun recordVisit(title: String, url: String) {
+        if (url.isBlank() || url.startsWith("about:") || url.startsWith("data:")) return
+        val cleanTitle = title.ifBlank { UrlResolver.displayHost(url).ifBlank { url } }
+        // Navigations record twice (title-change + page-stop); skip the redundant head rewrite.
+        val head = _history.value.firstOrNull()
+        if (head != null && head.url == url && head.title == cleanTitle) return
+        val current = _history.value.toMutableList()
+        current.removeAll { it.url == url }
+        current.add(0, HistoryEntry(title = cleanTitle, url = url))
+        val trimmed = current.take(MAX_HISTORY_ITEMS)
+        saveHistory(trimmed)
+    }
+
+    fun clearHistory() {
+        saveHistory(emptyList())
+    }
+
+    private fun saveHistory(items: List<HistoryEntry>) {
+        val targetKey = historyKey()
+        _history.value = items
+        persistExecutor.execute {
+            val arr = JSONArray()
+            items.forEach { item ->
+                arr.put(JSONObject().apply {
+                    put("title", item.title)
+                    put("url", item.url)
+                    put("visitedAt", item.visitedAt)
+                })
+            }
+            prefs.edit().putString(targetKey, arr.toString()).apply()
+        }
+    }
+
+    private fun loadHistory(profileId: String = activeProfileId): List<HistoryEntry> {
+        val raw = prefs.getString(historyKey(profileId), null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    add(
+                        HistoryEntry(
+                            title = obj.optString("title"),
+                            url = obj.optString("url"),
+                            visitedAt = obj.optLong("visitedAt", 0L)
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun recordDownload(record: DownloadRecord) {
+        synchronized(downloadsLock) {
+            val filtered = _downloads.value.filterNot { it.id == record.id }
+            val updated = (listOf(record) + filtered).take(MAX_DOWNLOAD_ITEMS)
+            saveDownloadsLocked(updated)
+        }
+    }
+
+    fun updateDownload(record: DownloadRecord) {
+        synchronized(downloadsLock) {
+            val current = _downloads.value.toMutableList()
+            val idx = current.indexOfFirst { it.id == record.id }
+            if (idx >= 0) {
+                current[idx] = record
+            } else {
+                current.add(0, record)
+            }
+            saveDownloadsLocked(current.take(MAX_DOWNLOAD_ITEMS))
+        }
+    }
+
+    fun removeDownload(id: Long) {
+        synchronized(downloadsLock) {
+            saveDownloadsLocked(_downloads.value.filterNot { it.id == id })
+        }
+    }
+
+    @Volatile
+    private var lastSavedTabsPayload: String? = null
+
+    private fun serializeOpenTabsSnapshot(snapshot: SavedSessionSnapshot): String {
+        val trimmed = snapshot.tabs.take(MAX_SAVED_TABS)
+        val arr = JSONArray()
+        trimmed.forEach { tab ->
+            arr.put(JSONObject().apply {
+                put("url", tab.url)
+                put("title", tab.title)
+                put("isDesktopMode", tab.isDesktopMode)
+                put("isPinned", tab.isPinned)
+                val safeState = tab.sessionStateJson?.takeIf { it.length <= MAX_SESSION_STATE_CHARS }
+                if (!safeState.isNullOrBlank()) {
+                    put("sessionStateJson", safeState)
+                }
+            })
+        }
+        val root = JSONObject().apply {
+            put("activeIndex", snapshot.activeIndex.coerceIn(0, (trimmed.size - 1).coerceAtLeast(0)))
+            put("tabs", arr)
+        }
+        return root.toString()
+    }
+
+    fun saveOpenTabsSession(snapshot: SavedSessionSnapshot) {
+        val targetKey = savedTabsKey()
+        persistExecutor.execute {
+            val json = serializeOpenTabsSnapshot(snapshot)
+            val cacheKey = "$targetKey|$json"
+            if (cacheKey != lastSavedTabsPayload) {
+                lastSavedTabsPayload = cacheKey
+                prefs.edit().putString(targetKey, json).apply()
+            }
+        }
+    }
+
+    fun saveOpenTabsSessionSync(snapshot: SavedSessionSnapshot) {
+        val targetKey = savedTabsKey()
+        val json = serializeOpenTabsSnapshot(snapshot)
+        lastSavedTabsPayload = "$targetKey|$json"
+        prefs.edit().putString(targetKey, json).commit()
+    }
+
+    fun loadOpenTabsSession(profileId: String = activeProfileId): SavedSessionSnapshot? {
+        val raw = prefs.getString(savedTabsKey(profileId), null) ?: return null
+        return runCatching {
+            val root = JSONObject(raw)
+            val arr = root.optJSONArray("tabs") ?: return null
+            val tabs = buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val url = obj.optString("url", "").trim()
+                    val stateJson = obj.optString("sessionStateJson", "").takeIf { it.isNotBlank() }
+                    if (url.isBlank() && stateJson == null) continue
+                    add(
+                        SavedTabRecord(
+                            url = url,
+                            title = obj.optString("title", ""),
+                            isDesktopMode = obj.optBoolean("isDesktopMode", true),
+                            isPinned = obj.optBoolean("isPinned", false),
+                            sessionStateJson = stateJson
+                        )
+                    )
+                }
+            }
+            if (tabs.isEmpty()) return null
+            SavedSessionSnapshot(
+                tabs = tabs,
+                activeIndex = root.optInt("activeIndex", 0).coerceIn(0, tabs.lastIndex)
+            )
+        }.getOrNull()
+    }
+
+    private fun saveDownloadsLocked(items: List<DownloadRecord>) {
+        val targetKey = downloadsKey()
+        _downloads.value = items
+        val publicOnly = items.filterNot { it.isPrivate }
+        val arr = JSONArray()
+        publicOnly.forEach { item ->
+            arr.put(JSONObject().apply {
+                put("id", item.id)
+                put("filename", item.filename)
+                put("url", item.url)
+                put("mimeType", item.mimeType)
+                put("timestamp", item.timestamp)
+                put("totalBytes", item.totalBytes)
+                put("downloadedBytes", item.downloadedBytes)
+                put("status", item.status.name)
+                put("connections", item.connections)
+                put("supportsRange", item.supportsRange)
+                put("localPartPath", item.localPartPath)
+                put("savedPathOrUri", item.savedPathOrUri)
+                put("errorMessage", item.errorMessage)
+                put("isPrivate", false)
+                if (item.requestHeaders.isNotEmpty()) {
+                    put("requestHeaders", JSONObject(item.requestHeaders))
+                }
+            })
+        }
+        prefs.edit().putString(targetKey, arr.toString()).apply()
+    }
+
+    data class SitePermissionRule(
+        val origin: String,
+        val permissionKey: String,
+        val allow: Boolean
+    )
+
+    private val sitePermissionsLock = Any()
+    private val sitePermissionsCache: MutableMap<String, Boolean> by lazy { loadSitePermissions() }
+
+    fun getSitePermissionDecision(rawUrl: String?, permissionKey: String): Boolean? {
+        val origin = normalizeOrigin(rawUrl) ?: return null
+        val composite = "$origin|$permissionKey"
+        synchronized(sitePermissionsLock) {
+            return sitePermissionsCache[composite]
+        }
+    }
+
+    fun setSitePermissionDecision(rawUrl: String?, permissionKey: String, allow: Boolean) {
+        val origin = normalizeOrigin(rawUrl) ?: return
+        val composite = "$origin|$permissionKey"
+        synchronized(sitePermissionsLock) {
+            sitePermissionsCache[composite] = allow
+            persistSitePermissionsLocked()
+        }
+    }
+
+    fun listSitePermissionsForUrl(rawUrl: String?): List<SitePermissionRule> {
+        val origin = normalizeOrigin(rawUrl) ?: return emptyList()
+        synchronized(sitePermissionsLock) {
+            return sitePermissionsCache.entries.mapNotNull { (k, allow) ->
+                val sep = k.indexOf('|')
+                if (sep <= 0) return@mapNotNull null
+                val itemOrigin = k.substring(0, sep)
+                val permKey = k.substring(sep + 1)
+                if (itemOrigin == origin) SitePermissionRule(itemOrigin, permKey, allow) else null
+            }.sortedBy { it.permissionKey }
+        }
+    }
+
+    fun clearSitePermissionsForHost(rawHostOrUrl: String?) {
+        val targetHost = normalizeHost(rawHostOrUrl) ?: return
+        synchronized(sitePermissionsLock) {
+            val iter = sitePermissionsCache.keys.iterator()
+            var changed = false
+            while (iter.hasNext()) {
+                val origin = iter.next().substringBefore('|')
+                val originHost = normalizeHost(origin)
+                if (originHost == targetHost) {
+                    iter.remove()
+                    changed = true
+                }
+            }
+            if (changed) persistSitePermissionsLocked()
+        }
+    }
+
+    fun clearAllSitePermissions() {
+        val targetKey = sitePermissionsKey()
+        synchronized(sitePermissionsLock) {
+            sitePermissionsCache.clear()
+            prefs.edit().remove(targetKey).apply()
+        }
+    }
+
+    fun exportBookmarksAsNetscapeHtml(): String {
+        val items = _bookmarks.value
+        return buildString {
+            appendLine("<!DOCTYPE NETSCAPE-Bookmark-file-1>")
+            appendLine("<!-- Dextop Browser Bookmarks Export -->")
+            appendLine("<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">")
+            appendLine("<TITLE>Bookmarks</TITLE>")
+            appendLine("<H1>Bookmarks</H1>")
+            appendLine("<DL><p>")
+            items.forEach { bm ->
+                val safeUrl = escapeHtmlAttr(bm.url)
+                val safeTitle = escapeHtmlText(bm.title.ifBlank { bm.url })
+                val addDate = (bm.createdAt / 1000L).coerceAtLeast(0L)
+                appendLine("    <DT><A HREF=\"$safeUrl\" ADD_DATE=\"$addDate\">$safeTitle</A>")
+            }
+            appendLine("</DL><p>")
+        }
+    }
+
+    private fun normalizeOrigin(rawUrl: String?): String? {
+        if (rawUrl.isNullOrBlank()) return null
+        return runCatching {
+            val uri = java.net.URI(rawUrl.trim())
+            val scheme = uri.scheme?.lowercase() ?: return null
+            if (scheme != "http" && scheme != "https") return null
+            val host = uri.host?.lowercase() ?: return null
+            val port = if (uri.port > 0) ":${uri.port}" else ""
+            "$scheme://$host$port"
+        }.getOrNull()
+    }
+
+    private fun normalizeHost(rawHostOrUrl: String?): String? {
+        if (rawHostOrUrl.isNullOrBlank()) return null
+        val trimmed = rawHostOrUrl.trim().lowercase()
+        return runCatching {
+            if (trimmed.contains("://")) java.net.URI(trimmed).host?.lowercase()
+            else trimmed.substringBefore(':').substringBefore('/')
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+    }
+
+    private fun loadSitePermissions(profileId: String = activeProfileId): MutableMap<String, Boolean> {
+        val raw = prefs.getString(sitePermissionsKey(profileId), null) ?: return mutableMapOf()
+        return runCatching {
+            val obj = JSONObject(raw)
+            mutableMapOf<String, Boolean>().apply {
+                obj.keys().forEach { k -> put(k, obj.optBoolean(k)) }
+            }
+        }.getOrDefault(mutableMapOf())
+    }
+
+    private fun persistSitePermissionsLocked() {
+        val targetKey = sitePermissionsKey()
+        val snapshot = JSONObject()
+        sitePermissionsCache.forEach { (k, v) -> snapshot.put(k, v) }
+        persistExecutor.execute {
+            prefs.edit().putString(targetKey, snapshot.toString()).apply()
+        }
+    }
+
+    private fun escapeHtmlAttr(s: String): String =
+        s.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+
+    private fun escapeHtmlText(s: String): String =
+        s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    private fun loadDownloads(profileId: String = activeProfileId): List<DownloadRecord> {
+        val raw = prefs.getString(downloadsKey(profileId), null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    val rawStatus = obj.optString("status", DownloadStatus.COMPLETED.name)
+                    val parsedStatus = runCatching { DownloadStatus.valueOf(rawStatus) }
+                        .getOrDefault(DownloadStatus.PAUSED)
+                    val normalizedStatus = if (
+                        parsedStatus == DownloadStatus.RUNNING || parsedStatus == DownloadStatus.QUEUED
+                    ) {
+                        DownloadStatus.PAUSED
+                    } else {
+                        parsedStatus
+                    }
+                    val headerMap = mutableMapOf<String, String>()
+                    obj.optJSONObject("requestHeaders")?.let { hObj ->
+                        hObj.keys().forEach { k -> headerMap[k] = hObj.optString(k) }
+                    }
+                    add(
+                        DownloadRecord(
+                            id = obj.optLong("id", 0L),
+                            filename = obj.optString("filename"),
+                            url = obj.optString("url"),
+                            mimeType = obj.optString("mimeType"),
+                            timestamp = obj.optLong("timestamp", 0L),
+                            totalBytes = obj.optLong("totalBytes", -1L),
+                            downloadedBytes = obj.optLong("downloadedBytes", 0L),
+                            status = normalizedStatus,
+                            connections = obj.optInt("connections", 1),
+                            supportsRange = obj.optBoolean("supportsRange", false),
+                            localPartPath = obj.optString("localPartPath", ""),
+                            savedPathOrUri = obj.optString("savedPathOrUri", ""),
+                            errorMessage = obj.optString("errorMessage", ""),
+                            requestHeaders = headerMap,
+                            isPrivate = obj.optBoolean("isPrivate", false)
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+}

@@ -1,0 +1,456 @@
+package com.dextop.rust.profiles
+
+import android.content.Context
+import android.content.SharedPreferences
+import com.dextop.rust.adblock.AdblockStatus
+import com.dextop.rust.adblock.FingerprintProfileEngine
+import com.dextop.rust.adblock.ScreenProfilePreset
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import org.mozilla.geckoview.GeckoRuntime
+import java.io.File
+import java.util.Properties
+import java.util.UUID
+
+/**
+ * Manages GoLogin-style isolated browser profiles:
+ * - Persists profile catalog and active profile selection
+ * - Migrates existing v1.0.43 AdblockStatus fingerprint config into the Default profile seamlessly
+ * - Tracks process-boot TZ and Screen preset to know when a clean relaunch is needed for 100% Native C++ 0-lies stealth
+ * - Wipes isolated GeckoView session context storage on profile reset or deletion
+ */
+class ProfileManager(
+    context: Context,
+    initialLegacyStatus: AdblockStatus? = null
+) {
+    companion object {
+        private const val PREFS_NAME = "dextop_profiles_prefs"
+        private const val KEY_PROFILES_JSON = "profiles_json"
+        private const val KEY_SAVED_PROXIES_JSON = "saved_proxies_json"
+        private const val KEY_ACTIVE_PROFILE_ID = "active_profile_id"
+        private const val STARTUP_PROPS_FILE = "fingerprint_startup.properties"
+
+        fun filterProfiles(profiles: List<BrowserProfile>, rawQuery: String): List<BrowserProfile> {
+            val q = rawQuery.trim()
+            if (q.isEmpty()) return profiles
+            return profiles.filter { p ->
+                p.name.contains(q, ignoreCase = true) ||
+                    p.notes.contains(q, ignoreCase = true) ||
+                    p.identityPreset.label.contains(q, ignoreCase = true) ||
+                    p.effectiveGpuLabel.contains(q, ignoreCase = true) ||
+                    p.proxy.host.contains(q, ignoreCase = true) ||
+                    p.proxy.lastCheckedIp.contains(q, ignoreCase = true) ||
+                    p.proxy.lastCheckedCountryCode.contains(q, ignoreCase = true) ||
+                    p.timezoneOverride.contains(q, ignoreCase = true)
+            }
+        }
+
+        fun readStartupScreenPreset(context: Context): ScreenProfilePreset {
+            val file = File(context.applicationContext.filesDir, STARTUP_PROPS_FILE)
+            if (!file.exists()) return ScreenProfilePreset.DEVICE_DEX
+            return runCatching {
+                val props = Properties()
+                file.inputStream().use { props.load(it) }
+                ScreenProfilePreset.fromStored(props.getProperty("screenPreset"))
+            }.getOrDefault(ScreenProfilePreset.DEVICE_DEX)
+        }
+    }
+
+    private val appContext = context.applicationContext
+    private val prefs: SharedPreferences =
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val lock = Any()
+
+    private val _profiles = MutableStateFlow<List<BrowserProfile>>(emptyList())
+    val profiles: StateFlow<List<BrowserProfile>> = _profiles.asStateFlow()
+
+    private val _savedProxies = MutableStateFlow<List<SavedProxyItem>>(emptyList())
+    val savedProxies: StateFlow<List<SavedProxyItem>> = _savedProxies.asStateFlow()
+
+    private val _activeProfile = MutableStateFlow(createDefaultProfile(initialLegacyStatus))
+    val activeProfile: StateFlow<BrowserProfile> = _activeProfile.asStateFlow()
+
+    @Volatile
+    var bootTimezone: String = ""
+        private set
+
+    @Volatile
+    var bootScreenPreset: ScreenProfilePreset = ScreenProfilePreset.DEVICE_DEX
+        private set
+
+    init {
+        val loaded = loadProfilesFromDisk(initialLegacyStatus)
+        val storedActiveId = prefs.getString(KEY_ACTIVE_PROFILE_ID, BrowserProfile.DEFAULT_PROFILE_ID)
+            ?: BrowserProfile.DEFAULT_PROFILE_ID
+        val resolvedActive = loaded.firstOrNull { it.id == storedActiveId }
+            ?: loaded.first()
+        _profiles.value = loaded
+        _savedProxies.value = loadSavedProxiesFromDisk()
+        _activeProfile.value = resolvedActive
+        persistStartupEnvForProfile(resolvedActive)
+    }
+
+    fun saveProxyToPool(proxy: ProxyConfig, label: String = ""): SavedProxyItem? {
+        if (!proxy.isEnabled) return null
+        synchronized(lock) {
+            val current = _savedProxies.value.toMutableList()
+            val item = upsertSavedProxyLocked(current, proxy, label)
+            _savedProxies.value = current
+            persistSavedProxiesLocked(current)
+            return item
+        }
+    }
+
+    private fun upsertSavedProxyLocked(
+        current: MutableList<SavedProxyItem>,
+        proxy: ProxyConfig,
+        label: String
+    ): SavedProxyItem {
+        val existingIdx = current.indexOfFirst {
+            it.proxy.type == proxy.type &&
+                it.proxy.host.equals(proxy.host, ignoreCase = true) &&
+                it.proxy.port == proxy.port &&
+                it.proxy.username == proxy.username
+        }
+        return if (existingIdx >= 0) {
+            current[existingIdx].copy(
+                label = label.trim().ifBlank { current[existingIdx].label },
+                proxy = proxy
+            ).also { current[existingIdx] = it }
+        } else {
+            SavedProxyItem(label = label.trim(), proxy = proxy).also { current.add(0, it) }
+        }
+    }
+
+    fun bulkImportProxies(
+        rawLines: String,
+        defaultType: ProxyType = ProxyType.SOCKS5,
+        createProfiles: Boolean = false
+    ): Pair<Int, Int> {
+        val parsed = ProxyParser.parseBulk(rawLines, defaultType)
+        if (parsed.isEmpty()) return 0 to 0
+        var savedCount = 0
+        var createdCount = 0
+        // Batched under one lock with one persist per collection at the end; the previous
+        // per-item path rewrote both JSON stores (and commit()ed profiles) N times.
+        synchronized(lock) {
+            val workingProxies = _savedProxies.value.toMutableList()
+            val workingProfiles = _profiles.value.toMutableList()
+            for (proxy in parsed) {
+                if (proxy.isEnabled) {
+                    upsertSavedProxyLocked(workingProxies, proxy, "")
+                    savedCount++
+                }
+                if (createProfiles) {
+                    val idx = workingProfiles.size + 1
+                    val prof = BrowserProfileGenerator.generateStealthProfile(
+                        name = "Proxy #$idx (${proxy.host})",
+                        proxy = proxy
+                    )
+                    workingProfiles.add(normalizeNewProfile(prof, workingProfiles.size))
+                    createdCount++
+                }
+            }
+            _savedProxies.value = workingProxies
+            persistSavedProxiesLocked(workingProxies)
+            if (createProfiles && createdCount > 0) {
+                _profiles.value = workingProfiles
+                persistProfilesLocked(workingProfiles, _activeProfile.value.id)
+            }
+        }
+        return savedCount to createdCount
+    }
+
+    fun removeSavedProxy(proxyId: String): Boolean {
+        synchronized(lock) {
+            val updated = _savedProxies.value.filterNot { it.id == proxyId }
+            if (updated.size == _savedProxies.value.size) return false
+            _savedProxies.value = updated
+            persistSavedProxiesLocked(updated)
+            return true
+        }
+    }
+
+    private fun loadSavedProxiesFromDisk(): List<SavedProxyItem> {
+        val raw = prefs.getString(KEY_SAVED_PROXIES_JSON, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { obj ->
+                        SavedProxyItem.fromJson(obj)?.let { add(it) }
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun persistSavedProxiesLocked(items: List<SavedProxyItem>) {
+        val arr = JSONArray()
+        items.forEach { arr.put(it.toJson()) }
+        prefs.edit().putString(KEY_SAVED_PROXIES_JSON, arr.toString()).apply()
+    }
+
+    fun recordRuntimeBootFingerprint(timezone: String, screenPreset: ScreenProfilePreset) {
+        bootTimezone = FingerprintProfileEngine.normalizeTimezoneId(timezone)
+        bootScreenPreset = screenPreset
+    }
+
+    /**
+     * Returns true when switching to [target] requires a clean process relaunch so Gecko ICU
+     * (`TZ` env var) and native `screenSizeOverride` remain 100% C++ consistent with zero JS hooks.
+     */
+    fun requiresRestartForNativeCoherence(target: BrowserProfile): Boolean {
+        val targetTz = FingerprintProfileEngine.normalizeTimezoneId(target.timezoneOverride)
+        val tzDiffers = !targetTz.equals(bootTimezone, ignoreCase = true)
+        val screenDiffers = target.screenPreset != bootScreenPreset
+        return tzDiffers || screenDiffers
+    }
+
+    fun getProfileById(profileId: String): BrowserProfile? =
+        _profiles.value.firstOrNull { it.id == profileId }
+
+    private fun normalizeNewProfile(profile: BrowserProfile, currentProfileCount: Int): BrowserProfile {
+        val safeId = profile.id.ifBlank { UUID.randomUUID().toString() }
+        return profile.copy(
+            id = safeId,
+            name = profile.name.trim().ifBlank { "Profile ${currentProfileCount + 1}" },
+            geckoContextId = if (safeId == BrowserProfile.DEFAULT_PROFILE_ID) {
+                null
+            } else {
+                profile.geckoContextId?.takeIf { it.isNotBlank() } ?: BrowserProfile.newContextId(safeId)
+            },
+            timezoneOverride = FingerprintProfileEngine.normalizeTimezoneId(profile.timezoneOverride),
+            localeOverride = FingerprintProfileEngine.normalizeLocaleTag(profile.localeOverride),
+            profileSeed = if (FingerprintProfileEngine.isValidSeed(profile.profileSeed)) {
+                profile.profileSeed
+            } else {
+                FingerprintProfileEngine.generateProfileSeed()
+            }
+        )
+    }
+
+    fun createProfile(profile: BrowserProfile): BrowserProfile {
+        synchronized(lock) {
+            val normalized = normalizeNewProfile(profile, _profiles.value.size)
+            val updated = _profiles.value + normalized
+            _profiles.value = updated
+            persistProfilesLocked(updated, _activeProfile.value.id)
+            return normalized
+        }
+    }
+
+    fun updateProfile(profile: BrowserProfile): BrowserProfile {
+        synchronized(lock) {
+            val existing = _profiles.value.firstOrNull { it.id == profile.id }
+                ?: return createProfile(profile)
+            val normalized = profile.copy(
+                id = existing.id,
+                name = profile.name.trim().ifBlank { existing.name },
+                geckoContextId = existing.geckoContextId,
+                createdAt = existing.createdAt,
+                timezoneOverride = FingerprintProfileEngine.normalizeTimezoneId(profile.timezoneOverride),
+                localeOverride = FingerprintProfileEngine.normalizeLocaleTag(profile.localeOverride),
+                profileSeed = if (FingerprintProfileEngine.isValidSeed(profile.profileSeed)) {
+                    profile.profileSeed
+                } else {
+                    existing.profileSeed
+                }
+            )
+            val updated = _profiles.value.map { if (it.id == normalized.id) normalized else it }
+            _profiles.value = updated
+            if (_activeProfile.value.id == normalized.id) {
+                _activeProfile.value = normalized
+                persistStartupEnvForProfile(normalized)
+            }
+            persistProfilesLocked(updated, _activeProfile.value.id)
+            return normalized
+        }
+    }
+
+    fun duplicateProfile(sourceId: String): BrowserProfile? {
+        val source = getProfileById(sourceId) ?: return null
+        val newId = UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        val clone = source.copy(
+            id = newId,
+            name = "${source.name} (Copy)",
+            geckoContextId = BrowserProfile.newContextId(newId),
+            createdAt = now,
+            lastUsedAt = now,
+            profileSeed = FingerprintProfileEngine.generateProfileSeed()
+        )
+        return createProfile(clone)
+    }
+
+    fun setActiveProfile(profileId: String): BrowserProfile? {
+        synchronized(lock) {
+            val target = _profiles.value.firstOrNull { it.id == profileId } ?: return null
+            val stamped = target.copy(lastUsedAt = System.currentTimeMillis())
+            val updated = _profiles.value.map { if (it.id == stamped.id) stamped else it }
+            _profiles.value = updated
+            _activeProfile.value = stamped
+            persistProfilesLocked(updated, stamped.id)
+            persistStartupEnvForProfile(stamped)
+            return stamped
+        }
+    }
+
+    /**
+     * Syncs edits made via the legacy 13-Vector Fingerprint Suite dialog back into the active profile
+     * so both UIs stay 100% in sync.
+     */
+    fun syncFromAdblockStatus(status: AdblockStatus) {
+        synchronized(lock) {
+            val cur = _activeProfile.value
+            val updatedProfile = cur.copy(
+                identityPreset = status.identityPreset,
+                fingerprintingMode = status.fingerprintingMode,
+                stealthModeEnabled = status.stealthModeEnabled,
+                deterministicNoiseEnabled = status.deterministicNoiseEnabled,
+                profileSeed = status.profileSeed,
+                screenPreset = status.screenPreset,
+                colorSchemeOverride = status.colorSchemeOverride,
+                webRtcPolicy = status.webRtcPolicy,
+                timezoneOverride = status.timezoneOverride,
+                localeOverride = status.localeOverride,
+                preventLanguageFingerprinting = status.preventLanguageFingerprinting,
+                spoofWebGlEnabled = status.spoofWebGlEnabled,
+                webglRendererOverride = status.webglRendererOverride,
+                spoofDeviceSpecsEnabled = status.spoofDeviceSpecsEnabled,
+                hardwareConcurrencyOverride = status.hardwareConcurrencyOverride,
+                blockSensorsAndBattery = status.blockSensorsAndBattery,
+                customUserAgent = status.customUserAgent
+            )
+            if (updatedProfile == cur) return
+            val updatedList = _profiles.value.map { if (it.id == updatedProfile.id) updatedProfile else it }
+            _profiles.value = updatedList
+            _activeProfile.value = updatedProfile
+            persistProfilesLocked(updatedList, updatedProfile.id)
+            persistStartupEnvForProfile(updatedProfile)
+        }
+    }
+
+    fun deleteProfile(profileId: String, runtime: GeckoRuntime?): Boolean {
+        if (profileId == BrowserProfile.DEFAULT_PROFILE_ID) return false
+        val removedProfile: BrowserProfile
+        synchronized(lock) {
+            removedProfile = _profiles.value.firstOrNull { it.id == profileId } ?: return false
+            val remaining = _profiles.value.filterNot { it.id == profileId }
+            val nextActive = if (_activeProfile.value.id == profileId) {
+                remaining.firstOrNull { it.isDefault } ?: remaining.first()
+            } else {
+                _activeProfile.value
+            }
+            _profiles.value = remaining
+            _activeProfile.value = nextActive
+            persistProfilesLocked(remaining, nextActive.id)
+            persistStartupEnvForProfile(nextActive)
+        }
+        val ctxId = removedProfile.geckoContextId
+        if (!ctxId.isNullOrBlank() && runtime != null) {
+            runCatching { runtime.storageController.clearDataForSessionContext(ctxId) }
+        }
+        return true
+    }
+
+    fun wipeProfileStorage(profileId: String, runtime: GeckoRuntime): Boolean {
+        val target = getProfileById(profileId) ?: return false
+        val ctxId = target.geckoContextId
+        return if (!ctxId.isNullOrBlank()) {
+            runCatching { runtime.storageController.clearDataForSessionContext(ctxId) }.isSuccess
+        } else {
+            runCatching {
+                runtime.storageController.clearData(org.mozilla.geckoview.StorageController.ClearFlags.SITE_DATA)
+            }.isSuccess
+        }
+    }
+
+    private fun persistStartupEnvForProfile(profile: BrowserProfile) {
+        runCatching {
+            val file = File(appContext.filesDir, STARTUP_PROPS_FILE)
+            val props = Properties().apply {
+                setProperty("timezoneOverride", profile.timezoneOverride)
+                setProperty("localeOverride", profile.localeOverride)
+                setProperty("screenPreset", profile.screenPreset.name)
+                setProperty("activeProfileId", profile.id)
+            }
+            file.outputStream().use { props.store(it, "Dextop active profile startup env") }
+        }
+    }
+
+    private fun loadProfilesFromDisk(initialLegacyStatus: AdblockStatus?): List<BrowserProfile> {
+        val raw = prefs.getString(KEY_PROFILES_JSON, null)
+        if (!raw.isNullOrBlank()) {
+            val parsed = runCatching {
+                val arr = JSONArray(raw)
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { add(BrowserProfile.fromJson(it)) }
+                    }
+                }
+            }.getOrDefault(emptyList())
+            if (parsed.isNotEmpty()) {
+                val hasDefault = parsed.any { it.isDefault }
+                return if (hasDefault) parsed else listOf(createDefaultProfile(initialLegacyStatus)) + parsed
+            }
+        }
+        val defaultProfile = createDefaultProfile(initialLegacyStatus)
+        val initialList = listOf(defaultProfile)
+        persistProfilesLocked(initialList, defaultProfile.id)
+        return initialList
+    }
+
+    private fun persistProfilesLocked(list: List<BrowserProfile>, activeId: String) {
+        val arr = JSONArray()
+        list.forEach { arr.put(it.toJson()) }
+        // Use commit() on active profile switch so an immediate process relaunch never loses state.
+        prefs.edit()
+            .putString(KEY_PROFILES_JSON, arr.toString())
+            .putString(KEY_ACTIVE_PROFILE_ID, activeId)
+            .commit()
+    }
+
+    private fun createDefaultProfile(legacy: AdblockStatus?): BrowserProfile {
+        val now = System.currentTimeMillis()
+        if (legacy == null) {
+            return BrowserProfile(
+                id = BrowserProfile.DEFAULT_PROFILE_ID,
+                name = "Default",
+                notes = "Primary Dextop stealth profile",
+                colorTag = ProfileColorTag.BLUE,
+                geckoContextId = null,
+                createdAt = now,
+                lastUsedAt = now
+            )
+        }
+        return BrowserProfile(
+            id = BrowserProfile.DEFAULT_PROFILE_ID,
+            name = "Default",
+            notes = "Primary Dextop stealth profile",
+            colorTag = ProfileColorTag.BLUE,
+            geckoContextId = null,
+            createdAt = now,
+            lastUsedAt = now,
+            identityPreset = legacy.identityPreset,
+            fingerprintingMode = legacy.fingerprintingMode,
+            stealthModeEnabled = legacy.stealthModeEnabled,
+            deterministicNoiseEnabled = legacy.deterministicNoiseEnabled,
+            profileSeed = legacy.profileSeed,
+            screenPreset = legacy.screenPreset,
+            colorSchemeOverride = legacy.colorSchemeOverride,
+            webRtcPolicy = legacy.webRtcPolicy,
+            timezoneOverride = legacy.timezoneOverride,
+            localeOverride = legacy.localeOverride,
+            preventLanguageFingerprinting = legacy.preventLanguageFingerprinting,
+            spoofWebGlEnabled = legacy.spoofWebGlEnabled,
+            webglRendererOverride = legacy.webglRendererOverride,
+            spoofDeviceSpecsEnabled = legacy.spoofDeviceSpecsEnabled,
+            hardwareConcurrencyOverride = legacy.hardwareConcurrencyOverride,
+            blockSensorsAndBattery = legacy.blockSensorsAndBattery
+        )
+    }
+}

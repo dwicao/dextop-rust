@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="20dp">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Choose the page opened for New Tabs and the Home button:"
+            android:textColor="@color/dextop_text_secondary"
+            android:textSize="13sp" />
+
+        <EditText
+            android:id="@+id/etNewTabUrl"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:hint="https://duckduckgo.com/ or about:blank"
+            android:inputType="textUri"
+            android:singleLine="true"
+            android:textSize="14sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:text="Quick Presets"
+            android:textColor="@color/dextop_text_secondary"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <RadioGroup
+            android:id="@+id/rgNewTabPresets"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp">
+
+            <RadioButton
+                android:id="@+id/rbNewTabCurrent"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Use Current Page" />
+
+            <RadioButton
+                android:id="@+id/rbNewTabGoogle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Google (https://www.google.com/)" />
+
+            <RadioButton
+                android:id="@+id/rbNewTabDuckDuckGo"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="DuckDuckGo (https://duckduckgo.com/)" />
+
+            <RadioButton
+                android:id="@+id/rbNewTabBrave"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Brave Search (https://search.brave.com/)" />
+
+            <RadioButton
+                android:id="@+id/rbNewTabStartpage"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Startpage (https://www.startpage.com/)" />
+
+            <RadioButton
+                android:id="@+id/rbNewTabBlank"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Blank Page (about:blank)" />
+
+            <RadioButton
+                android:id="@+id/rbNewTabCustom"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Custom URL (entered above)" />
+        </RadioGroup>
+
+    </LinearLayout>
+</ScrollView>

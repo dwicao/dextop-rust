@@ -1,0 +1,1287 @@
+//! Port of the pure BitTorrent logic from Kotlin: `Bencode`, `MagnetLink`,
+//! `TorrentMetainfo`, `PiecePicker`, and the `TrackerClient` UDP/compact
+//! wire formats. Socket transport and session management stay in the
+//! Kotlin shell; this module owns the byte formats and piece selection.
+
+use std::collections::HashSet;
+use std::sync::Mutex;
+
+use crate::sha1::{hex_to_bytes, sha1, to_hex};
+use crate::url_resolver::url_decode_java;
+
+// --- Bencode ---------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BencodeValue {
+    Int(i64),
+    Bytes(Vec<u8>),
+    List(Vec<BencodeValue>),
+    Dict(Vec<(String, BencodeValue)>),
+}
+
+impl BencodeValue {
+    pub fn as_dict(&self) -> Option<&Vec<(String, BencodeValue)>> {
+        match self {
+            BencodeValue::Dict(d) => Some(d),
+            _ => None,
+        }
+    }
+    pub fn b_string(&self, key: &str) -> Option<&[u8]> {
+        self.as_dict()?
+            .iter()
+            .find(|(k, _)| k == key)
+            .and_then(|(_, v)| match v {
+                BencodeValue::Bytes(b) => Some(b.as_slice()),
+                _ => None,
+            })
+    }
+    pub fn b_long(&self, key: &str) -> Option<i64> {
+        self.as_dict()?
+            .iter()
+            .find(|(k, _)| k == key)
+            .and_then(|(_, v)| match v {
+                BencodeValue::Int(n) => Some(*n),
+                _ => None,
+            })
+    }
+    pub fn b_map(&self, key: &str) -> Option<&BencodeValue> {
+        self.as_dict()?
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+            .filter(|v| v.as_dict().is_some())
+    }
+    pub fn b_list(&self, key: &str) -> Option<&Vec<BencodeValue>> {
+        self.as_dict()?
+            .iter()
+            .find(|(k, _)| k == key)
+            .and_then(|(_, v)| match v {
+                BencodeValue::List(l) => Some(l),
+                _ => None,
+            })
+    }
+}
+
+pub fn utf8_or_null(bytes: &[u8]) -> Option<String> {
+    let s = String::from_utf8_lossy(bytes).into_owned();
+    if s.trim().is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn dict_get<'a>(dict: &'a [(String, BencodeValue)], key: &str) -> Option<&'a BencodeValue> {
+    dict.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+pub fn bencode_parse(data: &[u8]) -> Result<BencodeValue, String> {
+    let (value, consumed) = bencode_parse_prefix(data, 0)?;
+    if consumed != data.len() {
+        return Err("Trailing bytes after bencoded value".to_string());
+    }
+    Ok(value)
+}
+
+pub fn bencode_parse_prefix(data: &[u8], offset: usize) -> Result<(BencodeValue, usize), String> {
+    let mut parser = Parser { data, pos: offset };
+    let value = parser.parse_value(0)?;
+    Ok((value, parser.pos))
+}
+
+struct Parser<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl Parser<'_> {
+    fn parse_value(&mut self, depth: usize) -> Result<BencodeValue, String> {
+        if depth > 100 {
+            return Err("Bencode nesting too deep".to_string());
+        }
+        if self.pos >= self.data.len() {
+            return Err("Unexpected end of bencoded data".to_string());
+        }
+        match self.data[self.pos] {
+            b'i' => self.parse_integer(),
+            b'l' => self.parse_list(depth),
+            b'd' => self.parse_dict(depth),
+            b'0'..=b'9' => Ok(BencodeValue::Bytes(self.parse_string()?)),
+            other => Err(format!(
+                "Invalid bencode prefix at {}: {}",
+                self.pos, other as char
+            )),
+        }
+    }
+
+    fn parse_integer(&mut self) -> Result<BencodeValue, String> {
+        self.pos += 1;
+        let end = self.find_byte(b'e').ok_or("Unterminated bencode integer")?;
+        let text = std::str::from_utf8(&self.data[self.pos..end])
+            .map_err(|_| "Invalid bencode integer encoding".to_string())?;
+        self.pos = end + 1;
+        text.parse::<i64>()
+            .map(BencodeValue::Int)
+            .map_err(|_| format!("Invalid bencode integer: {text}"))
+    }
+
+    fn parse_string(&mut self) -> Result<Vec<u8>, String> {
+        let colon = self.find_byte(b':').ok_or("Missing ':' in bencode string")?;
+        let len_text = std::str::from_utf8(&self.data[self.pos..colon])
+            .map_err(|_| "Invalid bencode string length encoding".to_string())?;
+        let length: usize = len_text
+            .parse()
+            .map_err(|_| "Invalid bencode string length".to_string())?;
+        let start = colon + 1;
+        if start + length > self.data.len() {
+            return Err("Bencode string overruns input".to_string());
+        }
+        self.pos = start + length;
+        Ok(self.data[start..start + length].to_vec())
+    }
+
+    fn parse_list(&mut self, depth: usize) -> Result<BencodeValue, String> {
+        self.pos += 1;
+        let mut out = Vec::new();
+        loop {
+            if self.pos >= self.data.len() {
+                return Err("Unterminated bencode list".to_string());
+            }
+            if self.data[self.pos] == b'e' {
+                self.pos += 1;
+                return Ok(BencodeValue::List(out));
+            }
+            out.push(self.parse_value(depth + 1)?);
+        }
+    }
+
+    fn parse_dict(&mut self, depth: usize) -> Result<BencodeValue, String> {
+        self.pos += 1;
+        let mut out = Vec::new();
+        loop {
+            if self.pos >= self.data.len() {
+                return Err("Unterminated bencode dict".to_string());
+            }
+            if self.data[self.pos] == b'e' {
+                self.pos += 1;
+                return Ok(BencodeValue::Dict(out));
+            }
+            let key_bytes = self.parse_string()?;
+            let key = String::from_utf8_lossy(&key_bytes).into_owned();
+            let value = self.parse_value(depth + 1)?;
+            out.push((key, value));
+        }
+    }
+
+    fn find_byte(&self, needle: u8) -> Option<usize> {
+        (self.pos..self.data.len()).find(|&i| self.data[i] == needle)
+    }
+}
+
+pub fn bencode_encode(value: &BencodeValue) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_into(value, &mut out);
+    out
+}
+
+fn encode_into(value: &BencodeValue, out: &mut Vec<u8>) {
+    match value {
+        BencodeValue::Int(n) => {
+            out.push(b'i');
+            out.extend_from_slice(n.to_string().as_bytes());
+            out.push(b'e');
+        }
+        BencodeValue::Bytes(b) => {
+            out.extend_from_slice(b.len().to_string().as_bytes());
+            out.push(b':');
+            out.extend_from_slice(b);
+        }
+        BencodeValue::List(items) => {
+            out.push(b'l');
+            for item in items {
+                encode_into(item, out);
+            }
+            out.push(b'e');
+        }
+        BencodeValue::Dict(entries) => {
+            out.push(b'd');
+            let mut sorted: Vec<(&[u8], &BencodeValue)> = entries
+                .iter()
+                .map(|(k, v)| (k.as_bytes(), v))
+                .collect();
+            sorted.sort_by(|a, b| a.0.cmp(b.0));
+            for (key, v) in sorted {
+                encode_into(&BencodeValue::Bytes(key.to_vec()), out);
+                encode_into(v, out);
+            }
+            out.push(b'e');
+        }
+    }
+}
+
+pub fn compare_bytes(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    a.cmp(b)
+}
+
+// --- MagnetLink --------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct MagnetLink {
+    pub info_hash: Vec<u8>,
+    pub display_name: Option<String>,
+    pub trackers: Vec<String>,
+    pub raw_uri: String,
+}
+
+impl MagnetLink {
+    pub fn info_hash_hex(&self) -> String {
+        to_hex(&self.info_hash)
+    }
+}
+
+pub fn is_magnet_uri(raw: Option<&str>) -> bool {
+    raw.map(|s| s.trim().to_lowercase().starts_with("magnet:"))
+        .unwrap_or(false)
+}
+
+pub fn parse_magnet(raw_uri: &str) -> Result<MagnetLink, String> {
+    let trimmed = raw_uri.trim();
+    if !is_magnet_uri(Some(trimmed)) {
+        return Err("Not a magnet link".to_string());
+    }
+    let query = trimmed.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let mut info_hash: Option<Vec<u8>> = None;
+    let mut display_name: Option<String> = None;
+    let mut trackers: Vec<String> = Vec::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let key = pair.split('=').next().unwrap_or("").to_lowercase();
+        let raw_value = pair.split_once('=').map(|(_, v)| v).unwrap_or("");
+        let value = url_decode_java(raw_value);
+        match key.as_str() {
+            "xt" => {
+                let xt = value.trim();
+                if xt.len() >= 9 && xt[..9].eq_ignore_ascii_case("urn:btih:") {
+                    info_hash = parse_btih(&xt[9..]);
+                }
+            }
+            "dn" => {
+                if !value.trim().is_empty() {
+                    display_name = Some(value);
+                }
+            }
+            "tr" => {
+                if !value.trim().is_empty() && !trackers.contains(&value) {
+                    trackers.push(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    let hash = info_hash
+        .ok_or_else(|| "Magnet link has no BitTorrent v1 infohash".to_string())?;
+    Ok(MagnetLink {
+        info_hash: hash,
+        display_name,
+        trackers,
+        raw_uri: trimmed.to_string(),
+    })
+}
+
+/// btih payload: 40-char hex or 32-char base32 (RFC 4648, no padding).
+pub fn parse_btih(payload: &str) -> Option<Vec<u8>> {
+    let clean = payload.trim();
+    if clean.len() == 40 {
+        return hex_to_bytes(clean);
+    }
+    if clean.len() != 32 {
+        return None;
+    }
+    let mut out = vec![0u8; 20];
+    let mut buffer: u32 = 0;
+    let mut bits_left: u32 = 0;
+    let mut out_pos = 0usize;
+    for ch in clean.to_uppercase().chars() {
+        let value: u32 = match ch {
+            'A'..='Z' => ch as u32 - 'A' as u32,
+            '2'..='7' => ch as u32 - '2' as u32 + 26,
+            _ => return None,
+        };
+        buffer = (buffer << 5) | value;
+        bits_left += 5;
+        if bits_left >= 8 {
+            bits_left -= 8;
+            if out_pos < out.len() {
+                out[out_pos] = ((buffer >> bits_left) & 0xFF) as u8;
+                out_pos += 1;
+            }
+        }
+    }
+    if out_pos == 20 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+// --- TorrentMetainfo ---------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct TorrentFileEntry {
+    pub path: Vec<String>,
+    pub length: i64,
+    pub offset: i64,
+}
+
+impl TorrentFileEntry {
+    pub fn display_path(&self) -> String {
+        self.path.join("/")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TorrentMetainfo {
+    pub info_hash: Vec<u8>,
+    pub name: String,
+    pub piece_length: i64,
+    pub piece_hashes: Vec<Vec<u8>>,
+    pub files: Vec<TorrentFileEntry>,
+    pub announce: Option<String>,
+    pub announce_list: Vec<Vec<String>>,
+    pub info_dict: Vec<(String, BencodeValue)>,
+}
+
+pub const MAX_PIECE_LENGTH: i64 = 64 * 1024 * 1024;
+pub const MAX_PIECES: usize = 250_000;
+
+impl TorrentMetainfo {
+    pub fn total_length(&self) -> i64 {
+        self.files.iter().map(|f| f.length).sum()
+    }
+    pub fn piece_count(&self) -> usize {
+        self.piece_hashes.len()
+    }
+    pub fn trackers(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(a) = &self.announce {
+            if !a.trim().is_empty() {
+                out.push(a.clone());
+            }
+        }
+        for tier in &self.announce_list {
+            for tracker in tier {
+                if !tracker.trim().is_empty() && !out.contains(tracker) {
+                    out.push(tracker.clone());
+                }
+            }
+        }
+        out
+    }
+    pub fn piece_byte_count(&self, piece_index: i64) -> i64 {
+        let start = piece_index * self.piece_length;
+        (self.piece_length).min(self.total_length() - start).max(0)
+    }
+    /// (first, last) piece indices; empty file -> (-1, -2) like Kotlin -1..-2.
+    pub fn file_piece_range(&self, file_index: usize) -> (i64, i64) {
+        let file = &self.files[file_index];
+        if file.length <= 0 {
+            return (-1, -2);
+        }
+        let first = file.offset / self.piece_length;
+        let last = (file.offset + file.length - 1) / self.piece_length;
+        (first, last)
+    }
+    pub fn encode_metainfo_bytes(&self) -> Vec<u8> {
+        let mut top: Vec<(String, BencodeValue)> =
+            vec![("info".to_string(), BencodeValue::Dict(self.info_dict.clone()))];
+        if let Some(announce) = &self.announce {
+            top.push((
+                "announce".to_string(),
+                BencodeValue::Bytes(announce.as_bytes().to_vec()),
+            ));
+        }
+        if !self.announce_list.is_empty() {
+            let tiers = self
+                .announce_list
+                .iter()
+                .map(|tier| {
+                    BencodeValue::List(
+                        tier.iter()
+                            .map(|t| BencodeValue::Bytes(t.as_bytes().to_vec()))
+                            .collect(),
+                    )
+                })
+                .collect();
+            top.push(("announce-list".to_string(), BencodeValue::List(tiers)));
+        }
+        bencode_encode(&BencodeValue::Dict(top))
+    }
+}
+
+pub fn parse_metainfo(bytes: &[u8]) -> Result<TorrentMetainfo, String> {
+    let top = bencode_parse(bytes)?;
+    let Some(top_dict) = top.as_dict() else {
+        return Err("Torrent file is not a bencoded dictionary".to_string());
+    };
+    let info = match dict_get(top_dict, "info").and_then(|v| v.as_dict()) {
+        Some(d) => d.clone(),
+        None => return Err("Torrent file has no info dictionary".to_string()),
+    };
+    let info_hash = sha1(&bencode_encode(&BencodeValue::Dict(info.clone())));
+    let announce = top.b_string("announce").and_then(utf8_or_null);
+    let announce_list = parse_announce_list(top.b_list("announce-list"));
+    metainfo_from_info_dict(info, info_hash.to_vec(), announce, announce_list)
+}
+
+pub fn metainfo_from_info_dict(
+    info: Vec<(String, BencodeValue)>,
+    info_hash: Vec<u8>,
+    announce: Option<String>,
+    announce_list: Vec<Vec<String>>,
+) -> Result<TorrentMetainfo, String> {
+    if info_hash.len() != 20 {
+        return Err("Invalid infohash length".to_string());
+    }
+    let info_value = BencodeValue::Dict(info.clone());
+    let name = info_value
+        .b_string("name.utf-8")
+        .or_else(|| info_value.b_string("name"))
+        .and_then(utf8_or_null)
+        .ok_or_else(|| "Torrent has no name".to_string())?;
+    let piece_length = info_value
+        .b_long("piece length")
+        .ok_or_else(|| "Torrent has no piece length".to_string())?;
+    if !(1..=MAX_PIECE_LENGTH).contains(&piece_length) {
+        return Err(format!("Unsupported piece length: {piece_length}"));
+    }
+    let pieces_raw = info_value
+        .b_string("pieces")
+        .map(|b| b.to_vec())
+        .ok_or_else(|| "Torrent has no pieces".to_string())?;
+    if pieces_raw.len() % 20 != 0 {
+        return Err("Corrupt pieces hash data".to_string());
+    }
+    let hashes: Vec<Vec<u8>> = pieces_raw.chunks(20).map(|c| c.to_vec()).collect();
+    if hashes.is_empty() || hashes.len() > MAX_PIECES {
+        return Err(format!("Unsupported piece count: {}", hashes.len()));
+    }
+
+    let mut files: Vec<TorrentFileEntry> = Vec::new();
+    let mut offset: i64 = 0;
+    match info_value.b_list("files") {
+        Some(file_list) => {
+            for entry in file_list {
+                let Some(file_map) = entry.as_dict() else {
+                    return Err("Corrupt file entry in torrent".to_string());
+                };
+                let file_value = BencodeValue::Dict(file_map.clone());
+                let length = file_value
+                    .b_long("length")
+                    .ok_or_else(|| "Torrent file has no length".to_string())?;
+                if length < 0 {
+                    return Err("Negative torrent file length".to_string());
+                }
+                let path_segments: Vec<String> = file_value
+                    .b_list("path")
+                    .map(|segments| {
+                        segments
+                            .iter()
+                            .filter_map(|seg| match seg {
+                                BencodeValue::Bytes(b) => utf8_or_null(b),
+                                _ => None,
+                            })
+                            .filter(|s| !s.trim().is_empty() && s != "." && s != "..")
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if path_segments.is_empty() {
+                    return Err("Torrent file has empty path".to_string());
+                }
+                files.push(TorrentFileEntry {
+                    path: path_segments,
+                    length,
+                    offset,
+                });
+                offset += length;
+            }
+        }
+        None => {
+            let length = info_value
+                .b_long("length")
+                .ok_or_else(|| "Torrent has no file length".to_string())?;
+            if length < 0 {
+                return Err("Negative torrent file length".to_string());
+            }
+            files.push(TorrentFileEntry {
+                path: vec![name.clone()],
+                length,
+                offset: 0,
+            });
+            offset = length;
+        }
+    }
+    if files.is_empty() {
+        return Err("Torrent contains no files".to_string());
+    }
+    let expected_pieces = if offset == 0 {
+        1
+    } else {
+        (offset + piece_length - 1) / piece_length
+    };
+    if expected_pieces != hashes.len() as i64 {
+        return Err("Piece hash count mismatch (metainfo corrupt or truncated)".to_string());
+    }
+    Ok(TorrentMetainfo {
+        info_hash,
+        name: sanitize_segment(&name),
+        piece_length,
+        piece_hashes: hashes,
+        files,
+        announce: announce.filter(|a| !a.trim().is_empty()),
+        announce_list,
+        info_dict: info,
+    })
+}
+
+fn parse_announce_list(raw: Option<&Vec<BencodeValue>>) -> Vec<Vec<String>> {
+    let Some(raw) = raw else { return Vec::new() };
+    let mut out = Vec::new();
+    for tier in raw {
+        if let BencodeValue::List(items) = tier {
+            let cleaned: Vec<String> = items
+                .iter()
+                .filter_map(|t| match t {
+                    BencodeValue::Bytes(b) => utf8_or_null(b),
+                    _ => None,
+                })
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            if !cleaned.is_empty() {
+                out.push(cleaned);
+            }
+        }
+    }
+    out
+}
+
+pub fn sanitize_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                || (c as u32) <= 0x1F
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "torrent".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+// --- PiecePicker -------------------------------------------------------------
+
+struct PickerInner {
+    piece_count: usize,
+    wanted: Vec<bool>,
+    completed: Vec<bool>,
+    availability: Vec<i64>,
+    in_flight: Vec<i64>,
+    completed_wanted_count: i64,
+}
+
+/// Thread-safe (Mutex) rarest-first piece picker with endgame support,
+/// mirroring the Kotlin `@Synchronized` PiecePicker.
+pub struct PiecePicker {
+    inner: Mutex<PickerInner>,
+}
+
+impl PiecePicker {
+    pub fn new(piece_count: usize, wanted_pieces: Vec<bool>) -> Result<Self, String> {
+        if wanted_pieces.len() != piece_count {
+            return Err("Wanted bitmap size mismatch".to_string());
+        }
+        Ok(Self {
+            inner: Mutex::new(PickerInner {
+                piece_count,
+                wanted: wanted_pieces,
+                completed: vec![false; piece_count],
+                availability: vec![0; piece_count],
+                in_flight: vec![0; piece_count],
+                completed_wanted_count: 0,
+            }),
+        })
+    }
+
+    pub fn wanted_count(&self) -> i64 {
+        self.inner.lock().unwrap().wanted.iter().filter(|&&w| w).count() as i64
+    }
+    pub fn completed_wanted_count(&self) -> i64 {
+        self.inner.lock().unwrap().completed_wanted_count
+    }
+    pub fn is_wanted(&self, piece: usize) -> bool {
+        self.inner.lock().unwrap().wanted[piece]
+    }
+    pub fn is_complete(&self, piece: usize) -> bool {
+        self.inner.lock().unwrap().completed[piece]
+    }
+    pub fn all_wanted_complete(&self) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.completed_wanted_count >= g.wanted.iter().filter(|&&w| w).count() as i64
+    }
+
+    pub fn set_wanted_pieces(&self, new_wanted: Vec<bool>) -> Result<(), String> {
+        let mut g = self.inner.lock().unwrap();
+        if new_wanted.len() != g.piece_count {
+            return Err("Wanted bitmap size mismatch".to_string());
+        }
+        g.wanted = new_wanted;
+        g.completed_wanted_count = (0..g.piece_count)
+            .filter(|&i| g.completed[i] && g.wanted[i])
+            .count() as i64;
+        Ok(())
+    }
+
+    pub fn mark_completed(&self, piece: i64) {
+        let mut g = self.inner.lock().unwrap();
+        if piece >= 0 && (piece as usize) < g.piece_count {
+            let p = piece as usize;
+            if !g.completed[p] {
+                g.completed[p] = true;
+                if g.wanted[p] {
+                    g.completed_wanted_count += 1;
+                }
+            }
+            g.in_flight[p] = 0;
+        }
+    }
+
+    pub fn on_peer_bitfield(&self, bitfield: &[bool]) {
+        let mut g = self.inner.lock().unwrap();
+        let n = bitfield.len().min(g.piece_count);
+        for i in 0..n {
+            if bitfield[i] {
+                g.availability[i] += 1;
+            }
+        }
+    }
+
+    pub fn on_have(&self, piece: i64) {
+        let mut g = self.inner.lock().unwrap();
+        if piece >= 0 && (piece as usize) < g.piece_count {
+            g.availability[piece as usize] += 1;
+        }
+    }
+
+    pub fn on_peer_pieces_gone(&self, pieces: &HashSet<i64>) {
+        let mut g = self.inner.lock().unwrap();
+        for &piece in pieces {
+            if piece >= 0 && (piece as usize) < g.piece_count {
+                let p = piece as usize;
+                if g.availability[p] > 0 {
+                    g.availability[p] -= 1;
+                }
+            }
+        }
+    }
+
+    pub fn on_peer_gone(&self, bitfield: Option<&[bool]>) {
+        let Some(bitfield) = bitfield else { return };
+        let mut g = self.inner.lock().unwrap();
+        let n = bitfield.len().min(g.piece_count);
+        for i in 0..n {
+            if bitfield[i] && g.availability[i] > 0 {
+                g.availability[i] -= 1;
+            }
+        }
+    }
+
+    pub fn acquire_in_flight(&self, piece: i64) {
+        let mut g = self.inner.lock().unwrap();
+        if piece >= 0 && (piece as usize) < g.piece_count {
+            g.in_flight[piece as usize] += 1;
+        }
+    }
+    pub fn release_in_flight(&self, piece: i64) {
+        let mut g = self.inner.lock().unwrap();
+        if piece >= 0 && (piece as usize) < g.piece_count {
+            let p = piece as usize;
+            if g.in_flight[p] > 0 {
+                g.in_flight[p] -= 1;
+            }
+        }
+    }
+    pub fn clear_in_flight(&self, piece: i64) {
+        let mut g = self.inner.lock().unwrap();
+        if piece >= 0 && (piece as usize) < g.piece_count {
+            g.in_flight[piece as usize] = 0;
+        }
+    }
+
+    pub fn pick_set(&self, have_pieces: &HashSet<i64>) -> Option<i64> {
+        let g = self.inner.lock().unwrap();
+        let mut best_fresh: i64 = -1;
+        let mut best_fresh_avail = i64::MAX;
+        let mut best_any: i64 = -1;
+        let mut best_any_avail = i64::MAX;
+        for i in 0..g.piece_count {
+            if !have_pieces.contains(&(i as i64)) || !g.wanted[i] || g.completed[i] {
+                continue;
+            }
+            let avail = g.availability[i];
+            if avail < best_any_avail {
+                best_any_avail = avail;
+                best_any = i as i64;
+            }
+            if g.in_flight[i] == 0 && avail < best_fresh_avail {
+                best_fresh_avail = avail;
+                best_fresh = i as i64;
+            }
+        }
+        if best_fresh >= 0 {
+            Some(best_fresh)
+        } else if best_any >= 0 {
+            Some(best_any)
+        } else {
+            None
+        }
+    }
+
+    pub fn pick_bitfield(&self, peer_has: &[bool]) -> Option<i64> {
+        let g = self.inner.lock().unwrap();
+        let mut best_fresh: i64 = -1;
+        let mut best_fresh_avail = i64::MAX;
+        let mut best_any: i64 = -1;
+        let mut best_any_avail = i64::MAX;
+        let n = peer_has.len().min(g.piece_count);
+        for i in 0..n {
+            if !peer_has[i] || !g.wanted[i] || g.completed[i] {
+                continue;
+            }
+            let avail = g.availability[i];
+            if avail < best_any_avail {
+                best_any_avail = avail;
+                best_any = i as i64;
+            }
+            if g.in_flight[i] == 0 && avail < best_fresh_avail {
+                best_fresh_avail = avail;
+                best_fresh = i as i64;
+            }
+        }
+        if best_fresh >= 0 {
+            Some(best_fresh)
+        } else if best_any >= 0 {
+            Some(best_any)
+        } else {
+            None
+        }
+    }
+
+    pub fn completed_snapshot(&self) -> Vec<bool> {
+        self.inner.lock().unwrap().completed.clone()
+    }
+}
+
+pub fn wanted_pieces_for_files(metainfo: &TorrentMetainfo, wanted_files: &HashSet<usize>) -> Vec<bool> {
+    let mut wanted = vec![false; metainfo.piece_count()];
+    for &file_index in wanted_files {
+        if file_index >= metainfo.files.len() {
+            continue;
+        }
+        let (first, last) = metainfo.file_piece_range(file_index);
+        let mut piece = first;
+        while piece <= last {
+            if piece >= 0 && (piece as usize) < wanted.len() {
+                wanted[piece as usize] = true;
+            }
+            piece += 1;
+        }
+    }
+    wanted
+}
+
+// --- Tracker wire formats ------------------------------------------------------
+
+pub const EVENT_NONE: i64 = 0;
+pub const EVENT_COMPLETED: i64 = 1;
+pub const EVENT_STARTED: i64 = 2;
+pub const EVENT_STOPPED: i64 = 3;
+
+const UDP_CONNECT_MAGIC: u64 = 0x41727101980;
+
+pub fn build_udp_connect_request(transaction_id: i32) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(16);
+    buf.extend_from_slice(&UDP_CONNECT_MAGIC.to_be_bytes());
+    buf.extend_from_slice(&0i32.to_be_bytes());
+    buf.extend_from_slice(&transaction_id.to_be_bytes());
+    buf
+}
+
+pub fn parse_udp_connect_response(data: &[u8], expected_transaction_id: i32) -> Result<i64, String> {
+    if data.len() < 16 {
+        return Err("Short UDP connect response".to_string());
+    }
+    let action = i32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+    let transaction_id = i32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+    if action != 0 || transaction_id != expected_transaction_id {
+        return Err("UDP connect mismatch".to_string());
+    }
+    Ok(i64::from_be_bytes([
+        data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
+    ]))
+}
+
+pub fn build_udp_announce_request(
+    connection_id: i64,
+    transaction_id: i32,
+    info_hash: &[u8],
+    peer_id: &[u8],
+    downloaded: i64,
+    left: i64,
+    uploaded: i64,
+    event: i64,
+    ip: i32,
+    key: i32,
+    listen_port: i64,
+) -> Result<Vec<u8>, String> {
+    if info_hash.len() != 20 {
+        return Err("infohash must be 20 bytes".to_string());
+    }
+    if peer_id.len() != 20 {
+        return Err("peer id must be 20 bytes".to_string());
+    }
+    let mut buf = Vec::with_capacity(98);
+    buf.extend_from_slice(&connection_id.to_be_bytes());
+    buf.extend_from_slice(&1i32.to_be_bytes());
+    buf.extend_from_slice(&transaction_id.to_be_bytes());
+    buf.extend_from_slice(info_hash);
+    buf.extend_from_slice(peer_id);
+    buf.extend_from_slice(&downloaded.to_be_bytes());
+    buf.extend_from_slice(&left.to_be_bytes());
+    buf.extend_from_slice(&uploaded.to_be_bytes());
+    buf.extend_from_slice(&(event as i32).to_be_bytes());
+    buf.extend_from_slice(&ip.to_be_bytes());
+    buf.extend_from_slice(&key.to_be_bytes());
+    buf.extend_from_slice(&(-1i32).to_be_bytes());
+    buf.extend_from_slice(&(listen_port as i16).to_be_bytes());
+    Ok(buf)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnnounceResult {
+    pub peers: Vec<(String, u16)>, // (ipv4 dotted, port)
+    pub interval_sec: i64,
+    pub warning: Option<String>,
+}
+
+pub fn parse_udp_announce_response(
+    data: &[u8],
+    expected_transaction_id: i32,
+) -> Result<AnnounceResult, String> {
+    if data.len() < 20 {
+        return Err("Short UDP announce response".to_string());
+    }
+    let action = i32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+    let transaction_id = i32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+    if action != 1 || transaction_id != expected_transaction_id {
+        return Err("UDP announce mismatch".to_string());
+    }
+    let interval = i32::from_be_bytes([data[8], data[9], data[10], data[11]])
+        .clamp(30, 86_400) as i64;
+    // leechers (12..16), seeders (16..20) skipped like the Kotlin original.
+    let peers = parse_compact_peers(&data[20..]);
+    Ok(AnnounceResult {
+        peers,
+        interval_sec: interval,
+        warning: None,
+    })
+}
+
+pub fn parse_compact_peers(raw: &[u8]) -> Vec<(String, u16)> {
+    if raw.len() < 6 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut offset = 0;
+    while offset + 6 <= raw.len() {
+        let ip = format!(
+            "{}.{}.{}.{}",
+            raw[offset], raw[offset + 1], raw[offset + 2], raw[offset + 3]
+        );
+        let port = u16::from_be_bytes([raw[offset + 4], raw[offset + 5]]);
+        if port > 0 {
+            out.push((ip, port));
+        }
+        offset += 6;
+    }
+    out
+}
+
+pub fn percent_encode_bytes(data: &[u8]) -> String {
+    let mut sb = String::with_capacity(data.len() * 3);
+    for &v in data {
+        let ch = v as char;
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | '_' | '~') {
+            sb.push(ch);
+        } else {
+            sb.push_str(&format!("%{v:02X}"));
+        }
+    }
+    sb
+}
+
+pub fn build_http_announce_query(
+    info_hash: &[u8],
+    peer_id: &[u8],
+    listen_port: i64,
+    uploaded: i64,
+    downloaded: i64,
+    left: i64,
+    event: i64,
+) -> String {
+    let mut q = String::new();
+    q.push_str("?info_hash=");
+    q.push_str(&percent_encode_bytes(info_hash));
+    q.push_str("&peer_id=");
+    q.push_str(&percent_encode_bytes(peer_id));
+    q.push_str(&format!("&port={listen_port}&uploaded={uploaded}&downloaded={downloaded}&left={left}&compact=1"));
+    if event != EVENT_NONE {
+        let name = match event {
+            EVENT_COMPLETED => "completed",
+            EVENT_STARTED => "started",
+            EVENT_STOPPED => "stopped",
+            _ => "none",
+        };
+        q.push_str("&event=");
+        q.push_str(name);
+    }
+    q
+}
+
+pub fn parse_http_announce_response(body: &[u8]) -> Result<AnnounceResult, String> {
+    let dict = bencode_parse(body)?;
+    if dict.as_dict().is_none() {
+        return Err("Invalid tracker response".to_string());
+    }
+    if let Some(failure) = dict.b_string("failure reason").and_then(utf8_or_null) {
+        if !failure.trim().is_empty() {
+            return Err(failure);
+        }
+    }
+    let _ = dict.b_string("failure reason"); // (mirrors failure check above)
+    let interval = dict.b_long("interval").unwrap_or(1800).clamp(30, 86_400);
+    let peers_raw = dict.b_string("peers").map(|b| b.to_vec()).unwrap_or_default();
+    let warning = dict.b_string("warning message").and_then(utf8_or_null);
+    Ok(AnnounceResult {
+        peers: parse_compact_peers(&peers_raw),
+        interval_sec: interval,
+        warning,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dict(entries: Vec<(&str, BencodeValue)>) -> BencodeValue {
+        BencodeValue::Dict(
+            entries
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        )
+    }
+    fn s(text: &str) -> BencodeValue {
+        BencodeValue::Bytes(text.as_bytes().to_vec())
+    }
+
+    // Ported from TorrentEngineTest.kt
+    #[test]
+    fn bencode_round_trips_nested() {
+        let value = dict(vec![
+            ("announce", s("udp://tracker.example.com:6969/announce")),
+            (
+                "info",
+                dict(vec![
+                    ("name", s("hello.txt")),
+                    ("piece length", BencodeValue::Int(16384)),
+                    ("length", BencodeValue::Int(5)),
+                    ("pieces", BencodeValue::Bytes(vec![1, 2, 3, 4, 5])),
+                ]),
+            ),
+            (
+                "list",
+                BencodeValue::List(vec![
+                    BencodeValue::Int(1),
+                    s("two"),
+                    BencodeValue::Bytes(vec![9, 9]),
+                ]),
+            ),
+        ]);
+        let encoded = bencode_encode(&value);
+        let parsed = bencode_parse(&encoded).unwrap();
+        assert_eq!(
+            parsed.b_map("info").unwrap().b_string("name").and_then(utf8_or_null),
+            Some("hello.txt".to_string())
+        );
+        assert_eq!(parsed.b_map("info").unwrap().b_long("piece length"), Some(16384));
+        assert_eq!(parsed.b_map("info").unwrap().b_string("pieces"), Some(&[1u8, 2, 3, 4, 5][..]));
+        assert_eq!(parsed.b_list("list").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn bencode_parse_prefix_leaves_trailing() {
+        let dict_bytes = bencode_encode(&dict(vec![
+            ("msg_type", BencodeValue::Int(1)),
+            ("piece", BencodeValue::Int(2)),
+        ]));
+        let mut payload = vec![7u8];
+        payload.extend_from_slice(&dict_bytes);
+        payload.extend_from_slice(&[10, 20, 30, 40]);
+        let (value, consumed) = bencode_parse_prefix(&payload, 1).unwrap();
+        assert_eq!(value.b_long("msg_type"), Some(1));
+        assert_eq!(payload.len(), consumed + 4);
+        assert_eq!(&payload[consumed..], &[10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn magnet_parses_hex_base32_trackers() {
+        let from_hex = parse_magnet(
+            "magnet:?xt=urn:btih:da39a3ee5e6b4b0d3255bfef95601890afd80709\
+             &dn=My%20Torrent&tr=udp%3A%2F%2Ftracker.example.com%3A6969%2Fannounce\
+             &tr=https%3A%2F%2Ftracker2.example.com%2Fannounce",
+        )
+        .unwrap();
+        assert_eq!(from_hex.info_hash_hex(), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(from_hex.display_name.as_deref(), Some("My Torrent"));
+        assert_eq!(from_hex.trackers.len(), 2);
+
+        let from_base32 =
+            parse_magnet("magnet:?xt=urn:btih:3I42H3S6NNFQ2MSVX7XZKYAYSCX5QBYJ&dn=x").unwrap();
+        assert_eq!(from_base32.info_hash_hex(), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+
+        let range = parse_magnet("magnet:?xt=urn:btih:AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQT").unwrap();
+        assert_eq!(range.info_hash_hex(), "000102030405060708090a0b0c0d0e0f10111213");
+    }
+
+    #[test]
+    fn magnet_rejects_invalid() {
+        for uri in [
+            "https://example.com/file.torrent",
+            "magnet:?dn=no-xt",
+            "magnet:?xt=urn:btmh:1220da39a3ee5e6b4b0d3255bfef95601890afd80709",
+            "magnet:?xt=urn:btih:not-valid!!",
+        ] {
+            assert!(parse_magnet(uri).is_err(), "expected failure for {uri}");
+        }
+    }
+
+    fn build_torrent_bytes(
+        name: &str,
+        files: Vec<(Vec<String>, Vec<u8>)>,
+        piece_length: i64,
+        single_file: bool,
+        announce: &str,
+    ) -> Vec<u8> {
+        let mut global: Vec<u8> = Vec::new();
+        for (_, data) in &files {
+            global.extend_from_slice(data);
+        }
+        let mut piece_hashes: Vec<u8> = Vec::new();
+        for chunk in global.chunks(piece_length as usize) {
+            piece_hashes.extend_from_slice(&sha1(chunk));
+        }
+        let mut info_entries: Vec<(String, BencodeValue)> = vec![
+            ("name".to_string(), s(name)),
+            ("piece length".to_string(), BencodeValue::Int(piece_length)),
+            ("pieces".to_string(), BencodeValue::Bytes(piece_hashes)),
+        ];
+        if single_file {
+            info_entries.push((
+                "length".to_string(),
+                BencodeValue::Int(files[0].1.len() as i64),
+            ));
+        } else {
+            let file_entries = files
+                .iter()
+                .map(|(path, data)| {
+                    dict(vec![
+                        ("length", BencodeValue::Int(data.len() as i64)),
+                        (
+                            "path",
+                            BencodeValue::List(path.iter().map(|p| s(p)).collect()),
+                        ),
+                    ])
+                })
+                .collect();
+            info_entries.push(("files".to_string(), BencodeValue::List(file_entries)));
+        }
+        bencode_encode(&dict(vec![
+            ("announce", s(announce)),
+            ("info", BencodeValue::Dict(info_entries)),
+        ]))
+    }
+
+    #[test]
+    fn metainfo_multi_and_single() {
+        // Mirror the Kotlin multi-file case: 3 files totaling 35000 bytes.
+        let f0 = vec![b'a'; 20_000];
+        let f1 = vec![b'b'; 10_000];
+        let f2 = vec![b'c'; 5_000];
+        let bytes = build_torrent_bytes(
+            "album",
+            vec![
+                (vec!["album".into(), "01.mp3".into()], f0),
+                (vec!["album".into(), "02.mp3".into()], f1),
+                (vec!["album".into(), "03.mp3".into()], f2),
+            ],
+            16384,
+            false,
+            "udp://tracker.example.com:6969/announce",
+        );
+        let meta = parse_metainfo(&bytes).unwrap();
+        assert_eq!(meta.name, "album");
+        assert_eq!(meta.files.len(), 3);
+        assert_eq!(meta.total_length(), 35_000);
+        assert_eq!(meta.files[0].offset, 0);
+        assert_eq!(meta.files[1].offset, 20_000);
+        assert_eq!(meta.files[2].offset, 30_000);
+        assert_eq!(meta.piece_count(), 3);
+        assert_eq!(meta.piece_byte_count(0), 16384);
+        assert_eq!(meta.piece_byte_count(2), 35_000 - 2 * 16384);
+        assert_eq!(meta.file_piece_range(0), (0, 1));
+        assert_eq!(meta.file_piece_range(2), (1, 2));
+        assert_eq!(meta.trackers(), vec!["udp://tracker.example.com:6969/announce".to_string()]);
+
+        let reparsed = parse_metainfo(&meta.encode_metainfo_bytes()).unwrap();
+        assert_eq!(meta.info_hash, reparsed.info_hash);
+        assert_eq!(
+            meta.files.iter().map(|f| f.display_path()).collect::<Vec<_>>(),
+            reparsed.files.iter().map(|f| f.display_path()).collect::<Vec<_>>()
+        );
+
+        let single = build_torrent_bytes(
+            "data.bin",
+            vec![(vec!["data.bin".into()], vec![7u8; 100])],
+            16384,
+            true,
+            "udp://127.0.0.1:1/announce",
+        );
+        let meta1 = parse_metainfo(&single).unwrap();
+        assert_eq!(meta1.files.len(), 1);
+        assert_eq!(meta1.files[0].path, vec!["data.bin".to_string()]);
+        assert_eq!(meta1.total_length(), 100);
+    }
+
+    #[test]
+    fn metainfo_rejects_piece_count_mismatch() {
+        // Corrupt piece count: build with 2 pieces worth of hashes but claim
+        // a length needing 3 pieces by truncating the pieces blob.
+        let mut global = vec![0u8; 50_000];
+        let mut hashes: Vec<u8> = Vec::new();
+        for chunk in global.chunks(16384) {
+            hashes.extend_from_slice(&sha1(chunk));
+        }
+        hashes.truncate(2 * 20);
+        let info = dict(vec![
+            ("name", s("data.bin")),
+            ("piece length", BencodeValue::Int(16384)),
+            ("pieces", BencodeValue::Bytes(hashes)),
+            ("length", BencodeValue::Int(global.len() as i64)),
+        ]);
+        let bytes = bencode_encode(&dict(vec![("info", info)]));
+        let err = parse_metainfo(&bytes).unwrap_err();
+        assert!(err.contains("Piece hash count"), "unexpected error: {err}");
+        global.clear();
+    }
+
+    #[test]
+    fn piece_picker_rarest_endgame_wanted() {
+        let picker = PiecePicker::new(4, vec![true, true, false, false]).unwrap();
+        picker.on_peer_bitfield(&[true, true, false, true]);
+        picker.on_peer_bitfield(&[true, false, true, false]);
+        assert_eq!(picker.wanted_count(), 2);
+        let have: HashSet<i64> = [0, 1].into_iter().collect();
+        assert_eq!(picker.pick_set(&have), Some(1));
+        picker.acquire_in_flight(1);
+        assert_eq!(picker.pick_set(&have), Some(0));
+        picker.acquire_in_flight(0);
+        assert_eq!(picker.pick_set(&have), Some(1)); // endgame duplicate
+        picker.mark_completed(1);
+        assert_eq!(picker.completed_wanted_count(), 1);
+        assert_eq!(picker.pick_set(&[1, 3].into_iter().collect()), None);
+        picker.mark_completed(0);
+        assert!(picker.all_wanted_complete());
+
+        let picker2 = PiecePicker::new(3, vec![true, false, false]).unwrap();
+        picker2.mark_completed(0);
+        picker2.mark_completed(1);
+        assert_eq!(picker2.completed_wanted_count(), 1);
+        picker2.set_wanted_pieces(vec![true, true, false]).unwrap();
+        assert_eq!(picker2.completed_wanted_count(), 2);
+    }
+
+    #[test]
+    fn tracker_udp_packets() {
+        let connect = build_udp_connect_request(0x01020304);
+        assert_eq!(connect.len(), 16);
+        assert_eq!(i64::from_be_bytes(connect[0..8].try_into().unwrap()), 0x41727101980);
+        assert_eq!(i32::from_be_bytes(connect[8..12].try_into().unwrap()), 0);
+        assert_eq!(i32::from_be_bytes(connect[12..16].try_into().unwrap()), 0x01020304);
+
+        let mut connect_response = Vec::new();
+        connect_response.extend_from_slice(&0i32.to_be_bytes());
+        connect_response.extend_from_slice(&0x01020304i32.to_be_bytes());
+        connect_response.extend_from_slice(&0x1122334455667788i64.to_be_bytes());
+        assert_eq!(
+            parse_udp_connect_response(&connect_response, 0x01020304).unwrap(),
+            0x1122334455667788
+        );
+
+        let info_hash: Vec<u8> = (0u8..20).collect();
+        let peer_id = vec![65u8; 20];
+        let announce = build_udp_announce_request(
+            42, 7, &info_hash, &peer_id, 1000, 2000, 3000, 2, 0, 99, 6881,
+        )
+        .unwrap();
+        assert_eq!(announce.len(), 98);
+        assert_eq!(i64::from_be_bytes(announce[0..8].try_into().unwrap()), 42);
+        assert_eq!(i32::from_be_bytes(announce[8..12].try_into().unwrap()), 1);
+        assert_eq!(i32::from_be_bytes(announce[12..16].try_into().unwrap()), 7);
+        assert_eq!(&announce[16..36], &info_hash[..]);
+        assert_eq!(&announce[36..56], &peer_id[..]);
+        assert_eq!(i64::from_be_bytes(announce[56..64].try_into().unwrap()), 1000);
+        assert_eq!(i64::from_be_bytes(announce[64..72].try_into().unwrap()), 2000);
+        assert_eq!(i64::from_be_bytes(announce[72..80].try_into().unwrap()), 3000);
+        assert_eq!(i32::from_be_bytes(announce[80..84].try_into().unwrap()), 2);
+        assert_eq!(i32::from_be_bytes(announce[84..88].try_into().unwrap()), 0);
+        assert_eq!(i32::from_be_bytes(announce[88..92].try_into().unwrap()), 99);
+        assert_eq!(i32::from_be_bytes(announce[92..96].try_into().unwrap()), -1);
+        assert_eq!(
+            i16::from_be_bytes(announce[96..98].try_into().unwrap()) as u16,
+            6881
+        );
+
+        let peer_bytes: [u8; 12] = [127, 0, 0, 1, 0x1A, 0xE1, 10, 0, 0, 2, 0x00, 0x50];
+        let mut response = Vec::new();
+        response.extend_from_slice(&1i32.to_be_bytes());
+        response.extend_from_slice(&7i32.to_be_bytes());
+        response.extend_from_slice(&1800i32.to_be_bytes());
+        response.extend_from_slice(&3i32.to_be_bytes());
+        response.extend_from_slice(&4i32.to_be_bytes());
+        response.extend_from_slice(&peer_bytes);
+        let result = parse_udp_announce_response(&response, 7).unwrap();
+        assert_eq!(result.interval_sec, 1800);
+        assert_eq!(result.peers.len(), 2);
+        assert_eq!(result.peers[0], ("127.0.0.1".to_string(), 6881));
+        assert_eq!(result.peers[1], ("10.0.0.2".to_string(), 80));
+    }
+}

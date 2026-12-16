@@ -1,0 +1,764 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/rootContainer"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:background="@color/dextop_bg">
+
+    <!-- Top Desktop Browser Chrome (Hidden in Fullscreen / F11) -->
+    <LinearLayout
+        android:id="@+id/chromeContainer"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:background="@color/dextop_surface">
+
+        <!-- Desktop Tab Strip -->
+        <LinearLayout
+            android:id="@+id/tabStripRow"
+            android:layout_width="match_parent"
+            android:layout_height="38dp"
+            android:background="@color/dextop_tab_strip_bg"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="6dp"
+            android:paddingEnd="8dp">
+
+            <TextView
+                android:id="@+id/dexModeBadge"
+                android:layout_width="wrap_content"
+                android:layout_height="22dp"
+                android:layout_marginEnd="6dp"
+                android:background="@drawable/bg_dex_badge"
+                android:gravity="center"
+                android:paddingStart="8dp"
+                android:paddingEnd="8dp"
+                android:text="@string/dex_badge_active"
+                android:textColor="@color/dextop_accent"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+
+            <!-- Active Antidetect Profile & Proxy Switcher Pill -->
+            <LinearLayout
+                android:id="@+id/btnProfileSwitcher"
+                android:layout_width="wrap_content"
+                android:layout_height="24dp"
+                android:layout_marginEnd="6dp"
+                android:background="@drawable/bg_profile_pill"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="7dp"
+                android:paddingEnd="8dp"
+                android:tooltipText="Switch Stealth Profile &amp; Proxy">
+
+                <View
+                    android:id="@+id/viewProfileColorDot"
+                    android:layout_width="8dp"
+                    android:layout_height="8dp"
+                    android:background="@drawable/bg_profile_dot" />
+
+                <TextView
+                    android:id="@+id/tvActiveProfilePill"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="5dp"
+                    android:ellipsize="end"
+                    android:maxWidth="136dp"
+                    android:maxLines="1"
+                    android:text="Default"
+                    android:textColor="@color/dextop_text_primary"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <ImageButton
+                android:id="@+id/btnTabScrollLeft"
+                android:layout_width="24dp"
+                android:layout_height="30dp"
+                android:layout_marginEnd="2dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/scroll_tabs_left"
+                android:padding="3dp"
+                android:src="@drawable/ic_chevron_left"
+                android:tooltipText="@string/scroll_tabs_left"
+                android:visibility="gone" />
+
+            <!-- Pinned tabs live outside the scrolling strip so they are always
+                 visible at the left edge. They can overflow half the row width;
+                 use the pinned scroll buttons (mouse) or swipe (touch) to see them all. -->
+            <ImageButton
+                android:id="@+id/btnPinnedScrollLeft"
+                android:layout_width="24dp"
+                android:layout_height="30dp"
+                android:layout_marginEnd="2dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/scroll_tabs_left"
+                android:padding="3dp"
+                android:src="@drawable/ic_chevron_left"
+                android:tooltipText="@string/scroll_tabs_left"
+                android:visibility="gone" />
+
+            <androidx.recyclerview.widget.RecyclerView
+                android:id="@+id/pinnedTabStripRecycler"
+                android:layout_width="wrap_content"
+                android:layout_height="match_parent"
+                android:layout_marginEnd="4dp"
+                android:clipToPadding="false"
+                android:overScrollMode="never"
+                android:scrollbars="horizontal"
+                android:visibility="gone" />
+
+            <ImageButton
+                android:id="@+id/btnPinnedScrollRight"
+                android:layout_width="24dp"
+                android:layout_height="30dp"
+                android:layout_marginStart="2dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/scroll_tabs_right"
+                android:padding="3dp"
+                android:src="@drawable/ic_chevron_right"
+                android:tooltipText="@string/scroll_tabs_right"
+                android:visibility="gone" />
+
+            <androidx.recyclerview.widget.RecyclerView
+                android:id="@+id/tabStripRecycler"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:clipToPadding="false"
+                android:overScrollMode="never" />
+
+            <ImageButton
+                android:id="@+id/btnTabScrollRight"
+                android:layout_width="24dp"
+                android:layout_height="30dp"
+                android:layout_marginStart="2dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/scroll_tabs_right"
+                android:padding="3dp"
+                android:src="@drawable/ic_chevron_right"
+                android:tooltipText="@string/scroll_tabs_right"
+                android:visibility="gone" />
+
+            <!-- Tombol aksi kanan (search / new / private / new window) selalu
+                 ditempel di ujung kanan bar tab, dengan sedikit jarak untuk
+                 tombol minimize/maximize/close bawaan Samsung DeX di pojok kanan atas. -->
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="match_parent"
+                android:orientation="horizontal"
+                android:layout_marginEnd="8dp">
+
+                <ImageButton
+                    android:id="@+id/btnSearchTabs"
+                    android:layout_width="30dp"
+                    android:layout_height="30dp"
+                    android:layout_marginStart="4dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/search_tabs"
+                    android:padding="5dp"
+                    android:src="@drawable/ic_search"
+                    android:tooltipText="@string/search_tabs" />
+
+                <ImageButton
+                    android:id="@+id/btnNewTab"
+                    android:layout_width="30dp"
+                    android:layout_height="30dp"
+                    android:layout_marginStart="4dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/new_tab"
+                    android:padding="5dp"
+                    android:src="@drawable/ic_add"
+                    android:tooltipText="@string/new_tab" />
+
+                <ImageButton
+                    android:id="@+id/btnNewPrivateTab"
+                    android:layout_width="30dp"
+                    android:layout_height="30dp"
+                    android:layout_marginStart="2dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/new_private_tab"
+                    android:padding="5dp"
+                    android:src="@drawable/ic_incognito"
+                    android:tooltipText="@string/new_private_tab" />
+
+                <ImageButton
+                    android:id="@+id/btnNewWindow"
+                    android:layout_width="30dp"
+                    android:layout_height="30dp"
+                    android:layout_marginStart="2dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/new_window"
+                    android:padding="5dp"
+                    android:src="@drawable/ic_open_in_new"
+                    android:tooltipText="@string/new_window" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- Main Navigation & Omnibox Toolbar -->
+        <LinearLayout
+            android:id="@+id/navToolbar"
+            android:layout_width="match_parent"
+            android:layout_height="46dp"
+            android:background="@color/dextop_surface"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="6dp"
+            android:paddingEnd="6dp">
+
+            <ImageButton
+                android:id="@+id/btnBack"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/back"
+                android:padding="6dp"
+                android:src="@drawable/ic_back"
+                android:tooltipText="@string/back" />
+
+            <ImageButton
+                android:id="@+id/btnForward"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/forward"
+                android:padding="6dp"
+                android:src="@drawable/ic_forward"
+                android:tooltipText="@string/forward" />
+
+            <ImageButton
+                android:id="@+id/btnReload"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/reload"
+                android:padding="6dp"
+                android:src="@drawable/ic_refresh"
+                android:tooltipText="@string/reload" />
+
+            <ImageButton
+                android:id="@+id/btnHome"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/app_name"
+                android:padding="6dp"
+                android:src="@drawable/ic_home"
+                android:tooltipText="Home" />
+
+            <!-- Omnibox Container -->
+            <LinearLayout
+                android:id="@+id/omniboxContainer"
+                android:layout_width="0dp"
+                android:layout_height="34dp"
+                android:layout_marginStart="6dp"
+                android:layout_marginEnd="6dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_omnibox"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="8dp"
+                android:paddingEnd="6dp">
+
+                <ImageView
+                    android:id="@+id/ivSecurityIcon"
+                    android:layout_width="16dp"
+                    android:layout_height="16dp"
+                    android:layout_marginEnd="6dp"
+                    android:src="@drawable/ic_lock" />
+
+                <EditText
+                    android:id="@+id/etOmnibox"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1"
+                    android:background="@null"
+                    android:hint="@string/omnibox_hint"
+                    android:imeOptions="actionGo"
+                    android:inputType="textUri"
+                    android:maxLines="1"
+                    android:selectAllOnFocus="true"
+                    android:singleLine="true"
+                    android:textColor="@color/dextop_text_primary"
+                    android:textColorHint="@color/dextop_text_secondary"
+                    android:textSize="13.5sp" />
+
+                <TextView
+                    android:id="@+id/btnZoomBadge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="22dp"
+                    android:layout_marginEnd="4dp"
+                    android:background="?attr/selectableItemBackground"
+                    android:gravity="center"
+                    android:paddingStart="6dp"
+                    android:paddingEnd="6dp"
+                    android:text="100%"
+                    android:textColor="@color/dextop_text_secondary"
+                    android:textSize="11sp"
+                    android:textStyle="bold"
+                    android:visibility="gone"
+                    android:tooltipText="Reset zoom (Ctrl+0)" />
+
+                <ImageButton
+                    android:id="@+id/btnDesktopToggle"
+                    android:layout_width="28dp"
+                    android:layout_height="28dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/desktop_mode"
+                    android:padding="4dp"
+                    android:src="@drawable/ic_desktop"
+                    android:tooltipText="@string/desktop_mode" />
+
+                <!-- AdShield Live Counter Pill -->
+                <LinearLayout
+                    android:id="@+id/btnAdShield"
+                    android:layout_width="wrap_content"
+                    android:layout_height="24dp"
+                    android:layout_marginStart="4dp"
+                    android:background="@drawable/bg_shield_pill"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="7dp"
+                    android:paddingEnd="8dp"
+                    android:tooltipText="@string/adshield">
+
+                    <ImageView
+                        android:id="@+id/ivAdShieldIcon"
+                        android:layout_width="14dp"
+                        android:layout_height="14dp"
+                        android:src="@drawable/ic_shield" />
+
+                    <TextView
+                        android:id="@+id/tvAdShieldCount"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="4dp"
+                        android:text="0"
+                        android:textColor="@color/dextop_shield_active"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <ImageButton
+                    android:id="@+id/btnBookmarkStar"
+                    android:layout_width="28dp"
+                    android:layout_height="28dp"
+                    android:layout_marginStart="2dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/bookmark_page"
+                    android:padding="4dp"
+                    android:src="@drawable/ic_star"
+                    android:tooltipText="@string/bookmark_page" />
+            </LinearLayout>
+
+            <ImageButton
+                android:id="@+id/btnExtensions"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/extensions"
+                android:padding="6dp"
+                android:src="@drawable/ic_extension"
+                android:tooltipText="@string/extensions" />
+
+            <ImageButton
+                android:id="@+id/btnDownloads"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/downloads"
+                android:padding="6dp"
+                android:src="@drawable/ic_downloads"
+                android:tooltipText="@string/downloads" />
+
+            <ImageButton
+                android:id="@+id/btnMenu"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/more_options"
+                android:padding="6dp"
+                android:src="@drawable/ic_more_vert"
+                android:tooltipText="@string/more_options" />
+        </LinearLayout>
+
+        <!-- Collapsible Desktop Bookmarks Bar -->
+        <androidx.recyclerview.widget.RecyclerView
+            android:id="@+id/bookmarksBarRecycler"
+            android:layout_width="match_parent"
+            android:layout_height="30dp"
+            android:background="@color/dextop_surface"
+            android:clipToPadding="false"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
+            android:overScrollMode="never" />
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="@color/dextop_divider" />
+    </LinearLayout>
+
+    <!-- Web Content Viewport + Floating Find Bar -->
+    <FrameLayout
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1">
+
+        <org.mozilla.geckoview.GeckoView
+            android:id="@+id/geckoView"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent" />
+
+        <!-- Floating page-load progress: overlays web content so show/hide never re-lays out the viewport -->
+        <ProgressBar
+            android:id="@+id/progressBar"
+            style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="match_parent"
+            android:layout_height="2.5dp"
+            android:layout_gravity="top"
+            android:elevation="4dp"
+            android:indeterminate="false"
+            android:max="100"
+            android:progressDrawable="@android:drawable/progress_horizontal"
+            android:progressTint="@color/dextop_accent"
+            android:visibility="gone" />
+
+        <!-- Blank / New Tab Lifetime Brave-Style Shield Impact Dashboard -->
+        <ScrollView
+            android:id="@+id/blankTabShieldOverlay"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="@color/dextop_bg"
+            android:clickable="true"
+            android:fillViewport="true"
+            android:focusable="true"
+            android:visibility="gone">
+
+            <androidx.constraintlayout.widget.ConstraintLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:padding="20dp">
+
+                <LinearLayout
+                    android:id="@+id/blankTabShieldCard"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:background="@drawable/bg_tab_active"
+                    android:elevation="2dp"
+                    android:orientation="vertical"
+                    android:padding="20dp"
+                    app:layout_constraintBottom_toBottomOf="parent"
+                    app:layout_constraintEnd_toEndOf="parent"
+                    app:layout_constraintStart_toStartOf="parent"
+                    app:layout_constraintTop_toTopOf="parent"
+                    app:layout_constraintVertical_bias="0.38"
+                    app:layout_constraintWidth_max="620dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginBottom="14dp"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <ImageView
+                            android:layout_width="28dp"
+                            android:layout_height="28dp"
+                            android:contentDescription="@null"
+                            android:src="@drawable/ic_shield"
+                            app:tint="@color/dextop_shield_active" />
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="10dp"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="Dextop Privacy Shield"
+                                android:textColor="@color/dextop_text_primary"
+                                android:textSize="17sp"
+                                android:textStyle="bold" />
+
+                            <TextView
+                                android:id="@+id/tvBlankShieldStatus"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="2dp"
+                                android:textColor="@color/dextop_text_secondary"
+                                android:textSize="12sp" />
+                        </LinearLayout>
+                    </LinearLayout>
+
+                    <include
+                        android:id="@+id/blankShieldImpactSection"
+                        layout="@layout/include_shield_impact_stats" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="16dp"
+                        android:orientation="horizontal">
+
+                        <Button
+                            android:id="@+id/btnBlankProfiles"
+                            style="@style/Widget.Material3.Button.TonalButton"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:text="Profiles &amp; Proxy"
+                            android:textSize="12sp" />
+
+                        <Button
+                            android:id="@+id/btnBlankShieldSettings"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="8dp"
+                            android:layout_weight="1"
+                            android:text="Shield &amp; Filters"
+                            android:textSize="12sp" />
+
+                        <Button
+                            android:id="@+id/btnBlankFullStats"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="8dp"
+                            android:text="Stats"
+                            android:textSize="12sp" />
+                    </LinearLayout>
+                </LinearLayout>
+            </androidx.constraintlayout.widget.ConstraintLayout>
+        </ScrollView>
+
+        <!-- Floating Desktop Find-in-Page Bar (Ctrl+F) -->
+        <LinearLayout
+            android:id="@+id/findBarContainer"
+            android:layout_width="wrap_content"
+            android:layout_height="42dp"
+            android:layout_gravity="top|end"
+            android:layout_marginTop="10dp"
+            android:layout_marginEnd="16dp"
+            android:background="@drawable/bg_find_bar"
+            android:elevation="6dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="10dp"
+            android:paddingEnd="6dp"
+            android:visibility="gone">
+
+            <EditText
+                android:id="@+id/etFindInput"
+                android:layout_width="180dp"
+                android:layout_height="match_parent"
+                android:background="@null"
+                android:hint="@string/find_hint"
+                android:imeOptions="actionSearch"
+                android:inputType="text"
+                android:maxLines="1"
+                android:singleLine="true"
+                android:textColor="@color/dextop_text_primary"
+                android:textColorHint="@color/dextop_text_secondary"
+                android:textSize="13sp" />
+
+            <TextView
+                android:id="@+id/tvFindCount"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:layout_marginEnd="6dp"
+                android:text="0/0"
+                android:textColor="@color/dextop_text_secondary"
+                android:textSize="12sp" />
+
+            <ImageButton
+                android:id="@+id/btnFindPrev"
+                android:layout_width="30dp"
+                android:layout_height="30dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:padding="4dp"
+                android:src="@drawable/ic_up" />
+
+            <ImageButton
+                android:id="@+id/btnFindNext"
+                android:layout_width="30dp"
+                android:layout_height="30dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:padding="4dp"
+                android:src="@drawable/ic_down" />
+
+            <ImageButton
+                android:id="@+id/btnFindClose"
+                android:layout_width="30dp"
+                android:layout_height="30dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:padding="4dp"
+                android:src="@drawable/ic_close" />
+        </LinearLayout>
+
+        <!-- Resilient Tab Crash Circuit-Breaker Card -->
+        <LinearLayout
+            android:id="@+id/tabCrashOverlay"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="@color/dextop_bg"
+            android:gravity="center"
+            android:orientation="vertical"
+            android:padding="28dp"
+            android:visibility="gone">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Aw, Snap! This Tab Crashed"
+                android:textColor="@color/dextop_text_primary"
+                android:textSize="19sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:gravity="center"
+                android:maxWidth="420dp"
+                android:text="The page process stopped repeatedly. Dextop isolated the failure so your other tabs remain safe."
+                android:textColor="@color/dextop_text_secondary"
+                android:textSize="13.5sp" />
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="18dp"
+                android:gravity="center"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnCrashReload"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Reload Tab" />
+
+                <Button
+                    android:id="@+id/btnCrashClose"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="10dp"
+                    android:text="Close Tab" />
+
+                <Button
+                    android:id="@+id/btnCrashDiagnostics"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="10dp"
+                    android:text="Logs" />
+            </LinearLayout>
+        </LinearLayout>
+    </FrameLayout>
+
+    <!-- Adaptive Mobile Bottom Navigation Bar (shown on compact phone layouts only) -->
+    <LinearLayout
+        android:id="@+id/mobileBottomBar"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:background="@color/dextop_surface"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="@color/dextop_divider" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp">
+
+            <ImageButton
+                android:id="@+id/btnMobileBack"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/back"
+                android:padding="10dp"
+                android:src="@drawable/ic_back" />
+
+            <ImageButton
+                android:id="@+id/btnMobileForward"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/forward"
+                android:padding="10dp"
+                android:src="@drawable/ic_forward" />
+
+            <ImageButton
+                android:id="@+id/btnMobileHome"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="Home"
+                android:padding="10dp"
+                android:src="@drawable/ic_home" />
+
+            <FrameLayout
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1">
+
+                <TextView
+                    android:id="@+id/btnMobileTabs"
+                    android:layout_width="26dp"
+                    android:layout_height="24dp"
+                    android:layout_gravity="center"
+                    android:background="@drawable/bg_dex_badge"
+                    android:gravity="center"
+                    android:text="1"
+                    android:textColor="@color/dextop_accent"
+                    android:textSize="11.5sp"
+                    android:textStyle="bold" />
+            </FrameLayout>
+
+            <ImageButton
+                android:id="@+id/btnMobileShare"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="Share page"
+                android:padding="10dp"
+                android:src="@drawable/ic_share" />
+
+            <ImageButton
+                android:id="@+id/btnMobileMenu"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/more_options"
+                android:padding="10dp"
+                android:src="@drawable/ic_more_vert" />
+        </LinearLayout>
+    </LinearLayout>
+
+</LinearLayout>

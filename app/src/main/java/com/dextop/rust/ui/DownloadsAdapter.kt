@@ -1,0 +1,187 @@
+package com.dextop.rust.ui
+
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import androidx.recyclerview.widget.DiffUtil
+import androidx.recyclerview.widget.ListAdapter
+import androidx.recyclerview.widget.RecyclerView
+import com.dextop.rust.data.DownloadRangePlanner
+import com.dextop.rust.data.DownloadRecord
+import com.dextop.rust.data.DownloadStatus
+import com.dextop.rust.databinding.ItemDownloadRowBinding
+
+class DownloadsAdapter(
+    items: List<DownloadRecord>,
+    private val onPrimaryAction: (DownloadRecord) -> Unit,
+    private val onRemove: (DownloadRecord) -> Unit
+) : ListAdapter<DownloadRecord, DownloadsAdapter.DownloadViewHolder>(DIFF) {
+
+    init {
+        submitList(items)
+    }
+
+    fun updateItems(newItems: List<DownloadRecord>) {
+        submitList(newItems)
+    }
+
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): DownloadViewHolder {
+        val binding = ItemDownloadRowBinding.inflate(
+            LayoutInflater.from(parent.context),
+            parent,
+            false
+        )
+        return DownloadViewHolder(binding)
+    }
+
+    override fun onBindViewHolder(holder: DownloadViewHolder, position: Int) {
+        holder.bind(getItem(position))
+    }
+
+    private fun currentItemAt(holder: RecyclerView.ViewHolder): DownloadRecord? {
+        val position = holder.bindingAdapterPosition
+        return if (position == RecyclerView.NO_POSITION) null else getItem(position)
+    }
+
+    inner class DownloadViewHolder(private val binding: ItemDownloadRowBinding) :
+        RecyclerView.ViewHolder(binding.root) {
+
+        init {
+            binding.btnDownloadPrimary.setOnClickListener {
+                currentItemAt(this)?.let(onPrimaryAction)
+            }
+            binding.btnDownloadRemove.setOnClickListener {
+                currentItemAt(this)?.let(onRemove)
+            }
+            binding.root.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES)
+            binding.root.apply { if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) setScreenReaderFocusable(true) }
+            binding.btnDownloadPrimary.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES)
+            binding.btnDownloadRemove.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES)
+        }
+
+        fun bind(item: DownloadRecord) {
+            binding.tvDownloadName.text = item.filename
+
+            val sizeText = if (item.totalBytes > 0L) {
+                "${DownloadRangePlanner.formatBytes(item.downloadedBytes)} / ${DownloadRangePlanner.formatBytes(item.totalBytes)} (${item.progressPercent}%)"
+            } else {
+                DownloadRangePlanner.formatBytes(item.downloadedBytes)
+            }
+
+            val threadsLabel = if (item.supportsRange && item.connections > 1) {
+                "${item.connections} connections"
+            } else {
+                "1 connection"
+            }
+
+            val subtitle = when (item.status) {
+                DownloadStatus.QUEUED -> "Starting… • $threadsLabel"
+                DownloadStatus.RUNNING -> {
+                    val speed = DownloadRangePlanner.formatSpeed(item.speedBytesPerSec)
+                    val remaining = (item.totalBytes - item.downloadedBytes).coerceAtLeast(0L)
+                    val eta = DownloadRangePlanner.formatEta(remaining, item.speedBytesPerSec)
+                    listOfNotNull(
+                        sizeText,
+                        threadsLabel,
+                        speed.takeIf { it.isNotEmpty() },
+                        eta.takeIf { it.isNotEmpty() }?.let { "ETA $it" }
+                    ).joinToString(" • ")
+                }
+                DownloadStatus.PAUSED -> "Paused • $sizeText • $threadsLabel"
+                DownloadStatus.COMPLETED -> "Completed • ${DownloadRangePlanner.formatBytes(item.totalBytes.coerceAtLeast(item.downloadedBytes))}"
+                DownloadStatus.FAILED -> "Failed: ${item.errorMessage.ifBlank { "Network error" }} • $sizeText"
+                DownloadStatus.CANCELED -> "Canceled"
+            }
+            binding.tvDownloadMeta.text =
+                if (item.torrentKind && item.errorMessage.isNotBlank()) item.errorMessage else subtitle
+
+            when (item.status) {
+                DownloadStatus.QUEUED -> {
+                    binding.pbDownloadProgress.visibility = View.VISIBLE
+                    binding.pbDownloadProgress.isIndeterminate = true
+                    binding.btnDownloadPrimary.text = "Pause"
+                }
+                DownloadStatus.RUNNING -> {
+                    binding.pbDownloadProgress.visibility = View.VISIBLE
+                    binding.pbDownloadProgress.isIndeterminate = item.totalBytes <= 0L
+                    binding.pbDownloadProgress.progress = item.progressPercent
+                    binding.btnDownloadPrimary.text = "Pause"
+                }
+                DownloadStatus.PAUSED -> {
+                    binding.pbDownloadProgress.visibility = View.VISIBLE
+                    binding.pbDownloadProgress.isIndeterminate = false
+                    binding.pbDownloadProgress.progress = item.progressPercent
+                    binding.btnDownloadPrimary.text = "Resume"
+                }
+                DownloadStatus.FAILED -> {
+                    binding.pbDownloadProgress.visibility = View.VISIBLE
+                    binding.pbDownloadProgress.isIndeterminate = false
+                    binding.pbDownloadProgress.progress = item.progressPercent
+                    binding.btnDownloadPrimary.text = "Retry"
+                }
+                DownloadStatus.COMPLETED -> {
+                    binding.pbDownloadProgress.visibility = View.GONE
+                    binding.btnDownloadPrimary.text = "Open"
+                }
+                DownloadStatus.CANCELED -> {
+                    binding.pbDownloadProgress.visibility = View.GONE
+                    binding.btnDownloadPrimary.text = "Retry"
+                }
+            }
+
+            // Torrent rows: state-specific primary action labels that the
+            // plain DownloadStatus mapping cannot express (Files picker,
+            // metadata fetch, seeding) come from TorrentManager.
+            if (item.torrentKind) {
+                binding.btnDownloadPrimary.text = when (item.torrentState) {
+                    "AWAITING_FILES" -> "Files"
+                    "FETCHING_METADATA" -> "Pause"
+                    "DOWNLOADING", "SEEDING" -> "Pause"
+                    "PAUSED" -> "Resume"
+                    "COMPLETED" -> "Open"
+                    "ERROR" -> "Retry"
+                    else -> binding.btnDownloadPrimary.text
+                }
+                if (item.torrentState == "FETCHING_METADATA") {
+                    binding.pbDownloadProgress.visibility = View.VISIBLE
+                    binding.pbDownloadProgress.isIndeterminate = true
+                }
+            }
+
+            // Accessibility: contentDescription for TalkBack
+            val statusLabel = when (item.status) {
+                DownloadStatus.QUEUED -> "Antrean"
+                DownloadStatus.RUNNING -> "Sedang diunduh"
+                DownloadStatus.PAUSED -> "Dijeda"
+                DownloadStatus.COMPLETED -> "Selesai"
+                DownloadStatus.FAILED -> "Gagal: ${item.errorMessage.ifBlank { "Kesalahan jaringan" }}"
+                DownloadStatus.CANCELED -> "Dibatalkan"
+            }
+            val downloadLabel = buildString {
+                append("Unduhan ${item.filename}. ")
+                append(statusLabel)
+                append(". $sizeText")
+            }
+            binding.root.contentDescription = downloadLabel
+
+            binding.btnDownloadPrimary.contentDescription = when (item.status) {
+                DownloadStatus.QUEUED, DownloadStatus.RUNNING -> "Jeda unduhan ${item.filename}"
+                DownloadStatus.PAUSED -> "Lanjutkan unduhan ${item.filename}"
+                DownloadStatus.FAILED, DownloadStatus.CANCELED -> "Coba lagi unduhan ${item.filename}"
+                DownloadStatus.COMPLETED -> "Buka unduhan ${item.filename}"
+            }
+
+            binding.btnDownloadRemove.contentDescription = "Hapus unduhan ${item.filename}"
+        }
+    }
+
+    private companion object {
+        val DIFF = object : DiffUtil.ItemCallback<DownloadRecord>() {
+            override fun areItemsTheSame(oldItem: DownloadRecord, newItem: DownloadRecord): Boolean =
+                oldItem.id == newItem.id
+
+            override fun areContentsTheSame(oldItem: DownloadRecord, newItem: DownloadRecord): Boolean =
+                oldItem == newItem
+        }
+    }
+}

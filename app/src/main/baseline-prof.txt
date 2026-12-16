@@ -1,0 +1,49 @@
+# Dextop curated startup baseline profile.
+# AGP compiles this into baseline.prof; profileinstaller hands it to ART on install/update
+# so the cold-start path is AOT-compiled instead of interpreted/JIT'd.
+HSPLcom/dextop/rust/DextopApp;->onCreate()V
+HSPLcom/dextop/rust/ui/BrowserActivity;->onCreate(Landroid/os/Bundle;)V
+
+# Application bootstrap / configuration
+Lcom/dextop/rust/DextopApp;
+Lcom/dextop/rust/adblock/AdblockManager;
+Lcom/dextop/rust/adblock/AdblockRuleMatcher;
+Lcom/dextop/rust/adblock/FingerprintProfileEngine;
+Lcom/dextop/rust/adblock/FilterListRepository;
+Lcom/dextop/rust/adblock/AbpFilterEngine;
+Lcom/dextop/rust/adblock/DesktopFontInstaller;
+Lcom/dextop/rust/adblock/ObliviousHttpRelayBridge;
+Lcom/dextop/rust/dex/DexEnvironment;
+Lcom/dextop/rust/data/BrowserRepository;
+Lcom/dextop/rust/data/BookmarkItem;
+Lcom/dextop/rust/data/HistoryEntry;
+Lcom/dextop/rust/data/SavedSessionSnapshot;
+Lcom/dextop/rust/data/UrlResolver;
+Lcom/dextop/rust/profiles/ProfileManager;
+Lcom/dextop/rust/profiles/BrowserProfile;
+Lcom/dextop/rust/profiles/LocalProxyBridge;
+Lcom/dextop/rust/extensions/ExtensionManager;
+Lcom/dextop/rust/data/MultiConnectionDownloader;
+Lcom/dextop/rust/crash/CrashLogger;
+Lcom/dextop/rust/crash/WebDebugLogger;
+
+# Tab lifecycle + first restore / first render
+Lcom/dextop/rust/tabs/TabManager;
+Lcom/dextop/rust/tabs/BrowserTab;
+Lcom/dextop/rust/tabs/FaviconLoader;
+Lcom/dextop/rust/ui/BrowserActivity;
+Lcom/dextop/rust/ui/TabStripAdapter;
+Lcom/dextop/rust/ui/TabStripAdapter$TabUiItem;
+Lcom/dextop/rust/ui/BookmarksBarAdapter;
+Lcom/dextop/rust/ui/ShieldUiController;
+Lcom/dextop/rust/ui/ProfileUiController;
+Lcom/dextop/rust/ui/OmniboxSuggestionAdapter;
+Lcom/dextop/rust/ui/GeckoPromptHelper;
+Lcom/dextop/rust/ui/LibraryUiController;
+Lcom/dextop/rust/ui/DexUiController;
+Lcom/dextop/rust/ui/UpdateUiController;
+Lcom/dextop/rust/agent/GeminiMcpBridge;
+Lcom/dextop/rust/mcp/DextopMcpBridge;
+Lcom/dextop/rust/mcp/DextopMcpServer;
+Lcom/dextop/rust/adblock/AdblockManager$Companion;
+Lcom/dextop/rust/tabs/DesktopUrlRewriter;

@@ -1,0 +1,443 @@
+//! Port of Kotlin `DownloadRangePlanner` + the pure helpers of
+//! `DownloadHelper` (Content-Disposition filename extraction, torrent MIME
+//! detection). The multi-connection transport itself stays in the Kotlin
+//! shell (Android storage/MediaStore); planning and formatting live here.
+
+pub const DEFAULT_MAX_CONNECTIONS: i64 = 4;
+pub const MIN_CHUNK_SIZE_BYTES: i64 = 262_144; // 256 KiB
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DownloadChunk {
+    pub index: i64,
+    pub start_byte: i64,
+    pub end_byte: i64,
+    pub current_byte: i64,
+}
+
+impl DownloadChunk {
+    pub fn bytes_completed(&self) -> i64 {
+        (self.current_byte - self.start_byte).max(0)
+    }
+    pub fn is_complete(&self) -> bool {
+        self.end_byte >= 0 && self.current_byte > self.end_byte
+    }
+}
+
+pub fn compute_chunks(
+    total_bytes: i64,
+    supports_range: bool,
+    max_connections: i64,
+    min_chunk_bytes: i64,
+) -> Vec<DownloadChunk> {
+    if total_bytes <= 0 {
+        return vec![DownloadChunk {
+            index: 0,
+            start_byte: 0,
+            end_byte: -1,
+            current_byte: 0,
+        }];
+    }
+    if !supports_range || max_connections <= 1 || total_bytes < min_chunk_bytes * 2 {
+        return vec![DownloadChunk {
+            index: 0,
+            start_byte: 0,
+            end_byte: total_bytes - 1,
+            current_byte: 0,
+        }];
+    }
+    let max_by_size = (total_bytes / min_chunk_bytes).max(1);
+    let count = max_connections.min(max_by_size);
+    let base_size = total_bytes / count;
+    let mut out = Vec::with_capacity(count as usize);
+    let mut offset: i64 = 0;
+    for i in 0..count {
+        let end = if i == count - 1 {
+            total_bytes - 1
+        } else {
+            offset + base_size - 1
+        };
+        out.push(DownloadChunk {
+            index: i,
+            start_byte: offset,
+            end_byte: end,
+            current_byte: offset,
+        });
+        offset = end + 1;
+    }
+    out
+}
+
+pub fn is_valid_resume_chunk_set(chunks: &[DownloadChunk], total_bytes: i64) -> bool {
+    if chunks.is_empty() || total_bytes <= 0 {
+        return false;
+    }
+    let mut expected_offset: i64 = 0;
+    for (i, c) in chunks.iter().enumerate() {
+        if c.index != i as i64 {
+            return false;
+        }
+        if c.start_byte != expected_offset {
+            return false;
+        }
+        if c.end_byte < c.start_byte {
+            return false;
+        }
+        if c.current_byte < c.start_byte || c.current_byte > c.end_byte + 1 {
+            return false;
+        }
+        expected_offset = c.end_byte + 1;
+    }
+    expected_offset == total_bytes
+}
+
+pub fn sum_downloaded_bytes(chunks: &[DownloadChunk]) -> i64 {
+    chunks.iter().map(|c| c.bytes_completed()).sum()
+}
+
+pub fn format_bytes(bytes: i64) -> String {
+    if bytes < 0 {
+        return "Unknown".to_string();
+    }
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let kb = bytes as f64 / 1024.0;
+    if kb < 1024.0 {
+        return format!("{kb:.1} KB");
+    }
+    let mb = kb / 1024.0;
+    if mb < 1024.0 {
+        return format!("{mb:.1} MB");
+    }
+    format!("{:.2} GB", mb / 1024.0)
+}
+
+pub fn format_speed(bytes_per_sec: i64) -> String {
+    if bytes_per_sec <= 0 {
+        String::new()
+    } else {
+        format!("{}/s", format_bytes(bytes_per_sec))
+    }
+}
+
+pub fn format_eta(remaining_bytes: i64, speed_bytes_per_sec: i64) -> String {
+    if remaining_bytes <= 0 || speed_bytes_per_sec <= 0 {
+        return String::new();
+    }
+    let sec = remaining_bytes / speed_bytes_per_sec;
+    let m = sec / 60;
+    let s = sec % 60;
+    if m > 0 {
+        format!("{m}m {s}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+pub fn parse_content_range_total(header: Option<&str>) -> i64 {
+    let Some(header) = header else { return -1 };
+    if header.trim().is_empty() {
+        return -1;
+    }
+    let total_part = header.split('/').nth(1).unwrap_or("").trim();
+    if total_part.is_empty() || total_part == "*" {
+        return -1;
+    }
+    total_part.parse::<i64>().ok().filter(|v| *v > 0).unwrap_or(-1)
+}
+
+pub fn is_unexpected_html_response(
+    expected_filename: &str,
+    expected_mime: Option<&str>,
+    response_content_type: Option<&str>,
+) -> bool {
+    let actual = response_content_type
+        .map(|s| s.split(';').next().unwrap_or("").trim().to_lowercase())
+        .unwrap_or_default();
+    if actual != "text/html" && actual != "application/xhtml+xml" {
+        return false;
+    }
+    let expected = expected_mime
+        .map(|s| s.split(';').next().unwrap_or("").trim().to_lowercase())
+        .unwrap_or_default();
+    if expected == "text/html" || expected == "application/xhtml+xml" {
+        return false;
+    }
+    let ext = expected_filename
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    !matches!(ext.as_str(), "html" | "htm" | "xhtml" | "mhtml")
+}
+
+pub fn is_transient_http_status(code: i64) -> bool {
+    code == 408 || code == 429 || (500..=504).contains(&code)
+}
+
+pub fn retry_delay_ms(attempt: i64) -> i64 {
+    match attempt {
+        0 => 1_500,
+        1 => 3_500,
+        _ => 6_000,
+    }
+}
+
+/// Extracts an HTTP status code from a message like `"HTTP 502"` — the pure
+/// core of Kotlin `isRetryableException` (the Kotlin shell keeps mapping
+/// exception types; this decides transient-vs-fatal from the message).
+pub fn extract_http_status(message: &str) -> Option<i64> {
+    // \bHTTP (\d{3})\b
+    let bytes = message.as_bytes();
+    let needle = b"HTTP ";
+    let mut i = 0;
+    while i + needle.len() + 3 <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let before_ok = i == 0 || !is_word_byte(bytes[i - 1]);
+            let digits = &message[i + needle.len()..i + needle.len() + 3];
+            let after_idx = i + needle.len() + 3;
+            let after_ok = after_idx >= bytes.len() || !is_word_byte(bytes[after_idx]);
+            if before_ok
+                && after_ok
+                && digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                return digits.parse::<i64>().ok();
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Message-level retryability, mirroring the Kotlin loop body order:
+/// HTML-instead-of-file is fatal, HTTP status decides by transience,
+/// "Incomplete download" is retryable.
+pub fn is_retryable_message(message: &str) -> Option<bool> {
+    if message.to_lowercase().contains("html instead of downloadable file") {
+        return Some(false);
+    }
+    if let Some(code) = extract_http_status(message) {
+        return Some(is_transient_http_status(code));
+    }
+    if message.to_lowercase().contains("incomplete download") {
+        return Some(true);
+    }
+    None
+}
+
+fn find_case_insensitive(haystack: &str, needle: &str, from: usize) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() || from > h.len() - n.len() {
+        return None;
+    }
+    (from..=h.len() - n.len())
+        .find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
+}
+
+/// Port of `DownloadHelper.extractContentDispositionFilename`.
+pub fn extract_content_disposition_filename(header: Option<&str>) -> Option<String> {
+    let header = header?;
+    if header.trim().is_empty() {
+        return None;
+    }
+
+    // filename* = <value>  (RFC 5987), preferred over filename=
+    if let Some(star) = find_case_insensitive(header, "filename*", 0) {
+        let after = &header[star + "filename*".len()..];
+        let after = after.trim_start();
+        if let Some(rest) = after.strip_prefix('=') {
+            let value = rest.split(';').next().unwrap_or("").trim();
+            let value = value.trim_matches(|c| c == '"' || c == '\'');
+            if !value.is_empty() {
+                let encoded_part = match value.find("''") {
+                    Some(idx) => &value[idx + 2..],
+                    None => value,
+                };
+                let decoded = crate::url_resolver::url_decode_java(encoded_part)
+                    .trim()
+                    .to_string();
+                if !decoded.is_empty() {
+                    return Some(decoded);
+                }
+            }
+        }
+    }
+
+    // filename = "quoted" | filename = token
+    let mut search_from = 0;
+    while let Some(pos) = find_case_insensitive(header, "filename", search_from) {
+        let after_name = &header[pos + "filename".len()..];
+        if after_name.starts_with('*') {
+            search_from = pos + "filename*".len();
+            continue;
+        }
+        let after = after_name.trim_start();
+        let Some(rest) = after.strip_prefix('=') else {
+            search_from = pos + "filename".len();
+            continue;
+        };
+        let rest = rest.trim_start();
+        if let Some(quoted) = rest.strip_prefix('"') {
+            if let Some(end) = quoted.find('"') {
+                let v = quoted[..end].trim().trim_matches(|c| c == '"' || c == '\'');
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+            return None;
+        }
+        let token: String = rest
+            .chars()
+            .take_while(|c| !c.is_whitespace() && *c != ';')
+            .collect();
+        let v = token.trim().trim_matches(|c| c == '"' || c == '\'');
+        if !v.is_empty() {
+            return Some(v.to_string());
+        }
+        return None;
+    }
+    None
+}
+
+pub const TORRENT_MIME: &str = "application/x-bittorrent";
+
+pub fn is_torrent_download(
+    url: Option<&str>,
+    content_type: Option<&str>,
+    content_disposition: Option<&str>,
+) -> bool {
+    let mime = content_type
+        .map(|s| s.split(';').next().unwrap_or("").trim().to_lowercase())
+        .unwrap_or_default();
+    if mime == TORRENT_MIME {
+        return true;
+    }
+    if let Some(name) = extract_content_disposition_filename(content_disposition) {
+        if name.to_lowercase().ends_with(".torrent") {
+            return true;
+        }
+    }
+    match url {
+        None => false,
+        Some(u) => {
+            let clean = u.trim().to_lowercase();
+            let path_part = clean.split('#').next().unwrap_or("").split('?').next().unwrap_or("");
+            path_part.ends_with(".torrent")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Ported from DownloadRangePlannerTest.kt
+    #[test]
+    fn compute_chunks_splits_and_covers() {
+        let total = 10_000_000;
+        let chunks = compute_chunks(total, true, 4, MIN_CHUNK_SIZE_BYTES);
+        assert_eq!(chunks.len(), 4);
+        assert_eq!(chunks.first().unwrap().start_byte, 0);
+        assert_eq!(chunks.last().unwrap().end_byte, total - 1);
+        for w in chunks.windows(2) {
+            assert_eq!(w[0].end_byte + 1, w[1].start_byte);
+        }
+        let covered: i64 = chunks.iter().map(|c| c.end_byte - c.start_byte + 1).sum();
+        assert_eq!(covered, total);
+    }
+
+    #[test]
+    fn compute_chunks_single_when_no_range_or_small() {
+        let no_range = compute_chunks(10_000_000, false, 4, MIN_CHUNK_SIZE_BYTES);
+        assert_eq!(no_range.len(), 1);
+        assert_eq!(no_range[0].start_byte, 0);
+        assert_eq!(no_range[0].end_byte, 9_999_999);
+        let small = compute_chunks(100_000, true, 4, MIN_CHUNK_SIZE_BYTES);
+        assert_eq!(small.len(), 1);
+    }
+
+    #[test]
+    fn formatting_helpers() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_speed(2 * 1024 * 1024), "2.0 MB/s");
+        assert_eq!(format_eta(125_000, 1_000), "2m 5s");
+    }
+
+    #[test]
+    fn content_range_and_html_guards() {
+        assert_eq!(parse_content_range_total(Some("bytes 0-0/524288000")), 524_288_000);
+        assert_eq!(parse_content_range_total(Some("bytes 0-0/*")), -1);
+        assert_eq!(parse_content_range_total(None), -1);
+
+        assert!(is_unexpected_html_response(
+            "archive.zip",
+            Some("application/zip"),
+            Some("text/html; charset=utf-8")
+        ));
+        assert!(!is_unexpected_html_response(
+            "page.html",
+            Some("text/html"),
+            Some("text/html; charset=utf-8")
+        ));
+        assert!(!is_unexpected_html_response(
+            "video.mp4",
+            Some("video/mp4"),
+            Some("application/octet-stream")
+        ));
+
+        assert_eq!(
+            extract_content_disposition_filename(Some(
+                "attachment; filename=\"fallback.mp4\"; filename*=UTF-8''My%20Video%20%281080p%29.mp4"
+            ))
+            .as_deref(),
+            Some("My Video (1080p).mp4")
+        );
+        assert_eq!(
+            extract_content_disposition_filename(Some("attachment; filename=\"release-v1.0.17.apk\""))
+                .as_deref(),
+            Some("release-v1.0.17.apk")
+        );
+        assert_eq!(extract_content_disposition_filename(Some("inline")), None);
+    }
+
+    #[test]
+    fn resume_chunk_set_validation() {
+        let total = 10_000_000;
+        let mut chunks = compute_chunks(total, true, 4, MIN_CHUNK_SIZE_BYTES);
+        assert!(is_valid_resume_chunk_set(&chunks, total));
+        chunks[0].current_byte = chunks[0].end_byte + 1;
+        chunks[1].current_byte = chunks[1].start_byte + 512;
+        assert!(is_valid_resume_chunk_set(&chunks, total));
+        assert!(!is_valid_resume_chunk_set(&chunks, total + 1));
+        assert!(!is_valid_resume_chunk_set(
+            &[DownloadChunk { index: 0, start_byte: -1, end_byte: 99, current_byte: 0 }],
+            100
+        ));
+        assert!(!is_valid_resume_chunk_set(
+            &[DownloadChunk { index: 0, start_byte: 0, end_byte: 99, current_byte: 105 }],
+            100
+        ));
+        assert!(!is_valid_resume_chunk_set(&[], 100));
+    }
+
+    #[test]
+    fn retry_helpers() {
+        assert!(is_transient_http_status(503));
+        assert!(is_transient_http_status(429));
+        assert!(!is_transient_http_status(404));
+        assert!(retry_delay_ms(0) < retry_delay_ms(1));
+        assert_eq!(is_retryable_message("HTTP 502"), Some(true));
+        assert_eq!(is_retryable_message("HTTP 403"), Some(false));
+        assert_eq!(
+            is_retryable_message("Server returned HTML instead of downloadable file"),
+            Some(false)
+        );
+        assert_eq!(is_retryable_message("Incomplete download: got 3 of 10"), Some(true));
+    }
+}

@@ -1,0 +1,169 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="20dp">
+
+        <TextView
+            android:id="@+id/tvAdShieldSummary"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:textColor="@color/dextop_text_primary"
+            android:textSize="14sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/tvAdShieldSiteSubtitle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:textColor="@color/dextop_text_secondary"
+            android:textSize="12.5sp" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchSiteProtection"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:text="Shield enabled for this site" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchGlobalAdblock"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Global AdShield (default on)" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchSponsorBlock"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="SponsorBlock for YouTube (auto-skip sponsors)" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchPreventLangFp"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Prevent fingerprinting via language settings" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchStealthMode"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="True Stealth Mode (zero JS tampering; turn off if sites force mobile view)" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchStrictEtp"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Strict Gecko Tracking Protection (may break Google/login sites)" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/btnFingerprintingMode"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Fingerprinting: Standard"
+                android:textSize="11.5sp" />
+
+            <Button
+                android:id="@+id/btnSecureDns"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:layout_weight="1"
+                android:text="Secure DNS: Auto"
+                android:textSize="11.5sp" />
+        </LinearLayout>
+
+        <Button
+            android:id="@+id/btnFilterLists"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="Filter Lists (EasyList · EasyPrivacy · ABPindo · YT Shorts)"
+            android:textSize="12.5sp" />
+
+        <Button
+            android:id="@+id/btnFingerprintSuite"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="13-Vector Fingerprint Suite &amp; Identity Profile"
+            android:textSize="12.5sp" />
+
+        <Button
+            android:id="@+id/btnViewPrivacyStats"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="View Privacy &amp; Shield Stats"
+            android:textSize="12.5sp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <EditText
+                android:id="@+id/etCustomDomain"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:hint="Block domain (e.g. ads.example.com)"
+                android:inputType="textUri"
+                android:singleLine="true"
+                android:textSize="13sp" />
+
+            <Button
+                android:id="@+id/btnAddCustomDomain"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:text="Block" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/tvRecentBlockedHeader"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:text="Blocked on this site:"
+            android:textColor="@color/dextop_text_secondary"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/tvRecentBlockedList"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:fontFamily="monospace"
+            android:textColor="@color/dextop_text_primary"
+            android:textSize="11.5sp" />
+
+    </LinearLayout>
+</ScrollView>

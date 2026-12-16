@@ -1,0 +1,459 @@
+(function () {
+  const ABP_GENERIC_STYLE_ID = "dextop-adshield-abp-generic";
+  const ABP_SITE_STYLE_ID = "dextop-adshield-abp-site";
+  const ANTI_FOUC_STYLE_ID = "dextop-anti-fouc";
+  const SELECTION_STYLE_ID = "dextop-selection-highlight";
+
+  // Anti-FOUC: hide the document synchronously at document_start until the
+  // cosmetic state (generic + site CSS) has been injected, so the first paint
+  // never flashes unstyled HTML / skeleton placeholders / unhidden ad slots
+  // for a split second (the classic uBlock Origin "hnf" technique). The
+  // failsafe timer guarantees the page is revealed even if the background
+  // never answers.
+  let antiFoucRevealed = false;
+  let antiFoucTimer = null;
+
+  function revealPage() {
+    if (antiFoucRevealed) return;
+    antiFoucRevealed = true;
+    if (antiFoucTimer !== null) {
+      clearTimeout(antiFoucTimer);
+      antiFoucTimer = null;
+    }
+    try {
+      const el = document.getElementById(ANTI_FOUC_STYLE_ID);
+      if (el) el.remove();
+    } catch (e) {}
+  }
+
+  function appendEarlyStyle(id, css) {
+    const root = document.documentElement;
+    if (!root || document.getElementById(id)) return false;
+    const style = document.createElement("style");
+    style.id = id;
+    style.textContent = css;
+    root.appendChild(style);
+    return true;
+  }
+
+  // Only fresh-entry loads get the anti-FOUC hide. For in-site navigations
+  // (same-origin referrer: link clicks, Turbo-style full loads within a site)
+  // the previous page should stay put until the new one paints — hiding every
+  // document caused a visible blank beat on each click-through (1.0.73
+  // regression), which is worse than the brief styled-skeleton first paint
+  // those navigations produce in ordinary browsers.
+  function isFreshEntryNavigation() {
+    try {
+      if (document.referrer) {
+        const refOrigin = new URL(document.referrer).origin;
+        if (refOrigin && refOrigin === window.location.origin) return false;
+      }
+    } catch (e) {}
+    return true;
+  }
+
+  function installEarlyStyles() {
+    try {
+      // Strong, theme-independent text-selection highlight: Gecko's default
+      // selection wash is nearly invisible on dark/deep-colored pages.
+      appendEarlyStyle(
+        SELECTION_STYLE_ID,
+        "::selection{background:#0067d6!important;color:#ffffff!important;text-shadow:none!important}" +
+          "::-moz-selection{background:#0067d6!important;color:#ffffff!important;text-shadow:none!important}"
+      );
+      if (isFreshEntryNavigation() &&
+          appendEarlyStyle(ANTI_FOUC_STYLE_ID, "html{visibility:hidden!important}")) {
+        antiFoucTimer = setTimeout(revealPage, 2000);
+      }
+    } catch (e) {}
+  }
+
+  installEarlyStyles();
+  if (!document.documentElement) {
+    document.addEventListener("DOMContentLoaded", installEarlyStyles, { once: true });
+  }
+
+  let shortsBlockerActive = false;
+  let shortsScanTimer = null;
+
+  function isYoutubePageHost() {
+    return /(^|\.)(youtube\.com|youtube-nocookie\.com)$/i.test(window.location.hostname || "");
+  }
+
+  function isWatchOrLivePage() {
+    const p = window.location.pathname || "";
+    return p === "/watch" || p === "/live" || p.indexOf("/live/") === 0;
+  }
+
+  function hasLiveChatDom() {
+    return !!document.querySelector("yt-live-chat-renderer");
+  }
+
+  function applyYoutubeShortsProceduralFilters() {
+    if (!shortsBlockerActive || !isYoutubePageHost()) return;
+    // A livestream watch page mutates constantly (live chat); scanning the
+    // whole document for Shorts shelves there burns main-thread time the
+    // video player needs. Shorts shelves are not the priority on live pages.
+    if (isWatchOrLivePage() && hasLiveChatDom()) return;
+    try {
+      const shelfCandidates = document.querySelectorAll(
+        ".ytGridShelfViewModelHost, .ytd-rich-shelf-renderer, ytd-rich-section-renderer, ytm-rich-section-renderer, .rich-section-content"
+      );
+      for (const el of shelfCandidates) {
+        if (!el || el.dataset.dextopShortsHidden === "1") continue;
+        if (el.querySelector('a[href^="/shorts/"]')) {
+          el.style.setProperty("display", "none", "important");
+          el.dataset.dextopShortsHidden = "1";
+          continue;
+        }
+        const headerEl = el.querySelector("#title-text, #title, .shelf-title, h2");
+        if (headerEl && /^\s*Shorts\s*$/i.test(headerEl.textContent || "")) {
+          el.style.setProperty("display", "none", "important");
+          el.dataset.dextopShortsHidden = "1";
+        }
+      }
+
+      const tabLabels = document.querySelectorAll(
+        "yt-tab-shape.ytTabShapeHostClickable.ytTabShapeHost > .ytTabShapeTab"
+      );
+      for (const label of tabLabels) {
+        if (!label || !/\bShorts\b/i.test((label.textContent || "").trim())) continue;
+        const tabHost = label.closest("yt-tab-shape") || label;
+        tabHost.style.setProperty("display", "none", "important");
+      }
+    } catch (e) {}
+  }
+
+  function scheduleYoutubeShortsScan() {
+    if (!shortsBlockerActive || !isYoutubePageHost()) return;
+    clearTimeout(shortsScanTimer);
+    // On watch/live pages the DOM churns continuously; coalesce scans to a
+    // much slower cadence there instead of re-scanning after every burst.
+    const delay = isWatchOrLivePage() ? 1000 : 80;
+    shortsScanTimer = setTimeout(applyYoutubeShortsProceduralFilters, delay);
+  }
+
+  function parseEventDetail(ev) {
+    const raw = ev && ev.detail;
+    if (!raw) return null;
+    if (typeof raw === "string") {
+      try {
+        return JSON.parse(raw);
+      } catch (e) {
+        return null;
+      }
+    }
+    if (typeof raw === "object") return raw;
+    return null;
+  }
+
+  function dispatchBridgeEvent(name, payload) {
+    try {
+      // Pass serialized JSON string so Gecko Xray wrappers never block MAIN-world property reads.
+      window.dispatchEvent(
+        new CustomEvent(name, {
+          detail: JSON.stringify(payload)
+        })
+      );
+    } catch (e) {}
+  }
+
+  function extractYoutubeVideoId(rawUrl) {
+    try {
+      const u = new URL(rawUrl || window.location.href);
+      if (!/(^|\.)(youtube\.com|youtube-nocookie\.com)$/i.test(u.hostname)) return "";
+      const v = u.searchParams.get("v");
+      if (v && /^[a-zA-Z0-9_-]{11}$/.test(v)) return v;
+      const m = u.pathname.match(/^\/(shorts|embed|live|v)\/([a-zA-Z0-9_-]{11})/);
+      if (m) return m[2];
+    } catch (e) {}
+    return "";
+  }
+
+  function injectStyle(id, css) {
+    const attach = () => {
+      if (document.getElementById(id)) return;
+      const target = document.head || document.documentElement;
+      if (!target) return false;
+      const style = document.createElement("style");
+      style.id = id;
+      style.textContent = css;
+      target.appendChild(style);
+      return true;
+    };
+    if (!attach()) {
+      document.addEventListener("DOMContentLoaded", attach, { once: true });
+    }
+  }
+
+  function fetchAndDispatchSponsorBlock(videoId) {
+    if (!videoId) return;
+    try {
+      browser.runtime
+        .sendMessage({
+          type: "fetchSponsorBlock",
+          videoId,
+          host: window.location.hostname || ""
+        })
+        .then((res) => {
+          dispatchBridgeEvent(
+            "dextop-sb-segments",
+            res || { enabled: false, videoId, segments: [] }
+          );
+        })
+        .catch(() => {});
+    } catch (e) {}
+  }
+
+  window.addEventListener("dextop-yt-ad-blocked", (ev) => {
+    const detail = parseEventDetail(ev);
+    try {
+      browser.runtime
+        .sendMessage({
+          type: "scriptletBlocked",
+          pageHost: window.location.hostname || "",
+          blockedHost: (detail && detail.host) || "youtube-ad-scriptlet"
+        })
+        .catch(() => {});
+    } catch (e) {}
+  });
+
+  window.addEventListener("dextop-sb-fetch", (ev) => {
+    const detail = parseEventDetail(ev);
+    const videoId = detail && detail.videoId;
+    if (!videoId) return;
+    fetchAndDispatchSponsorBlock(videoId);
+  });
+
+  window.addEventListener("dextop-fp-blocked", (ev) => {
+    const detail = parseEventDetail(ev);
+    try {
+      browser.runtime
+        .sendMessage({
+          type: "fingerprintingBlocked",
+          pageHost: window.location.hostname || "",
+          vector: (detail && detail.vector) || "fp-shield"
+        })
+        .catch(() => {});
+    } catch (e) {}
+  });
+
+  let debugLoggingEnabled = null;
+  const pendingDebugEvents = [];
+  const debugHost = window.location.hostname || "";
+  const debugIsTop = (() => {
+    try {
+      return window === window.top;
+    } catch (e) {
+      return false;
+    }
+  })();
+
+  function sendIsolatedWebDebug(category, message) {
+    try {
+      browser.runtime
+        .sendMessage({
+          type: "webDebugEvent",
+          category: String(category || "JS"),
+          message: String(message || "").slice(0, 1200)
+        })
+        .catch(() => {});
+    } catch (e) {}
+  }
+
+  function emitIsolatedWebDebug(category, message) {
+    if (debugLoggingEnabled === false) return;
+    const formatted = `[${debugHost}${debugIsTop ? "" : ":frame"}] ${String(message || "").slice(0, 1000)}`;
+    if (debugLoggingEnabled === null) {
+      if (pendingDebugEvents.length < 30) {
+        pendingDebugEvents.push({ category, message: formatted });
+      }
+      return;
+    }
+    sendIsolatedWebDebug(category, formatted);
+  }
+
+  document.addEventListener("securitypolicyviolation", (ev) => {
+    emitIsolatedWebDebug(
+      "CSP",
+      `directive=${ev.violatedDirective} blocked=${ev.blockedURI} src=${ev.sourceFile}:${ev.lineNumber}`
+    );
+  });
+
+  window.addEventListener("error", (ev) => {
+    emitIsolatedWebDebug("JS_ERR", `${ev.message || "error"} @ ${ev.filename || ""}:${ev.lineno || 0}`);
+  });
+
+  window.addEventListener("unhandledrejection", (ev) => {
+    if (debugLoggingEnabled === false) return;
+    let reasonText = "unknown";
+    try {
+      const r = ev && ev.reason;
+      if (r instanceof Error) reasonText = `${r.name}: ${r.message}`;
+      else if (typeof r === "string") reasonText = r;
+      else reasonText = JSON.stringify(r);
+    } catch (e) {
+      reasonText = String(ev && ev.reason);
+    }
+    emitIsolatedWebDebug("PROMISE_REJ", String(reasonText || "").slice(0, 500));
+  });
+
+  window.addEventListener("dextop-web-debug", (ev) => {
+    const detail = parseEventDetail(ev);
+    if (!detail || !detail.message) return;
+    try {
+      browser.runtime
+        .sendMessage({
+          type: "webDebugEvent",
+          category: String(detail.category || "JS"),
+          message: String(detail.message || "")
+        })
+        .catch(() => {});
+    } catch (e) {}
+  });
+
+  try {
+    browser.runtime
+      .sendMessage({
+        type: "getCosmeticState",
+        host: window.location.hostname || ""
+      })
+      .then((res) => {
+        debugLoggingEnabled = Boolean(res && res.debugLoggingEnabled);
+        if (debugLoggingEnabled) {
+          for (const item of pendingDebugEvents) {
+            sendIsolatedWebDebug(item.category, item.message);
+          }
+        }
+        pendingDebugEvents.length = 0;
+        if (res && res.active) {
+          if (res.genericCss) {
+            injectStyle(ABP_GENERIC_STYLE_ID, res.genericCss);
+          }
+          if (res.siteCss) {
+            injectStyle(ABP_SITE_STYLE_ID, res.siteCss);
+          }
+        }
+        // Cosmetic CSS is now in place (or none was needed): reveal in the
+        // same task so the first visible paint is already filtered/styled.
+        revealPage();
+        if (res && res.blockYoutubeShorts && isYoutubePageHost()) {
+          shortsBlockerActive = true;
+          applyYoutubeShortsProceduralFilters();
+          window.addEventListener("yt-navigate-finish", scheduleYoutubeShortsScan);
+          document.addEventListener("DOMContentLoaded", scheduleYoutubeShortsScan, { once: true });
+          try {
+            const shortsObserver = new MutationObserver(scheduleYoutubeShortsScan);
+            const target = document.documentElement || document;
+            shortsObserver.observe(target, { childList: true, subtree: true });
+          } catch (e) {}
+        }
+        const enabled = Boolean(res && res.enabled !== false);
+        if (!enabled) return;
+        const sponsorBlockEnabled = !(res && res.sponsorBlockEnabled === false);
+        dispatchBridgeEvent("dextop-adshield-state", {
+          enabled,
+          sponsorBlockEnabled,
+          sponsorBlockCategories: (res && res.sponsorBlockCategories) || []
+        });
+        dispatchBridgeEvent("dextop-privacy-state", {
+          stealthMode: !(res && res.stealthMode === false),
+          fingerprintingMode: (res && res.fingerprintingMode) || "STANDARD",
+          preventLanguageFingerprinting: !(res && res.preventLanguageFingerprinting === false),
+          reducedLanguageTag: (res && res.reducedLanguageTag) || ""
+        });
+        if (enabled && sponsorBlockEnabled) {
+          const initialVid = extractYoutubeVideoId(window.location.href);
+          if (initialVid) {
+            fetchAndDispatchSponsorBlock(initialVid);
+          }
+        }
+      })
+      .catch(() => {
+        revealPage();
+      });
+  } catch (e) {
+    // Extension context unavailable: never leave the page hidden.
+    revealPage();
+  }
+
+  let lastReportedFavicon = "";
+  let faviconTimer = null;
+
+  function extractBestFaviconUrl() {
+    if (!window.location || !/^https?:$/i.test(window.location.protocol)) return "";
+    const links = Array.from(
+      document.querySelectorAll(
+        'link[rel~="icon"], link[rel="shortcut icon"], link[rel="apple-touch-icon"]'
+      )
+    );
+    let bestHref = "";
+    let bestScore = -1;
+    for (const link of links) {
+      const href = link && link.href;
+      if (!href) continue;
+      const cleanPath = href.split("?")[0].toLowerCase();
+      if (cleanPath.endsWith(".svg") || href.startsWith("data:image/svg")) continue;
+      let score = 10;
+      const rel = (link.getAttribute("rel") || "").toLowerCase();
+      if (rel.includes("icon") && !rel.includes("apple")) score += 20;
+      if (cleanPath.endsWith(".png") || href.startsWith("data:image/png")) score += 15;
+      const sizes = link.getAttribute("sizes") || "";
+      const m = sizes.match(/(\d+)\s*x\s*(\d+)/i);
+      if (m) {
+        const px = Number(m[1]) || 0;
+        score += px >= 32 && px <= 128 ? 25 : 5;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestHref = href;
+      }
+    }
+    return bestHref || `${window.location.origin}/favicon.ico`;
+  }
+
+  function scheduleFaviconReport() {
+    if (window !== window.top) return;
+    clearTimeout(faviconTimer);
+    faviconTimer = setTimeout(() => {
+      try {
+        const iconUrl = extractBestFaviconUrl();
+        const pageUrl = window.location.href || "";
+        const sig = `${pageUrl}|${iconUrl}`;
+        if (!iconUrl || sig === lastReportedFavicon) return;
+        lastReportedFavicon = sig;
+        browser.runtime
+          .sendMessage({ type: "reportFavicon", pageUrl, iconUrl })
+          .catch(() => {});
+      } catch (e) {}
+    }, 180);
+  }
+
+  if (window === window.top) {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", scheduleFaviconReport, { once: true });
+    } else {
+      scheduleFaviconReport();
+    }
+    window.addEventListener("load", scheduleFaviconReport, { once: true });
+    window.addEventListener("yt-navigate-finish", scheduleFaviconReport);
+    try {
+      const attachHeadObserver = () => {
+        if (!document.head) return false;
+        const iconObserver = new MutationObserver(() => {
+          scheduleFaviconReport();
+        });
+        iconObserver.observe(document.head, { childList: true });
+        return true;
+      };
+      if (!attachHeadObserver() && document.documentElement) {
+        const waitHead = new MutationObserver(() => {
+          if (attachHeadObserver()) {
+            waitHead.disconnect();
+          }
+        });
+        waitHead.observe(document.documentElement, { childList: true });
+      }
+    } catch (e) {}
+  }
+})();

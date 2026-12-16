@@ -1,0 +1,160 @@
+package com.dextop.rust.torrent
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import androidx.core.app.NotificationCompat
+import com.dextop.rust.DextopApp
+import com.dextop.rust.R
+import com.dextop.rust.data.DownloadRangePlanner
+import com.dextop.rust.ui.BrowserActivity
+
+/**
+ * Foreground service keeping active torrent sessions alive while Dextop
+ * is backgrounded (same specialUse pattern as the MCP service).
+ */
+class TorrentDownloadService : Service() {
+
+    companion object {
+        private const val CHANNEL_ID = "dextop_torrent_downloads"
+        private const val NOTIF_ID = 4402
+
+        fun sync(context: Context, anyActive: Boolean) {
+            val appCtx = context.applicationContext
+            if (anyActive) {
+                val intent = Intent(appCtx, TorrentDownloadService::class.java)
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        appCtx.startForegroundService(intent)
+                    } else {
+                        appCtx.startService(intent)
+                    }
+                }
+            } else {
+                runCatching { appCtx.stopService(Intent(appCtx, TorrentDownloadService::class.java)) }
+            }
+        }
+    }
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val refreshRunnable = object : Runnable {
+        override fun run() {
+            val app = application as? DextopApp ?: return
+            val active = app.torrentManager.torrents.value.filter { record ->
+                record.stateLabel == TorrentState.DOWNLOADING.name ||
+                    record.stateLabel == TorrentState.SEEDING.name ||
+                    record.stateLabel == TorrentState.FETCHING_METADATA.name
+            }
+            if (active.isEmpty()) {
+                stopSelf()
+                return
+            }
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            runCatching {
+                nm?.notify(NOTIF_ID, buildNotification(app, active.first()))
+            }
+            handler.postDelayed(this, 3_000L)
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val app = application as? DextopApp ?: return START_NOT_STICKY
+        val active = app.torrentManager.torrents.value.firstOrNull { record ->
+            record.stateLabel == TorrentState.DOWNLOADING.name ||
+                record.stateLabel == TorrentState.SEEDING.name ||
+                record.stateLabel == TorrentState.FETCHING_METADATA.name
+        }
+        if (active == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        ensureChannel()
+        val startedFg = runCatching {
+            val notification = buildNotification(app, active)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIF_ID, notification)
+            }
+        }.isSuccess
+        if (!startedFg) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        handler.removeCallbacks(refreshRunnable)
+        handler.postDelayed(refreshRunnable, 3_000L)
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacks(refreshRunnable)
+        super.onDestroy()
+    }
+
+    private fun buildNotification(app: DextopApp, record: TorrentRecord): android.app.Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, BrowserActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP
+                )
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val percent = if (record.totalBytes > 0L) {
+            ((record.downloadedBytes * 100L) / record.totalBytes).toInt().coerceIn(0, 100)
+        } else {
+            0
+        }
+        val speedText = DownloadRangePlanner.formatSpeed(record.downloadSpeedBytesPerSec)
+        val title = when (record.stateLabel) {
+            TorrentState.SEEDING.name -> "Seeding torrent"
+            TorrentState.FETCHING_METADATA.name -> "Fetching torrent info"
+            else -> "Downloading torrent"
+        }
+        val text = buildString {
+            append(record.name)
+            if (record.stateLabel != TorrentState.FETCHING_METADATA.name) {
+                append(" • $percent%")
+                if (speedText.isNotEmpty()) append(" • $speedText")
+            }
+            append(" • ${record.peerCount} peers")
+        }
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_desktop)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(openIntent)
+            .build()
+    }
+
+    private fun ensureChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(
+                        CHANNEL_ID,
+                        "Torrent Downloads",
+                        NotificationManager.IMPORTANCE_LOW
+                    )
+                )
+            }
+        }
+    }
+}

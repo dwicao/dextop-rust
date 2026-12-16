@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <item
+        android:id="@+id/action_profiles_manager"
+        android:title="Profiles &amp; Proxies (Stealth)" />
+    <item
+        android:id="@+id/action_new_tab"
+        android:title="New Tab (Ctrl+T)" />
+    <item
+        android:id="@+id/action_new_private_tab"
+        android:title="New Private Tab (Ctrl+Shift+N)" />
+    <item
+        android:id="@+id/action_new_window"
+        android:title="New DeX Window (Ctrl+N)" />
+    <item
+        android:id="@+id/action_reopen_tab"
+        android:title="Reopen Closed Tab (Ctrl+Shift+T)" />
+    <item
+        android:id="@+id/action_search_tabs"
+        android:title="Search Tabs (Ctrl+Shift+A)" />
+    <item
+        android:id="@+id/action_desktop_site"
+        android:checkable="true"
+        android:title="Desktop Site" />
+    <item
+        android:id="@+id/action_find_in_page"
+        android:title="Find in Page (Ctrl+F)" />
+    <item
+        android:id="@+id/action_share_page"
+        android:title="Share Page…" />
+    <item
+        android:id="@+id/action_save_pdf"
+        android:title="Save Page as PDF" />
+    <item
+        android:id="@+id/action_pip"
+        android:title="Picture-in-Picture (PiP)" />
+    <item
+        android:id="@+id/action_bookmarks"
+        android:title="Bookmarks" />
+    <item
+        android:id="@+id/action_toggle_bookmarks_bar"
+        android:checkable="true"
+        android:title="Show Bookmarks Bar (Ctrl+Shift+B)" />
+    <item
+        android:id="@+id/action_history"
+        android:title="History (Ctrl+H)" />
+    <item
+        android:id="@+id/action_downloads"
+        android:title="Downloads (Ctrl+J)" />
+    <item
+        android:id="@+id/action_hibernate_tabs"
+        android:title="Put Inactive Tabs to Sleep" />
+    <item
+        android:id="@+id/action_clear_data"
+        android:title="Clear Browsing Data…" />
+    <item
+        android:id="@+id/action_extensions"
+        android:title="Firefox Extensions (Add-ons)" />
+    <item
+        android:id="@+id/action_mcp_server"
+        android:title="Antigravity MCP Server" />
+    <item
+        android:id="@+id/action_gemini_agent"
+        android:title="Gemini Web Agent (MCP)…" />
+    <item
+        android:id="@+id/action_adshield"
+        android:title="AdShield &amp; Privacy Settings" />
+    <item
+        android:id="@+id/action_privacy_stats"
+        android:title="Privacy &amp; Shield Stats" />
+    <item
+        android:id="@+id/action_secure_dns"
+        android:title="Use Secure DNS (DoH)…" />
+    <item
+        android:id="@+id/action_dex_mode"
+        android:title="DeX Layout &amp; UA Mode…" />
+    <item
+        android:id="@+id/action_search_engine"
+        android:title="Search Engine…" />
+    <item
+        android:id="@+id/action_new_tab_page"
+        android:title="New Tab &amp; Home Page…" />
+    <item
+        android:id="@+id/action_default_browser"
+        android:title="Set as Default Browser" />
+    <item
+        android:id="@+id/action_fullscreen"
+        android:title="Toggle Fullscreen (F11)" />
+    <item
+        android:id="@+id/action_shortcuts_help"
+        android:title="DeX Keyboard Shortcuts" />
+    <item
+        android:id="@+id/action_check_updates"
+        android:title="GeckoEngine &amp; App Updates" />
+    <item
+        android:id="@+id/action_web_debug"
+        android:title="Web Debug Log (Network &amp; Console)" />
+    <item
+        android:id="@+id/action_crash_logs"
+        android:title="Crash &amp; Diagnostic Logs" />
+</menu>

@@ -1,0 +1,238 @@
+name: Build
+
+# Single workflow for CI + release (replaces the former ci.yml + release.yml pair).
+#
+# - Push to main / pull request: build + test + lint gate, publish nothing.
+# - Push of a v* tag, or manual dispatch: build once, then publish the GitHub Release
+#   from the SAME job/run — no second rebuild of the identical commit.
+#
+# The job id stays "build" so any branch-protection required-check context is unchanged.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore:
+      - "*.md"
+      - "docs/**"
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0). Leave empty to use v<versionName> from gradle."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Superseded main/PR runs can be cancelled; a release (tag) run must never be.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Determine release mode
+        id: meta
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      # setup-java's gradle cache covers dependencies; this caches Gradle's local
+      # build cache (populated by --build-cache) so unchanged inputs skip recompilation.
+      - name: Cache Gradle build cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: ${{ runner.os }}-gradle-buildcache-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/*.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-buildcache-
+
+      - name: Set up Android SDK + NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-37.2 build-tools;36.0.0 ndk;27.0.12077973'
+
+      - name: Set up Rust (host + aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Test Rust core
+        working-directory: rust/dextop-core
+        run: cargo test
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew && chmod +x rust/android-clang.sh
+
+      - name: Run tests, lint and assemble (single Gradle invocation)
+        if: steps.meta.outputs.release != 'true'
+        run: ./gradlew testDebugUnitTest lintDebug assembleRelease --parallel --build-cache
+
+      # Release path also lints: a directly pushed tag or manual dispatch must not
+      # publish unlinted code that never passed through the main/PR gate.
+      - name: Run tests and assemble (release, single Gradle invocation)
+        if: steps.meta.outputs.release == 'true'
+        run: ./gradlew testDebugUnitTest lintDebug assembleRelease --parallel --build-cache
+
+      - name: Print Lint Errors on Failure
+        if: failure() && steps.meta.outputs.release != 'true'
+        run: |
+          REPORT="app/build/intermediates/lint_intermediate_text_report/debug/lintReportDebug/lint-results-debug.txt"
+          if [ -f "$REPORT" ]; then
+            cat "$REPORT"
+          fi
+
+      # Unit-test failure messages are truncated in the console log; the
+      # JUnit XML reports carry the full assertion text for debugging.
+      - name: Upload test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: |
+            app/build/reports/tests/
+            app/build/test-results/
+          if-no-files-found: ignore
+
+      - name: Verify AOSP testkey signature
+        run: |
+          APK=app/build/outputs/apk/release/app-release.apk
+          ls -lh "$APK"
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          CERTS=$("$APKSIGNER" verify --print-certs "$APK")
+          echo "$CERTS"
+          echo "$CERTS" | grep -q "a40da80a59d170caa950cf15c18c454d47a39b26989d8b640ecd745ba71bf5dc"
+
+      - name: Verify Rust core ships in APK
+        run: |
+          APK=app/build/outputs/apk/release/app-release.apk
+          unzip -l "$APK" | grep "libdextop_core.so"
+          unzip -l "$APK" | grep -q "lib/arm64-v8a/libdextop_core.so"
+
+      - name: Upload release APK artifact
+        if: steps.meta.outputs.release != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dextoprust-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
+          # APK is already compressed; re-zipping it only burns minutes.
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Package release assets and checksum
+        if: steps.meta.outputs.release == 'true'
+        id: pkg
+        run: |
+          APK=app/build/outputs/apk/release/app-release.apk
+          VERSION=$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"([0-9.]+)".*/\1/')
+          VERSION_CODE=$(grep -m1 'versionCode' app/build.gradle.kts | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+          GECKOVIEW_VERSION=$(grep -E '^geckoview\s*=' gradle/libs.versions.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
+            TAG="${{ inputs.tag }}"
+            [[ -n "$TAG" ]] || TAG="v${VERSION}"
+          fi
+
+          # Guard against silent no-op updater releases: the tag must match the
+          # versionName in gradle, and the committed version.json (the updater's
+          # raw-main fallback source) must carry the same versionCode.
+          EXPECTED_TAG="v${VERSION}"
+          if [ "$TAG" != "$EXPECTED_TAG" ]; then
+            echo "::error::Tag '${TAG}' does not match versionName '${VERSION}' (expected '${EXPECTED_TAG}'). Bump versionName/versionCode in app/build.gradle.kts or retag."
+            exit 1
+          fi
+          COMMITTED_CODE=$(python3 -c "import json; print(json.load(open('version.json'))['versionCode'])" 2>/dev/null || echo "")
+          if [ -n "$COMMITTED_CODE" ] && [ "$COMMITTED_CODE" != "$VERSION_CODE" ]; then
+            echo "::error::Committed version.json versionCode (${COMMITTED_CODE}) != gradle versionCode (${VERSION_CODE}). Update version.json or the in-app updater fallback will not see this release."
+            exit 1
+          fi
+
+          mkdir -p out
+          OUT="out/DextopRust-${TAG}-release.apk"
+          cp "$APK" "$OUT"
+          # R8 mapping for this exact tag: required to retrace obfuscated crash reports.
+          MAPPING=app/build/outputs/mapping/release/mapping.txt
+          if [ -f "$MAPPING" ]; then cp "$MAPPING" "out/DextopRust-${TAG}-mapping.txt"; fi
+          ( cd out && sha256sum "DextopRust-${TAG}-release.apk" > "DextopRust-${TAG}-release.apk.sha256" )
+
+          VERSION_NAME="${TAG#v}" \
+          VERSION_CODE="$VERSION_CODE" \
+          TAG_NAME="$TAG" \
+          GECKOVIEW_VERSION="$GECKOVIEW_VERSION" \
+          python3 - <<'PY'
+          import json, os
+          from datetime import datetime, timezone
+
+          tag = os.environ["TAG_NAME"]
+          vn = os.environ["VERSION_NAME"]
+          vc = int(os.environ["VERSION_CODE"])
+          gv = os.environ["GECKOVIEW_VERSION"]
+
+          existing_notes = ""
+          if os.path.exists("version.json"):
+              try:
+                  old = json.load(open("version.json"))
+                  if old.get("tag") == tag or old.get("versionName") == vn:
+                      existing_notes = str(old.get("releaseNotes", "")).strip()
+              except Exception:
+                  pass
+
+          payload = {
+              "versionName": vn,
+              "versionCode": vc,
+              "tag": tag,
+              "geckoviewVersion": gv,
+              "apkUrl": f"https://github.com/dwicao/dextop-rust/releases/download/{tag}/DextopRust-{tag}-release.apk",
+              "sha256Url": f"https://github.com/dwicao/dextop-rust/releases/download/{tag}/DextopRust-{tag}-release.apk.sha256",
+              "releaseNotes": existing_notes or f"Dextop Rust {tag} release with GeckoView {gv}.",
+              "publishedAt": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+          }
+          with open("out/version.json", "w") as f:
+              json.dump(payload, f, indent=2)
+              f.write("\n")
+          PY
+
+          ls -lh out/
+          cat out/version.json
+          echo "apk=$OUT" >> "$GITHUB_OUTPUT"
+          echo "sha=out/DextopRust-${TAG}-release.apk.sha256" >> "$GITHUB_OUTPUT"
+          echo "version_json=out/version.json" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.pkg.outputs.tag }}
+          name: Dextop Rust ${{ steps.pkg.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            Desktop-class Android web browser powered by Mozilla GeckoView and a Rust core (`libdextop_core.so`), tailored for Samsung DeX, with default-on AdShield adblocking.
+
+            - Signed with the standard AOSP `testkey` (`a40da80a59d170caa950cf15c18c454d47a39b26989d8b640ecd745ba71bf5dc`)
+            - Rust core: URL/adblock/SponsorBlock matching, download planning, BitTorrent formats + piece picker, MCP protocol, updater policy, DeX shortcut/state decisions
+            - Default-on AdShield WebExtension + Strict Gecko ContentBlocking
+          files: |
+            ${{ steps.pkg.outputs.apk }}
+            ${{ steps.pkg.outputs.sha }}
+            ${{ steps.pkg.outputs.version_json }}
+            out/DextopRust-*-mapping.txt
+          draft: false
+          prerelease: false

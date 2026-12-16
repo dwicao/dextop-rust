@@ -1,0 +1,21 @@
+[package]
+name = "dextop-core"
+version = "1.0.0"
+edition = "2021"
+description = "Rust core for Dextop Rust: ported pure logic (URL, downloads, adblock matching, torrent, MCP protocol, updater, DeX shortcuts) exposed to the Kotlin shell via JNI."
+license = "GPL-3.0-or-later"
+
+[lib]
+name = "dextop_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde_json = "1"
+jni = "0.22"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+# panic=unwind (default) so the JNI boundary can never abort the host process
+# on an unexpected panic in a future code path.
