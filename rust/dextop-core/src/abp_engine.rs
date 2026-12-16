@@ -1,0 +1,732 @@
+//! Port of Kotlin `AbpFilterEngine.parseAndCompile`: EasyList/ABP filter
+//! syntax parser & compiler producing the same outputs as the original:
+//! 1) compact TSV network payload with pure-host (@H1/@H3/@HX), optioned-host
+//!    (@HO), host+path (@HP), and token/regex (@TK) buckets for JS lookup,
+//! 2) generic cosmetic selectors text,
+//! 3) domain-indexed specific/exception/excluded cosmetic maps.
+//!
+//! LinkedHashSet insertion-order semantics of the Kotlin original are
+//! preserved with an ordered-set helper.
+
+use std::collections::{HashMap, HashSet};
+
+pub const TYPE_SCRIPT: i64 = 1 << 0;
+pub const TYPE_IMAGE: i64 = 1 << 1;
+pub const TYPE_STYLESHEET: i64 = 1 << 2;
+pub const TYPE_XHR: i64 = 1 << 3;
+pub const TYPE_SUBDOCUMENT: i64 = 1 << 4;
+pub const TYPE_FONT: i64 = 1 << 5;
+pub const TYPE_MEDIA: i64 = 1 << 6;
+pub const TYPE_WEBSOCKET: i64 = 1 << 7;
+pub const TYPE_PING: i64 = 1 << 8;
+pub const TYPE_DOCUMENT: i64 = 1 << 9;
+pub const TYPE_OTHER: i64 = 1 << 10;
+pub const TYPE_POPUP: i64 = 1 << 11;
+
+const UNSUPPORTED_BLOCK_OPTIONS: &[&str] = &[
+    "badfilter",
+    "csp",
+    "redirect",
+    "redirect-rule",
+    "rewrite",
+    "removeparam",
+    "header",
+    "replace",
+    "permissions",
+    "uritransform",
+    "generichide",
+    "genericblock",
+    "specifichide",
+    "elemhide",
+    "webrtc",
+    "popup", // handled carefully only when explicitly standalone (see parse)
+];
+
+const COMMON_NOISE_TOKENS: &[&str] = &["http", "https", "www", "com", "net", "org", "html", "php"];
+
+#[derive(Default)]
+struct OrderedSet {
+    vec: Vec<String>,
+    set: HashSet<String>,
+}
+
+impl OrderedSet {
+    fn insert(&mut self, value: &str) -> bool {
+        if self.set.insert(value.to_string()) {
+            self.vec.push(value.to_string());
+            true
+        } else {
+            false
+        }
+    }
+    fn contains(&self, value: &str) -> bool {
+        self.set.contains(value)
+    }
+    fn remove_all(&mut self, others: &OrderedSet) {
+        if others.vec.is_empty() {
+            return;
+        }
+        self.vec.retain(|v| !others.set.contains(v));
+        self.set = self.vec.iter().cloned().collect();
+    }
+    fn len(&self) -> usize {
+        self.vec.len()
+    }
+    fn iter(&self) -> impl Iterator<Item = &String> {
+        self.vec.iter()
+    }
+}
+
+/// Domain -> ordered selector set, preserving first-encounter domain order.
+#[derive(Default)]
+struct DomainMap {
+    entries: Vec<(String, OrderedSet)>,
+    index: HashMap<String, usize>,
+}
+
+impl DomainMap {
+    fn get_or_insert(&mut self, domain: &str) -> &mut OrderedSet {
+        if let Some(&idx) = self.index.get(domain) {
+            return &mut self.entries[idx].1;
+        }
+        let idx = self.entries.len();
+        self.index.insert(domain.to_string(), idx);
+        self.entries.push((domain.to_string(), OrderedSet::default()));
+        &mut self.entries[idx].1
+    }
+}
+
+#[derive(Default)]
+pub struct CompiledSnapshot {
+    pub compiled_network_tsv: String,
+    pub generic_selectors_text: String,
+    pub network_rule_count: i64,
+    pub generic_cosmetic_count: i64,
+    pub specific_cosmetic_count: i64,
+    pub specific_rules_by_domain: Vec<(String, Vec<String>)>,
+    pub specific_exceptions_by_domain: Vec<(String, Vec<String>)>,
+    pub excluded_rules_by_domain: Vec<(String, Vec<String>)>,
+    pub global_cosmetic_exceptions: Vec<String>,
+}
+
+struct ParsedNetworkOptionsOwned {
+    third_party: i64,
+    important: bool,
+    type_include_mask: i64,
+    type_exclude_mask: i64,
+    domain_include: String,
+    domain_exclude: String,
+    supported: bool,
+}
+
+pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> CompiledSnapshot {
+    let _ = revision; // revision is carried by the Kotlin snapshot wrapper
+    let mut h1_hosts = OrderedSet::default();
+    let mut h3_hosts = OrderedSet::default();
+    let mut hx_hosts = OrderedSet::default();
+    let mut ho_lines: Vec<String> = Vec::new();
+    let mut hp_lines: Vec<String> = Vec::new();
+    let mut tk_lines: Vec<String> = Vec::new();
+
+    let mut generic_cosmetic = OrderedSet::default();
+    let mut global_cosmetic_exc = OrderedSet::default();
+    let mut specific_rules = DomainMap::default();
+    let mut specific_exceptions = DomainMap::default();
+    let mut excluded_rules = DomainMap::default();
+    let mut specific_cosmetic_count: i64 = 0;
+    let mut network_rule_count: i64 = 0;
+
+    for (_id, raw_text) in sources {
+        if raw_text.trim().is_empty() {
+            continue;
+        }
+        for raw_line in raw_text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
+                continue;
+            }
+            // Ignore extended procedural / scriptlet / CSS injection rules
+            if line.contains("#?#") || line.contains("#$#") || line.contains("#@?#") || line.contains("#@$#") {
+                continue;
+            }
+
+            if let Some(exc_cosmetic_idx) = line.find("#@#") {
+                let domains_raw = line[..exc_cosmetic_idx].trim();
+                let selector = line[exc_cosmetic_idx + 3..].trim();
+                if is_valid_standard_css_selector(selector) {
+                    if domains_raw.is_empty() {
+                        global_cosmetic_exc.insert(selector);
+                    } else {
+                        for raw_dom in domains_raw.split(',') {
+                            let d = normalize_rule_domain(raw_dom.trim_start_matches('~'));
+                            if !d.is_empty() {
+                                specific_exceptions.get_or_insert(&d).insert(selector);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if let Some(cosmetic_idx) = line.find("##") {
+                let domains_raw = line[..cosmetic_idx].trim();
+                let selector = line[cosmetic_idx + 2..].trim();
+                if !is_valid_standard_css_selector(selector) {
+                    continue;
+                }
+                if domains_raw.is_empty() {
+                    generic_cosmetic.insert(selector);
+                } else {
+                    let mut has_include = false;
+                    for raw_dom in domains_raw.split(',') {
+                        let trimmed = raw_dom.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let negated = trimmed.starts_with('~');
+                        let clean_dom = normalize_rule_domain(
+                            if negated { &trimmed[1..] } else { trimmed },
+                        );
+                        if clean_dom.is_empty() {
+                            continue;
+                        }
+                        if negated {
+                            excluded_rules.get_or_insert(&clean_dom).insert(selector);
+                        } else {
+                            has_include = true;
+                            if specific_rules.get_or_insert(&clean_dom).insert(selector) {
+                                specific_cosmetic_count += 1;
+                            }
+                        }
+                    }
+                    // e.g. "~example.com##.ad": generic rule everywhere except example.com
+                    if !has_include {
+                        generic_cosmetic.insert(selector);
+                    }
+                }
+                continue;
+            }
+
+            // Network filter rule
+            let is_exception = line.starts_with("@@");
+            let body = if is_exception { &line[2..] } else { line };
+            if body.is_empty() {
+                continue;
+            }
+
+            let (raw_pattern, raw_opts) = split_pattern_and_options(body);
+            if raw_pattern.is_empty() || raw_pattern == "*" || raw_pattern == "^" {
+                continue;
+            }
+
+            let opts = parse_network_options(&raw_opts);
+            if !opts.supported {
+                continue;
+            }
+
+            let exc_flag = if is_exception { "1" } else { "0" };
+            let imp_flag = if opts.important { "1" } else { "0" };
+            let has_complex_opts = opts.important
+                || opts.type_include_mask != 0
+                || opts.type_exclude_mask != 0
+                || !opts.domain_include.is_empty()
+                || !opts.domain_exclude.is_empty();
+
+            let opts_suffix = format!(
+                "{exc_flag}\t{imp_flag}\t{}\t{}\t{}\t{}\t{}",
+                opts.third_party,
+                opts.type_include_mask,
+                opts.type_exclude_mask,
+                opts.domain_include,
+                opts.domain_exclude
+            );
+
+            let lower_pattern = raw_pattern.to_lowercase();
+            if let Some(after_anchor) = lower_pattern.strip_prefix("||") {
+                let sep_idx = index_of_first_host_terminator(after_anchor);
+                let (host_candidate, remainder) = match sep_idx {
+                    Some(i) => (&after_anchor[..i], &after_anchor[i..]),
+                    None => (after_anchor, ""),
+                };
+                if !host_candidate.is_empty() && is_simple_host(host_candidate) {
+                    let is_pure_host = remainder.is_empty() || remainder == "^" || remainder == "^*";
+                    if is_pure_host {
+                        if !has_complex_opts {
+                            if is_exception && opts.third_party == -1 {
+                                if hx_hosts.insert(host_candidate) {
+                                    network_rule_count += 1;
+                                }
+                                continue;
+                            } else if !is_exception && opts.third_party == -1 {
+                                if h1_hosts.insert(host_candidate) {
+                                    network_rule_count += 1;
+                                }
+                                continue;
+                            } else if !is_exception && opts.third_party == 1 {
+                                if h3_hosts.insert(host_candidate) {
+                                    network_rule_count += 1;
+                                }
+                                continue;
+                            }
+                        }
+                        ho_lines.push(format!(
+                            "{host_candidate}\t{opts_suffix}"
+                        ));
+                        network_rule_count += 1;
+                        continue;
+                    } else {
+                        hp_lines.push(format!(
+                            "{host_candidate}\t{}\t{opts_suffix}",
+                            sanitize_tsv(&lower_pattern)
+                        ));
+                        network_rule_count += 1;
+                        continue;
+                    }
+                }
+            }
+
+            let is_regex = raw_pattern.len() > 2 && raw_pattern.starts_with('/') && raw_pattern.ends_with('/');
+            if is_regex {
+                let regex_body = &raw_pattern[1..raw_pattern.len() - 1];
+                if !regex_body.contains('\t') && !regex_body.contains('\n') {
+                    tk_lines.push(format!("\t{regex_body}\t1\t{opts_suffix}"));
+                    network_rule_count += 1;
+                }
+            } else {
+                let token = pick_best_token(&lower_pattern);
+                tk_lines.push(format!(
+                    "{token}\t{}\t0\t{opts_suffix}",
+                    sanitize_tsv(&lower_pattern)
+                ));
+                network_rule_count += 1;
+            }
+        }
+    }
+
+    if !global_cosmetic_exc.vec.is_empty() {
+        generic_cosmetic.remove_all(&global_cosmetic_exc);
+    }
+
+    let mut network = String::new();
+    network.push_str("@H1\n");
+    for h in h1_hosts.iter() {
+        network.push_str(h);
+        network.push('\n');
+    }
+    network.push_str("@H3\n");
+    for h in h3_hosts.iter() {
+        if !h1_hosts.contains(h) {
+            network.push_str(h);
+            network.push('\n');
+        }
+    }
+    network.push_str("@HX\n");
+    for h in hx_hosts.iter() {
+        network.push_str(h);
+        network.push('\n');
+    }
+    network.push_str("@HO\n");
+    for l in &ho_lines {
+        network.push_str(l);
+        network.push('\n');
+    }
+    network.push_str("@HP\n");
+    for l in &hp_lines {
+        network.push_str(l);
+        network.push('\n');
+    }
+    network.push_str("@TK\n");
+    for l in &tk_lines {
+        network.push_str(l);
+        network.push('\n');
+    }
+
+    let to_pairs = |map: DomainMap| -> Vec<(String, Vec<String>)> {
+        map.entries
+            .into_iter()
+            .map(|(d, set)| (d, set.vec))
+            .collect()
+    };
+
+    CompiledSnapshot {
+        compiled_network_tsv: network,
+        generic_selectors_text: generic_cosmetic.vec.join("\n"),
+        network_rule_count,
+        generic_cosmetic_count: generic_cosmetic.len() as i64,
+        specific_cosmetic_count,
+        specific_rules_by_domain: to_pairs(specific_rules),
+        specific_exceptions_by_domain: to_pairs(specific_exceptions),
+        excluded_rules_by_domain: to_pairs(excluded_rules),
+        global_cosmetic_exceptions: global_cosmetic_exc.vec,
+    }
+}
+
+fn is_valid_standard_css_selector(selector: &str) -> bool {
+    if selector.is_empty() || selector.chars().count() > 512 {
+        return false;
+    }
+    if selector.contains('\n') || selector.contains('\r') {
+        return false;
+    }
+    if is_non_standard_cosmetic(selector) {
+        return false;
+    }
+    // Reject CSS injection attempts closing style blocks
+    if selector.contains('{') || selector.contains('}') {
+        return false;
+    }
+    true
+}
+
+fn is_non_standard_cosmetic(selector: &str) -> bool {
+    // Regex (ignore case):
+    // :-(?:abp|ext)-|:has-text\(|:xpath\(|:matches-(?:css|path)\(|:style\(|:upward\(|:remove\(|:min-text-length\(|^\+js\(
+    let lower = selector.to_lowercase();
+    const NEEDLES: &[&str] = &[
+        ":-abp-",
+        ":-ext-",
+        ":has-text(",
+        ":xpath(",
+        ":matches-css(",
+        ":matches-path(",
+        ":style(",
+        ":upward(",
+        ":remove(",
+        ":min-text-length(",
+    ];
+    if NEEDLES.iter().any(|n| lower.contains(n)) {
+        return true;
+    }
+    lower.starts_with("+js(")
+}
+
+fn normalize_rule_domain(raw: &str) -> String {
+    let trimmed = raw.trim().to_lowercase().trim_end_matches('.').to_string();
+    if trimmed.is_empty() || trimmed.contains(' ') || !trimmed.contains('.') {
+        return String::new();
+    }
+    trimmed
+}
+
+fn split_pattern_and_options(body: &str) -> (String, String) {
+    if body.starts_with('/') {
+        if let Some(last_slash) = body.rfind('/') {
+            if last_slash > 0 {
+                let after_slash = &body[last_slash + 1..];
+                match after_slash.find('$') {
+                    Some(dollar_idx) => {
+                        return (
+                            body[..last_slash + 1 + dollar_idx].to_string(),
+                            after_slash[dollar_idx + 1..].to_string(),
+                        );
+                    }
+                    None => return (body.to_string(), String::new()),
+                }
+            }
+        }
+    }
+    match body.rfind('$') {
+        Some(dollar_idx) if dollar_idx > 0 => (
+            body[..dollar_idx].to_string(),
+            body[dollar_idx + 1..].to_string(),
+        ),
+        _ => (body.to_string(), String::new()),
+    }
+}
+
+fn parse_network_options(raw_opts: &str) -> ParsedNetworkOptionsOwned {
+    if raw_opts.is_empty() {
+        return ParsedNetworkOptionsOwned {
+            third_party: -1,
+            important: false,
+            type_include_mask: 0,
+            type_exclude_mask: 0,
+            domain_include: String::new(),
+            domain_exclude: String::new(),
+            supported: true,
+        };
+    }
+    let mut third_party: i64 = -1;
+    let mut important = false;
+    let mut type_inc: i64 = 0;
+    let mut type_exc: i64 = 0;
+    let mut dom_inc: Vec<String> = Vec::new();
+    let mut dom_exc: Vec<String> = Vec::new();
+    let mut has_other_types = false;
+    let mut has_popup = false;
+
+    for raw_opt in raw_opts.split(',') {
+        let opt = raw_opt.trim().to_lowercase();
+        if opt.is_empty() {
+            continue;
+        }
+        if opt == "popup" {
+            has_popup = true;
+            type_inc |= TYPE_POPUP;
+            continue;
+        }
+        if opt == "~popup" {
+            type_exc |= TYPE_POPUP;
+            continue;
+        }
+        let eq_idx = opt.find('=');
+        let key = match eq_idx {
+            Some(i) => &opt[..i],
+            None => opt.as_str(),
+        };
+        if key != "domain" && UNSUPPORTED_BLOCK_OPTIONS.contains(&key) {
+            return ParsedNetworkOptionsOwned {
+                domain_include: String::new(),
+                domain_exclude: String::new(),
+                ..unsupported()
+            };
+        }
+        match opt.as_str() {
+            "third-party" | "3p" => third_party = 1,
+            "~third-party" | "~3p" | "first-party" | "1p" => third_party = 0,
+            "important" => important = true,
+            "match-case" | "all" => {}
+            _ => {
+                if let Some(raw_doms) = opt.strip_prefix("domain=") {
+                    for d in raw_doms.split('|') {
+                        let trimmed = d.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Some(rest) = trimmed.strip_prefix('~') {
+                            let clean = normalize_rule_domain(rest);
+                            if !clean.is_empty() {
+                                dom_exc.push(clean);
+                            }
+                        } else {
+                            let clean = normalize_rule_domain(trimmed);
+                            if !clean.is_empty() {
+                                dom_inc.push(clean);
+                            }
+                        }
+                    }
+                } else {
+                    let negated = opt.starts_with('~');
+                    let type_name = if negated { &opt[1..] } else { opt.as_str() };
+                    let bit = match type_name {
+                        "script" => TYPE_SCRIPT,
+                        "image" => TYPE_IMAGE,
+                        "stylesheet" | "css" => TYPE_STYLESHEET,
+                        "xmlhttprequest" | "xhr" => TYPE_XHR,
+                        "subdocument" | "frame" => TYPE_SUBDOCUMENT,
+                        "font" => TYPE_FONT,
+                        "media" => TYPE_MEDIA,
+                        "websocket" => TYPE_WEBSOCKET,
+                        "ping" | "beacon" => TYPE_PING,
+                        "document" | "doc" => TYPE_DOCUMENT,
+                        "other" | "object" | "object-subrequest" => TYPE_OTHER,
+                        _ => 0,
+                    };
+                    if bit != 0 {
+                        if negated {
+                            type_exc |= bit;
+                        } else {
+                            has_other_types = true;
+                            type_inc |= bit;
+                        }
+                    } else if eq_idx.is_some() || !opt.starts_with('~') {
+                        // Unknown positive option: skip conservatively to avoid over-blocking
+                        return ParsedNetworkOptionsOwned {
+                            domain_include: String::new(),
+                            domain_exclude: String::new(),
+                            ..unsupported()
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    // Pure `$popup` rules should only apply to popup checks unless other resource types are present
+    if has_popup && !has_other_types && (type_inc & !TYPE_POPUP) == 0 {
+        type_inc = TYPE_POPUP;
+    }
+
+    ParsedNetworkOptionsOwned {
+        third_party,
+        important,
+        type_include_mask: type_inc,
+        type_exclude_mask: type_exc,
+        domain_include: dom_inc.join("|"),
+        domain_exclude: dom_exc.join("|"),
+        supported: true,
+    }
+}
+
+fn unsupported() -> ParsedNetworkOptionsOwned {
+    ParsedNetworkOptionsOwned {
+        third_party: -1,
+        important: false,
+        type_include_mask: 0,
+        type_exclude_mask: 0,
+        domain_include: String::new(),
+        domain_exclude: String::new(),
+        supported: false,
+    }
+}
+
+fn index_of_first_host_terminator(s: &str) -> Option<usize> {
+    s.bytes()
+        .position(|b| matches!(b, b'^' | b'/' | b'*' | b'?' | b':' | b'&' | b'='))
+}
+
+fn is_simple_host(s: &str) -> bool {
+    // ^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    if !alnum(bytes[0]) {
+        return false;
+    }
+    if bytes.len() == 1 {
+        return true;
+    }
+    alnum(bytes[bytes.len() - 1])
+        && bytes[1..bytes.len() - 1]
+            .iter()
+            .all(|&b| alnum(b) || b == b'.' || b == b'-')
+}
+
+fn pick_best_token(lower_pattern: &str) -> String {
+    let mut best = String::new();
+    let bytes = lower_pattern.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_lowercase() || bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_lowercase() || bytes[i].is_ascii_digit()) {
+                i += 1;
+            }
+            if i - start >= 3 {
+                let tok = &lower_pattern[start..i];
+                if !COMMON_NOISE_TOKENS.contains(&tok) && tok.len() > best.len() {
+                    best = tok.to_string();
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    best
+}
+
+fn sanitize_tsv(raw: &str) -> String {
+    raw.replace('\t', " ").replace('\n', " ").replace('\r', " ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn src(text: &str) -> Vec<(String, String)> {
+        vec![("test".to_string(), text.to_string())]
+    }
+    fn pairs(map: &[(String, Vec<String>)], domain: &str) -> Vec<String> {
+        map.iter()
+            .find(|(d, _)| d == domain)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    }
+
+    // Ported from AbpFilterEngineTest.kt compile cases (snapshot-side
+    // resolveSiteCosmetic assertions remain covered by the Kotlin tests,
+    // which now run against snapshots produced here).
+    #[test]
+    fn compiles_pure_host_third_party_exceptions_and_options() {
+        let sample = "[Adblock Plus 2.0]\n\
+            ! Comment line\n\
+            ||ads.example.com^\n\
+            ||tracker.example.net^$third-party\n\
+            @@||allowed-ads.example.com^\n\
+            ||media.site.com/delivery/js/abp/js1.js\n\
+            ||cdn.site.com/ads/*$script,domain=pornhub.com|~trusted.org\n\
+            /\\/ads\\/banner-\\d+\\.js/$script\n\
+            ||redirected.com/ad.js$script,redirect=noopjs\n\
+            ||paramstrip.com^$removeparam=utm_source\n\
+            ||important-ad.com^$important\n";
+        let compiled = parse_and_compile(&src(sample), "rev-1");
+        assert!(!compiled.compiled_network_tsv.contains("redirected.com"));
+        assert!(!compiled.compiled_network_tsv.contains("paramstrip.com"));
+        assert!(compiled.compiled_network_tsv.contains("@H1\nads.example.com\n"));
+        assert!(compiled.compiled_network_tsv.contains("@H3\ntracker.example.net\n"));
+        assert!(compiled.compiled_network_tsv.contains("@HX\nallowed-ads.example.com\n"));
+        assert!(compiled
+            .compiled_network_tsv
+            .contains("media.site.com\t||media.site.com/delivery/js/abp/js1.js"));
+        assert!(compiled
+            .compiled_network_tsv
+            .contains("cdn.site.com\t||cdn.site.com/ads/*"));
+        assert!(compiled.compiled_network_tsv.contains("\\/ads\\/banner-\\d+\\.js"));
+        assert!(compiled.compiled_network_tsv.contains("important-ad.com\t0\t1\t-1"));
+    }
+
+    #[test]
+    fn compiles_cosmetic_generic_and_exceptions() {
+        let sample = "##.generic-banner-ad\n\
+            ##.global-suppressed-ad\n\
+            #@#.global-suppressed-ad\n\
+            ~safe.org##.excluded-on-safe\n\
+            pornhub.com,youporn.com##.adsbytrafficjunky\n\
+            pornhub.com##.js_promoItem\n\
+            pornhub.com#@#.js_promoItem\n\
+            otakudesu.*###overplay\n\
+            hanime.tv##.banner-ad-container\n\
+            semprot.com##+js(abort-current-script, Math.random)\n\
+            pornhub.com##:-abp-properties(width: 300px;)\n";
+        let compiled = parse_and_compile(&src(sample), "rev-2");
+        let generic: HashSet<&str> = compiled.generic_selectors_text.lines().collect();
+        assert!(generic.contains(".generic-banner-ad"));
+        assert!(generic.contains(".excluded-on-safe"));
+        assert!(!generic.contains(".global-suppressed-ad"));
+        assert!(!compiled.generic_selectors_text.contains("+js("));
+        assert!(!compiled.generic_selectors_text.contains(":-abp-"));
+
+        let ph = pairs(&compiled.specific_rules_by_domain, "pornhub.com");
+        assert!(ph.contains(&".adsbytrafficjunky".to_string()));
+        let ph_exc = pairs(&compiled.specific_exceptions_by_domain, "pornhub.com");
+        assert!(ph_exc.contains(&".js_promoItem".to_string()));
+        assert!(pairs(&compiled.specific_rules_by_domain, "otakudesu.*")
+            .contains(&"#overplay".to_string()));
+        assert!(pairs(&compiled.specific_rules_by_domain, "hanime.tv")
+            .contains(&".banner-ad-container".to_string()));
+        assert!(pairs(&compiled.excluded_rules_by_domain, "safe.org")
+            .contains(&".excluded-on-safe".to_string()));
+    }
+
+    #[test]
+    fn compiles_bundled_extras_and_shorts() {
+        let shorts = "! Youtube Shorts\n\
+            youtube.com##ytd-rich-section-renderer:has(a[href^=\"/shorts/\"])\n\
+            youtube.com##ytm-reel-shelf-renderer\n\
+            youtube.com#?#.ytGridShelfViewModelHost:has-text(Shorts)\n";
+        let compiled = parse_and_compile(&src(shorts), "shorts-test");
+        let yt = pairs(&compiled.specific_rules_by_domain, "youtube.com");
+        assert!(yt.contains(&"ytd-rich-section-renderer:has(a[href^=\"/shorts/\"])".to_string()));
+        assert!(yt.contains(&"ytm-reel-shelf-renderer".to_string()));
+        assert!(!yt.iter().any(|s| s.contains(":has-text(")));
+
+        let extra = "||velvetloom.net^\n\
+            ||clickcandy2.com^\n\
+            ##.ad-event\n\
+            ##.bloxkln\n\
+            otakudesu.*##.box_item_ads\n\
+            youtube.com,youtube-nocookie.com##.ytp-ad-overlay-container\n";
+        let compiled2 = parse_and_compile(&src(extra), "extra-test");
+        assert!(compiled2.compiled_network_tsv.contains("velvetloom.net"));
+        assert!(compiled2.compiled_network_tsv.contains("clickcandy2.com"));
+        let generic: HashSet<&str> = compiled2.generic_selectors_text.lines().collect();
+        assert!(generic.contains(".ad-event"));
+        assert!(generic.contains(".bloxkln"));
+        assert!(pairs(&compiled2.specific_rules_by_domain, "youtube.com")
+            .contains(&".ytp-ad-overlay-container".to_string()));
+        assert!(pairs(&compiled2.specific_rules_by_domain, "otakudesu.*")
+            .contains(&".box_item_ads".to_string()));
+    }
+}

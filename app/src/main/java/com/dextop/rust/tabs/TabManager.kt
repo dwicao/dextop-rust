@@ -6,6 +6,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import com.dextop.rust.BuildConfig
+import com.dextop.rust.RustCore
+import org.json.JSONArray
+import org.json.JSONObject
 import com.dextop.rust.adblock.AdblockManager
 import com.dextop.rust.adblock.AdblockRuleMatcher
 import com.dextop.rust.adblock.FingerprintProfileEngine
@@ -868,10 +871,34 @@ class TabManager(
         fun orderHibernateVictims(
             candidates: List<HibernateCandidate>,
             includeMedia: Boolean
-        ): List<String> = candidates
-            .filter { !it.isActive && !it.isPinned && !it.isLoading && (includeMedia || !it.isMediaPlaying) }
-            .sortedBy { it.lastActiveAtMs }
-            .map { it.id }
+        ): List<String> {
+            if (!RustCore.available) {
+                return candidates
+                    .filter { !it.isActive && !it.isPinned && !it.isLoading && (includeMedia || !it.isMediaPlaying) }
+                    .sortedBy { it.lastActiveAtMs }
+                    .map { it.id }
+            }
+            val arr = RustCore.callArray(
+                "tabs.orderHibernateVictims",
+                JSONObject()
+                    .put("candidates", JSONArray().apply {
+                        candidates.forEach { c ->
+                            put(
+                                JSONObject()
+                                    .put("id", c.id)
+                                    .put("isActive", c.isActive)
+                                    .put("isPinned", c.isPinned)
+                                    .put("isLoading", c.isLoading)
+                                    .put("isMediaPlaying", c.isMediaPlaying)
+                                    .put("lastActiveAtMs", c.lastActiveAtMs)
+                            )
+                        }
+                    })
+                    .put("includeMedia", includeMedia),
+                "ids"
+            )
+            return List(arr.length()) { arr.optString(it) }
+        }
 
         /** Soft cap on simultaneously live (opened) GeckoSessions. Only LRU excess beyond
          *  this is hibernated — recent background tabs stay live. */
@@ -920,7 +947,16 @@ class TabManager(
             hasManualOverride: Boolean,
             tabDesktopMode: Boolean,
             targetDesktopMode: Boolean
-        ): Boolean = !hasManualOverride && tabDesktopMode != targetDesktopMode
+        ): Boolean {
+            if (!RustCore.available) return !hasManualOverride && tabDesktopMode != targetDesktopMode
+            return RustCore.callBool(
+                "tabs.shouldAutoSync",
+                JSONObject()
+                    .put("hasManualOverride", hasManualOverride)
+                    .put("tabDesktopMode", tabDesktopMode)
+                    .put("targetDesktopMode", targetDesktopMode)
+            )
+        }
 
         /**
          * Desktop tabs always use Gecko's forced-desktop viewport. Gecko computes it as
@@ -931,9 +967,19 @@ class TabManager(
          * <meta viewport>, while fullscreen ignored it (Gecko's fullscreen exemption),
          * which is why the same page rendered desktop only after maximizing.
          */
-        fun resolveDesktopViewportMode(desktopMode: Boolean): Int =
-            if (desktopMode) GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
+        fun resolveDesktopViewportMode(desktopMode: Boolean): Int {
+            if (!RustCore.available) {
+                return if (desktopMode) GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
+                else GeckoSessionSettings.VIEWPORT_MODE_MOBILE
+            }
+            val mode = RustCore.callString(
+                "tabs.viewportMode",
+                JSONObject().put("desktop", desktopMode),
+                "mode"
+            )
+            return if (mode == "desktop") GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
             else GeckoSessionSettings.VIEWPORT_MODE_MOBILE
+        }
 
         /**
          * Resolves a coherent desktop C++ Navigator + WorkerNavigator + HTTP User-Agent identity profile.
@@ -1048,14 +1094,25 @@ class TabManager(
             isPinned: (T) -> Boolean
         ): List<T> {
             if (anchorIdx !in items.indices) return emptyList()
-            return items.filterIndexed { index, item ->
-                if (isPinned(item)) return@filterIndexed false
-                when (direction) {
-                    BulkCloseDirection.LEFT -> index < anchorIdx
-                    BulkCloseDirection.RIGHT -> index > anchorIdx
-                    BulkCloseDirection.OTHERS -> index != anchorIdx
+            if (!RustCore.available) {
+                return items.filterIndexed { index, item ->
+                    if (isPinned(item)) return@filterIndexed false
+                    when (direction) {
+                        BulkCloseDirection.LEFT -> index < anchorIdx
+                        BulkCloseDirection.RIGHT -> index > anchorIdx
+                        BulkCloseDirection.OTHERS -> index != anchorIdx
+                    }
                 }
             }
+            val arr = RustCore.callArray(
+                "tabs.bulkCloseIndices",
+                JSONObject()
+                    .put("pinned", JSONArray().apply { items.forEach { put(isPinned(it)) } })
+                    .put("anchorIdx", anchorIdx)
+                    .put("direction", direction.name),
+                "indices"
+            )
+            return List(arr.length()) { items[arr.optInt(it)] }
         }
 
         fun <T> reorderTabsAfterPinToggle(
@@ -1064,10 +1121,27 @@ class TabManager(
             isPinned: (T) -> Boolean,
             isMatch: (T) -> Boolean
         ): List<T> {
-            val remaining = items.filterNot(isMatch)
-            val pinned = remaining.filter(isPinned)
-            val unpinned = remaining.filterNot(isPinned)
-            return pinned + toggledItem + unpinned
+            val remainingIndices = items.indices.filter { !isMatch(items[it]) }
+            if (!RustCore.available) {
+                val remaining = remainingIndices.map { items[it] }
+                val pinned = remaining.filter(isPinned)
+                val unpinned = remaining.filterNot(isPinned)
+                return pinned + toggledItem + unpinned
+            }
+            val result = RustCore.call(
+                "tabs.partitionAfterPinToggle",
+                JSONObject().put(
+                    "pinnedRemaining",
+                    JSONArray().apply { remainingIndices.forEach { put(isPinned(items[it])) } }
+                )
+            )
+            val pinnedArr = result.optJSONArray("pinnedIndices") ?: JSONArray()
+            val unpinnedArr = result.optJSONArray("unpinnedIndices") ?: JSONArray()
+            val out = ArrayList<T>(items.size)
+            for (i in 0 until pinnedArr.length()) out.add(items[remainingIndices[pinnedArr.optInt(i)]])
+            out.add(toggledItem)
+            for (i in 0 until unpinnedArr.length()) out.add(items[remainingIndices[unpinnedArr.optInt(i)]])
+            return out
         }
 
         fun <T> reorderByIds(
@@ -1076,35 +1150,80 @@ class TabManager(
             idOf: (T) -> String,
             isPinned: (T) -> Boolean
         ): List<T> {
-            val byId = items.associateBy(idOf)
-            val seen = HashSet<String>()
-            val ordered = orderedIds.mapNotNull { id -> byId[id]?.takeIf { seen.add(id) } }
-            val rest = items.filter { idOf(it) !in seen }
-            val all = ordered + rest
-            return all.filter(isPinned) + all.filterNot(isPinned)
+            if (!RustCore.available) {
+                val byId = items.associateBy(idOf)
+                val seen = HashSet<String>()
+                val ordered = orderedIds.mapNotNull { id -> byId[id]?.takeIf { seen.add(id) } }
+                val rest = items.filter { idOf(it) !in seen }
+                val all = ordered + rest
+                return all.filter(isPinned) + all.filterNot(isPinned)
+            }
+            val arr = RustCore.callArray(
+                "tabs.reorderByIds",
+                JSONObject()
+                    .put("ids", JSONArray().apply { items.forEach { put(idOf(it)) } })
+                    .put("pinned", JSONArray().apply { items.forEach { put(isPinned(it)) } })
+                    .put("orderedIds", JSONArray().apply { orderedIds.forEach { put(it) } }),
+                "indices"
+            )
+            return List(arr.length()) { items[arr.optInt(it)] }
         }
 
         fun filterTabsByQuery(tabs: List<BrowserTab>, query: String): List<BrowserTab> {
             val clean = query.trim()
             if (clean.isEmpty()) return tabs
-            return tabs.filter { tab ->
-                tab.title.contains(clean, ignoreCase = true) ||
-                    tab.url.contains(clean, ignoreCase = true)
+            if (!RustCore.available) {
+                return tabs.filter { tab ->
+                    tab.title.contains(clean, ignoreCase = true) ||
+                        tab.url.contains(clean, ignoreCase = true)
+                }
             }
+            val arr = RustCore.callArray(
+                "tabs.filterByQuery",
+                JSONObject()
+                    .put("titles", JSONArray().apply { tabs.forEach { put(it.title) } })
+                    .put("urls", JSONArray().apply { tabs.forEach { put(it.url) } })
+                    .put("query", clean),
+                "indices"
+            )
+            return List(arr.length()) { tabs[arr.optInt(it)] }
         }
 
         fun shouldAutoRecoverCrash(
             previousCrashCountInWindow: Int,
             elapsedSinceLastCrashMs: Long,
             crashWindowMs: Long = 15_000L
-        ): Boolean = elapsedSinceLastCrashMs > crashWindowMs || previousCrashCountInWindow < 1
+        ): Boolean {
+            if (!RustCore.available) {
+                return elapsedSinceLastCrashMs > crashWindowMs || previousCrashCountInWindow < 1
+            }
+            return RustCore.callBool(
+                "tabs.shouldAutoRecoverCrash",
+                JSONObject()
+                    .put("previousCrashCountInWindow", previousCrashCountInWindow)
+                    .put("elapsedSinceLastCrashMs", elapsedSinceLastCrashMs)
+                    .put("crashWindowMs", crashWindowMs)
+            )
+        }
 
         fun shouldThrottlePopupBurst(
             recentTimestampsMs: Collection<Long>,
             nowMs: Long,
             windowMs: Long = 3_000L,
             maxPopupsInWindow: Int = 2
-        ): Boolean = recentTimestampsMs.count { (nowMs - it) in 0..windowMs } >= maxPopupsInWindow
+        ): Boolean {
+            if (!RustCore.available) {
+                return recentTimestampsMs.count { (nowMs - it) in 0..windowMs } >= maxPopupsInWindow
+            }
+            return RustCore.callBool(
+                "tabs.shouldThrottlePopupBurst",
+                JSONObject()
+                    .put("timestampsMs", JSONArray(recentTimestampsMs.toList()))
+                    .put("nowMs", nowMs)
+                    .put("windowMs", windowMs)
+                    .put("maxPopupsInWindow", maxPopupsInWindow)
+            )
+        }
 
         /**
          * Popup-burst decision for `onNewSession`. Google sign-in popups
@@ -1117,9 +1236,19 @@ class TabManager(
             uri: String?,
             recentTimestampsMs: Collection<Long>,
             nowMs: Long
-        ): Boolean =
-            !AdblockRuleMatcher.isGoogleSignInHost(uri) &&
+        ): Boolean {
+            if (RustCore.available) {
+                return RustCore.callBool(
+                    "tabs.shouldThrottleNewSessionPopup",
+                    JSONObject()
+                        .put("uri", uri ?: JSONObject.NULL)
+                        .put("timestampsMs", JSONArray(recentTimestampsMs.toList()))
+                        .put("nowMs", nowMs)
+                )
+            }
+            return !AdblockRuleMatcher.isGoogleSignInHost(uri) &&
                 shouldThrottlePopupBurst(recentTimestampsMs, nowMs)
+        }
 
         fun buildLoadErrorHtml(
             uri: String?,
@@ -1128,6 +1257,35 @@ class TabManager(
             retrying: Boolean = false,
             attempt: Int = 0
         ): String {
+            if (RustCore.available) {
+                val kind = when (errorCode) {
+                    WebRequestError.ERROR_HTTPS_ONLY -> "HTTPS_ONLY"
+                    WebRequestError.ERROR_BAD_HSTS_CERT,
+                    WebRequestError.ERROR_SECURITY_SSL,
+                    WebRequestError.ERROR_SECURITY_BAD_CERT -> "BAD_CERT"
+                    WebRequestError.ERROR_UNKNOWN_HOST,
+                    WebRequestError.ERROR_OFFLINE -> "UNKNOWN_HOST"
+                    WebRequestError.ERROR_NET_TIMEOUT -> "TIMEOUT"
+                    WebRequestError.ERROR_CONNECTION_REFUSED -> "REFUSED"
+                    else -> "OTHER"
+                }
+                val category = when (errorCategory) {
+                    WebRequestError.ERROR_CATEGORY_SECURITY -> "SECURITY"
+                    WebRequestError.ERROR_CATEGORY_NETWORK -> "NETWORK"
+                    else -> "OTHER"
+                }
+                return RustCore.callString(
+                    "tabs.buildLoadErrorHtml",
+                    JSONObject()
+                        .put("uri", uri ?: JSONObject.NULL)
+                        .put("kind", kind)
+                        .put("category", category)
+                        .put("errorCode", errorCode)
+                        .put("retrying", retrying)
+                        .put("attempt", attempt),
+                    "html"
+                )
+            }
             val (heading, subtitle) = when (errorCode) {
                 WebRequestError.ERROR_HTTPS_ONLY ->
                     "HTTPS-Only Protection Blocked This Page" to

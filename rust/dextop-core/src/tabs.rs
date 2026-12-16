@@ -1,0 +1,535 @@
+//! Port of the pure companion logic of Kotlin `TabManager`: hibernation
+//! victim ordering, bulk-close targets, pin/reorder grouping, tab-search
+//! filtering, desktop auto-sync, crash-recovery circuit breaker, popup
+//! burst guards, viewport-mode naming, and the load-error HTML page.
+//!
+//! The `TabManager` class itself (GeckoSession lifecycles, delegates,
+//! persistence) stays in the Kotlin shell; these stateless decisions are
+//! the testable core the Kotlin tests exercise through the facades.
+//! GeckoView numeric constants (WebRequestError, ContentBlocking,
+//! viewport modes) stay single-sourced in Kotlin: Rust receives symbolic
+//! kinds or the constant values as arguments.
+
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone)]
+pub struct HibernateCandidate {
+    pub id: String,
+    pub is_active: bool,
+    pub is_pinned: bool,
+    pub is_loading: bool,
+    pub is_media_playing: bool,
+    pub last_active_at_ms: i64,
+}
+
+/// LRU-ordered hibernation victims: excludes active/pinned/loading tabs (and
+/// media-playing tabs unless [include_media]), oldest lastActiveAtMs first.
+pub fn order_hibernate_victims(candidates: &[HibernateCandidate], include_media: bool) -> Vec<String> {
+    let mut eligible: Vec<&HibernateCandidate> = candidates
+        .iter()
+        .filter(|c| {
+            !c.is_active && !c.is_pinned && !c.is_loading && (include_media || !c.is_media_playing)
+        })
+        .collect();
+    eligible.sort_by_key(|c| c.last_active_at_ms);
+    eligible.iter().map(|c| c.id.clone()).collect()
+}
+
+/// Indices closed by a bulk-close: unpinned items left/right of (or other
+/// than) the anchor. Out-of-range anchors close nothing.
+pub fn bulk_close_indices(pinned: &[bool], anchor_idx: i64, direction: &str) -> Vec<usize> {
+    if anchor_idx < 0 || anchor_idx as usize >= pinned.len() {
+        return Vec::new();
+    }
+    let anchor = anchor_idx as usize;
+    pinned
+        .iter()
+        .enumerate()
+        .filter(|(index, &is_pinned)| {
+            if is_pinned {
+                return false;
+            }
+            match direction {
+                "LEFT" => *index < anchor,
+                "RIGHT" => *index > anchor,
+                _ => *index != anchor, // OTHERS
+            }
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Partitions remaining (non-toggled) positions into pinned-first groups,
+/// preserving relative order inside each group. The caller inserts the
+/// toggled item between the two groups, mirroring the Kotlin original.
+pub fn partition_after_pin_toggle(pinned_remaining: &[bool]) -> (Vec<usize>, Vec<usize>) {
+    let mut pinned = Vec::new();
+    let mut unpinned = Vec::new();
+    for (i, &is_pinned) in pinned_remaining.iter().enumerate() {
+        if is_pinned {
+            pinned.push(i);
+        } else {
+            unpinned.push(i);
+        }
+    }
+    (pinned, unpinned)
+}
+
+/// Applies a drag order (`ordered_ids`) to `ids`, then groups pinned first.
+/// Unknown ids are ignored, duplicates apply once, unmentioned tabs keep
+/// their relative order at the end (then pin-grouped). Returns positions.
+pub fn reorder_by_ids(ids: &[String], pinned: &[bool], ordered_ids: &[String]) -> Vec<usize> {
+    let mut by_id: HashMap<&str, usize> = HashMap::new();
+    for (i, id) in ids.iter().enumerate() {
+        by_id.insert(id.as_str(), i); // last wins, like Kotlin associateBy
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut ordered: Vec<usize> = Vec::new();
+    for wanted in ordered_ids {
+        if let Some(&pos) = by_id.get(wanted.as_str()) {
+            if seen.insert(wanted.as_str()) {
+                ordered.push(pos);
+            }
+        }
+    }
+    let rest: Vec<usize> = ids
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| !seen.contains(id.as_str()))
+        .map(|(i, _)| i)
+        .collect();
+    let all: Vec<usize> = ordered.into_iter().chain(rest).collect();
+    let mut out: Vec<usize> = all.iter().copied().filter(|&i| pinned[i]).collect();
+    out.extend(all.iter().copied().filter(|&i| !pinned[i]));
+    out
+}
+
+/// Indices of tabs whose title or URL contains the query (case-insensitive).
+/// Blank queries match everything.
+pub fn filter_tab_indices(titles: &[String], urls: &[String], query: &str) -> Vec<usize> {
+    let clean = query.trim();
+    if clean.is_empty() {
+        return (0..titles.len()).collect();
+    }
+    let needle = clean.to_lowercase();
+    titles
+        .iter()
+        .zip(urls.iter())
+        .enumerate()
+        .filter(|(_, (title, url))| {
+            title.to_lowercase().contains(&needle) || url.to_lowercase().contains(&needle)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+pub fn should_auto_sync_tab(has_manual_override: bool, tab_desktop_mode: bool, target_desktop_mode: bool) -> bool {
+    !has_manual_override && tab_desktop_mode != target_desktop_mode
+}
+
+pub fn should_auto_recover_crash(
+    previous_crash_count_in_window: i64,
+    elapsed_since_last_crash_ms: i64,
+    crash_window_ms: i64,
+) -> bool {
+    elapsed_since_last_crash_ms > crash_window_ms || previous_crash_count_in_window < 1
+}
+
+pub fn should_throttle_popup_burst(
+    recent_timestamps_ms: &[i64],
+    now_ms: i64,
+    window_ms: i64,
+    max_popups_in_window: i64,
+) -> bool {
+    recent_timestamps_ms
+        .iter()
+        .filter(|&&ts| (0..=window_ms).contains(&(now_ms - ts)))
+        .count() as i64
+        >= max_popups_in_window
+}
+
+/// Popup-burst decision for `onNewSession`. Google sign-in popups
+/// (accounts.google.*) are exempt — see `adblock::is_google_sign_in_host`.
+pub fn should_throttle_new_session_popup(
+    uri: Option<&str>,
+    recent_timestamps_ms: &[i64],
+    now_ms: i64,
+) -> bool {
+    !crate::adblock::is_google_sign_in_host(uri)
+        && should_throttle_popup_burst(recent_timestamps_ms, now_ms, 3_000, 2)
+}
+
+pub fn viewport_mode_name(desktop_mode: bool) -> &'static str {
+    if desktop_mode {
+        "desktop"
+    } else {
+        "mobile"
+    }
+}
+
+/// Gecko ContentBlocking policy resolution. GeckoView constant values are
+/// passed in by the Kotlin facade (single source of truth in GeckoView);
+/// the combination logic — including the deliberate exclusion of the
+/// CONTENT category that breaks script/font CDNs in standalone GeckoView —
+/// lives here.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContentBlockingSpec {
+    pub anti_tracking: i64,
+    pub etp_level: i64,
+    pub etp_category: i64,
+    pub strict_social_tracking_protection: bool,
+    pub cookie_purging: bool,
+    pub query_parameter_stripping_enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ContentBlockingConstants {
+    pub at_default: i64,
+    pub at_strict: i64,
+    pub at_content: i64,
+    pub at_stp: i64,
+    pub at_fingerprinting: i64,
+    pub etp_strict: i64,
+    pub etp_default: i64,
+    pub cat_custom: i64,
+    pub cat_standard: i64,
+}
+
+pub fn resolve_content_blocking_spec(
+    strict_etp: bool,
+    fingerprinting_off: bool,
+    c: &ContentBlockingConstants,
+) -> ContentBlockingSpec {
+    let fp_flag = if !fingerprinting_off { c.at_fingerprinting } else { 0 };
+    let strict_anti_tracking = (c.at_strict & !c.at_content) | c.at_stp;
+    let anti_tracking = (if strict_etp { strict_anti_tracking } else { c.at_default }) | fp_flag;
+    ContentBlockingSpec {
+        anti_tracking,
+        etp_level: if strict_etp { c.etp_strict } else { c.etp_default },
+        etp_category: if strict_etp { c.cat_custom } else { c.cat_standard },
+        strict_social_tracking_protection: strict_etp,
+        cookie_purging: strict_etp,
+        query_parameter_stripping_enabled: strict_etp,
+    }
+}
+
+pub const LOAD_RETRY_DELAY_MS: i64 = 2_000;
+pub const MAX_LOAD_RETRY: i64 = 2;
+
+pub fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Builds the GeckoView load-error page. [kind] is one of HTTPS_ONLY,
+/// BAD_CERT, UNKNOWN_HOST, TIMEOUT, REFUSED, OTHER (mapped from
+/// WebRequestError codes by the Kotlin facade); [category] is SECURITY,
+/// NETWORK, or OTHER and only consulted for OTHER.
+pub fn build_load_error_html(
+    uri: Option<&str>,
+    kind: &str,
+    category: &str,
+    error_code: i64,
+    retrying: bool,
+    attempt: i64,
+) -> String {
+    let (heading, subtitle): (&str, String) = match kind {
+        "HTTPS_ONLY" => (
+            "HTTPS-Only Protection Blocked This Page",
+            "This site does not support an encrypted HTTPS connection, and HTTPS-Only protection is enabled for this session.".to_string(),
+        ),
+        "BAD_CERT" => (
+            "Connection Not Trusted",
+            "The security certificate for this site could not be verified. Check your network connection or device clock.".to_string(),
+        ),
+        "UNKNOWN_HOST" => (
+            "You Appear to Be Offline",
+            "Could not resolve or reach this host. Check your Wi-Fi or mobile data connection.".to_string(),
+        ),
+        "TIMEOUT" => (
+            "Connection Timed Out",
+            "The server took too long to respond.".to_string(),
+        ),
+        "REFUSED" => (
+            "Connection Refused",
+            "The remote server actively refused the connection.".to_string(),
+        ),
+        _ => match category {
+            "SECURITY" => (
+                "Secure Connection Error",
+                format!("A security policy prevented loading this page (code {error_code})."),
+            ),
+            "NETWORK" => (
+                "Network Error",
+                format!("A network failure interrupted this page load (code {error_code})."),
+            ),
+            _ => (
+                "Unable to Load Page",
+                format!("GeckoView encountered an error loading this address (code {error_code})."),
+            ),
+        },
+    };
+
+    let uri_text = uri.unwrap_or("");
+    let safe_uri_text = escape_html(if uri_text.trim().is_empty() {
+        "unknown"
+    } else {
+        uri_text
+    });
+    let lower_uri = uri_text.to_lowercase();
+    let can_retry_directly = uri.is_some()
+        && (lower_uri.starts_with("http://") || lower_uri.starts_with("https://"));
+    let retry_href = if can_retry_directly {
+        escape_html(uri_text)
+    } else {
+        String::new()
+    };
+    let retry_button = if !retry_href.is_empty() {
+        format!("<a class=\"btn\" href=\"{retry_href}\">Coba Lagi</a>")
+    } else {
+        String::new()
+    };
+    let auto_retry_notice = if retrying && attempt <= MAX_LOAD_RETRY {
+        format!(
+            "<p style=\"font-size:12px;color:#2563eb;margin-top:12px;\">Mencoba otomatis dalam {} detik (percobaan {}/{})…</p>",
+            LOAD_RETRY_DELAY_MS / 1000,
+            attempt,
+            MAX_LOAD_RETRY
+        )
+    } else {
+        String::new()
+    };
+
+    format!(
+        "<!DOCTYPE html>\n\
+        <html>\n\
+        <head>\n\
+            <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n\
+            <title>{heading}</title>\n\
+            <style>\n\
+                :root {{ color-scheme: light dark; }}\n\
+                body {{\n\
+                    font-family: system-ui, -apple-system, sans-serif;\n\
+                    margin: 0; padding: 32px 20px;\n\
+                    display: flex; justify-content: center; align-items: center; min-height: 75vh;\n\
+                    background: #f3f5f8; color: #121721;\n\
+                }}\n\
+                .card {{\n\
+                    max-width: 520px; width: 100%; background: #fff;\n\
+                    border-radius: 14px; padding: 24px; box-shadow: 0 6px 24px rgba(0,0,0,0.08);\n\
+                }}\n\
+                h1 {{ font-size: 20px; margin: 0 0 10px 0; }}\n\
+                p {{ font-size: 14px; line-height: 1.5; color: #566074; margin: 0 0 14px 0; }}\n\
+                .url {{ font-family: monospace; font-size: 12px; word-break: break-all; background: #e7ebf1; padding: 8px 10px; border-radius: 8px; margin-bottom: 18px; }}\n\
+                .btn {{\n\
+                    display: inline-block; background: #2563eb; color: #fff; text-decoration: none;\n\
+                    padding: 10px 18px; border-radius: 8px; font-weight: 600; font-size: 14px;\n\
+                }}\n\
+                @media (prefers-color-scheme: dark) {{\n\
+                    body {{ background: #11161f; color: #eef2f7; }}\n\
+                    .card {{ background: #1a2230; }}\n\
+                    p {{ color: #a7b3c6; }}\n\
+                    .url {{ background: #252f42; color: #cfd8e3; }}\n\
+                }}\n\
+            </style>\n\
+        </head>\n\
+        <body>\n\
+            <div class=\"card\">\n\
+                <h1>{heading}</h1>\n\
+                <p>{subtitle}</p>\n\
+                <div class=\"url\">{safe_uri_text}</div>\n\
+                {auto_retry_notice}\n\
+                {retry_button}\n\
+            </div>\n\
+        </body>\n\
+        </html>"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cand(id: &str, last: i64, active: bool, pinned: bool, loading: bool, media: bool) -> HibernateCandidate {
+        HibernateCandidate {
+            id: id.to_string(),
+            is_active: active,
+            is_pinned: pinned,
+            is_loading: loading,
+            is_media_playing: media,
+            last_active_at_ms: last,
+        }
+    }
+
+    // Ported from HibernateSelectionTest.kt
+    #[test]
+    fn hibernate_excludes_active_pinned_loading_media() {
+        let candidates = vec![
+            cand("active", 100, true, false, false, false),
+            cand("pinned", 90, false, true, false, false),
+            cand("loading", 80, false, false, true, false),
+            cand("media", 70, false, false, false, true),
+            cand("plain", 60, false, false, false, false),
+        ];
+        assert_eq!(order_hibernate_victims(&candidates, false), vec!["plain"]);
+    }
+
+    #[test]
+    fn hibernate_include_media_and_lru() {
+        let candidates = vec![
+            cand("media", 70, false, false, false, true),
+            cand("pinned-media", 60, false, true, false, true),
+            cand("plain", 50, false, false, false, false),
+        ];
+        assert_eq!(order_hibernate_victims(&candidates, true), vec!["plain", "media"]);
+
+        let lru = vec![
+            cand("newest", 300, false, false, false, false),
+            cand("oldest", 100, false, false, false, false),
+            cand("middle", 200, false, false, false, false),
+            cand("never-active", 0, false, false, false, false),
+        ];
+        assert_eq!(
+            order_hibernate_victims(&lru, false),
+            vec!["never-active", "oldest", "middle", "newest"]
+        );
+        assert!(order_hibernate_victims(&[], true).is_empty());
+    }
+
+    // Ported from TabManagementTest.kt pure cases
+    #[test]
+    fn bulk_close_respects_pinned() {
+        // items: [p1(pinned), u1, u2, u3], anchor on u2 (index 2)
+        let pinned = [true, false, false, false];
+        assert_eq!(bulk_close_indices(&pinned, 2, "LEFT"), vec![1]);
+        assert_eq!(bulk_close_indices(&pinned, 2, "RIGHT"), vec![3]);
+        assert_eq!(bulk_close_indices(&pinned, 2, "OTHERS"), vec![1, 3]);
+        assert!(bulk_close_indices(&pinned, 99, "LEFT").is_empty());
+    }
+
+    #[test]
+    fn pin_toggle_partition_and_reorder_by_ids() {
+        // After toggling u1 pinned: remaining [p1(p), u2(u)] -> pinned [0], unpinned [1]
+        let (p, u) = partition_after_pin_toggle(&[true, false]);
+        assert_eq!(p, vec![0]);
+        assert_eq!(u, vec![1]);
+
+        // reorderByIds: items [p1,p2,u1,u2] pinned [p1,p2], drag order [u2,u1,...]
+        let ids: Vec<String> = ["p1", "p2", "u1", "u2"].iter().map(|s| s.to_string()).collect();
+        let pin = [true, true, false, false];
+        let order = reorder_by_ids(&ids, &pin, &["u2".to_string(), "u1".to_string()]);
+        let names: Vec<&str> = order.iter().map(|&i| ids[i].as_str()).collect();
+        assert_eq!(names, vec!["p1", "p2", "u2", "u1"]);
+
+        // Unknown ids ignored, missing appended: items [a,b,c] none pinned, order [c,x]
+        let ids2: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        let order2 = reorder_by_ids(&ids2, &[false, false, false], &["c".to_string(), "x".to_string()]);
+        let names2: Vec<&str> = order2.iter().map(|&i| ids2[i].as_str()).collect();
+        assert_eq!(names2, vec!["c", "a", "b"]);
+    }
+
+    #[test]
+    fn filter_tabs_by_query() {
+        let titles = vec!["GitHub".to_string(), "News".to_string()];
+        let urls = vec!["https://github.com".to_string(), "https://news.site".to_string()];
+        assert_eq!(filter_tab_indices(&titles, &urls, "git"), vec![0]);
+        assert_eq!(filter_tab_indices(&titles, &urls, "  "), vec![0, 1]);
+        assert!(filter_tab_indices(&titles, &urls, "zzz").is_empty());
+    }
+
+    #[test]
+    fn auto_sync_crash_and_popup_guards() {
+        assert!(!should_auto_sync_tab(true, false, true));
+        assert!(should_auto_sync_tab(false, false, true));
+        assert!(!should_auto_sync_tab(false, true, true));
+
+        assert!(should_auto_recover_crash(0, i64::MAX, 15_000));
+        assert!(!should_auto_recover_crash(1, 2_000, 15_000));
+        assert!(should_auto_recover_crash(2, 20_000, 15_000));
+
+        let now = 10_000;
+        assert!(!should_throttle_popup_burst(&[8_500], now, 3_000, 2));
+        assert!(should_throttle_popup_burst(&[8_500, 9_200], now, 3_000, 2));
+        assert!(!should_throttle_popup_burst(&[1_000, 2_000, 9_500], now, 3_000, 2));
+
+        // Google sign-in popups exempt even under burst
+        assert!(!should_throttle_new_session_popup(
+            Some("https://accounts.google.com/o/oauth2/auth"),
+            &[9_000, 9_500],
+            now
+        ));
+        assert!(should_throttle_new_session_popup(
+            Some("https://ads.example.com/pop"),
+            &[9_000, 9_500],
+            now
+        ));
+    }
+
+    #[test]
+    fn error_html_escapes_and_hides_js_href() {
+        let html = build_load_error_html(
+            Some("https://example.com/<script>alert(1)</script>"),
+            "HTTPS_ONLY",
+            "OTHER",
+            0,
+            false,
+            0,
+        );
+        assert!(html.contains("HTTPS-Only Protection Blocked This Page"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!html.contains("<script>alert(1)</script>"));
+
+        let unsafe_uri = build_load_error_html(Some("javascript:alert(1)"), "OTHER", "NETWORK", 42, false, 0);
+        assert!(unsafe_uri.contains("Network Error"));
+        assert!(unsafe_uri.contains("(code 42)"));
+        assert!(!unsafe_uri.contains("href=\"javascript:"));
+        assert!(!unsafe_uri.contains("Coba Lagi"));
+
+        let retry = build_load_error_html(Some("https://example.com/"), "TIMEOUT", "OTHER", 0, true, 1);
+        assert!(retry.contains("href=\"https://example.com/\""));
+        assert!(retry.contains("percobaan 1/2"));
+    }
+
+    #[test]
+    fn content_blocking_spec_excludes_content_category() {
+        let c = ContentBlockingConstants {
+            at_default: 0b000_1111,
+            at_strict: 0b111_1111,
+            at_content: 0b000_1000,
+            at_stp: 0b1_0000_0000,
+            at_fingerprinting: 0b10_0000_0000,
+            etp_strict: 2,
+            etp_default: 1,
+            cat_custom: 3,
+            cat_standard: 4,
+        };
+        let standard = resolve_content_blocking_spec(false, false, &c);
+        assert_eq!(standard.anti_tracking & c.at_content, 0);
+        assert_eq!(standard.etp_level, c.etp_default);
+        assert_eq!(standard.etp_category, c.cat_standard);
+        assert_ne!(standard.anti_tracking & c.at_fingerprinting, 0);
+
+        let strict = resolve_content_blocking_spec(true, false, &c);
+        assert_eq!(strict.anti_tracking & c.at_content, 0);
+        assert_ne!(strict.anti_tracking & c.at_stp, 0);
+        assert_eq!(strict.etp_level, c.etp_strict);
+        assert_eq!(strict.etp_category, c.cat_custom);
+        assert!(strict.strict_social_tracking_protection && strict.cookie_purging && strict.query_parameter_stripping_enabled);
+    }
+
+    #[test]
+    fn viewport_mode_names() {
+        assert_eq!(viewport_mode_name(true), "desktop");
+        assert_eq!(viewport_mode_name(false), "mobile");
+    }
+}

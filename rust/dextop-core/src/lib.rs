@@ -6,6 +6,7 @@
 //! boundary base64-encoded. Stateful objects (PiecePicker) are referenced
 //! by opaque i64 handles owned by a process-wide registry.
 
+pub mod abp_engine;
 pub mod adblock;
 pub mod dex;
 pub mod download_planner;
@@ -13,6 +14,7 @@ pub mod mcp;
 pub mod sha1;
 pub mod sha256;
 pub mod sponsorblock;
+pub mod tabs;
 pub mod torrent;
 pub mod update;
 pub mod url_resolver;
@@ -900,8 +902,193 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             Ok(json!({"wanted": torrent::wanted_pieces_for_files(&meta, &wanted_files)}))
         }
 
+        // ABP filter compilation
+        "abp.parseAndCompile" => {
+            let sources: Vec<(String, String)> = args
+                .get("sources")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|o| {
+                            (
+                                o.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                o.get("rawText").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let revision = arg_str(args, "revision").unwrap_or_default();
+            let compiled = abp_engine::parse_and_compile(&sources, &revision);
+            let pairs_json = |pairs: &[(String, Vec<String>)]| {
+                pairs
+                    .iter()
+                    .map(|(d, sels)| json!([d, sels]))
+                    .collect::<Vec<_>>()
+            };
+            Ok(json!({
+                "snapshot": {
+                    "compiledNetworkTsv": compiled.compiled_network_tsv,
+                    "genericSelectorsText": compiled.generic_selectors_text,
+                    "networkRuleCount": compiled.network_rule_count,
+                    "genericCosmeticCount": compiled.generic_cosmetic_count,
+                    "specificCosmeticCount": compiled.specific_cosmetic_count,
+                    "specificRulesByDomain": pairs_json(&compiled.specific_rules_by_domain),
+                    "specificExceptionsByDomain": pairs_json(&compiled.specific_exceptions_by_domain),
+                    "excludedRulesByDomain": pairs_json(&compiled.excluded_rules_by_domain),
+                    "globalCosmeticExceptions": compiled.global_cosmetic_exceptions,
+                }
+            }))
+        }
+
+        // TabManager pure decisions
+        "tabs.orderHibernateVictims" => {
+            let candidates: Vec<tabs::HibernateCandidate> = args
+                .get("candidates")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|o| tabs::HibernateCandidate {
+                            id: o.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                            is_active: o.get("isActive").and_then(|x| x.as_bool()).unwrap_or(false),
+                            is_pinned: o.get("isPinned").and_then(|x| x.as_bool()).unwrap_or(false),
+                            is_loading: o.get("isLoading").and_then(|x| x.as_bool()).unwrap_or(false),
+                            is_media_playing: o.get("isMediaPlaying").and_then(|x| x.as_bool()).unwrap_or(false),
+                            last_active_at_ms: o.get("lastActiveAtMs").and_then(|x| x.as_i64()).unwrap_or(0),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(json!({
+                "ids": tabs::order_hibernate_victims(&candidates, arg_bool(args, "includeMedia"))
+            }))
+        }
+        "tabs.bulkCloseIndices" => {
+            let pinned = bool_array_arg(args, "pinned");
+            Ok(json!({
+                "indices": tabs::bulk_close_indices(&pinned, arg_i64(args, "anchorIdx")?, &arg_str(args, "direction")?)
+            }))
+        }
+        "tabs.partitionAfterPinToggle" => {
+            let pinned = bool_array_arg(args, "pinnedRemaining");
+            let (p, u) = tabs::partition_after_pin_toggle(&pinned);
+            Ok(json!({"pinnedIndices": p, "unpinnedIndices": u}))
+        }
+        "tabs.reorderByIds" => {
+            let ids: Vec<String> = args
+                .get("ids")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            let pinned = bool_array_arg(args, "pinned");
+            let ordered_ids: Vec<String> = args
+                .get("orderedIds")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            Ok(json!({"indices": tabs::reorder_by_ids(&ids, &pinned, &ordered_ids)}))
+        }
+        "tabs.filterByQuery" => {
+            let to_strings = |key: &str| -> Vec<String> {
+                args.get(key)
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                    .unwrap_or_default()
+            };
+            let titles = to_strings("titles");
+            let urls = to_strings("urls");
+            Ok(json!({
+                "indices": tabs::filter_tab_indices(&titles, &urls, &arg_str(args, "query")?)
+            }))
+        }
+        "tabs.shouldAutoSync" => Ok(json!({
+            "result": tabs::should_auto_sync_tab(
+                arg_bool(args, "hasManualOverride"),
+                arg_bool(args, "tabDesktopMode"),
+                arg_bool(args, "targetDesktopMode")
+            )
+        })),
+        "tabs.shouldAutoRecoverCrash" => Ok(json!({
+            "result": tabs::should_auto_recover_crash(
+                arg_i64(args, "previousCrashCountInWindow")?,
+                arg_i64(args, "elapsedSinceLastCrashMs")?,
+                arg_i64_default(args, "crashWindowMs", 15_000)
+            )
+        })),
+        "tabs.shouldThrottlePopupBurst" => {
+            let timestamps = i64_array_arg(args, "timestampsMs");
+            Ok(json!({
+                "result": tabs::should_throttle_popup_burst(
+                    &timestamps,
+                    arg_i64(args, "nowMs")?,
+                    arg_i64_default(args, "windowMs", 3_000),
+                    arg_i64_default(args, "maxPopupsInWindow", 2)
+                )
+            }))
+        }
+        "tabs.shouldThrottleNewSessionPopup" => {
+            let timestamps = i64_array_arg(args, "timestampsMs");
+            Ok(json!({
+                "result": tabs::should_throttle_new_session_popup(
+                    arg_opt_str(args, "uri").as_deref(),
+                    &timestamps,
+                    arg_i64(args, "nowMs")?
+                )
+            }))
+        }
+        "tabs.viewportMode" => Ok(json!({
+            "mode": tabs::viewport_mode_name(arg_bool(args, "desktop"))
+        })),
+        "tabs.buildLoadErrorHtml" => Ok(json!({
+            "html": tabs::build_load_error_html(
+                arg_opt_str(args, "uri").as_deref(),
+                &arg_str(args, "kind")?,
+                &arg_str(args, "category")?,
+                arg_i64(args, "errorCode")?,
+                arg_bool(args, "retrying"),
+                arg_i64_default(args, "attempt", 0)
+            )
+        })),
+        "adblock.contentBlockingSpec" => {
+            let c_values = arg_obj(args, "constants")?;
+            let get = |k: &str| c_values.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
+            let constants = tabs::ContentBlockingConstants {
+                at_default: get("atDefault"),
+                at_strict: get("atStrict"),
+                at_content: get("atContent"),
+                at_stp: get("atStp"),
+                at_fingerprinting: get("atFingerprinting"),
+                etp_strict: get("etpStrict"),
+                etp_default: get("etpDefault"),
+                cat_custom: get("catCustom"),
+                cat_standard: get("catStandard"),
+            };
+            let spec = tabs::resolve_content_blocking_spec(
+                arg_bool(args, "strictEtp"),
+                arg_bool(args, "fingerprintingOff"),
+                &constants,
+            );
+            Ok(json!({
+                "spec": {
+                    "antiTracking": spec.anti_tracking,
+                    "etpLevel": spec.etp_level,
+                    "etpCategory": spec.etp_category,
+                    "strictSocialTrackingProtection": spec.strict_social_tracking_protection,
+                    "cookiePurging": spec.cookie_purging,
+                    "queryParameterStrippingEnabled": spec.query_parameter_stripping_enabled,
+                }
+            }))
+        }
+
         other => Err(format!("unknown method: {other}")),
     }
+}
+
+fn i64_array_arg(args: &Value, key: &str) -> Vec<i64> {
+    args.get(key)
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+        .unwrap_or_default()
 }
 
 fn parse_chunks(args: &Value) -> Result<Vec<download_planner::DownloadChunk>, String> {

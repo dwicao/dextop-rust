@@ -379,6 +379,33 @@ class AdblockManager(context: Context) {
          * `cdn.jsdelivr.net` (`video.js`) and `fonts.gstatic.com`.
          */
         fun resolveContentBlockingSpec(status: AdblockStatus): ContentBlockingSpec {
+            if (com.dextop.rust.RustCore.available) {
+                val constants = org.json.JSONObject()
+                    .put("atDefault", ContentBlocking.AntiTracking.DEFAULT)
+                    .put("atStrict", ContentBlocking.AntiTracking.STRICT)
+                    .put("atContent", ContentBlocking.AntiTracking.CONTENT)
+                    .put("atStp", ContentBlocking.AntiTracking.STP)
+                    .put("atFingerprinting", ContentBlocking.AntiTracking.FINGERPRINTING)
+                    .put("etpStrict", ContentBlocking.EtpLevel.STRICT)
+                    .put("etpDefault", ContentBlocking.EtpLevel.DEFAULT)
+                    .put("catCustom", ContentBlocking.EtpCategory.CUSTOM)
+                    .put("catStandard", ContentBlocking.EtpCategory.STANDARD)
+                val spec = com.dextop.rust.RustCore.call(
+                    "adblock.contentBlockingSpec",
+                    org.json.JSONObject()
+                        .put("strictEtp", status.strictEtpEnabled)
+                        .put("fingerprintingOff", status.fingerprintingMode == FingerprintingMode.OFF)
+                        .put("constants", constants)
+                ).getJSONObject("spec")
+                return ContentBlockingSpec(
+                    antiTracking = spec.optInt("antiTracking"),
+                    etpLevel = spec.optInt("etpLevel"),
+                    etpCategory = spec.optInt("etpCategory"),
+                    strictSocialTrackingProtection = spec.optBoolean("strictSocialTrackingProtection"),
+                    cookiePurging = spec.optBoolean("cookiePurging"),
+                    queryParameterStrippingEnabled = spec.optBoolean("queryParameterStrippingEnabled")
+                )
+            }
             val strictEtp = status.strictEtpEnabled
             val fpFlag = if (status.fingerprintingMode != FingerprintingMode.OFF) {
                 ContentBlocking.AntiTracking.FINGERPRINTING
