@@ -105,9 +105,6 @@ class ObliviousHttpRelayBridge(
     }
 
 
-}
-
-
     /**
      * Upcall target for the Rust relay listener when a connector is
      * injected (unit tests): forwards via [upstreamConnector] and returns
