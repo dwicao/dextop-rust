@@ -244,18 +244,71 @@ pub struct DuplexEnd {
 
 /// Bidirectional copy with per-chunk flush (mirrors the Kotlin splice):
 /// when one direction ends, both sockets are shut down to unblock the peer.
-pub fn splice_io(mut a: DuplexEnd, mut b: DuplexEnd) {
+pub fn splice_io(a: DuplexEnd, b: DuplexEnd) {
+    splice_io_inner(a, b, None);
+}
+
+/// Like `splice_io`, but reads retry on would-block/timeout (with the
+/// given idle limit) instead of ending the copy. Used when one end is a
+/// `SharedStream`: its mutex must not be held across a long blocking
+/// read or the opposite direction's write can never acquire it, so the
+/// underlying socket gets a short read timeout and the copy polls,
+/// releasing the lock between attempts.
+pub fn splice_io_polling(a: DuplexEnd, b: DuplexEnd, idle_limit: std::time::Duration) {
+    splice_io_inner(a, b, Some(idle_limit));
+}
+
+fn splice_io_inner(mut a: DuplexEnd, mut b: DuplexEnd, idle_limit: Option<std::time::Duration>) {
     let ah = a.shutdown.take();
     let bh = b.shutdown.take();
     let ah2 = ah.as_ref().and_then(|s| s.try_clone().ok());
     let bh2 = bh.as_ref().and_then(|s| s.try_clone().ok());
     let down = std::thread::spawn(move || {
-        copy_stream(&mut b.reader, &mut a.writer);
+        match idle_limit {
+            Some(limit) => copy_stream_polling(&mut b.reader, &mut a.writer, limit),
+            None => copy_stream(&mut b.reader, &mut a.writer),
+        }
         shutdown_both(&ah, &bh);
     });
-    copy_stream(&mut a.reader, &mut b.writer);
+    match idle_limit {
+        Some(limit) => copy_stream_polling(&mut a.reader, &mut b.writer, limit),
+        None => copy_stream(&mut a.reader, &mut b.writer),
+    }
     shutdown_both(&ah2, &bh2);
     let _ = down.join();
+}
+
+fn copy_stream_polling(
+    src: &mut dyn Read,
+    dst: &mut dyn Write,
+    idle_limit: std::time::Duration,
+) {
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut last_progress = std::time::Instant::now();
+    loop {
+        match src.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if dst.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+                let _ = dst.flush();
+                last_progress = std::time::Instant::now();
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if last_progress.elapsed() > idle_limit {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => break,
+        }
+    }
 }
 
 fn copy_stream(src: &mut dyn Read, dst: &mut dyn Write) {

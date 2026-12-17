@@ -165,20 +165,64 @@ fn splice_client_upstream(
     upstream: AnyStream,
 ) {
     let _ = writer.set_read_timeout(Some(RELAY_IDLE_TIMEOUT));
-    upstream.set_timeouts(Some(RELAY_IDLE_TIMEOUT), Some(RELAY_IDLE_TIMEOUT));
-    let upstream_shared = SharedStream::new(upstream);
-    let up_shutdown = upstream_shared.shutdown_handle();
     let client_end = DuplexEnd {
         reader: Box::new(reader),
         writer: Box::new(writer),
         shutdown: client_shutdown,
     };
-    let up_end = DuplexEnd {
-        reader: Box::new(upstream_shared.clone_shared()),
-        writer: Box::new(upstream_shared),
-        shutdown: up_shutdown,
-    };
-    crate::http_io::splice_io(client_end, up_end);
+    match upstream {
+        AnyStream::Plain(tcp) => {
+            // Independent read/write halves via clones: no shared mutex
+            // can be held across a blocking read while the opposite
+            // direction needs to write (deadlock).
+            let _ = tcp.set_read_timeout(Some(RELAY_IDLE_TIMEOUT));
+            let _ = tcp.set_write_timeout(Some(RELAY_IDLE_TIMEOUT));
+            let up_writer = tcp.try_clone().ok();
+            let up_shutdown = tcp.try_clone().ok();
+            let mut use_polling = false;
+            let up_end = match up_writer {
+                Some(w) => DuplexEnd {
+                    reader: Box::new(tcp),
+                    writer: Box::new(w),
+                    shutdown: up_shutdown,
+                },
+                None => {
+                    // Clone failed (should not happen): shared-stream
+                    // fallback with polling reads.
+                    use_polling = true;
+                    let _ = tcp.set_read_timeout(Some(Duration::from_millis(100)));
+                    let shared = SharedStream::new(AnyStream::Plain(tcp));
+                    let shutdown = shared.shutdown_handle();
+                    DuplexEnd {
+                        reader: Box::new(shared.clone_shared()),
+                        writer: Box::new(shared),
+                        shutdown,
+                    }
+                }
+            };
+            if use_polling {
+                crate::http_io::splice_io_polling(client_end, up_end, RELAY_IDLE_TIMEOUT);
+            } else {
+                crate::http_io::splice_io(client_end, up_end);
+            }
+        }
+        tls_stream => {
+            // TLS streams cannot be split into halves; poll with a short
+            // read timeout so the shared mutex is released between reads.
+            tls_stream.set_timeouts(
+                Some(Duration::from_millis(100)),
+                Some(RELAY_IDLE_TIMEOUT),
+            );
+            let upstream_shared = SharedStream::new(tls_stream);
+            let up_shutdown = upstream_shared.shutdown_handle();
+            let up_end = DuplexEnd {
+                reader: Box::new(upstream_shared.clone_shared()),
+                writer: Box::new(upstream_shared),
+                shutdown: up_shutdown,
+            };
+            crate::http_io::splice_io_polling(client_end, up_end, RELAY_IDLE_TIMEOUT);
+        }
+    }
 }
 
 // --- SOCKS5 server side (the local client is GeckoView) -------------------
