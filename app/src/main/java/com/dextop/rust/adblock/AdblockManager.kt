@@ -562,7 +562,6 @@ class AdblockManager(context: Context) {
     private var lastOhttpUpstream: String? = null
     private var lastOhttpLocalUri: String = ""
 
-    var geminiMcpHandler: (suspend (JSONObject) -> JSONObject)? = null
     var onProfileFingerprintMutated: ((AdblockStatus) -> Unit)? = null
 
     fun attachProxyBridge(bridge: LocalProxyBridge) {
@@ -1233,27 +1232,6 @@ class AdblockManager(context: Context) {
                         .put("siteCss", res.siteCss)
                         .put("excludedSelectors", JSONArray(res.excludedGenericSelectors))
                 )
-            }
-            "geminiMcpRequest" -> {
-                val requestId = json.optString("requestId")
-                val handler = geminiMcpHandler
-                if (requestId.isBlank()) return
-                agentScope.launch {
-                    val payload = runCatching {
-                        handler?.invoke(json) ?: JSONObject()
-                            .put("ok", false)
-                            .put("output", "Gemini MCP bridge not initialized")
-                    }.getOrElse { err ->
-                        JSONObject()
-                            .put("ok", false)
-                            .put("output", err.message ?: "MCP bridge error")
-                    }
-                    val reply = JSONObject()
-                        .put("type", "geminiMcpResponse")
-                        .put("requestId", requestId)
-                        .put("payload", payload)
-                    runCatching { activePort?.postMessage(reply) }
-                }
             }
         }
     }

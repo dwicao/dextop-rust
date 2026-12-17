@@ -27,10 +27,10 @@ data class McpCallResponse(
 )
 
 /**
- * MCP JSON-RPC 2.0 codec + Gemini Web <mcp_call> protocol helpers.
+ * MCP JSON-RPC 2.0 codec + <mcp_call> protocol helpers.
  *
  * Implementation lives in Rust (`dextop-core::mcp`); this object translates
- * org.json values at the JNI seam. The HTTP transports (GeminiMcpBridge,
+ * org.json values at the JNI seam. The HTTP transports (external MCP clients via
  * DextopMcpServer) stay in Kotlin and call through here.
  */
 object McpProtocol {

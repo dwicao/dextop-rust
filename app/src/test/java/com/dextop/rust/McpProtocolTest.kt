@@ -1,6 +1,5 @@
 package com.dextop.rust
 
-import com.dextop.rust.agent.GeminiMcpBridge
 import com.dextop.rust.agent.McpProtocol
 import com.dextop.rust.mcp.DextopMcpServer
 import org.json.JSONObject
@@ -59,23 +58,18 @@ class McpProtocolTest {
         assertTrue(McpProtocol.isReadOnlyTool("workspace_search_files"))
         assertTrue(McpProtocol.isReadOnlyTool("browser_list_tabs"))
         assertTrue(McpProtocol.isReadOnlyTool("browser_get_page_snapshot"))
-        assertTrue(McpProtocol.isReadOnlyTool("gemini_web_status"))
         assertFalse(McpProtocol.isReadOnlyTool("workspace_edit_file"))
         assertFalse(McpProtocol.isReadOnlyTool("workspace_run_command"))
     }
 
     @Test
-    fun dextopMcpServer_advertisesWorkspaceAndGeminiWebTools() {
+    fun dextopMcpServer_advertisesWorkspaceTools() {
         val defs = DextopMcpServer.toolDefinitions()
         val names = buildSet {
             for (i in 0 until defs.length()) {
                 add(defs.getJSONObject(i).getString("name"))
             }
         }
-        assertTrue(names.contains("gemini_web_status"))
-        assertTrue(names.contains("gemini_web_prompt"))
-        assertTrue(names.contains("gemini_web_poll"))
-        assertTrue(names.contains("gemini_web_stop"))
         assertTrue(names.contains("workspace_read_file"))
         assertTrue(names.contains("workspace_edit_file"))
     }
@@ -96,10 +90,6 @@ class McpProtocolTest {
         assertTrue(DextopMcpServer.constantTimeBearerMatches("Bearer abc123", "abc123"))
         assertFalse(DextopMcpServer.constantTimeBearerMatches("Bearer wrong", "abc123"))
 
-        assertTrue(GeminiMcpBridge.isSafeMcpEndpointUrl("http://127.0.0.1:38901/mcp"))
-        assertTrue(GeminiMcpBridge.isSafeMcpEndpointUrl("https://mcp.example.com/mcp"))
-        assertFalse(GeminiMcpBridge.isSafeMcpEndpointUrl("http://public.example.com/mcp"))
-        assertFalse(GeminiMcpBridge.isSafeMcpEndpointUrl("file:///etc/passwd"))
     }
 
     @Test

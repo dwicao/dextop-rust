@@ -1,8 +1,8 @@
 //! Workspace-tool safety/formatting helpers, MCP endpoint URL safety,
 //! filter-list repository text helpers, and repository key scoping.
 //! Mirrors the pure parts of `LocalWorkspaceTools.kt`,
-//! `GeminiMcpBridge.kt`, `FilterListRepository.kt`, and
-//! `BrowserRepository.kt`. File IO stays in Kotlin.
+//! `FilterListRepository.kt`, and `BrowserRepository.kt`.
+//! File IO stays in Kotlin.
 
 pub const MAX_WORKSPACE_OUTPUT_CHARS: usize = 12_000;
 pub const DEFAULT_READ_LIMIT: i64 = 220;
@@ -259,8 +259,8 @@ pub fn is_destructive_command(cmd: &str) -> bool {
     false
 }
 
-/// Mirrors `GeminiMcpBridge.isSafeMcpEndpointUrl` (Java URI host semantics:
-/// a non-server-based authority yields a null host, which is rejected).
+/// Mirrors the former Kotlin endpoint-URL safety check (Java URI host
+/// semantics: a non-server-based authority yields a null host, rejected).
 pub fn is_safe_mcp_endpoint_url(raw_url: &str) -> bool {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {

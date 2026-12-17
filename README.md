@@ -6,7 +6,7 @@ windowing, with **AdShield adblocking enabled by default** — and its core
 logic implemented in **Rust**.
 
 This is the Rust conversion of [Dextop](https://github.com/dwicao/dextop).
-It is a separate app (`com.dextop.rust`, v1.8.0) that installs side-by-side
+It is a separate app (`com.dextop.rust`, v1.9.0) that installs side-by-side
 with the original Kotlin build.
 
 ## Architecture
@@ -32,8 +32,7 @@ app is a deliberate hybrid:
     mutex-guarded like the original `@Synchronized` Kotlin picker),
     tracker UDP/HTTP wire formats and compact-peer parsing
   - MCP: JSON-RPC 2.0 builders/parsers, `<mcp_call>` extraction
-    (balanced-brace, string/escape aware), read-only tool classification,
-    Gemini agent system prompt
+    (balanced-brace, string/escape aware), read-only tool classification
   - Updater: trusted-update URL policy, `version.json` and GitHub-release
     parsing, semver/GeckoView comparison, Maven metadata parsing,
     expected-SHA-256 extraction
@@ -43,8 +42,7 @@ app is a deliberate hybrid:
   and prompts, Activities/views/adapters, the built-in AdShield
   WebExtension orchestration, ABP filter-list loading/matching engine,
   multi-connection download and torrent *transports* (sockets, storage,
-  services), profile/proxy management UI, the local MCP HTTP server, and
-  the Gemini bridge transports. Each ported Kotlin object is now a thin
+  services), profile/proxy management UI, the local MCP HTTP server. Each ported Kotlin object is now a thin
   facade over `RustCore` with its original public API unchanged.
 
 Every Kotlin unit test ported with its module now exercises the Rust
@@ -85,7 +83,7 @@ Inherited from Dextop and kept verified in this port:
   plus a built-in BitTorrent engine (`magnet:`/`.torrent`, BEP9
   metadata, rarest-first pieces with SHA-1 verification; refused while a
   proxy profile is active or in Private tabs).
-- **Gemini Web agentic coding + local MCP server**
+- **Local MCP server**
   (`http://127.0.0.1:38901/mcp`, `browser_*` + `workspace_*` tools).
 - **In-app updater** backed by `version.json` + GitHub Releases of this
   repository (SHA-256 verified, FileProvider install).

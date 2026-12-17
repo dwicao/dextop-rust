@@ -11,6 +11,7 @@ pub mod adblock;
 pub mod dex;
 pub mod download_planner;
 pub mod downloader;
+pub mod files;
 pub mod fingerprint;
 pub mod http_io;
 pub mod logging;
@@ -34,7 +35,7 @@ pub mod url_resolver;
 pub mod url_rewriter;
 pub mod workspace;
 
-pub const CORE_VERSION: &str = "1.8.0";
+pub const CORE_VERSION: &str = "1.9.0";
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -343,6 +344,41 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
 
         // Store (Rust-owned persistence; see store.rs)
         "store.init" => Ok(json!({"result": store::init(&arg_str(args, "dir")?)})),
+
+        "files.rankEntries" => {
+            let raw_entries = args
+                .get("entries")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let entries: Vec<files::FileEntry> = raw_entries
+                .iter()
+                .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                .collect();
+            let mime_types = arg_str_vec(args, "mimeTypes");
+            let query = arg_opt_str(args, "query").unwrap_or_default();
+            let sort_raw = arg_opt_str(args, "sort").unwrap_or_default();
+            let offset = arg_i64_default(args, "offset", 0).max(0) as usize;
+            let limit = arg_i64_default(args, "limit", 50).max(0) as usize;
+            let (page, total) = files::rank_entries(
+                entries,
+                &mime_types,
+                &query,
+                files::SortMode::parse(&sort_raw),
+                offset,
+                limit,
+            );
+            Ok(json!({
+                "entries": page.iter().map(|e| json!({
+                    "name": e.name,
+                    "size": e.size,
+                    "mime": e.mime,
+                    "modifiedMs": e.modified_ms,
+                    "uri": e.uri,
+                })).collect::<Vec<_>>(),
+                "total": total,
+            }))
+        }
         "store.read" => {
             let name = arg_str(args, "name")?;
             Ok(json!({"json": store::doc_read(&name)?}))
@@ -2233,27 +2269,12 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 "geolocationLon": a.geolocation_lon
             }))
         }
-        "mcpbridge.isGeminiWebUrl" => Ok(json!({
-            "result": mcp::is_gemini_web_url(arg_opt_str(args, "url").as_deref())
-        })),
-        "mcpbridge.isFreshGeminiAppUrl" => Ok(json!({
-            "result": mcp::is_fresh_gemini_app_url(arg_opt_str(args, "url").as_deref())
-        })),
         "mcpbridge.resolveTabIndex" => Ok(json!({
             "index": mcp::resolve_tab_index(
                 &arg_str_vec(args, "ids"),
                 arg_opt_str(args, "activeId").as_deref(),
                 &arg_str(args, "requested").unwrap_or_default()
             )
-        })),
-        "mcpbridge.geminiSubmitJs" => Ok(json!({
-            "result": mcp::build_gemini_submit_js(&arg_str(args, "prompt")?)
-        })),
-        "mcpbridge.geminiStopJs" => Ok(json!({
-            "result": mcp::gemini_stop_js()
-        })),
-        "mcpbridge.geminiSnapshotJs" => Ok(json!({
-            "result": mcp::gemini_snapshot_js()
         })),
 
         other => Err(format!("unknown method: {other}")),

@@ -1,23 +1,38 @@
 package com.dextop.rust.ui
 
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.text.InputType
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.ArrayAdapter
+import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.documentfile.provider.DocumentFile
 import com.dextop.rust.adblock.AdblockRuleMatcher
+import com.dextop.rust.RustCore
 import com.dextop.rust.crash.WebDebugLogger
 import com.dextop.rust.data.BrowserRepository
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import org.mozilla.geckoview.AllowOrDeny
 import org.mozilla.geckoview.GeckoResult
+import org.json.JSONArray
+import org.json.JSONObject
 import org.mozilla.geckoview.GeckoSession
+import java.text.SimpleDateFormat
 import java.util.Collections
+import java.util.Date
+import java.util.Locale
 import java.util.WeakHashMap
 
 /**
@@ -30,8 +45,28 @@ class GeckoPromptHelper(
 ) {
 
     private var pendingPermissionCallback: GeckoSession.PermissionDelegate.Callback? = null
-    private var pendingFilePrompt: GeckoSession.PromptDelegate.FilePrompt? = null
-    private var pendingFileResult: GeckoResult<GeckoSession.PromptDelegate.PromptResponse>? = null
+
+    companion object {
+        // Process-wide pending file prompt: survives helper/activity
+        // recreation while a picker is open, so the result callback can
+        // always complete the prompt the web content is waiting on.
+        @Volatile private var pendingFilePrompt: GeckoSession.PromptDelegate.FilePrompt? = null
+        @Volatile private var pendingFileResult: GeckoResult<GeckoSession.PromptDelegate.PromptResponse>? = null
+
+        private const val PREFS_FILE_PICKER = "dextop_file_picker"
+        private const val KEY_TREE_URI = "tree_uri"
+        private const val MAX_PICKER_ENTRIES = 500
+    }
+
+    private var onTreeChosen: (() -> Unit)? = null
+
+    private data class PickerEntry(
+        val name: String,
+        val size: Long,
+        val mime: String,
+        val modifiedMs: Long,
+        val uri: Uri
+    )
 
     private val dialogCounts = WeakHashMap<GeckoSession, Int>()
     private val suppressedSessions: MutableSet<GeckoSession> =
@@ -48,6 +83,7 @@ class GeckoPromptHelper(
 
     private val openFileLauncher: ActivityResultLauncher<Array<String>> =
         activity.registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+            WebDebugLogger.log("FILEPROMPT", "system single result uri=$uri")
             val prompt = pendingFilePrompt
             val result = pendingFileResult
             pendingFilePrompt = null
@@ -63,6 +99,7 @@ class GeckoPromptHelper(
 
     private val openMultipleFilesLauncher: ActivityResultLauncher<Array<String>> =
         activity.registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
+            WebDebugLogger.log("FILEPROMPT", "system multiple result count=${uris.size}")
             val prompt = pendingFilePrompt
             val result = pendingFileResult
             pendingFilePrompt = null
@@ -74,6 +111,23 @@ class GeckoPromptHelper(
                     result.complete(prompt.dismiss())
                 }
             }
+        }
+
+    private val openTreeLauncher: ActivityResultLauncher<Uri?> =
+        activity.registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+            if (uri != null) {
+                runCatching {
+                    activity.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+                treePrefs().edit().putString(KEY_TREE_URI, uri.toString()).apply()
+                WebDebugLogger.log("FILEPROMPT", "tree granted uri=$uri")
+            }
+            val cb = onTreeChosen
+            onTreeChosen = null
+            cb?.invoke()
         }
 
     fun attachToSession(session: GeckoSession) {
@@ -375,21 +429,319 @@ class GeckoPromptHelper(
                 }
                 pendingFilePrompt = prompt
                 pendingFileResult = res
-                val mimeTypes = prompt.mimeTypes?.takeIf { it.isNotEmpty() } ?: arrayOf("*/*")
-                runCatching {
-                    if (prompt.type == GeckoSession.PromptDelegate.FilePrompt.Type.MULTIPLE) {
-                        openMultipleFilesLauncher.launch(mimeTypes)
-                    } else {
-                        openFileLauncher.launch(mimeTypes)
-                    }
-                }.onFailure {
-                    pendingFilePrompt = null
-                    pendingFileResult = null
-                    res.complete(prompt.dismiss())
-                }
+                val mimeTypes = sanitizeMimeTypes(prompt.mimeTypes)
+                WebDebugLogger.log(
+                    "FILEPROMPT",
+                    "type=${prompt.type} mime=${mimeTypes.joinToString(",")}"
+                )
+                showInternalPicker(prompt, mimeTypes)
                 return res
             }
         }
+
+    private fun sanitizeMimeTypes(raw: Array<String>?): Array<String> {
+        val cleaned = raw?.map { it.trim().lowercase(Locale.US) }
+            ?.filter { it.isNotEmpty() && (it == "*/*" || it.contains('/')) }
+            ?.distinct()
+            .orEmpty()
+        return if (cleaned.isEmpty()) arrayOf("*/*") else cleaned.toTypedArray()
+    }
+
+    private fun treePrefs() =
+        activity.getSharedPreferences(PREFS_FILE_PICKER, Context.MODE_PRIVATE)
+
+    private fun grantedTreeUri(): Uri? =
+        treePrefs().getString(KEY_TREE_URI, null)
+            ?.let { runCatching { Uri.parse(it) }.getOrNull() }
+
+    private fun loadTreeEntries(): List<PickerEntry> {
+        val treeUri = grantedTreeUri() ?: return emptyList()
+        val root = runCatching { DocumentFile.fromTreeUri(activity, treeUri) }.getOrNull()
+            ?: return emptyList()
+        if (!root.exists() || !root.canRead()) return emptyList()
+        return root.listFiles().take(MAX_PICKER_ENTRIES).mapNotNull { f ->
+            val nm = f.name ?: f.uri.lastPathSegment ?: return@mapNotNull null
+            PickerEntry(
+                name = nm,
+                size = runCatching { f.length() }.getOrDefault(0L),
+                mime = runCatching { activity.contentResolver.getType(f.uri) }.getOrNull().orEmpty(),
+                modifiedMs = runCatching { f.lastModified() }.getOrDefault(0L),
+                uri = f.uri
+            )
+        }
+    }
+
+    private fun rankPickerEntries(
+        entries: List<PickerEntry>,
+        mimeTypes: Array<String>,
+        query: String
+    ): List<PickerEntry> {
+        if (RustCore.available && entries.isNotEmpty()) {
+            val arr = JSONArray()
+            entries.forEach { e ->
+                arr.put(
+                    JSONObject()
+                        .put("name", e.name)
+                        .put("size", e.size)
+                        .put("mime", e.mime)
+                        .put("modifiedMs", e.modifiedMs)
+                        .put("uri", e.uri.toString())
+                )
+            }
+            val args = JSONObject()
+                .put("entries", arr)
+                .put("mimeTypes", JSONArray(mimeTypes.toList()))
+                .put("query", query)
+                .put("sort", "recent")
+                .put("offset", 0)
+                .put("limit", entries.size)
+            val ranked = RustCore.callOrNull("files.rankEntries", args)?.optJSONArray("entries")
+            if (ranked != null) {
+                val byUri = entries.associateBy { it.uri.toString() }
+                val out = ArrayList<PickerEntry>(ranked.length())
+                for (i in 0 until ranked.length()) {
+                    val u = ranked.optJSONObject(i)?.optString("uri").orEmpty()
+                    byUri[u]?.let { out.add(it) }
+                }
+                return out
+            }
+        }
+        // Local fallback mirrors the Rust ranking when the core is absent.
+        val q = query.trim().lowercase(Locale.US)
+        return entries
+            .filter { e ->
+                val m = e.mime.lowercase(Locale.US)
+                val mimeOk = mimeTypes.isEmpty() || mimeTypes.any { f ->
+                    f == "*/*" || (m.isNotEmpty() && (f.endsWith("/*") && m.startsWith(f.dropLast(1)) || m == f))
+                }
+                mimeOk && (q.isEmpty() || e.name.lowercase(Locale.US).contains(q))
+            }
+            .sortedByDescending { it.modifiedMs }
+    }
+
+    private fun resolvePastedToUri(text: String): Uri? {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.startsWith("content://")) {
+            return runCatching { Uri.parse(trimmed) }.getOrNull()
+        }
+        val path = when {
+            trimmed.startsWith("file://") -> runCatching { Uri.parse(trimmed).path }.getOrNull()
+            trimmed.startsWith("/") -> trimmed
+            else -> null
+        } ?: return null
+        return findInGrantedTree(path)
+    }
+
+    private fun findInGrantedTree(absPath: String): Uri? {
+        val treeUri = grantedTreeUri() ?: return null
+        val root = runCatching { DocumentFile.fromTreeUri(activity, treeUri) }.getOrNull()
+            ?: return null
+        val rel = absPath.removePrefix("/storage/emulated/0/")
+            .trimStart('/')
+            .split('/')
+            .filter { it.isNotEmpty() }
+        if (rel.isEmpty()) return null
+        // Try the full relative path, then progressively shorter suffixes
+        // (covers granted folders below the storage root, e.g. Downloads).
+        for (start in rel.indices) {
+            var cur: DocumentFile = root
+            var ok = true
+            for (seg in rel.subList(start, rel.size)) {
+                val next = cur.listFiles().firstOrNull { it.name == seg }
+                if (next == null) {
+                    ok = false
+                    break
+                }
+                cur = next
+            }
+            if (ok && cur.isFile) return cur.uri
+        }
+        return null
+    }
+
+    private fun launchSystemPicker(
+        prompt: GeckoSession.PromptDelegate.FilePrompt,
+        mimeTypes: Array<String>
+    ) {
+        runCatching {
+            if (prompt.type == GeckoSession.PromptDelegate.FilePrompt.Type.MULTIPLE) {
+                openMultipleFilesLauncher.launch(mimeTypes)
+            } else {
+                openFileLauncher.launch(mimeTypes)
+            }
+        }.onFailure { err ->
+            WebDebugLogger.log("FILEPROMPT", "system launch failed: ${err.message}")
+            Toast.makeText(activity, "Could not open file picker", Toast.LENGTH_SHORT).show()
+            val p = pendingFilePrompt
+            val r = pendingFileResult
+            pendingFilePrompt = null
+            pendingFileResult = null
+            if (p != null && r != null) {
+                r.complete(p.dismiss())
+            }
+        }
+    }
+
+    private fun showInternalPicker(
+        prompt: GeckoSession.PromptDelegate.FilePrompt,
+        mimeTypes: Array<String>
+    ) {
+        val multiple =
+            prompt.type == GeckoSession.PromptDelegate.FilePrompt.Type.MULTIPLE
+        val container = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val searchBox = EditText(activity).apply {
+            hint = "Search files"
+            setSingleLine(true)
+        }
+        val statusView = TextView(activity)
+        val listView = ListView(activity)
+        if (multiple) listView.choiceMode = ListView.CHOICE_MODE_MULTIPLE
+        val pasteBox = EditText(activity).apply {
+            hint = "Paste file path or content URI"
+            setSingleLine(true)
+        }
+        container.addView(searchBox)
+        container.addView(statusView)
+        container.addView(listView)
+        container.addView(pasteBox)
+
+        var allEntries: List<PickerEntry> = loadTreeEntries()
+        var shownUris: List<Uri> = emptyList()
+        var dialog: androidx.appcompat.app.AlertDialog? = null
+
+        fun completeWith(uris: List<Uri>) {
+            val p = pendingFilePrompt
+            val r = pendingFileResult
+            pendingFilePrompt = null
+            pendingFileResult = null
+            if (p != null && r != null) {
+                if (uris.isNotEmpty()) {
+                    WebDebugLogger.log("FILEPROMPT", "confirm ${uris.size} uri(s)")
+                    r.complete(p.confirm(activity, uris.toTypedArray()))
+                } else {
+                    r.complete(p.dismiss())
+                }
+            }
+            runCatching { dialog?.dismiss() }
+        }
+
+        fun refresh() {
+            val ranked = rankPickerEntries(allEntries, mimeTypes, searchBox.text.toString())
+            shownUris = ranked.map { it.uri }
+            val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+            val labels = ranked.map { e ->
+                val date = if (e.modifiedMs > 0) fmt.format(Date(e.modifiedMs)) else "?"
+                "${e.name}  •  ${e.size} B  •  $date"
+            }
+            listView.adapter = ArrayAdapter(
+                activity,
+                if (multiple) {
+                    android.R.layout.simple_list_item_multiple_choice
+                } else {
+                    android.R.layout.simple_list_item_1
+                },
+                labels
+            )
+            statusView.text = when {
+                grantedTreeUri() == null ->
+                    "No folder chosen yet. Tap Browse folder, paste a path, or use System picker."
+                ranked.isEmpty() -> "No files match."
+                else -> "${ranked.size} file(s)"
+            }
+        }
+
+        val buttonRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val browseButton = Button(activity).apply { text = "Browse folder…" }
+        val pasteButton = Button(activity).apply { text = "Use pasted" }
+        buttonRow.addView(browseButton)
+        buttonRow.addView(pasteButton)
+        container.addView(buttonRow)
+        var useSelectedButton: Button? = null
+        if (multiple) {
+            useSelectedButton = Button(activity).apply { text = "Use selected" }
+            container.addView(useSelectedButton)
+        }
+
+        searchBox.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) {
+                refresh()
+            }
+        })
+
+        listView.setOnItemClickListener { _, _, position, _ ->
+            if (!multiple) {
+                shownUris.getOrNull(position)?.let { completeWith(listOf(it)) }
+            }
+        }
+
+        browseButton.setOnClickListener {
+            onTreeChosen = {
+                allEntries = loadTreeEntries()
+                refresh()
+            }
+            runCatching { openTreeLauncher.launch(null) }
+                .onFailure { err ->
+                    onTreeChosen = null
+                    WebDebugLogger.log("FILEPROMPT", "tree launch failed: ${err.message}")
+                    Toast.makeText(activity, "Could not open folder picker", Toast.LENGTH_SHORT).show()
+                }
+        }
+
+        pasteButton.setOnClickListener {
+            if (pasteBox.text.isNullOrBlank()) {
+                val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val clipText = cm?.primaryClip?.takeIf { it.itemCount > 0 }
+                    ?.getItemAt(0)?.coerceToText(activity)?.toString().orEmpty()
+                if (clipText.isNotBlank()) pasteBox.setText(clipText)
+            }
+            val uri = resolvePastedToUri(pasteBox.text?.toString().orEmpty())
+            if (uri != null) {
+                completeWith(listOf(uri))
+            } else {
+                Toast.makeText(
+                    activity,
+                    "Could not resolve that path/URI. Grant its folder via Browse folder first.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+
+        useSelectedButton?.setOnClickListener {
+            val checked = listView.checkedItemPositions
+            val picked = mutableListOf<Uri>()
+            for (i in 0 until checked.size()) {
+                if (checked.valueAt(i)) {
+                    shownUris.getOrNull(checked.keyAt(i))?.let { picked.add(it) }
+                }
+            }
+            if (picked.isEmpty()) {
+                Toast.makeText(activity, "Select at least one file", Toast.LENGTH_SHORT).show()
+            } else {
+                completeWith(picked)
+            }
+        }
+
+        val built = MaterialAlertDialogBuilder(activity)
+            .setTitle(if (multiple) "Choose files" else "Choose a file")
+            .setView(container)
+            .setNegativeButton("Cancel") { _, _ -> completeWith(emptyList()) }
+            .setNeutralButton("System picker") { _, _ -> launchSystemPicker(prompt, mimeTypes) }
+            .setOnCancelListener { completeWith(emptyList()) }
+            .create()
+        dialog = built
+        refresh()
+        runCatching { built.show() }.onFailure { err ->
+            WebDebugLogger.log("FILEPROMPT", "picker show failed: ${err.message}")
+            launchSystemPicker(prompt, mimeTypes)
+        }
+    }
 
     private fun createPermissionDelegate(): GeckoSession.PermissionDelegate =
         object : GeckoSession.PermissionDelegate {

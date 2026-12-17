@@ -62,15 +62,6 @@
       "run_at": "document_start",
       "world": "MAIN",
       "all_frames": true
-    },
-    {
-      "matches": [
-        "https://gemini.google.com/*"
-      ],
-      "js": [
-        "gemini_agent.js"
-      ],
-      "run_at": "document_idle"
     }
   ]
 }

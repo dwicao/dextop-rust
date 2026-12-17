@@ -11,7 +11,6 @@ import com.dextop.rust.adblock.DesktopFontInstaller
 import com.dextop.rust.adblock.FingerprintProfileEngine
 import com.dextop.rust.adblock.FingerprintingMode
 import com.dextop.rust.adblock.ScreenProfilePreset
-import com.dextop.rust.agent.GeminiMcpBridge
 import com.dextop.rust.agent.McpCallResponse
 import com.dextop.rust.agent.McpProtocol
 import com.dextop.rust.crash.CrashLogger
@@ -66,7 +65,6 @@ class DextopApp : Application() {
     lateinit var mcpServer: DextopMcpServer
         private set
 
-    lateinit var geminiMcpBridge: GeminiMcpBridge
         private set
 
     /** Precomputed in Application so BrowserActivity doesn't re-inspect the environment. */
@@ -261,32 +259,6 @@ class DextopApp : Application() {
         mcpBridge = DextopMcpBridge(this)
         mcpServer = DextopMcpServer(this) { toolName, args ->
             mcpBridge.executeTool(toolName, args)
-        }
-        geminiMcpBridge = GeminiMcpBridge(this).apply {
-            localBrowserToolsProvider = {
-                McpProtocol.parseToolsList(
-                    org.json.JSONObject().put(
-                        "result",
-                        org.json.JSONObject().put("tools", DextopMcpServer.toolDefinitions())
-                    )
-                ).filter { it.name.startsWith("browser_") }
-            }
-            localBrowserToolFallback = { name, args ->
-                val res = mcpBridge.executeTool(name, args)
-                val text = buildString {
-                    for (i in 0 until res.content.length()) {
-                        val t = res.content.optJSONObject(i)?.optString("text", "").orEmpty()
-                        if (t.isNotEmpty()) {
-                            if (isNotEmpty()) append('\n')
-                            append(t)
-                        }
-                    }
-                }.ifBlank { "{}" }
-                McpCallResponse(ok = !res.isError, output = text)
-            }
-        }
-        adblockManager.geminiMcpHandler = { req ->
-            geminiMcpBridge.handleExtensionAction(req)
         }
 
         mainHandler.post {

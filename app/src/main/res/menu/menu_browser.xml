@@ -60,9 +60,6 @@
         android:id="@+id/action_mcp_server"
         android:title="Antigravity MCP Server" />
     <item
-        android:id="@+id/action_gemini_agent"
-        android:title="Gemini Web Agent (MCP)…" />
-    <item
         android:id="@+id/action_adshield"
         android:title="AdShield &amp; Privacy Settings" />
     <item

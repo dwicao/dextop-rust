@@ -83,7 +83,6 @@ import com.dextop.rust.data.SearchEngine
 import com.dextop.rust.data.UrlResolver
 import java.io.File
 import com.dextop.rust.databinding.ActivityBrowserBinding
-import com.dextop.rust.databinding.DialogGeminiAgentBinding
 import com.dextop.rust.databinding.DialogAdshieldBinding
 import com.dextop.rust.databinding.DialogExtensionsBinding
 import com.dextop.rust.databinding.DialogFilterListsBinding
@@ -1988,10 +1987,6 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                     showMcpServerDialog()
                     true
                 }
-                R.id.action_gemini_agent -> {
-                    showGeminiAgentDialog()
-                    true
-                }
                 R.id.action_adshield -> {
                     shieldUiController.showAdShieldDialog()
                     true
@@ -3180,110 +3175,6 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             .setView(mcpBinding.root)
             .setPositiveButton("Done", null)
             .show()
-    }
-
-    private fun showGeminiAgentDialog() {
-        val agentBinding = DialogGeminiAgentBinding.inflate(layoutInflater)
-        val snap = app.geminiMcpBridge.status.value
-        val cfg = snap.config
-
-        agentBinding.switchGeminiAgentEnabled.isChecked = cfg.enabled
-        agentBinding.switchBuiltInWorkspaceTools.isChecked = cfg.builtInToolsEnabled
-        agentBinding.etAgentWorkspaceRoot.setText(cfg.workspaceRoot)
-        agentBinding.etAgentMcpUrl.setText(cfg.mcpUrl)
-        agentBinding.etAgentBearerToken.setText(cfg.mcpBearerToken)
-
-        val modes = AgentAutoRunMode.entries
-        agentBinding.spinnerAgentAutoRun.adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_spinner_dropdown_item,
-            modes.map { it.label }
-        )
-        agentBinding.spinnerAgentAutoRun.setSelection(modes.indexOf(cfg.autoRunMode).coerceAtLeast(0))
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
-            agentBinding.btnGrantAllFiles.visibility = View.VISIBLE
-            agentBinding.btnGrantAllFiles.setOnClickListener {
-                runCatching {
-                    startActivity(
-                        Intent(
-                            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                            Uri.parse("package:$packageName")
-                        )
-                    )
-                }.onFailure {
-                    runCatching {
-                        startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
-                    }
-                }
-            }
-        }
-
-        fun persistAgentInputs() {
-            val selectedMode = modes.getOrElse(agentBinding.spinnerAgentAutoRun.selectedItemPosition) {
-                AgentAutoRunMode.SAFE_READ
-            }
-            app.geminiMcpBridge.updateConfig {
-                it.copy(
-                    enabled = agentBinding.switchGeminiAgentEnabled.isChecked,
-                    builtInToolsEnabled = agentBinding.switchBuiltInWorkspaceTools.isChecked,
-                    workspaceRoot = agentBinding.etAgentWorkspaceRoot.text?.toString().orEmpty(),
-                    mcpUrl = agentBinding.etAgentMcpUrl.text?.toString().orEmpty(),
-                    mcpBearerToken = agentBinding.etAgentBearerToken.text?.toString().orEmpty(),
-                    autoRunMode = selectedMode
-                )
-            }
-        }
-
-        agentBinding.btnUseDextopMcp.setOnClickListener {
-            val s = app.mcpServer.state.value
-            if (!s.running) {
-                app.mcpServer.start()
-                DextopMcpService.syncServiceState(this, app.mcpServer.state.value)
-            }
-            agentBinding.etAgentMcpUrl.setText(app.mcpServer.state.value.endpointUrl)
-            agentBinding.etAgentBearerToken.setText(app.mcpServer.state.value.authToken)
-            persistAgentInputs()
-            Toast.makeText(this, "Filled Dextop MCP Server credentials", Toast.LENGTH_SHORT).show()
-        }
-
-        val initialCount = app.geminiMcpBridge.allActiveTools().size
-        agentBinding.tvAgentMcpStatus.text = "${snap.lastStatusMessage}\nActive tools: $initialCount"
-
-        val dialog = MaterialAlertDialogBuilder(this)
-            .setTitle("Gemini Web Agent (MCP)")
-            .setView(agentBinding.root)
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Save") { _, _ ->
-                persistAgentInputs()
-                Toast.makeText(this, "Saved Gemini Web Agent settings", Toast.LENGTH_SHORT).show()
-            }
-            .create()
-
-        agentBinding.btnTestAgentMcp.setOnClickListener {
-            persistAgentInputs()
-            agentBinding.tvAgentMcpStatus.text = "Testing MCP connection…"
-            lifecycleScope.launch {
-                val res = app.geminiMcpBridge.testAndDiscoverTools()
-                if (!isFinishing && !isDestroyed) {
-                    val count = app.geminiMcpBridge.allActiveTools().size
-                    agentBinding.tvAgentMcpStatus.text = "${res.output}\nTotal active tools: $count"
-                }
-            }
-        }
-
-        agentBinding.btnOpenGeminiWeb.setOnClickListener {
-            persistAgentInputs()
-            dialog.dismiss()
-            tabManager.openNewTab(
-                initialUrl = "https://gemini.google.com/app",
-                isPrivate = false,
-                desktopMode = tabManager.activeTab()?.isDesktopMode ?: dexState.effectiveDesktopUserAgent,
-                select = true
-            )
-        }
-
-        dialog.show()
     }
 
     override fun onContextMenuRequested(

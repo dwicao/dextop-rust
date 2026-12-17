@@ -1,11 +1,11 @@
 {
-  "versionName": "1.8.0",
-  "versionCode": 11,
-  "tag": "v1.8.0",
+  "versionName": "1.9.0",
+  "versionCode": 12,
+  "tag": "v1.9.0",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.8.0/DextopRust-v1.8.0-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.8.0/DextopRust-v1.8.0-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.8.0/DextopRust-v1.8.0-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.8.0 — the ABP compiler is now an explicit multi-pass pipeline in Rust. $domain= lists are canonicalized (sorted, deduplicated) and consecutive wildcards folded so equivalent rules share one identity. $badfilter now works as specified: a carrier rule disables the entry with the identical canonical pattern and options (previously the carrier was dropped but its target stayed active), while rules whose options differ are untouched. Exact duplicate network rules across lists are deduplicated before indexing, so the JS matcher no longer evaluates the same rule twice. Plain host-path rules already covered by an unconditional ||host^ block are subsumed under strict guards ($important, exceptions, third-party and type/domain-restricted rules are always kept). Token stop-list gains js/css/api/cdn/img (such rules fall back to the Aho-Corasick scan), and compiled snapshots carry an explicit format version plus compile metrics (raw vs final rule counts, fallback counts); older cache blobs become a clean miss. No TSV or matcher changes; matching semantics are unchanged except badfilter targets now being correctly disabled. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.9.0/DextopRust-v1.9.0-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.9.0/DextopRust-v1.9.0-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.9.0/DextopRust-v1.9.0-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.9.0 — Gemini feature removed, file upload fixed, internal file picker added. The Gemini Web agent (bridge, settings dialog, gemini_web_* MCP tools, agent content script and its Rust helpers) is deleted entirely; the local MCP server and its browser/workspace tools are unchanged, and workspace tools now run directly through LocalWorkspaceTools (workspace root defaults to /sdcard/Projects). File upload from web pages (e.g. Google Drive) is hardened: prompt mime types are sanitized before launching the picker, launch failures are now logged and toasted instead of silently dismissing the prompt, and the pending file prompt survives helper/activity recreation. New internal in-app file picker: grant a folder once (persisted SAF tree), then pick from its contents ranked by a new pure Rust files.rankEntries (mime filter from the page's accept attribute, search, recency sort, paging), with multi-select when the page allows it, a paste field that resolves pasted content URIs and file paths inside the granted folder (Ctrl+V works in the field), and a one-tap fallback to the system picker. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-17"
 }

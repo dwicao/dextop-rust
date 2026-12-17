@@ -6,7 +6,7 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 
 /**
- * Built-in workspace coding tools for Gemini Web Agent Mode (works offline/standalone
+ * Built-in workspace coding tools for MCP clients (works offline/standalone
  * or alongside an external MCP server such as Antigravity Go's PhoneMcpServer).
  */
 class LocalWorkspaceTools(

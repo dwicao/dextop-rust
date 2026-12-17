@@ -44,7 +44,6 @@ Lcom/dextop/rust/ui/GeckoPromptHelper;
 Lcom/dextop/rust/ui/LibraryUiController;
 Lcom/dextop/rust/ui/DexUiController;
 Lcom/dextop/rust/ui/UpdateUiController;
-Lcom/dextop/rust/agent/GeminiMcpBridge;
 Lcom/dextop/rust/mcp/DextopMcpBridge;
 Lcom/dextop/rust/mcp/DextopMcpServer;
 Lcom/dextop/rust/adblock/AdblockManager$Companion;
