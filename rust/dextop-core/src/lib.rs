@@ -11,9 +11,14 @@ pub mod adblock;
 pub mod dex;
 pub mod download_planner;
 pub mod fingerprint;
+pub mod http_io;
 pub mod logging;
 pub mod mcp;
+pub mod mcp_listener;
+pub mod upcall;
 pub mod profile;
+pub mod proxy_listener;
+pub mod relay_listener;
 pub mod repo;
 pub mod sha1;
 pub mod sha256;
@@ -22,6 +27,7 @@ pub mod store;
 pub mod tabs;
 pub mod timezones;
 pub mod torrent;
+pub mod torrent_session;
 pub mod update;
 pub mod url_resolver;
 pub mod url_rewriter;
@@ -228,7 +234,7 @@ fn tree_to_json(value: &BencodeValue) -> Value {
     }
 }
 
-fn metainfo_to_json(meta: &torrent::TorrentMetainfo) -> Value {
+pub(crate) fn metainfo_to_json(meta: &torrent::TorrentMetainfo) -> Value {
     json!({
         "infoHashHex": sha1::to_hex(&meta.info_hash),
         "name": meta.name,
@@ -267,6 +273,30 @@ fn remote_info_from_json(v: &Value) -> update::RemoteVersionInfo {
         published_at: v.get("publishedAt").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         geckoview_version: v.get("geckoviewVersion").and_then(|x| x.as_str()).unwrap_or("").to_string(),
     }
+}
+
+// --- torrent session bridge ---------------------------------------------------
+
+fn session_create_args(
+    args: &Value,
+    metainfo_bytes: Option<Vec<u8>>,
+) -> Result<torrent_session::CreateArgs, String> {
+    Ok(torrent_session::CreateArgs {
+        info_hash_hex: arg_str(args, "infoHashHex")?,
+        peer_id_hex: arg_opt_str(args, "peerIdHex"),
+        root_dir: arg_str(args, "rootDir")?,
+        listen_port: arg_i64_default(args, "listenPort", 6881) as u16,
+        magnet_display_name: arg_opt_str(args, "magnetDisplayName"),
+        trackers: arg_str_vec(args, "trackers"),
+        wanted_files: i64_array_arg(args, "wantedFiles"),
+        files_confirmed: arg_bool(args, "filesConfirmed"),
+        seed_after_complete: arg_bool(args, "seedAfterComplete"),
+        metainfo_bytes,
+    })
+}
+
+fn session_or_err(id: &str) -> Result<std::sync::Arc<torrent_session::SessionInner>, String> {
+    torrent_session::get_session(id).ok_or_else(|| "unknown torrent session".to_string())
 }
 
 // --- dispatch ---------------------------------------------------------------------
@@ -1478,6 +1508,19 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 &arg_str(args, "androidVersion")?
             )
         })),
+        "relay.startListener" => {
+            let cfg = relay_listener::RelayCfg {
+                upstream_url: arg_str(args, "upstreamUrl")?,
+                firefox_version: arg_str(args, "firefoxVersion")?,
+                android_version: arg_str(args, "androidVersion")?,
+                use_upcall: arg_bool(args, "useUpcall"),
+            };
+            Ok(json!({"result": relay_listener::start(cfg)}))
+        }
+        "relay.stopListener" => {
+            relay_listener::stop();
+            Ok(json!({"result": true}))
+        }
 
         // Workspace tools & agent/filter-repo helpers
         "ws.capOutput" => Ok(json!({
@@ -1586,6 +1629,32 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         })),
 
         // MCP server dispatch core & header guards
+        "mcpserver.startListener" => {
+            let preferred = arg_i64_default(args, "preferredPort", 0);
+            let cfg = mcp_listener::McpConfig {
+                token: arg_str(args, "token")?,
+                require_auth: arg_bool(args, "requireAuth"),
+                session_id: arg_str(args, "sessionId")?,
+                version: arg_str(args, "version")?,
+                tools: args.get("tools").cloned().unwrap_or(json!([])),
+            };
+            let port = mcp_listener::start(preferred.max(0) as u16, cfg)?;
+            Ok(json!({"result": port}))
+        }
+        "mcpserver.stopListener" => {
+            mcp_listener::stop();
+            Ok(json!({"result": true}))
+        }
+        "mcpserver.updateListenerConfig" => {
+            let token = arg_opt_str(args, "token");
+            let require_auth = if args.get("requireAuth").is_some() {
+                Some(arg_bool(args, "requireAuth"))
+            } else {
+                None
+            };
+            mcp_listener::update(token, require_auth);
+            Ok(json!({"result": true}))
+        }
         "mcpserver.isLoopbackHostHeader" => Ok(json!({
             "result": mcp::is_loopback_host_header(arg_opt_str(args, "host").as_deref())
         })),
@@ -1938,6 +2007,45 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         "torrent.isActiveDownloading" => Ok(json!({
             "result": torrent::is_active_downloading_state(&arg_str(args, "state")?)
         })),
+        "torrent.createSession" => {
+            let id = torrent_session::create_session(session_create_args(args, None)?)?;
+            Ok(json!({"id": id}))
+        }
+        "torrent.sessionStart" => {
+            session_or_err(&arg_str(args, "id")?)?.start();
+            Ok(json!({"ok": true}))
+        }
+        "torrent.sessionPause" => {
+            session_or_err(&arg_str(args, "id")?)?.pause();
+            Ok(json!({"ok": true}))
+        }
+        "torrent.sessionDispose" => {
+            session_or_err(&arg_str(args, "id")?)?.dispose();
+            Ok(json!({"ok": true}))
+        }
+        "torrent.sessionSetWanted" => {
+            let session = session_or_err(&arg_str(args, "id")?)?;
+            let files: std::collections::HashSet<i64> =
+                i64_array_arg(args, "files").into_iter().collect();
+            session.set_wanted_files(files, arg_bool(args, "seedAfterComplete"));
+            Ok(json!({"ok": true}))
+        }
+        "torrent.sessionAddPeer" => {
+            let session = session_or_err(&arg_str(args, "id")?)?;
+            session.add_peer_endpoint(
+                arg_str(args, "host")?,
+                arg_i64(args, "port")? as u16,
+            );
+            Ok(json!({"ok": true}))
+        }
+        "torrent.sessionSnapshot" => {
+            let session = session_or_err(&arg_str(args, "id")?)?;
+            Ok(session.snapshot_json())
+        }
+        "torrent.sessionMetainfo" => {
+            let session = session_or_err(&arg_str(args, "id")?)?;
+            Ok(json!({"metainfo": session.metainfo_json().unwrap_or(Value::Null)}))
+        }
         "torrent.snapshotError" => Ok(json!({
             "result": torrent::snapshot_error_text(
                 &arg_str(args, "state")?,
@@ -1980,6 +2088,28 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         "proxy.httpErrorResponse" => Ok(json!({
             "result": profile::http_error_response(arg_i64(args, "code")?, &arg_str(args, "reason")?)
         })),
+        "proxy.configureListener" => {
+            let kind = match arg_str(args, "type")?.as_str() {
+                "SOCKS5" => proxy_listener::ProxyKind::Socks5,
+                "SOCKS4A" => proxy_listener::ProxyKind::Socks4a,
+                "HTTP" => proxy_listener::ProxyKind::Http,
+                "HTTPS" => proxy_listener::ProxyKind::Https,
+                _ => proxy_listener::ProxyKind::Direct,
+            };
+            let cfg = proxy_listener::ProxyCfg {
+                enabled: arg_bool(args, "enabled"),
+                kind,
+                host: arg_str(args, "host")?,
+                port: arg_i64(args, "port")? as u16,
+                username: arg_opt_str(args, "username").unwrap_or_default(),
+                password: arg_opt_str(args, "password").unwrap_or_default(),
+            };
+            Ok(json!({"result": proxy_listener::configure(cfg)}))
+        }
+        "proxy.stopListener" => {
+            proxy_listener::stop();
+            Ok(json!({"result": true}))
+        }
         "proxy.socks5GreetingOk" => Ok(json!({
             "result": arg_i64(args, "ver")? == 0x05 && arg_i64(args, "nMethods")? > 0
         })),
@@ -2200,6 +2330,15 @@ pub fn dispatch_binary(method: &str, args: &Value, payload: &[u8]) -> Result<Vec
             binary_in(method, args, "bytes", payload)
         }
         "proxy.socks5ClientDecision" => binary_in(method, args, "header", payload),
+        "torrent.createSession" => {
+            let bytes = if payload.is_empty() {
+                None
+            } else {
+                Some(payload.to_vec())
+            };
+            let id = torrent_session::create_session(session_create_args(args, bytes)?)?;
+            Ok(json!({"id": id}).to_string().into_bytes())
+        }
         other => Err(format!("unknown binary method: {other}")),
     }
 }
@@ -2439,6 +2578,43 @@ mod jni_bridge {
             Ok(env.new_string(text)?.into_raw())
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+
+    /// Registers the Kotlin relay connector for Rust relay upcalls:
+    /// `external fun nativeRegisterRelayExecutor(executor: Any?)`
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeRegisterRelayExecutor(
+        mut env: JNIEnv,
+        _this: JObject,
+        executor: JObject,
+    ) {
+        let _ = env.with_env(|env| -> Result<(), jni::errors::Error> {
+            if executor.is_null() {
+                return Ok(());
+            }
+            let vm = env.get_java_vm()?;
+            let _ = crate::upcall::register_relay(vm, &executor, env);
+            Ok(())
+        });
+    }
+
+    /// Registers the Kotlin MCP tool executor for Rust listener upcalls:
+    /// `external fun nativeRegisterMcpExecutor(executor: Any?)`
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeRegisterMcpExecutor(
+        mut env: JNIEnv,
+        _this: JObject,
+        executor: JObject,
+    ) {
+        let _ = env.with_env(|env| -> Result<(), jni::errors::Error> {
+            if executor.is_null() {
+                crate::upcall::clear();
+                return Ok(());
+            }
+            let vm = env.get_java_vm()?;
+            let _ = crate::upcall::register(vm, &executor, env);
+            Ok(())
+        });
     }
 
     /// Binary companion entry:

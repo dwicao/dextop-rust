@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.dextop.rust.BuildConfig
 import com.dextop.rust.RustCore
+import com.dextop.rust.crash.WebDebugLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -13,19 +14,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.net.InetAddress
-import java.net.ServerSocket
-import java.net.Socket
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 data class McpServerState(
@@ -552,17 +547,6 @@ class DextopMcpServer(
 
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    // Recreated on every start() and shut down in stop(); the accept loop runs on
-    // its own thread so it never occupies a worker slot.
-    @Volatile
-    private var executor: ThreadPoolExecutor? = null
-
-    @Volatile
-    private var acceptThread: Thread? = null
-
-    @Volatile
-    private var serverSocket: ServerSocket? = null
-
     @Volatile
     private var mcpSessionId: String = UUID.randomUUID().toString()
 
@@ -593,67 +577,71 @@ class DextopMcpServer(
 
     @Synchronized
     fun start(): Int {
-        val current = serverSocket
-        if (current != null && !current.isClosed) {
-            return current.localPort
+        if (_state.value.running) return _state.value.port
+        if (!RustCore.available) {
+            WebDebugLogger.log("MCP", "Rust core unavailable; listener not started")
+            return -1
         }
-        val loopback = InetAddress.getByName("127.0.0.1")
-        val sock = runCatching { ServerSocket(DEFAULT_PORT, 24, loopback) }
-            .getOrElse { ServerSocket(0, 24, loopback) }
-        serverSocket = sock
         if (serverJob.isCancelled) {
             serverJob = SupervisorJob()
             serverScope = CoroutineScope(serverJob + Dispatchers.IO)
         }
-        // SynchronousQueue + core<max: burst threads spawn on demand and excess
-        // connections reject immediately (503 in the accept loop) instead of
-        // queueing behind a 150s tool call.
-        val pool = ThreadPoolExecutor(
-            2,
-            16,
-            30L,
-            TimeUnit.SECONDS,
-            SynchronousQueue()
-        )
-        executor = pool
         mcpSessionId = UUID.randomUUID().toString()
-        _state.value = _state.value.copy(
-            enabled = true,
-            running = true,
-            port = sock.localPort
+        runCatching { RustCore.nativeRegisterMcpExecutor(this) }
+        val snap = _state.value
+        val port = RustCore.callInt(
+            "mcpserver.startListener",
+            JSONObject()
+                .put("preferredPort", DEFAULT_PORT)
+                .put("token", snap.authToken)
+                .put("requireAuth", snap.requireAuth)
+                .put("sessionId", mcpSessionId)
+                .put("version", BuildConfig.VERSION_NAME)
+                .put("tools", toolDefinitions())
         )
+        _state.value = snap.copy(enabled = true, running = true, port = port)
         prefs.edit().putBoolean(KEY_ENABLED, true).apply()
-
-        acceptThread = Thread({
-            while (!sock.isClosed) {
-                try {
-                    val client = sock.accept()
-                    try {
-                        pool.execute { handleClient(client) }
-                    } catch (_: java.util.concurrent.RejectedExecutionException) {
-                        runCatching {
-                            writeHttpResponse(client, "503 Service Unavailable", null)
-                        }
-                        runCatching { client.close() }
-                    }
-                } catch (_: Throwable) {
-                    break
-                }
-            }
-        }, "dextop-mcp-accept").apply {
-            isDaemon = true
-            start()
-        }
-        return sock.localPort
+        return port
     }
+
+    /**
+     * Blocking tool executor invoked from Rust listener threads via JNI
+     * upcall. Runs the suspending [toolExecutor] on [serverScope] and
+     * returns `{"content": <JSONArray>, "isError": <bool>}` JSON.
+     */
+    fun executeToolBlockingJson(toolName: String, argumentsJson: String): String {
+        val args = runCatching { JSONObject(argumentsJson) }.getOrNull() ?: JSONObject()
+        val future = CompletableFuture<ToolExecutionResult>()
+        val job = serverScope.launch {
+            try {
+                future.complete(toolExecutor(toolName, args))
+            } catch (err: Throwable) {
+                future.completeExceptionally(err)
+            }
+        }
+        job.invokeOnCompletion { err ->
+            if (err is kotlinx.coroutines.CancellationException) {
+                future.completeExceptionally(err)
+            }
+        }
+        val exec = try {
+            future.get(150_000L, TimeUnit.MILLISECONDS)
+        } catch (err: Throwable) {
+            future.cancel(true)
+            ToolExecutionResult.text(
+                "Tool execution failed: ${err.message ?: err.javaClass.simpleName}",
+                true
+            )
+        }
+        return JSONObject().put("content", exec.content).put("isError", exec.isError).toString()
+    }
+
 
     @Synchronized
     fun stop(disablePref: Boolean = false) {
-        runCatching { serverSocket?.close() }
-        serverSocket = null
-        acceptThread = null
-        runCatching { executor?.shutdownNow() }
-        executor = null
+        if (RustCore.available) {
+            runCatching { RustCore.callOrNull("mcpserver.stopListener", JSONObject()) }
+        }
         serverJob.cancel()
         if (disablePref) {
             prefs.edit().putBoolean(KEY_ENABLED, false).apply()
@@ -664,9 +652,18 @@ class DextopMcpServer(
         )
     }
 
+
     fun setRequireAuth(require: Boolean) {
         prefs.edit().putBoolean(KEY_REQUIRE_AUTH, require).apply()
         _state.value = _state.value.copy(requireAuth = require)
+        if (RustCore.available) {
+            runCatching {
+                RustCore.callOrNull(
+                    "mcpserver.updateListenerConfig",
+                    JSONObject().put("requireAuth", require)
+                )
+            }
+        }
     }
 
     fun setKeepAliveBackground(keepAlive: Boolean) {
@@ -678,267 +675,15 @@ class DextopMcpServer(
         val fresh = generateToken()
         prefs.edit().putString(KEY_AUTH_TOKEN, fresh).apply()
         _state.value = _state.value.copy(authToken = fresh)
+        if (RustCore.available) {
+            runCatching {
+                RustCore.callOrNull(
+                    "mcpserver.updateListenerConfig",
+                    JSONObject().put("token", fresh)
+                )
+            }
+        }
         return fresh
     }
 
-    private fun handleClient(client: Socket) {
-        client.use { sock ->
-            sock.soTimeout = 150_000
-            val input = BufferedInputStream(sock.getInputStream())
-            val reqLine = readAsciiLine(input) ?: return
-            val parts = reqLine.split(" ")
-            val httpMethod = parts.getOrNull(0)?.uppercase() ?: "POST"
-            val reqPath = parts.getOrNull(1)?.substringBefore("?") ?: "/"
-
-            var contentLen = -1
-            var isChunked = false
-            var authHeader: String? = null
-            var hostHeader: String? = null
-            var originHeader: String? = null
-            var headerCount = 0
-            while (headerCount < 64) {
-                val line = readAsciiLine(input) ?: break
-                if (line.isEmpty()) break
-                headerCount++
-                val lower = line.lowercase()
-                when {
-                    lower.startsWith("content-length:") -> {
-                        contentLen = (line.substringAfter(":").trim().toIntOrNull() ?: 0).coerceAtLeast(0)
-                    }
-                    lower.startsWith("transfer-encoding:") && lower.contains("chunked") -> {
-                        isChunked = true
-                    }
-                    lower.startsWith("authorization:") -> {
-                        authHeader = line.substringAfter(":").trim()
-                    }
-                    lower.startsWith("host:") -> {
-                        hostHeader = line.substringAfter(":").trim()
-                    }
-                    lower.startsWith("origin:") -> {
-                        originHeader = line.substringAfter(":").trim()
-                    }
-                }
-            }
-
-            if (!isLoopbackHostHeader(hostHeader) || !isAllowedOriginHeader(originHeader)) {
-                writeJsonResponse(
-                    sock,
-                    "403 Forbidden",
-                    JSONObject().put("error", "Cross-origin or non-loopback Host rejected")
-                )
-                return
-            }
-
-            val snap = _state.value
-            if (snap.requireAuth && snap.authToken.isNotBlank() &&
-                !constantTimeBearerMatches(authHeader, snap.authToken)
-            ) {
-                writeJsonResponse(
-                    sock,
-                    "401 Unauthorized",
-                    JSONObject().put("error", "Missing or invalid Bearer token")
-                )
-                return
-            }
-
-            if (httpMethod == "GET" && reqPath == "/health") {
-                writeJsonResponse(
-                    sock,
-                    "200 OK",
-                    JSONObject()
-                        .put("ok", true)
-                        .put("server", "dextop-browser")
-                        .put("version", BuildConfig.VERSION_NAME)
-                        .put("port", snap.port)
-                        .put("protocol", "2025-03-26")
-                )
-                return
-            }
-
-            if (httpMethod == "GET") {
-                writeHttpResponse(sock, "405 Method Not Allowed", null)
-                return
-            }
-            if (httpMethod == "DELETE") {
-                writeHttpResponse(sock, "200 OK", null)
-                return
-            }
-
-            if (!isChunked && contentLen > MAX_BODY_BYTES) {
-                writeJsonResponse(
-                    sock,
-                    "413 Payload Too Large",
-                    JSONObject().put("error", "Payload exceeds 1 MB limit")
-                )
-                return
-            }
-
-            val body = try {
-                when {
-                    isChunked -> readChunkedBody(input, MAX_BODY_BYTES)
-                    contentLen > 0 -> readFixedBody(input, contentLen)
-                    else -> ""
-                }
-            } catch (_: PayloadTooLargeException) {
-                writeJsonResponse(
-                    sock,
-                    "413 Payload Too Large",
-                    JSONObject().put("error", "Payload exceeds 1 MB limit")
-                )
-                return
-            }
-
-            val reqJson = runCatching {
-                if (body.isNotBlank()) JSONObject(body) else JSONObject()
-            }.getOrNull() ?: run {
-                writeJsonResponse(
-                    sock,
-                    "400 Bad Request",
-                    JSONObject().put("error", "Invalid JSON payload")
-                )
-                return
-            }
-
-            val sidHeaders = mapOf("Mcp-Session-Id" to mcpSessionId)
-            val rpcResp = dispatchBlocking(reqJson)
-            if (rpcResp == null) {
-                writeHttpResponse(sock, "202 Accepted", null, sidHeaders)
-            } else {
-                writeJsonResponse(sock, "200 OK", rpcResp, sidHeaders)
-            }
-        }
-    }
-
-    /**
-     * Runs the suspending dispatcher from this server's blocking socket threads
-     * without blocking the main thread: the coroutine runs on [serverScope] while
-     * the calling executor thread waits on a [CompletableFuture]. Never called on
-     * the main thread ([handleClient] always runs on [executor]).
-     */
-    private fun dispatchBlocking(reqJson: JSONObject): JSONObject? {
-        val future = CompletableFuture<JSONObject?>()
-        val job = serverScope.launch {
-            try {
-                future.complete(dispatchJsonRpcSuspend(reqJson, BuildConfig.VERSION_NAME, toolExecutor))
-            } catch (err: Throwable) {
-                future.completeExceptionally(err)
-            }
-        }
-        // If stop() cancelled the scope, the launch never runs its body; complete
-        // the future instead of leaving the caller parked until the 150s timeout.
-        job.invokeOnCompletion { err ->
-            if (err is kotlinx.coroutines.CancellationException) {
-                future.completeExceptionally(err)
-            }
-        }
-        return try {
-            future.get(150_000L, TimeUnit.MILLISECONDS)
-        } catch (err: Throwable) {
-            future.cancel(true)
-            JSONObject()
-                .put("jsonrpc", "2.0")
-                .put("id", reqJson.opt("id"))
-                .put(
-                    "error",
-                    JSONObject()
-                        .put("code", -32603)
-                        .put("message", "Tool execution failed: ${err.message ?: err.javaClass.simpleName}")
-                )
-        }
-    }
-
-    private fun writeHttpResponse(
-        sock: Socket,
-        status: String,
-        body: String?,
-        extraHeaders: Map<String, String> = emptyMap()
-    ) {
-        val bytes = body?.toByteArray(Charsets.UTF_8) ?: ByteArray(0)
-        sock.getOutputStream().apply {
-            val sb = StringBuilder()
-            sb.append("HTTP/1.1 ").append(status).append("\r\n")
-            if (body != null) {
-                sb.append("Content-Type: application/json\r\n")
-            }
-            sb.append("Content-Length: ").append(bytes.size).append("\r\n")
-            sb.append("X-Content-Type-Options: nosniff\r\n")
-            sb.append("Cache-Control: no-store\r\n")
-            extraHeaders.forEach { (k, v) ->
-                sb.append(k).append(": ").append(v).append("\r\n")
-            }
-            sb.append("Connection: close\r\n\r\n")
-            write(sb.toString().toByteArray(Charsets.UTF_8))
-            if (bytes.isNotEmpty()) {
-                write(bytes)
-            }
-            flush()
-        }
-    }
-
-    private fun writeJsonResponse(
-        sock: Socket,
-        status: String,
-        body: JSONObject,
-        extraHeaders: Map<String, String> = emptyMap()
-    ) = writeHttpResponse(sock, status, body.toString(), extraHeaders)
-
-    private class PayloadTooLargeException : RuntimeException()
-
-    private fun readAsciiLine(input: InputStream): String? {
-        val out = ByteArrayOutputStream()
-        var b = input.read()
-        if (b < 0) return null
-        while (b >= 0) {
-            if (b == '\n'.code) break
-            if (b != '\r'.code) {
-                if (out.size() >= MAX_HEADER_LINE_BYTES) {
-                    throw PayloadTooLargeException()
-                }
-                out.write(b)
-            }
-            b = input.read()
-        }
-        return String(out.toByteArray(), Charsets.UTF_8)
-    }
-
-    private fun readFixedBody(input: InputStream, len: Int): String {
-        if (len <= 0) return ""
-        val buf = ByteArray(len)
-        var read = 0
-        while (read < len) {
-            val n = input.read(buf, read, len - read)
-            if (n < 0) break
-            read += n
-        }
-        return String(buf, 0, read, Charsets.UTF_8)
-    }
-
-    private fun readChunkedBody(input: InputStream, maxBytes: Int): String {
-        val out = ByteArrayOutputStream()
-        while (true) {
-            val sizeLine = readAsciiLine(input) ?: break
-            val sizeHex = sizeLine.substringBefore(";").trim()
-            val chunkSize = sizeHex.toIntOrNull(16) ?: break
-            if (chunkSize < 0) break
-            if (chunkSize < 0) throw PayloadTooLargeException()
-            if (chunkSize == 0) {
-                while (true) {
-                    val trailer = readAsciiLine(input) ?: break
-                    if (trailer.isEmpty()) break
-                }
-                break
-            }
-            if (out.size() + chunkSize > maxBytes) throw PayloadTooLargeException()
-            val chunk = ByteArray(chunkSize)
-            var read = 0
-            while (read < chunkSize) {
-                val n = input.read(chunk, read, chunkSize - read)
-                if (n < 0) break
-                read += n
-            }
-            out.write(chunk, 0, read)
-            readAsciiLine(input)
-        }
-        return String(out.toByteArray(), Charsets.UTF_8)
-    }
 }

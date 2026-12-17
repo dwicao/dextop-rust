@@ -41,6 +41,15 @@ object RustCore {
      */
     external fun nativeCallBinary(method: String, argsJson: String, payload: ByteArray?): ByteArray?
 
+    /**
+     * Registers the Kotlin MCP tool executor object for Rust listener
+     * upcalls (`executeToolBlockingJson`). Pass null to clear.
+     */
+    external fun nativeRegisterMcpExecutor(executor: Any?)
+
+    /** Registers the Kotlin OHTTP relay connector for Rust relay upcalls. */
+    external fun nativeRegisterRelayExecutor(executor: Any?)
+
     /** Calls [method] with [args] and returns the result object. */
     fun call(method: String, args: JSONObject = JSONObject()): JSONObject {
         val raw = nativeCall(method, args.toString())

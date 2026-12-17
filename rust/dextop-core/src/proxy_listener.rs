@@ -1,0 +1,628 @@
+//! Loopback proxy listener owned by Rust (moved from LocalProxyBridge.kt).
+//!
+//! GeckoView is pointed at 127.0.0.1:<port> for HTTP/HTTPS/SOCKS; this
+//! listener sniffs the first byte (0x05 = SOCKS5 client, else HTTP proxy
+//! client), parses the client head with the existing Rust decision
+//! functions, dials the configured upstream strictly through the profile
+//! proxy (SOCKS5/SOCKS4a/HTTP CONNECT/HTTPS CONNECT/direct), then splices
+//! bytes. Fail-closed when the upstream profile is disabled.
+
+use crate::http_io::{
+    read_exact, resolve_first, wrap_tls, AnyStream, DuplexEnd, LineRead, LineReader,
+    SharedStream,
+};
+use crate::profile;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_HEADER_LINE: usize = 16_384;
+const MAX_CONNECTIONS: usize = 192;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ProxyKind {
+    Direct,
+    Socks5,
+    Socks4a,
+    Http,
+    Https,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProxyCfg {
+    pub enabled: bool,
+    pub kind: ProxyKind,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+}
+
+impl ProxyCfg {
+    pub fn has_auth(&self) -> bool {
+        !self.username.is_empty() || !self.password.is_empty()
+    }
+}
+
+static CONFIG: Mutex<Option<ProxyCfg>> = Mutex::new(None);
+static RUNNING: AtomicBool = AtomicBool::new(false);
+static BOUND_PORT: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+pub fn port() -> u16 {
+    BOUND_PORT.load(Ordering::SeqCst) as u16
+}
+
+pub fn configure(cfg: ProxyCfg) -> u16 {
+    let enabled = cfg.enabled;
+    *CONFIG.lock().expect("config lock") = Some(cfg);
+    if enabled && !RUNNING.load(Ordering::SeqCst) {
+        start();
+    }
+    port()
+}
+
+pub fn stop() {
+    RUNNING.store(false, Ordering::SeqCst);
+}
+
+fn start() {
+    let listener = match std::net::TcpListener::bind(("127.0.0.1", 0)) {
+        Ok(l) => l,
+        Err(_) => return,
+    };
+    let local = match listener.local_addr() {
+        Ok(a) => a,
+        Err(_) => return,
+    };
+    BOUND_PORT.store(local.port() as usize, Ordering::SeqCst);
+    if listener.set_nonblocking(true).is_err() {
+        return;
+    }
+    RUNNING.store(true, Ordering::SeqCst);
+    let _ = std::thread::Builder::new()
+        .name("dextop-proxy-accept".to_string())
+        .spawn(move || accept_loop(listener));
+}
+
+fn accept_loop(listener: std::net::TcpListener) {
+    while RUNNING.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if ACTIVE.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    ACTIVE.fetch_sub(1, Ordering::SeqCst);
+                    continue;
+                }
+                let _ = std::thread::Builder::new()
+                    .name("dextop-proxy-client".to_string())
+                    .spawn(move || {
+                        handle_client(stream);
+                        ACTIVE.fetch_sub(1, Ordering::SeqCst);
+                    });
+            }
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+type ClientReader = LineReader<TcpStream>;
+
+fn read_one(reader: &mut ClientReader) -> Option<u8> {
+    let mut b = [0u8; 1];
+    if reader.read_exact_into(&mut b) == 1 {
+        Some(b[0])
+    } else {
+        None
+    }
+}
+
+fn read_line_req(reader: &mut ClientReader) -> Option<String> {
+    match reader.read_line() {
+        LineRead::Line(l) => Some(l),
+        _ => None,
+    }
+}
+
+fn handle_client(stream: TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(CLIENT_HANDSHAKE_TIMEOUT));
+    let client_shutdown = stream.try_clone().ok();
+    let writer_tcp = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let mut reader = ClientReader::new(stream, MAX_HEADER_LINE);
+    let mut first = [0u8; 1];
+    if reader.read_exact_into(&mut first) == 0 {
+        return;
+    }
+    let cfg = match CONFIG.lock().ok().and_then(|g| g.clone()) {
+        Some(c) => c,
+        None => return,
+    };
+    if !cfg.enabled {
+        return;
+    }
+    reader.unread(first[0]);
+    if first[0] == 0x05 {
+        handle_socks5_server(reader, writer_tcp, &cfg, client_shutdown);
+    } else {
+        handle_http_proxy(reader, writer_tcp, &cfg, client_shutdown);
+    }
+}
+
+fn splice_client_upstream(
+    reader: ClientReader,
+    writer: TcpStream,
+    client_shutdown: Option<TcpStream>,
+    upstream: AnyStream,
+) {
+    let _ = writer.set_read_timeout(Some(RELAY_IDLE_TIMEOUT));
+    upstream.set_timeouts(Some(RELAY_IDLE_TIMEOUT), Some(RELAY_IDLE_TIMEOUT));
+    let upstream_shared = SharedStream::new(upstream);
+    let up_shutdown = upstream_shared.shutdown_handle();
+    let client_end = DuplexEnd {
+        reader: Box::new(reader),
+        writer: Box::new(writer),
+        shutdown: client_shutdown,
+    };
+    let up_end = DuplexEnd {
+        reader: Box::new(upstream_shared.clone_shared()),
+        writer: Box::new(upstream_shared),
+        shutdown: up_shutdown,
+    };
+    crate::http_io::splice_io(client_end, up_end);
+}
+
+// --- SOCKS5 server side (the local client is GeckoView) -------------------
+
+fn handle_socks5_server(
+    mut reader: ClientReader,
+    mut writer: TcpStream,
+    cfg: &ProxyCfg,
+    client_shutdown: Option<TcpStream>,
+) {
+    let ver = match read_one(&mut reader) {
+        Some(v) => v,
+        None => return,
+    };
+    let n_methods = match read_one(&mut reader) {
+        Some(v) => v,
+        None => return,
+    };
+    if !(ver == 0x05 && n_methods > 0) {
+        return;
+    }
+    let mut methods = vec![0u8; n_methods as usize];
+    if reader.read_exact_into(&mut methods) < methods.len() {
+        return;
+    }
+    if writer.write_all(&[0x05, 0x00]).is_err() || writer.flush().is_err() {
+        return;
+    }
+    let hdr = match read_exact(&mut reader, 4) {
+        Ok(h) => h,
+        Err(_) => return,
+    };
+    let target_host: String = match profile::socks5_client_request_decision(&hdr) {
+        profile::Socks5ClientDecision::Close => return,
+        profile::Socks5ClientDecision::CmdUnsupported => {
+            let _ = writer.write_all(&profile::socks5_reply_bytes(0x07));
+            let _ = writer.flush();
+            return;
+        }
+        profile::Socks5ClientDecision::AddrUnsupported => {
+            let _ = writer.write_all(&profile::socks5_reply_bytes(0x08));
+            let _ = writer.flush();
+            return;
+        }
+        profile::Socks5ClientDecision::NeedIpv4 => {
+            match read_exact(&mut reader, 4) {
+                Ok(b) => format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]),
+                Err(_) => return,
+            }
+        }
+        profile::Socks5ClientDecision::NeedDomain => {
+            let len = match read_one(&mut reader) {
+                Some(v) => v as usize,
+                None => return,
+            };
+            match read_exact(&mut reader, len) {
+                Ok(b) => profile::socks5_domain(&b),
+                Err(_) => return,
+            }
+        }
+        profile::Socks5ClientDecision::NeedIpv6 => {
+            match read_exact(&mut reader, 16) {
+                Ok(b) => {
+                    let mut arr = [0u8; 16];
+                    arr.copy_from_slice(&b);
+                    std::net::Ipv6Addr::from(arr).to_string()
+                }
+                Err(_) => return,
+            }
+        }
+    };
+    let port_bytes = match read_exact(&mut reader, 2) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    let target_port = u16::from_be_bytes([port_bytes[0], port_bytes[1]]);
+    match open_proxied(&target_host, target_port, cfg) {
+        Ok(upstream) => {
+            if writer.write_all(&profile::socks5_reply_bytes(0x00)).is_err() {
+                return;
+            }
+            let _ = writer.flush();
+            splice_client_upstream(reader, writer, client_shutdown, upstream);
+        }
+        Err(_) => {
+            let _ = writer.write_all(&profile::socks5_reply_bytes(0x05));
+            let _ = writer.flush();
+        }
+    }
+}
+
+// --- HTTP proxy side --------------------------------------------------------
+
+fn write_http_error(writer: &mut TcpStream, code: i64, reason: &str) {
+    let text = profile::http_error_response(code, reason);
+    let _ = writer.write_all(text.as_bytes());
+    let _ = writer.flush();
+}
+
+fn handle_http_proxy(
+    mut reader: ClientReader,
+    mut writer: TcpStream,
+    cfg: &ProxyCfg,
+    client_shutdown: Option<TcpStream>,
+) {
+    let request_line = match read_line_req(&mut reader) {
+        Some(l) => l,
+        None => return,
+    };
+    let parts: Vec<&str> = request_line.split(' ').collect();
+    if parts.len() < 3 {
+        write_http_error(&mut writer, 400, "Bad Request");
+        return;
+    }
+    let mut header_lines: Vec<String> = Vec::new();
+    loop {
+        match read_line_req(&mut reader) {
+            Some(l) => {
+                if l.is_empty() {
+                    break;
+                }
+                header_lines.push(l);
+            }
+            None => return,
+        }
+    }
+    let head = profile::parse_proxy_request_head(&request_line, &header_lines);
+    if !head.parts_ok {
+        write_http_error(&mut writer, 400, "Bad Request");
+        return;
+    }
+
+    if head.method == "CONNECT" {
+        let (target_host, target_port) = match profile::parse_connect_target(&head.target) {
+            Some((h, p)) => (h, p as u16),
+            None => {
+                write_http_error(&mut writer, 400, "Bad Request");
+                return;
+            }
+        };
+        match open_proxied(&target_host, target_port, cfg) {
+            Ok(upstream) => {
+                if writer
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .is_err()
+                {
+                    return;
+                }
+                let _ = writer.flush();
+                splice_client_upstream(reader, writer, client_shutdown, upstream);
+            }
+            Err(_) => write_http_error(&mut writer, 502, "Bad Gateway"),
+        }
+        return;
+    }
+
+    if cfg.kind == ProxyKind::Http || cfg.kind == ProxyKind::Https {
+        // Plain HTTP forwarded verbatim (absolute-form) to the HTTP proxy.
+        match connect_raw_upstream(cfg, cfg.kind == ProxyKind::Https) {
+            Ok(mut upstream) => {
+                let mut req = String::new();
+                req.push_str(&request_line);
+                req.push_str("\r\n");
+                for (k, v) in &head.headers {
+                    if k.eq_ignore_ascii_case("Proxy-Authorization") {
+                        continue;
+                    }
+                    req.push_str(&format!("{k}: {v}\r\n"));
+                }
+                if cfg.has_auth() {
+                    req.push_str(&format!(
+                        "Proxy-Authorization: {}\r\n",
+                        profile::basic_auth_header(&cfg.username, &cfg.password)
+                    ));
+                }
+                req.push_str("\r\n");
+                if upstream.write_all(req.as_bytes()).is_err() {
+                    return;
+                }
+                let _ = upstream.flush();
+                splice_client_upstream(reader, writer, client_shutdown, upstream);
+            }
+            Err(_) => write_http_error(&mut writer, 502, "Bad Gateway"),
+        }
+        return;
+    }
+
+    // Plain HTTP forwarded origin-form through a SOCKS upstream.
+    let (target_host, target_port, origin_path) =
+        match parse_origin_target(&head.target, &head.headers) {
+            Some(v) => v,
+            None => {
+                write_http_error(&mut writer, 400, "Bad Request");
+                return;
+            }
+        };
+    match open_proxied(&target_host, target_port, cfg) {
+        Ok(mut upstream) => {
+            let mut req = String::new();
+            req.push_str(&format!(
+                "{} {} {}\r\n",
+                head.method, origin_path, head.version
+            ));
+            let mut has_host = false;
+            for (k, v) in &head.headers {
+                if k.eq_ignore_ascii_case("Proxy-Connection")
+                    || k.eq_ignore_ascii_case("Proxy-Authorization")
+                {
+                    continue;
+                }
+                if k.eq_ignore_ascii_case("Host") {
+                    has_host = true;
+                }
+                req.push_str(&format!("{k}: {v}\r\n"));
+            }
+            if !has_host {
+                req.push_str(&format!("Host: {target_host}"));
+                if target_port != 80 {
+                    req.push_str(&format!(":{target_port}"));
+                }
+                req.push_str("\r\n");
+            }
+            req.push_str("\r\n");
+            if upstream.write_all(req.as_bytes()).is_err() {
+                return;
+            }
+            let _ = upstream.flush();
+            splice_client_upstream(reader, writer, client_shutdown, upstream);
+        }
+        Err(_) => write_http_error(&mut writer, 502, "Bad Gateway"),
+    }
+}
+
+/// Absolute-form target parsing mirroring the Kotlin URI/Host-header logic.
+/// Returns (host, port, origin-form path+query).
+fn parse_origin_target(
+    target: &str,
+    headers: &[(String, String)],
+) -> Option<(String, u16, String)> {
+    let host_header = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("Host"))
+        .map(|(_, v)| v.clone());
+    if let Ok(parsed) = crate::http_io::parse_url(target) {
+        let port = parsed.port;
+        return Some((parsed.host, port, parsed.path_query));
+    }
+    let host_value = host_header?;
+    let (host, port) = parse_host_header(&host_value);
+    let origin = if target.is_empty() { "/".to_string() } else { target.to_string() };
+    Some((host, port, origin))
+}
+
+fn parse_host_header(value: &str) -> (String, u16) {
+    let v = value.trim();
+    if let Some(rest) = v.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let host = &rest[..end];
+            let port = rest[end + 1..]
+                .strip_prefix(':')
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(80);
+            return (host.to_string(), port);
+        }
+    }
+    match v.rsplit_once(':') {
+        Some((h, p)) => match p.parse::<u16>() {
+            Ok(port) if port > 0 => (h.to_string(), port),
+            _ => (v.to_string(), 80),
+        },
+        None => (v.to_string(), 80),
+    }
+}
+
+// --- upstream dialing ---------------------------------------------------------
+
+pub fn open_proxied(target_host: &str, target_port: u16, cfg: &ProxyCfg) -> Result<AnyStream, String> {
+    let clean = target_host.trim();
+    if clean.is_empty() || !(1..=65535).contains(&target_port) {
+        return Err(format!("Invalid target endpoint {target_host}:{target_port}"));
+    }
+    if !cfg.enabled || cfg.kind == ProxyKind::Direct {
+        return direct_connect(clean, target_port);
+    }
+    match cfg.kind {
+        ProxyKind::Direct => direct_connect(clean, target_port),
+        ProxyKind::Socks5 => open_via_socks5(clean, target_port, cfg),
+        ProxyKind::Socks4a => open_via_socks4a(clean, target_port, cfg),
+        ProxyKind::Http => open_via_http_connect(clean, target_port, cfg, false),
+        ProxyKind::Https => open_via_http_connect(clean, target_port, cfg, true),
+    }
+}
+
+fn direct_connect(host: &str, port: u16) -> Result<AnyStream, String> {
+    let tcp = resolve_first(host, port, CONNECT_TIMEOUT)?;
+    let _ = tcp.set_read_timeout(Some(CONNECT_TIMEOUT));
+    let _ = tcp.set_write_timeout(Some(CONNECT_TIMEOUT));
+    Ok(AnyStream::Plain(tcp))
+}
+
+fn connect_raw_upstream(cfg: &ProxyCfg, use_tls: bool) -> Result<AnyStream, String> {
+    let tcp = resolve_first(cfg.host.trim(), cfg.port, CONNECT_TIMEOUT)?;
+    let _ = tcp.set_read_timeout(Some(CONNECT_TIMEOUT));
+    let _ = tcp.set_write_timeout(Some(CONNECT_TIMEOUT));
+    if !use_tls {
+        return Ok(AnyStream::Plain(tcp));
+    }
+    wrap_tls(tcp, cfg.host.trim())
+}
+
+fn open_via_socks5(target_host: &str, target_port: u16, cfg: &ProxyCfg) -> Result<AnyStream, String> {
+    let mut socket = connect_raw_upstream(cfg, false)?;
+    socket
+        .write_all(&profile::socks5_greeting_bytes(cfg.has_auth()))
+        .map_err(|e| format!("socks5 greeting write: {e}"))?;
+    socket.flush().map_err(|e| format!("socks5 greeting flush: {e}"))?;
+    let mut one = [0u8; 1];
+    let read_byte = |s: &mut AnyStream| -> Result<u8, String> {
+        match s.read(&mut one) {
+            Ok(1) => Ok(one[0]),
+            _ => Err("SOCKS5 upstream closed".to_string()),
+        }
+    };
+    let ver = read_byte(&mut socket)?;
+    let method = read_byte(&mut socket)?;
+    if ver != 0x05 {
+        return Err(format!("Upstream proxy is not SOCKS5 (ver={ver})"));
+    }
+    match method {
+        0x00 => {}
+        0x02 => {
+            let auth = profile::socks5_auth_bytes(&cfg.username, &cfg.password)
+                .ok_or("SOCKS5 credentials exceed 255 bytes")?;
+            socket.write_all(&auth).map_err(|e| format!("socks5 auth write: {e}"))?;
+            socket.flush().map_err(|e| format!("socks5 auth flush: {e}"))?;
+            let auth_ver = read_byte(&mut socket)?;
+            let auth_status = read_byte(&mut socket)?;
+            if auth_ver != 0x01 || auth_status != 0x00 {
+                return Err(format!("SOCKS5 authentication failed (status={auth_status})"));
+            }
+        }
+        0xFF => return Err("SOCKS5 proxy rejected authentication methods".to_string()),
+        other => return Err(format!("Unsupported SOCKS5 auth method: {other}")),
+    }
+    let req = profile::socks5_connect_request(target_host, target_port as i64)
+        .ok_or("Target hostname too long for SOCKS5")?;
+    socket.write_all(&req).map_err(|e| format!("socks5 connect write: {e}"))?;
+    socket.flush().map_err(|e| format!("socks5 connect flush: {e}"))?;
+    let rep = read_exact(&mut socket, 4)?;
+    if rep[0] != 0x05 {
+        return Err("Invalid SOCKS5 reply version".to_string());
+    }
+    let rep_code = rep[1];
+    if rep_code != 0x00 {
+        return Err(format!("SOCKS5 CONNECT failed (code=0x{rep_code:x})"));
+    }
+    match rep[3] {
+        0x01 => {
+            read_exact(&mut socket, 6)?;
+        }
+        0x03 => {
+            let len = read_byte(&mut socket)? as usize;
+            read_exact(&mut socket, len + 2)?;
+        }
+        0x04 => {
+            read_exact(&mut socket, 18)?;
+        }
+        other => return Err(format!("Unknown SOCKS5 reply ATYP={other}")),
+    }
+    Ok(socket)
+}
+
+fn open_via_socks4a(target_host: &str, target_port: u16, cfg: &ProxyCfg) -> Result<AnyStream, String> {
+    let mut socket = connect_raw_upstream(cfg, false)?;
+    let req = profile::socks4a_request(target_host, target_port as i64, &cfg.username);
+    socket.write_all(&req).map_err(|e| format!("socks4a write: {e}"))?;
+    socket.flush().map_err(|e| format!("socks4a flush: {e}"))?;
+    let reply = read_exact(&mut socket, 8)?;
+    if reply[1] != 0x5A {
+        return Err(format!("SOCKS4a CONNECT rejected (code={})", reply[1]));
+    }
+    Ok(socket)
+}
+
+fn open_via_http_connect(
+    target_host: &str,
+    target_port: u16,
+    cfg: &ProxyCfg,
+    use_tls: bool,
+) -> Result<AnyStream, String> {
+    let mut socket = connect_raw_upstream(cfg, use_tls)?;
+    let auth_header = if cfg.has_auth() {
+        Some(profile::basic_auth_header(&cfg.username, &cfg.password))
+    } else {
+        None
+    };
+    let req = profile::http_connect_request(target_host, target_port as i64, auth_header.as_deref());
+    socket.write_all(&req).map_err(|e| format!("http connect write: {e}"))?;
+    socket.flush().map_err(|e| format!("http connect flush: {e}"))?;
+    let mut reader = LineReader::new(&mut socket, MAX_HEADER_LINE);
+    let status_line = match reader.read_line() {
+        LineRead::Line(l) => l,
+        _ => return Err("Upstream HTTP proxy closed connection".to_string()),
+    };
+    let code: i64 = status_line
+        .split(' ')
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    loop {
+        match reader.read_line() {
+            LineRead::Line(l) => {
+                if l.is_empty() {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    if !(200..=299).contains(&code) {
+        return Err(format!("HTTP proxy CONNECT failed: {status_line}"));
+    }
+    Ok(socket)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_kind_and_host_header_parse() {
+        assert_eq!(parse_host_header("example.com"), ("example.com".to_string(), 80));
+        assert_eq!(parse_host_header("example.com:8443"), ("example.com".to_string(), 8443));
+        assert_eq!(parse_host_header("[::1]:8080"), ("::1".to_string(), 8080));
+        let cfg = ProxyCfg {
+            enabled: true,
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1080,
+            username: String::new(),
+            password: String::new(),
+        };
+        assert!(!cfg.has_auth());
+        assert!(open_proxied("", 80, &cfg).is_err());
+        assert!(open_proxied("example.com", 0, &cfg).is_err());
+    }
+}

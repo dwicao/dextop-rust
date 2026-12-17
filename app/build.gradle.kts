@@ -193,6 +193,15 @@ val buildRustAndroid = if (hasAndroidRustToolchain) {
             rootProject.file("rust/android-clang.sh").absolutePath
         )
         environment("ANDROID_NDK_HOME", ndkDir!!.absolutePath)
+        // ring (rustls provider) compiles C/asm: route cc/ar through the NDK wrappers.
+        environment(
+            "CC_aarch64_linux_android",
+            rootProject.file("rust/android-clang.sh").absolutePath
+        )
+        environment(
+            "AR_aarch64_linux_android",
+            rootProject.file("rust/android-ar.sh").absolutePath
+        )
         commandLine("cargo", "build", "--target", "aarch64-linux-android", "--release")
         inputs.dir(rustCoreDir.resolve("src"))
         inputs.file(rustCoreDir.resolve("Cargo.toml"))

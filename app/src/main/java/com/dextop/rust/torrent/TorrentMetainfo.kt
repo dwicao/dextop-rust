@@ -118,7 +118,7 @@ class TorrentMetainfo(
             return metainfoFromJson(result.getJSONObject("metainfo"))
         }
 
-        private fun metainfoFromJson(obj: JSONObject): TorrentMetainfo {
+        internal fun metainfoFromJson(obj: JSONObject): TorrentMetainfo {
             val hashesArr = obj.optJSONArray("pieceHashesHex")
             val pieceHashes = if (hashesArr == null) emptyList()
                 else List(hashesArr.length()) { i ->

@@ -3,7 +3,6 @@ package com.dextop.rust.profiles
 import com.dextop.rust.RustCore
 import com.dextop.rust.adblock.GeckoPrefSpec
 import com.dextop.rust.adblock.GeckoPrefValue
-import com.dextop.rust.crash.WebDebugLogger
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -11,20 +10,8 @@ import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
-import java.io.OutputStream
-import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.ServerSocket
 import java.net.Socket
-import java.net.SocketTimeoutException
-import java.net.URI
-import java.util.Base64
-import java.util.Locale
-import java.util.concurrent.SynchronousQueue
-import java.util.concurrent.ThreadFactory
-import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLParameters
 import javax.net.ssl.SSLSocket
@@ -380,19 +367,12 @@ class LocalProxyBridge {
     }
 
     private val lock = Any()
-    private val threadCounter = AtomicInteger(1)
 
     @Volatile
     private var activeProxy: ProxyConfig = ProxyConfig()
 
-    @Volatile
-    private var serverSocket: ServerSocket? = null
 
-    @Volatile
-    private var acceptThread: Thread? = null
 
-    @Volatile
-    private var executor: ThreadPoolExecutor? = null
 
     @Volatile
     var boundPort: Int = 0
@@ -407,6 +387,7 @@ class LocalProxyBridge {
     fun configure(proxy: ProxyConfig): Int {
         activeProxy = proxy
         if (!proxy.isEnabled) {
+            updateRustListener(proxy)
             return boundPort
         }
         return ensureStarted()
@@ -414,46 +395,12 @@ class LocalProxyBridge {
 
     fun ensureStarted(): Int {
         synchronized(lock) {
-            val existing = serverSocket
-            if (existing != null && !existing.isClosed && boundPort > 0) {
+            if (!RustCore.available) return boundPort
+            if (boundPort > 0) {
+                updateRustListener(activeProxy)
                 return boundPort
             }
-            val pool = ThreadPoolExecutor(
-                4,
-                192,
-                60L,
-                TimeUnit.SECONDS,
-                SynchronousQueue(),
-                ThreadFactory { r ->
-                    Thread(r, "dextop-proxy-${threadCounter.getAndIncrement()}").apply {
-                        isDaemon = true
-                    }
-                },
-                ThreadPoolExecutor.CallerRunsPolicy()
-            )
-            val ss = ServerSocket(0, 64, InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
-            ss.reuseAddress = true
-            boundPort = ss.localPort
-            serverSocket = ss
-            executor = pool
-
-            val listener = Thread({
-                while (!ss.isClosed) {
-                    val client = try {
-                        ss.accept()
-                    } catch (_: Throwable) {
-                        break
-                    }
-                    try {
-                        pool.execute { handleClient(client) }
-                    } catch (_: Throwable) {
-                        runCatching { client.close() }
-                    }
-                }
-            }, "dextop-proxy-accept")
-            listener.isDaemon = true
-            acceptThread = listener
-            listener.start()
+            boundPort = RustCore.callInt("proxy.configureListener", proxyListenerArgs(activeProxy))
             return boundPort
         }
     }
@@ -461,399 +408,26 @@ class LocalProxyBridge {
     fun stop() {
         synchronized(lock) {
             boundPort = 0
-            runCatching { serverSocket?.close() }
-            serverSocket = null
-            acceptThread?.interrupt()
-            acceptThread = null
-            executor?.shutdownNow()
-            executor = null
+            if (RustCore.available) {
+                runCatching { RustCore.callOrNull("proxy.stopListener", JSONObject()) }
+            }
         }
     }
 
-    private fun handleClient(client: Socket) {
-        try {
-            client.tcpNoDelay = true
-            client.soTimeout = CLIENT_HANDSHAKE_TIMEOUT_MS
-            val input = BufferedInputStream(client.getInputStream(), BUFFER_SIZE)
-            val output = client.getOutputStream()
+    private fun proxyListenerArgs(proxy: ProxyConfig): JSONObject = JSONObject()
+        .put("enabled", proxy.isEnabled)
+        .put("type", proxy.type.name)
+        .put("host", proxy.host)
+        .put("port", proxy.port)
+        .put("username", proxy.username)
+        .put("password", proxy.password)
 
-            val upstreamCfg = activeProxy
-            if (!upstreamCfg.isEnabled) {
-                // Fail-closed: never silently fall back to direct traffic
-                return
-            }
-
-            input.mark(1)
-            val firstByte = input.read()
-            if (firstByte == -1) return
-            input.reset()
-
-            if (firstByte == 0x05) {
-                handleSocks5Client(client, input, output, upstreamCfg)
-            } else {
-                handleHttpProxyClient(client, input, output, upstreamCfg)
-            }
-        } catch (_: SocketTimeoutException) {
-            // Normal idle timeout
-        } catch (err: Throwable) {
-            WebDebugLogger.log("PROXY", "Bridge client error: ${err.message}")
-        } finally {
-            runCatching { client.close() }
-        }
-    }
-
-    private fun handleSocks5Client(
-        client: Socket,
-        input: BufferedInputStream,
-        output: OutputStream,
-        upstreamCfg: ProxyConfig
-    ) {
-        val ver = input.read()
-        val nMethods = input.read()
+    private fun updateRustListener(proxy: ProxyConfig) {
         if (!RustCore.available) return
-        run {
-            val args = JSONObject().apply {
-                put("ver", ver)
-                put("nMethods", nMethods)
-            }
-            val result = RustCore.callOrNull("proxy.socks5GreetingOk", args)
-            if (result == null || !result.optBoolean("result")) return
-        }
-        readExact(input, nMethods)
-        // Loopback accepts no-auth from local GeckoView
-        output.write(byteArrayOf(0x05, 0x00))
-        output.flush()
-
-        val reqHdr = readExact(input, 4)
-        val atyp = reqHdr[3].toInt() and 0xFF
-        if (RustCore.available) {
-            val result = RustCore.callBinaryJson("proxy.socks5ClientDecision", JSONObject(), reqHdr)
-            if (result == null) return
-            when (result.optString("kind")) {
-                "close" -> return
-                "cmdUnsupported", "addrUnsupported" -> {
-                    val replyB64 = result.optString("replyBytes")
-                    val reply = if (replyB64.isNotEmpty()) {
-                        Base64.getDecoder().decode(replyB64)
-                    } else {
-                        socks5ReplyBytes(if (result.optString("kind") == "cmdUnsupported") 0x07 else 0x08)
-                    }
-                    output.write(reply)
-                    output.flush()
-                    return
-                }
-            }
-        } else {
-            return
-        }
-
-        val targetHost = when (atyp) {
-            0x01 -> {
-                val b = readExact(input, 4)
-                InetAddress.getByAddress(b).hostAddress.orEmpty()
-            }
-            0x03 -> {
-                val len = input.read()
-                if (len <= 0) return
-                val rawDomain = readExact(input, len)
-                if (RustCore.available) {
-                    val result = RustCore.callBinaryJson("proxy.socks5Domain", JSONObject(), rawDomain)
-                    result?.optString("result") ?: ""
-                } else {
-                    ""
-                }
-            }
-            0x04 -> {
-                val b = readExact(input, 16)
-                InetAddress.getByAddress(b).hostAddress.orEmpty()
-            }
-            else -> {
-                output.write(socks5ReplyBytes(0x08))
-                output.flush()
-                return
-            }
-        }
-        val portBytes = readExact(input, 2)
-        val targetPort = ((portBytes[0].toInt() and 0xFF) shl 8) or (portBytes[1].toInt() and 0xFF)
-
-        val upstream = try {
-            openProxiedSocket(targetHost, targetPort, upstreamCfg, DEFAULT_CONNECT_TIMEOUT_MS)
-        } catch (err: Throwable) {
-            WebDebugLogger.log("PROXY", "SOCKS5 upstream failed for $targetHost:$targetPort: ${err.message}")
-            output.write(socks5ReplyBytes(0x05))
-            output.flush()
-            return
-        }
-
-        try {
-            output.write(socks5ReplyBytes(0x00))
-            output.flush()
-            spliceBidirectional(client, input, output, upstream)
-        } finally {
-            runCatching { upstream.close() }
-        }
-    }
-
-    private fun socks5ReplyBytes(code: Int): ByteArray {
-        if (RustCore.available) {
-            val args = JSONObject().put("code", code)
-            val reply = RustCore.callBinaryOrNull("proxy.socks5Reply", args)
-            if (reply != null && reply.isNotEmpty()) return reply
-        }
-        return byteArrayOf(0x05, code.toByte(), 0x00, 0x01, 0, 0, 0, 0, 0, 0)
-    }
-
-    private fun handleHttpProxyClient(
-        client: Socket,
-        input: BufferedInputStream,
-        output: OutputStream,
-        upstreamCfg: ProxyConfig
-    ) {
-        val requestLine = readAsciiLine(input) ?: return
-        val parts = requestLine.split(' ')
-        if (parts.size < 3) {
-            writeHttpError(output, 400, "Bad Request")
-            return
-        }
-
-        val headerLines = mutableListOf<String>()
-        while (true) {
-            val line = readAsciiLine(input) ?: return
-            if (line.isEmpty()) break
-            headerLines += line
-        }
-
-        var method = parts[0].uppercase(Locale.ROOT)
-        var target = parts[1]
-        var httpVersion = parts[2]
-        val headers = mutableListOf<Pair<String, String>>()
-        var parsedByRust = false
-        if (RustCore.available) {
-            val lines = JSONArray().apply { headerLines.forEach { put(it) } }
-            val args = JSONObject().apply {
-                put("requestLine", requestLine)
-                put("headerLines", lines)
-            }
-            val result = RustCore.callOrNull("proxy.parseHttpHead", args)
-            if (result != null && result.optBoolean("partsOk")) {
-                parsedByRust = true
-                method = result.optString("method")
-                target = result.optString("target")
-                httpVersion = result.optString("version")
-                val arr = result.optJSONArray("headers") ?: JSONArray()
-                for (i in 0 until arr.length()) {
-                    val pair = arr.optJSONArray(i) ?: continue
-                    if (pair.length() >= 2) {
-                        headers += pair.optString(0) to pair.optString(1)
-                    }
-                }
-            }
-        }
-        if (!parsedByRust) {
-            writeHttpError(output, 400, "Bad Request")
-            return
-        }
-
-        if (method == "CONNECT") {
-            val (targetHost, targetPort) = parseConnectTarget(target) ?: run {
-                writeHttpError(output, 400, "Bad Request")
-                return
-            }
-            val upstream = try {
-                openProxiedSocket(targetHost, targetPort, upstreamCfg, DEFAULT_CONNECT_TIMEOUT_MS)
-            } catch (err: Throwable) {
-                WebDebugLogger.log("PROXY", "CONNECT upstream failed for $targetHost:$targetPort: ${err.message}")
-                writeHttpError(output, 502, "Bad Gateway")
-                return
-            }
-            try {
-                output.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.US_ASCII))
-                output.flush()
-                spliceBidirectional(client, input, output, upstream)
-            } finally {
-                runCatching { upstream.close() }
-            }
-            return
-        }
-
-        // Plain HTTP proxy request (e.g., GET http://example.com/path HTTP/1.1)
-        if (upstreamCfg.type == ProxyType.HTTP || upstreamCfg.type == ProxyType.HTTPS) {
-            val upstream = try {
-                connectRawUpstream(
-                    proxy = upstreamCfg,
-                    useTls = upstreamCfg.type == ProxyType.HTTPS,
-                    connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS
-                )
-            } catch (err: Throwable) {
-                WebDebugLogger.log("PROXY", "HTTP upstream failed: ${err.message}")
-                writeHttpError(output, 502, "Bad Gateway")
-                return
-            }
-            try {
-                val upOut = upstream.getOutputStream()
-                val reqBuilder = StringBuilder()
-                reqBuilder.append(requestLine).append("\r\n")
-                for ((k, v) in headers) {
-                    if (k.equals("Proxy-Authorization", ignoreCase = true)) continue
-                    reqBuilder.append(k).append(": ").append(v).append("\r\n")
-                }
-                if (upstreamCfg.hasAuth) {
-                    reqBuilder.append("Proxy-Authorization: ")
-                        .append(buildBasicProxyAuthHeader(upstreamCfg.username, upstreamCfg.password))
-                        .append("\r\n")
-                }
-                reqBuilder.append("\r\n")
-                upOut.write(reqBuilder.toString().toByteArray(Charsets.US_ASCII))
-                upOut.flush()
-                spliceBidirectional(client, input, output, upstream)
-            } finally {
-                runCatching { upstream.close() }
-            }
-        } else {
-            // Plain HTTP request forwarded through upstream SOCKS5/SOCKS4a
-            val parsedUri = runCatching { URI(target) }.getOrNull()
-            val targetHost = parsedUri?.host?.takeIf { it.isNotBlank() }
-                ?: headers.firstOrNull { it.first.equals("Host", ignoreCase = true) }
-                    ?.second?.substringBefore(':')
-                ?: run {
-                    writeHttpError(output, 400, "Bad Request")
-                    return
-                }
-            val targetPort = parsedUri?.port?.takeIf { it > 0 }
-                ?: headers.firstOrNull { it.first.equals("Host", ignoreCase = true) }
-                    ?.second?.substringAfter(':', "")?.toIntOrNull()?.takeIf { it in 1..65535 }
-                ?: 80
-            val originPath = buildString {
-                val p = parsedUri?.rawPath.orEmpty()
-                append(if (p.isEmpty()) "/" else p)
-                val q = parsedUri?.rawQuery
-                if (!q.isNullOrEmpty()) append('?').append(q)
-            }
-            val upstream = try {
-                openProxiedSocket(targetHost, targetPort, upstreamCfg, DEFAULT_CONNECT_TIMEOUT_MS)
-            } catch (err: Throwable) {
-                WebDebugLogger.log("PROXY", "SOCKS HTTP upstream failed for $targetHost:$targetPort: ${err.message}")
-                writeHttpError(output, 502, "Bad Gateway")
-                return
-            }
-            try {
-                val upOut = upstream.getOutputStream()
-                val reqBuilder = StringBuilder()
-                reqBuilder.append(method).append(' ').append(originPath).append(' ').append(httpVersion).append("\r\n")
-                var hasHost = false
-                for ((k, v) in headers) {
-                    if (k.equals("Proxy-Connection", ignoreCase = true) ||
-                        k.equals("Proxy-Authorization", ignoreCase = true)
-                    ) continue
-                    if (k.equals("Host", ignoreCase = true)) hasHost = true
-                    reqBuilder.append(k).append(": ").append(v).append("\r\n")
-                }
-                if (!hasHost) {
-                    reqBuilder.append("Host: ").append(targetHost)
-                    if (targetPort != 80) reqBuilder.append(':').append(targetPort)
-                    reqBuilder.append("\r\n")
-                }
-                reqBuilder.append("\r\n")
-                upOut.write(reqBuilder.toString().toByteArray(Charsets.US_ASCII))
-                upOut.flush()
-                spliceBidirectional(client, input, output, upstream)
-            } finally {
-                runCatching { upstream.close() }
-            }
-        }
-    }
-
-    private fun parseConnectTarget(raw: String): Pair<String, Int>? {
-        if (RustCore.available) {
-            val args = JSONObject().put("raw", raw)
-            val result = RustCore.callOrNull("proxy.parseConnectTarget", args)
-            if (result != null) {
-                val arr = result.optJSONArray("target") ?: return null
-                if (arr.length() >= 2) return arr.optString(0) to arr.optInt(1)
-                return null
-            }
-        }
-        return null
-    }
-
-    private fun writeHttpError(output: OutputStream, code: Int, reason: String) {
-        if (RustCore.available) {
-            val args = JSONObject().apply {
-                put("code", code)
-                put("reason", reason)
-            }
-            val result = RustCore.callOrNull("proxy.httpErrorResponse", args)
-            val response = result?.optString("result").orEmpty()
-            if (response.isNotEmpty()) {
-                runCatching {
-                    output.write(response.toByteArray(Charsets.US_ASCII))
-                    output.flush()
-                }
-                return
-            }
-        }
         runCatching {
-            output.write(
-                "HTTP/1.1 $code $reason\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    .toByteArray(Charsets.US_ASCII)
-            )
-            output.flush()
+            RustCore.callOrNull("proxy.configureListener", proxyListenerArgs(proxy))
         }
     }
 
-    private fun spliceBidirectional(
-        client: Socket,
-        clientIn: InputStream,
-        clientOut: OutputStream,
-        upstream: Socket
-    ) {
-        client.soTimeout = RELAY_IDLE_TIMEOUT_MS
-        upstream.soTimeout = RELAY_IDLE_TIMEOUT_MS
-        val upIn = upstream.getInputStream()
-        val upOut = upstream.getOutputStream()
 
-        val pool = executor
-        val downstreamTask = Runnable {
-            try {
-                copyStream(upIn, clientOut)
-                runCatching { client.shutdownOutput() }
-            } catch (_: Throwable) {
-                runCatching { client.close() }
-                runCatching { upstream.close() }
-            }
-        }
-        val downstreamFuture = if (pool != null && !pool.isShutdown) {
-            runCatching { pool.submit(downstreamTask) }.getOrNull()
-        } else null
-        val fallbackThread = if (downstreamFuture == null) {
-            Thread(downstreamTask, "dextop-proxy-pump").apply {
-                isDaemon = true
-                start()
-            }
-        } else null
-
-        try {
-            copyStream(clientIn, upOut)
-            runCatching { upstream.shutdownOutput() }
-        } catch (_: Throwable) {
-            runCatching { upstream.close() }
-            runCatching { client.close() }
-        }
-
-        if (downstreamFuture != null) {
-            runCatching { downstreamFuture.get(5, TimeUnit.SECONDS) }
-        } else {
-            runCatching { fallbackThread?.join(5_000L) }
-        }
-    }
-
-    private fun copyStream(source: InputStream, dest: OutputStream) {
-        val buf = ByteArray(BUFFER_SIZE)
-        while (true) {
-            val read = source.read(buf)
-            if (read == -1) break
-            dest.write(buf, 0, read)
-            dest.flush()
-        }
-    }
 }
