@@ -200,6 +200,18 @@ class TabManager(
             }
             adblockManager.syncNativeFingerprintPrefs(nextTab.isDesktopMode)
         }
+        // Live sessions of non-active tabs are not attached to any
+        // GeckoView in this window; mark them inactive so Gecko
+        // throttles and flushes them (restored via setActive(true)
+        // when the tab becomes active again).
+        for (tab in _tabs.value) {
+            if (tab.id == tabId) continue
+            tab.session?.let { session ->
+                if (session.isOpen) {
+                    runCatching { session.setActive(false) }
+                }
+            }
+        }
         syncActiveTabForExtensions()
         // Gentle cap: only LRU sessions beyond MAX_LIVE_SESSIONS are hibernated.
         runCatching { enforceLiveSessionCap() }

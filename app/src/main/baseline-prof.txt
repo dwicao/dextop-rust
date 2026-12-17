@@ -3,6 +3,8 @@
 # so the cold-start path is AOT-compiled instead of interpreted/JIT'd.
 HSPLcom/dextop/rust/DextopApp;->onCreate()V
 HSPLcom/dextop/rust/ui/BrowserActivity;->onCreate(Landroid/os/Bundle;)V
+HSPLcom/dextop/rust/RustCore;-><clinit>()V
+HSPLcom/dextop/rust/tabs/TabManager;->setActiveTabInternal(Ljava/lang/String;)V
 
 # Application bootstrap / configuration
 Lcom/dextop/rust/DextopApp;
@@ -47,3 +49,7 @@ Lcom/dextop/rust/mcp/DextopMcpBridge;
 Lcom/dextop/rust/mcp/DextopMcpServer;
 Lcom/dextop/rust/adblock/AdblockManager$Companion;
 Lcom/dextop/rust/tabs/DesktopUrlRewriter;
+Lcom/dextop/rust/RustCore;
+Lcom/dextop/rust/data/RustStore;
+Lcom/dextop/rust/torrent/TorrentManager;
+Lcom/dextop/rust/torrent/TorrentSession;

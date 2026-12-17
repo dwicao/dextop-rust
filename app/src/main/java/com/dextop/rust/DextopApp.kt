@@ -336,6 +336,15 @@ class DextopApp : Application() {
                     ),
                     org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
                         "browser.cache.use_new_backend", true, branch
+                    ),
+                    org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
+                        "toolkit.telemetry.enabled", false, branch
+                    ),
+                    org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
+                        "datareporting.healthreport.uploadEnabled", false, branch
+                    ),
+                    org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
+                        "experiments.enabled", false, branch
                     )
                 )
             )

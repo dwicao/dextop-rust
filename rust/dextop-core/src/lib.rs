@@ -34,7 +34,7 @@ pub mod url_resolver;
 pub mod url_rewriter;
 pub mod workspace;
 
-pub const CORE_VERSION: &str = "1.6.0";
+pub const CORE_VERSION: &str = "1.7.0";
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -2702,9 +2702,13 @@ mod jni_bridge {
             if !payload.is_null() {
                 let len = env.get_array_length(&payload)? as usize;
                 if len > 0 {
-                    let mut buf = vec![0i8; len];
-                    env.get_byte_array_region(&payload, 0, &mut buf)?;
-                    payload_bytes = buf.iter().map(|&b| b as u8).collect();
+                    payload_bytes = vec![0u8; len];
+                    // SAFETY: i8 and u8 have identical size/alignment and
+                    // the buffer is fully initialized (zero-filled).
+                    let buf_i8: &mut [i8] = unsafe {
+                        std::slice::from_raw_parts_mut(payload_bytes.as_mut_ptr() as *mut i8, len)
+                    };
+                    env.get_byte_array_region(&payload, 0, buf_i8)?;
                 }
             }
             // Tagged envelope: 0x01 + payload bytes, or 0x00 + UTF-8 error
@@ -2726,8 +2730,12 @@ mod jni_bridge {
             };
             let arr = env.new_byte_array(out.len())?;
             if !out.is_empty() {
-                let out_i8: Vec<i8> = out.iter().map(|&b| b as i8).collect();
-                env.set_byte_array_region(&arr, 0, &out_i8)?;
+                // SAFETY: i8 and u8 have identical size/alignment; the
+                // slice is only read by the JNI call.
+                let out_i8: &[i8] = unsafe {
+                    std::slice::from_raw_parts(out.as_ptr() as *const i8, out.len())
+                };
+                env.set_byte_array_region(&arr, 0, out_i8)?;
             }
             Ok(arr.as_raw() as jni::sys::jbyteArray)
         })

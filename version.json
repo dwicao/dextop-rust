@@ -1,11 +1,11 @@
 {
-  "versionName": "1.6.0",
-  "versionCode": 9,
-  "tag": "v1.6.0",
+  "versionName": "1.7.0",
+  "versionCode": 10,
+  "tag": "v1.7.0",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.6.0/DextopRust-v1.6.0-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.6.0/DextopRust-v1.6.0-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.6.0/DextopRust-v1.6.0-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.6.0 — faster per-request adblock matching in the Gecko-side JS matcher. A bounded 1024-entry decision cache keyed by (url, request host, origin host, resource type) short-circuits repeated tracker/analytics endpoints within a page session. Host-decided results now skip the token/fallback scan when load-time flags prove no token-stage exception (or $important rule) could override them; matching semantics are unchanged. Plain-substring fallback rules are compiled into a single Aho-Corasick automaton (activated at 32+ such rules) scanned once per request; regex fallbacks keep their per-rule evaluation. No rule semantics change: exceptions, $important, third-party and domain= restrictions resolve exactly as before. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.7.0/DextopRust-v1.7.0-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.7.0/DextopRust-v1.7.0-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.7.0/DextopRust-v1.7.0-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.7.0 — cold-start, memory and thermal tuning outside the adblock engine. Background tabs' live Gecko sessions are now marked inactive (setActive(false)) so Gecko throttles and flushes them instead of keeping every open tab fully active; the active tab is restored on selection as before. Gecko telemetry/experiments preferences are disabled alongside the existing HTTP cache tuning. The curated Baseline Profile is expanded with startup method/class rules (RustCore loading, tab switching, torrent manager) so ART AOT-compiles the cold-start path at install. The Rust core switches to the mimalloc global allocator (kept only after passing the Android CI build gate) to reduce allocation contention when torrent, proxy and relay run concurrently, and the binary JNI channel now copies payloads exactly once instead of through an intermediate i8 buffer. Already present and unchanged: TCP_NODELAY on all Rust listeners, early GeckoRuntime creation, deferred MCP server start, direct-Rust OHTTP relay forwarding in production. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-17"
 }
