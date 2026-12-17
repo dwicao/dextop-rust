@@ -1,11 +1,11 @@
 {
-  "versionName": "1.5.1",
-  "versionCode": 8,
-  "tag": "v1.5.1",
+  "versionName": "1.6.0",
+  "versionCode": 9,
+  "tag": "v1.6.0",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.5.1/DextopRust-v1.5.1-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.5.1/DextopRust-v1.5.1-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.5.1/DextopRust-v1.5.1-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.5.1 — ABP compile performance. @TK network buckets are now keyed by each rule's rarest token (two-pass frequency count) instead of its longest token, so per-request JS lookup surfaces far fewer candidates. Per-domain cosmetic CSS is pre-joined in Rust and used as a fast path when no site exclusions apply. Compiled snapshots are cached as postcard blobs in the Rust-owned store keyed by the existing compile-revision fingerprint, so cold starts with unchanged lists skip re-parsing every filter list. No matching behavior changes (exceptions, $important, third-party, domain= and regex rules resolve exactly as before). Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.6.0/DextopRust-v1.6.0-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.6.0/DextopRust-v1.6.0-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.6.0/DextopRust-v1.6.0-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.6.0 — faster per-request adblock matching in the Gecko-side JS matcher. A bounded 1024-entry decision cache keyed by (url, request host, origin host, resource type) short-circuits repeated tracker/analytics endpoints within a page session. Host-decided results now skip the token/fallback scan when load-time flags prove no token-stage exception (or $important rule) could override them; matching semantics are unchanged. Plain-substring fallback rules are compiled into a single Aho-Corasick automaton (activated at 32+ such rules) scanned once per request; regex fallbacks keep their per-rule evaluation. No rule semantics change: exceptions, $important, third-party and domain= restrictions resolve exactly as before. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-17"
 }

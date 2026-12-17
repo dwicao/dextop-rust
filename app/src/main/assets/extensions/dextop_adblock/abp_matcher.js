@@ -207,6 +207,11 @@
       this.tkMap = new Map();
       this.fallbackRules = [];
       this.ruleCount = 0;
+      this.decisionCache = new Map();
+      this.hasTokenExceptions = false;
+      this.hasTokenImportant = false;
+      this.fallbackAc = null;
+      this.plainFallbackCount = 0;
     }
 
     clear() {
@@ -219,6 +224,11 @@
       this.tkMap.clear();
       this.fallbackRules = [];
       this.ruleCount = 0;
+      this.decisionCache.clear();
+      this.hasTokenExceptions = false;
+      this.hasTokenImportant = false;
+      this.fallbackAc = null;
+      this.plainFallbackCount = 0;
     }
 
     compileFromTsv(tsvText, revision = "loaded") {
@@ -323,6 +333,8 @@
             simpleSubstr: isPlainSubstr ? pat : null,
             compiledRe: null
           };
+          if (rule.exc) this.hasTokenExceptions = true;
+          if (rule.imp) this.hasTokenImportant = true;
           if (token) {
             let arr = this.tkMap.get(token);
             if (!arr) {
@@ -336,9 +348,86 @@
           this.ruleCount++;
         }
       }
+      this.buildFallbackAutomaton();
+    }
+
+    buildFallbackAutomaton() {
+      // Aho-Corasick over plain-substring fallback patterns only; regex
+      // fallbacks keep their per-rule loop. Built only when there are
+      // enough plain fallbacks for one scan to beat the loop.
+      this.fallbackAc = null;
+      this.plainFallbackCount = 0;
+      const plains = [];
+      for (let i = 0; i < this.fallbackRules.length; i++) {
+        const r = this.fallbackRules[i];
+        if (r.simpleSubstr !== null && r.simpleSubstr.length > 0) {
+          plains.push(r);
+          this.plainFallbackCount++;
+        }
+      }
+      if (plains.length < 32) return;
+      const root = { next: new Map(), fail: null, out: [] };
+      for (const rule of plains) {
+        let node = root;
+        for (let i = 0; i < rule.simpleSubstr.length; i++) {
+          const ch = rule.simpleSubstr[i];
+          let child = node.next.get(ch);
+          if (!child) {
+            child = { next: new Map(), fail: null, out: [] };
+            node.next.set(ch, child);
+          }
+          node = child;
+        }
+        node.out.push(rule);
+      }
+      const queue = [];
+      for (const child of root.next.values()) {
+        child.fail = root;
+        queue.push(child);
+      }
+      for (let qi = 0; qi < queue.length; qi++) {
+        const node = queue[qi];
+        for (const [ch, child] of node.next.entries()) {
+          let f = node.fail;
+          while (f && !f.next.has(ch)) f = f.fail;
+          child.fail = f ? f.next.get(ch) : root;
+          if (child.fail.out.length > 0) child.out = child.out.concat(child.fail.out);
+          queue.push(child);
+        }
+      }
+      this.fallbackAc = root;
+    }
+
+    scanFallbackAutomaton(lowerUrl) {
+      const matched = new Set();
+      if (!this.fallbackAc) return matched;
+      let node = this.fallbackAc;
+      for (let i = 0; i < lowerUrl.length; i++) {
+        const ch = lowerUrl[i];
+        while (node !== this.fallbackAc && !node.next.has(ch)) node = node.fail;
+        node = node.next.get(ch) || this.fallbackAc;
+        for (let j = 0; j < node.out.length; j++) matched.add(node.out[j]);
+        if (matched.size >= this.plainFallbackCount) break;
+      }
+      return matched;
     }
 
     match(rawUrl, reqHost, originHost, typeStr) {
+      if (this.ruleCount === 0 || !reqHost) return { action: "none" };
+      const key =
+        typeStr + "\u0001" + (originHost || "") + "\u0001" + reqHost + "\u0001" + rawUrl;
+      const cached = this.decisionCache.get(key);
+      if (cached !== undefined) return cached;
+      const result = this.matchUncached(rawUrl, reqHost, originHost, typeStr);
+      if (this.decisionCache.size >= 1024) {
+        const oldest = this.decisionCache.keys().next().value;
+        if (oldest !== undefined) this.decisionCache.delete(oldest);
+      }
+      this.decisionCache.set(key, result);
+      return result;
+    }
+
+    matchUncached(rawUrl, reqHost, originHost, typeStr) {
       if (this.ruleCount === 0 || !reqHost) return { action: "none" };
 
       const reqTypeBit = mapResourceTypeBit(typeStr);
@@ -406,6 +495,17 @@
         return { action: "block", source: "easylist-important" };
       }
 
+      // Skip the token/fallback scan when its outcome cannot change the
+      // result: host rules already decided, and no token-stage rule
+      // exists that could override (exception for blocks, $important
+      // for exceptions). Flags were computed at load time.
+      if (matchedBlock && !matchedException && !this.hasTokenExceptions) {
+        return { action: "block", source: "easylist" };
+      }
+      if (matchedException && !this.hasTokenImportant) {
+        return { action: "allow" };
+      }
+
       // 2. Token-indexed general rules + regex fallbacks
       if (this.tkMap.size > 0 || this.fallbackRules.length > 0) {
         if (lowerUrl === null) lowerUrl = rawUrl.toLowerCase();
@@ -432,10 +532,15 @@
           }
         }
 
+        const acMatched = this.fallbackAc ? this.scanFallbackAutomaton(lowerUrl) : null;
         for (let i = 0; i < this.fallbackRules.length; i++) {
           const r = this.fallbackRules[i];
           if (!matchesRuleOptions(r, reqTypeBit, isMainFrame, isThirdParty, originHost)) continue;
-          if (matchesRulePattern(r, lowerUrl)) {
+          const patternMatched =
+            acMatched && r.simpleSubstr !== null && r.simpleSubstr.length > 0
+              ? acMatched.has(r)
+              : matchesRulePattern(r, lowerUrl);
+          if (patternMatched) {
             if (r.exc) {
               matchedException = true;
             } else {
