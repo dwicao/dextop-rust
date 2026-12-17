@@ -1216,7 +1216,7 @@ mod tests {
     #[test]
     fn torrent_pure_helpers() {
         let hash = crate::sha1::sha1(b"abc");
-        let hashes = vec![hash.clone()];
+        let hashes: Vec<Vec<u8>> = vec![hash.to_vec()];
         assert!(super::verify_piece(&hashes, 0, b"abc"));
         assert!(!super::verify_piece(&hashes, 0, b"abd"));
         assert!(!super::verify_piece(&hashes, 5, b"abc"));
