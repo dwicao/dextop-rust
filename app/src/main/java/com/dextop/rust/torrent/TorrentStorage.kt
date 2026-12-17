@@ -1,6 +1,5 @@
 package com.dextop.rust.torrent
 
-import android.util.Base64
 import com.dextop.rust.RustCore
 import org.json.JSONArray
 import org.json.JSONObject
@@ -130,12 +129,12 @@ class TorrentStorage(
     fun verifyPiece(pieceIndex: Int, data: ByteArray): Boolean {
         if (RustCore.available) {
             val hashes = JSONArray().apply {
-                metainfo.pieceHashes.forEach { put(Base64.encodeToString(it, Base64.NO_WRAP)) }
+                metainfo.pieceHashes.forEach { put(java.util.Base64.getEncoder().encodeToString(it)) }
             }
             val args = JSONObject().apply {
                 put("hashes", hashes)
                 put("index", pieceIndex)
-                put("data", Base64.encodeToString(data, Base64.NO_WRAP))
+                put("data", java.util.Base64.getEncoder().encodeToString(data))
             }
             val result = RustCore.callOrNull("torrent.verifyPiece", args)
             if (result != null) return result.optBoolean("result")
