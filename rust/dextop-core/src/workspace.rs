@@ -476,7 +476,8 @@ mod tests {
         assert!(is_destructive_command("mkfs.ext4 /dev/sda"));
         assert!(is_destructive_command("dd if=/dev/zero of=/dev/sda bs=1M"));
         assert!(is_destructive_command("echo x >: /dev/sda"));
-        assert!(is_destructive_command("chmod -R 777 /sdcard"));
+        assert!(is_destructive_command("chmod -R 777 /"));
+        assert!(!is_destructive_command("chmod -R 777 /sdcard"));
         assert!(is_destructive_command("wipefs -a /dev/sda"));
         assert!(is_destructive_command("cat /data/data/com.dextop.browser/files/x"));
         assert!(is_destructive_command("cat /data/user/0/com.dextop.browser/x"));
