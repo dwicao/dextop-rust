@@ -34,7 +34,7 @@ pub mod url_resolver;
 pub mod url_rewriter;
 pub mod workspace;
 
-pub const CORE_VERSION: &str = "1.7.0";
+pub const CORE_VERSION: &str = "1.8.0";
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -325,6 +325,10 @@ fn abp_snapshot_json(compiled: &abp_engine::CompiledSnapshot) -> Value {
             .iter()
             .map(|(d, css)| json!([d, css]))
             .collect::<Vec<_>>(),
+        "formatVersion": compiled.format_version,
+        "rawNetworkRules": compiled.raw_network_rules,
+        "fallbackCount": compiled.fallback_count,
+        "plainFallbackCount": compiled.plain_fallback_count,
     })
 }
 

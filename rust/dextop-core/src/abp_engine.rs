@@ -25,7 +25,6 @@ pub const TYPE_OTHER: i64 = 1 << 10;
 pub const TYPE_POPUP: i64 = 1 << 11;
 
 const UNSUPPORTED_BLOCK_OPTIONS: &[&str] = &[
-    "badfilter",
     "csp",
     "redirect",
     "redirect-rule",
@@ -43,7 +42,13 @@ const UNSUPPORTED_BLOCK_OPTIONS: &[&str] = &[
     "popup", // handled carefully only when explicitly standalone (see parse)
 ];
 
-const COMMON_NOISE_TOKENS: &[&str] = &["http", "https", "www", "com", "net", "org", "html", "php"];
+const COMMON_NOISE_TOKENS: &[&str] = &[
+    "http", "https", "www", "com", "net", "org", "html", "php", "js", "css", "api", "cdn", "img",
+];
+
+/// Bump whenever `CompiledSnapshot`'s serialized shape changes; cached
+/// blobs with any other version are treated as a miss.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
 
 #[derive(Default)]
 struct OrderedSet {
@@ -111,16 +116,51 @@ pub struct CompiledSnapshot {
     /// Per-domain pre-joined cosmetic CSS (same rendering the Kotlin
     /// `buildChunkedCosmeticCss` produced from `specific_rules_by_domain`).
     pub specific_css_by_domain: Vec<(String, String)>,
+    pub format_version: u32,
+    /// Accepted network entries before badfilter/dedup passes.
+    pub raw_network_rules: i64,
+    /// @TK entries keyed by the empty token (regex + tokenless plain).
+    pub fallback_count: i64,
+    /// Plain (non-regex) subset of `fallback_count`.
+    pub plain_fallback_count: i64,
 }
 
 struct ParsedNetworkOptionsOwned {
     third_party: i64,
     important: bool,
+    badfilter: bool,
     type_include_mask: i64,
     type_exclude_mask: i64,
     domain_include: String,
     domain_exclude: String,
     supported: bool,
+}
+
+/// One accepted network rule collected by the parse loop. The multi-pass
+/// optimization pipeline (badfilter resolution, exact dedup, host
+/// subsumption) operates on this list before anything is emitted into
+/// the TSV buckets.
+struct NetEntry {
+    pattern: String,
+    host: String,
+    kind: NetKind,
+    is_regex: bool,
+    candidates: Vec<String>,
+    suffix: String,
+    exc: bool,
+    imp: bool,
+    badfilter: bool,
+    third_party: i64,
+    type_inc: i64,
+    type_exc: i64,
+    has_domains: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NetKind {
+    PureHost,
+    HostPath,
+    General,
 }
 
 /// One `@TK` bucket entry collected during parsing. The bucket key token
@@ -138,9 +178,7 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
     let mut h1_hosts = OrderedSet::default();
     let mut h3_hosts = OrderedSet::default();
     let mut hx_hosts = OrderedSet::default();
-    let mut ho_lines: Vec<String> = Vec::new();
-    let mut hp_lines: Vec<String> = Vec::new();
-    let mut tk_entries: Vec<TkEntry> = Vec::new();
+    let mut entries: Vec<NetEntry> = Vec::new();
 
     let mut generic_cosmetic = OrderedSet::default();
     let mut global_cosmetic_exc = OrderedSet::default();
@@ -148,7 +186,6 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
     let mut specific_exceptions = DomainMap::default();
     let mut excluded_rules = DomainMap::default();
     let mut specific_cosmetic_count: i64 = 0;
-    let mut network_rule_count: i64 = 0;
 
     for (_id, raw_text) in sources {
         if raw_text.trim().is_empty() {
@@ -240,11 +277,7 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
 
             let exc_flag = if is_exception { "1" } else { "0" };
             let imp_flag = if opts.important { "1" } else { "0" };
-            let has_complex_opts = opts.important
-                || opts.type_include_mask != 0
-                || opts.type_exclude_mask != 0
-                || !opts.domain_include.is_empty()
-                || !opts.domain_exclude.is_empty();
+            let has_domains = !opts.domain_include.is_empty() || !opts.domain_exclude.is_empty();
 
             let opts_suffix = format!(
                 "{exc_flag}\t{imp_flag}\t{}\t{}\t{}\t{}\t{}",
@@ -255,7 +288,7 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
                 opts.domain_exclude
             );
 
-            let lower_pattern = raw_pattern.to_lowercase();
+            let lower_pattern = fold_wildcards(&raw_pattern.to_lowercase());
             if let Some(after_anchor) = lower_pattern.strip_prefix("||") {
                 let sep_idx = index_of_first_host_terminator(after_anchor);
                 let (host_candidate, remainder) = match sep_idx {
@@ -264,38 +297,26 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
                 };
                 if !host_candidate.is_empty() && is_simple_host(host_candidate) {
                     let is_pure_host = remainder.is_empty() || remainder == "^" || remainder == "^*";
-                    if is_pure_host {
-                        if !has_complex_opts {
-                            if is_exception && opts.third_party == -1 {
-                                if hx_hosts.insert(host_candidate) {
-                                    network_rule_count += 1;
-                                }
-                                continue;
-                            } else if !is_exception && opts.third_party == -1 {
-                                if h1_hosts.insert(host_candidate) {
-                                    network_rule_count += 1;
-                                }
-                                continue;
-                            } else if !is_exception && opts.third_party == 1 {
-                                if h3_hosts.insert(host_candidate) {
-                                    network_rule_count += 1;
-                                }
-                                continue;
-                            }
-                        }
-                        ho_lines.push(format!(
-                            "{host_candidate}\t{opts_suffix}"
-                        ));
-                        network_rule_count += 1;
-                        continue;
-                    } else {
-                        hp_lines.push(format!(
-                            "{host_candidate}\t{}\t{opts_suffix}",
-                            sanitize_tsv(&lower_pattern)
-                        ));
-                        network_rule_count += 1;
-                        continue;
-                    }
+                    entries.push(NetEntry {
+                        pattern: lower_pattern.clone(),
+                        host: host_candidate.to_string(),
+                        kind: if is_pure_host {
+                            NetKind::PureHost
+                        } else {
+                            NetKind::HostPath
+                        },
+                        is_regex: false,
+                        candidates: Vec::new(),
+                        suffix: opts_suffix.clone(),
+                        exc: is_exception,
+                        imp: opts.important,
+                        badfilter: opts.badfilter,
+                        third_party: opts.third_party,
+                        type_inc: opts.type_include_mask,
+                        type_exc: opts.type_exclude_mask,
+                        has_domains,
+                    });
+                    continue;
                 }
             }
 
@@ -306,25 +327,150 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
                     // Regex rules keep the empty bucket key (JS fallback
                     // scan): a literal token from the regex source is not
                     // guaranteed to appear in every matching URL.
-                    tk_entries.push(TkEntry {
+                    entries.push(NetEntry {
                         pattern: regex_body.to_string(),
+                        host: String::new(),
+                        kind: NetKind::General,
                         is_regex: true,
                         candidates: Vec::new(),
-                        opts_suffix: opts_suffix.clone(),
+                        suffix: opts_suffix.clone(),
+                        exc: is_exception,
+                        imp: opts.important,
+                        badfilter: opts.badfilter,
+                        third_party: opts.third_party,
+                        type_inc: opts.type_include_mask,
+                        type_exc: opts.type_exclude_mask,
+                        has_domains,
                     });
-                    network_rule_count += 1;
                 }
             } else {
-                tk_entries.push(TkEntry {
+                entries.push(NetEntry {
                     pattern: lower_pattern.clone(),
+                    host: String::new(),
+                    kind: NetKind::General,
                     is_regex: false,
                     candidates: extract_tokens(&lower_pattern),
-                    opts_suffix: opts_suffix.clone(),
+                    suffix: opts_suffix.clone(),
+                    exc: is_exception,
+                    imp: opts.important,
+                    badfilter: opts.badfilter,
+                    third_party: opts.third_party,
+                    type_inc: opts.type_include_mask,
+                    type_exc: opts.type_exclude_mask,
+                    has_domains,
                 });
-                network_rule_count += 1;
             }
         }
     }
+
+    let raw_network_rules = entries.len() as i64;
+
+    // Pass 3: $badfilter resolution. A carrier disables the entry with
+    // the identical canonical key (exception flag + pattern + options
+    // suffix, which is already canonical via bitmasks and sorted domain
+    // lists); carriers themselves never reach the snapshot.
+    let entry_key = |e: &NetEntry| -> String {
+        format!(
+            "{}\t{}\t{}",
+            if e.exc { "1" } else { "0" },
+            e.pattern,
+            e.suffix
+        )
+    };
+    let badfilter_keys: FxHashSet<String> = entries
+        .iter()
+        .filter(|e| e.badfilter)
+        .map(&entry_key)
+        .collect();
+    let entries: Vec<NetEntry> = entries
+        .into_iter()
+        .filter(|e| !e.badfilter && !badfilter_keys.contains(&entry_key(e)))
+        .collect();
+
+    // Pass 6 (narrow): drop host-path entries already covered by an
+    // unconditional pure-host block (same host or a subdomain). Guards:
+    // the subsumed entry must be a plain block with no options at all,
+    // and the covering host rule must be unconditional.
+    let h1_set: FxHashSet<String> = entries
+        .iter()
+        .filter(|e| {
+            e.kind == NetKind::PureHost
+                && !e.exc
+                && e.third_party == -1
+                && !e.imp
+                && e.type_inc == 0
+                && e.type_exc == 0
+                && !e.has_domains
+        })
+        .map(|e| e.host.clone())
+        .collect();
+    let covered_by_h1 = |host: &str| -> bool {
+        let mut cand = host;
+        loop {
+            if h1_set.contains(cand) {
+                return true;
+            }
+            match cand.find('.') {
+                Some(i) => cand = &cand[i + 1..],
+                None => return false,
+            }
+        }
+    };
+    let entries: Vec<NetEntry> = entries
+        .into_iter()
+        .filter(|e| {
+            !(e.kind == NetKind::HostPath
+                && !e.exc
+                && !e.imp
+                && e.third_party == -1
+                && e.type_inc == 0
+                && e.type_exc == 0
+                && !e.has_domains
+                && covered_by_h1(&e.host))
+        })
+        .collect();
+
+    // Emission into buckets, with Pass 4 exact dedup for HO/HP lines.
+    let mut ho_lines: Vec<String> = Vec::new();
+    let mut hp_lines: Vec<String> = Vec::new();
+    let mut tk_entries: Vec<TkEntry> = Vec::new();
+    let mut seen_lines: FxHashSet<String> = FxHashSet::default();
+    for e in &entries {
+        match e.kind {
+            NetKind::PureHost => {
+                let complex = e.imp || e.type_inc != 0 || e.type_exc != 0 || e.has_domains;
+                if !complex && e.third_party == -1 && !e.exc {
+                    h1_hosts.insert(&e.host);
+                } else if !complex && e.third_party == -1 && e.exc {
+                    hx_hosts.insert(&e.host);
+                } else if !complex && !e.exc && e.third_party == 1 {
+                    h3_hosts.insert(&e.host);
+                } else {
+                    let line = format!("{}\t{}", e.host, e.suffix);
+                    if seen_lines.insert(line.clone()) {
+                        ho_lines.push(line);
+                    }
+                }
+            }
+            NetKind::HostPath => {
+                let line = format!("{}\t{}\t{}", e.host, sanitize_tsv(&e.pattern), e.suffix);
+                if seen_lines.insert(line.clone()) {
+                    hp_lines.push(line);
+                }
+            }
+            NetKind::General => {
+                tk_entries.push(TkEntry {
+                    pattern: e.pattern.clone(),
+                    is_regex: e.is_regex,
+                    candidates: e.candidates.clone(),
+                    opts_suffix: e.suffix.clone(),
+                });
+            }
+        }
+    }
+    // Pass 4: exact dedup for token-bucket entries.
+    let mut seen_tk: FxHashSet<(String, bool, String)> = FxHashSet::default();
+    tk_entries.retain(|t| seen_tk.insert((t.pattern.clone(), t.is_regex, t.opts_suffix.clone())));
 
     // Rarest-token bucket keys for @TK: count each candidate token once
     // per rule, then key every rule by its least frequent candidate
@@ -337,8 +483,11 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
         }
     }
     let mut tk_lines: Vec<String> = Vec::with_capacity(tk_entries.len());
+    let mut fallback_count: i64 = 0;
+    let mut plain_fallback_count: i64 = 0;
     for entry in &tk_entries {
         if entry.is_regex {
+            fallback_count += 1;
             tk_lines.push(format!(
                 "\t{}\t1\t{}",
                 entry.pattern, entry.opts_suffix
@@ -357,6 +506,10 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
             })
             .map(|tok| tok.as_str())
             .unwrap_or("");
+        if token.is_empty() {
+            fallback_count += 1;
+            plain_fallback_count += 1;
+        }
         tk_lines.push(format!(
             "{token}\t{}\t0\t{}",
             sanitize_tsv(&entry.pattern),
@@ -415,6 +568,14 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
         .map(|(domain, selectors)| (domain.clone(), build_cosmetic_css(selectors)))
         .collect();
 
+    let h3_emitted = h3_hosts.iter().filter(|h| !h1_hosts.contains(h)).count() as i64;
+    let network_rule_count = h1_hosts.len() as i64
+        + hx_hosts.len() as i64
+        + h3_emitted
+        + ho_lines.len() as i64
+        + hp_lines.len() as i64
+        + tk_entries.len() as i64;
+
     CompiledSnapshot {
         compiled_network_tsv: network,
         generic_selectors_text: generic_cosmetic.vec.join("\n"),
@@ -426,6 +587,10 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
         excluded_rules_by_domain: to_pairs(excluded_rules),
         global_cosmetic_exceptions: global_cosmetic_exc.vec,
         specific_css_by_domain,
+        format_version: SNAPSHOT_FORMAT_VERSION,
+        raw_network_rules,
+        fallback_count,
+        plain_fallback_count,
     }
 }
 
@@ -507,6 +672,7 @@ fn parse_network_options(raw_opts: &str) -> ParsedNetworkOptionsOwned {
         return ParsedNetworkOptionsOwned {
             third_party: -1,
             important: false,
+            badfilter: false,
             type_include_mask: 0,
             type_exclude_mask: 0,
             domain_include: String::new(),
@@ -516,6 +682,7 @@ fn parse_network_options(raw_opts: &str) -> ParsedNetworkOptionsOwned {
     }
     let mut third_party: i64 = -1;
     let mut important = false;
+    let mut badfilter = false;
     let mut type_inc: i64 = 0;
     let mut type_exc: i64 = 0;
     let mut dom_inc: Vec<String> = Vec::new();
@@ -542,7 +709,7 @@ fn parse_network_options(raw_opts: &str) -> ParsedNetworkOptionsOwned {
             Some(i) => &opt[..i],
             None => opt.as_str(),
         };
-        if key != "domain" && UNSUPPORTED_BLOCK_OPTIONS.contains(&key) {
+        if key != "domain" && key != "badfilter" && UNSUPPORTED_BLOCK_OPTIONS.contains(&key) {
             return ParsedNetworkOptionsOwned {
                 domain_include: String::new(),
                 domain_exclude: String::new(),
@@ -553,6 +720,7 @@ fn parse_network_options(raw_opts: &str) -> ParsedNetworkOptionsOwned {
             "third-party" | "3p" => third_party = 1,
             "~third-party" | "~3p" | "first-party" | "1p" => third_party = 0,
             "important" => important = true,
+            "badfilter" => badfilter = true,
             "match-case" | "all" => {}
             _ => {
                 if let Some(raw_doms) = opt.strip_prefix("domain=") {
@@ -615,9 +783,17 @@ fn parse_network_options(raw_opts: &str) -> ParsedNetworkOptionsOwned {
         type_inc = TYPE_POPUP;
     }
 
+    // Canonical domain lists: sorted + deduplicated so options written
+    // in different orders produce identical rules (dedup/badfilter keys).
+    dom_inc.sort();
+    dom_inc.dedup();
+    dom_exc.sort();
+    dom_exc.dedup();
+
     ParsedNetworkOptionsOwned {
         third_party,
         important,
+        badfilter,
         type_include_mask: type_inc,
         type_exclude_mask: type_exc,
         domain_include: dom_inc.join("|"),
@@ -630,6 +806,7 @@ fn unsupported() -> ParsedNetworkOptionsOwned {
     ParsedNetworkOptionsOwned {
         third_party: -1,
         important: false,
+        badfilter: false,
         type_include_mask: 0,
         type_exclude_mask: 0,
         domain_include: String::new(),
@@ -723,7 +900,30 @@ pub fn save_snapshot_cache(revision: &str, snapshot: &CompiledSnapshot) {
 pub fn load_snapshot_cache(revision: &str) -> Option<CompiledSnapshot> {
     let name = snapshot_cache_name(revision)?;
     let bytes = crate::store::bytes_read(&name).ok()??;
-    postcard::from_bytes(&bytes).ok()
+    let snapshot: CompiledSnapshot = postcard::from_bytes(&bytes).ok()?;
+    if snapshot.format_version != SNAPSHOT_FORMAT_VERSION {
+        return None;
+    }
+    Some(snapshot)
+}
+
+/// Collapse runs of `*` into one (ABP `*` already matches any sequence,
+/// so `***` is semantically identical to `*` but canonicalizes dedup keys).
+fn fold_wildcards(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut prev_star = false;
+    for ch in pattern.chars() {
+        if ch == '*' {
+            if prev_star {
+                continue;
+            }
+            prev_star = true;
+        } else {
+            prev_star = false;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn sanitize_tsv(raw: &str) -> String {
@@ -848,7 +1048,8 @@ mod tests {
         let compiled = parse_and_compile(&src(sample), "tk-test");
         let tsv = &compiled.compiled_network_tsv;
         assert!(tsv.contains("beta\t*shared*beta*.js"), "tsv: {tsv}");
-        assert_eq!(tsv.matches("alpha\t*shared*alpha*.js").count(), 2, "tsv: {tsv}");
+        // The two identical alpha rules collapse via Pass 4 exact dedup.
+        assert_eq!(tsv.matches("alpha\t*shared*alpha*.js").count(), 1, "tsv: {tsv}");
         assert!(!tsv.contains("shared\t"), "tsv: {tsv}");
     }
 
@@ -882,8 +1083,16 @@ mod tests {
         assert_eq!(loaded.compiled_network_tsv, compiled.compiled_network_tsv);
         assert_eq!(loaded.specific_css_by_domain, compiled.specific_css_by_domain);
         assert_eq!(loaded.network_rule_count, compiled.network_rule_count);
+        assert_eq!(loaded.format_version, compiled.format_version);
+        assert_eq!(loaded.raw_network_rules, compiled.raw_network_rules);
         assert!(crate::store::bytes_write("abpcache_rev-corrupt-test", b"not postcard").unwrap());
         assert!(load_snapshot_cache("rev-corrupt-test").is_none());
+        // A blob from an incompatible format version is a clean miss.
+        let mut future = parse_and_compile(&src("||ads.example.com^\n"), "rev-future-test");
+        future.format_version = 999;
+        save_snapshot_cache("rev-future-test", &future);
+        assert!(load_snapshot_cache("rev-future-test").is_none());
+        let _ = crate::store::delete("abpcache_rev-future-test");
         let _ = crate::store::delete("abpcache_rev-cache-test");
         let _ = crate::store::delete("abpcache_rev-corrupt-test");
     }
@@ -896,5 +1105,87 @@ mod tests {
         }
         let compiled = parse_and_compile(&src(&text), "big-test");
         assert_eq!(compiled.network_rule_count, 80_000);
+    }
+
+    #[test]
+    fn badfilter_removes_only_exact_match() {
+        let sample = "||ads.example.com/banner.js\n\
+            ||ads.example.com/banner.js$badfilter\n\
+            ||ads.example.com/banner.js$script\n\
+            ||gone.example.com^$badfilter\n\
+            ||keep.example.com^\n";
+        let compiled = parse_and_compile(&src(sample), "badfilter-test");
+        let tsv = &compiled.compiled_network_tsv;
+        // Exact target and its carrier are gone; the $script twin survives.
+        assert_eq!(tsv.matches("banner.js").count(), 1, "tsv: {tsv}");
+        assert!(
+            tsv.contains("ads.example.com\t||ads.example.com/banner.js\t0\t0\t-1\t1\t0\t\t"),
+            "tsv: {tsv}"
+        );
+        assert!(tsv.contains("@H1\nkeep.example.com\n"), "tsv: {tsv}");
+        assert!(!tsv.contains("gone.example.com"), "tsv: {tsv}");
+        assert_eq!(compiled.raw_network_rules, 5);
+        assert_eq!(compiled.network_rule_count, 2);
+    }
+
+    #[test]
+    fn exact_duplicates_collapse_across_sources() {
+        let a = "||ads.example.com/banner.js\n*trackpx*\n";
+        let compiled = parse_and_compile(
+            &[("a".to_string(), a.to_string()), ("b".to_string(), a.to_string())],
+            "dedup-test",
+        );
+        let tsv = &compiled.compiled_network_tsv;
+        assert_eq!(tsv.matches("banner.js").count(), 1, "tsv: {tsv}");
+        assert_eq!(tsv.matches("*trackpx*").count(), 1, "tsv: {tsv}");
+        assert_eq!(compiled.raw_network_rules, 4);
+        assert_eq!(compiled.network_rule_count, 2);
+    }
+
+    #[test]
+    fn domain_order_canonicalizes_for_dedup() {
+        let sample = "||ads.example.com/x.js$domain=b.com|a.com|b.com\n\
+            ||ads.example.com/x.js$domain=a.com|b.com\n";
+        let compiled = parse_and_compile(&src(sample), "dom-test");
+        let tsv = &compiled.compiled_network_tsv;
+        assert_eq!(tsv.matches("x.js").count(), 1, "tsv: {tsv}");
+        assert!(tsv.contains("a.com|b.com"), "tsv: {tsv}");
+    }
+
+    #[test]
+    fn host_path_subsumption_keeps_guarded_rules() {
+        let sample = "||ads.example.com^\n\
+            ||ads.example.com/plain.js\n\
+            ||sub.ads.example.com/sub.js\n\
+            ||ads.example.com/imp.js$important\n\
+            @@||ads.example.com/exc.js\n\
+            ||ads.example.com/tp.js$third-party\n\
+            ||ads.example.com/sc.js$script\n";
+        let compiled = parse_and_compile(&src(sample), "subs-test");
+        let tsv = &compiled.compiled_network_tsv;
+        assert!(tsv.contains("@H1\nads.example.com\n"), "tsv: {tsv}");
+        for gone in ["plain.js", "sub.js"] {
+            assert!(!tsv.contains(gone), "tsv: {tsv}");
+        }
+        for kept in ["imp.js", "exc.js", "tp.js", "sc.js"] {
+            assert!(tsv.contains(kept), "tsv: {tsv}");
+        }
+    }
+
+    #[test]
+    fn stop_tokens_land_in_fallback_with_metrics() {
+        let sample = "*cdn*\n||ads.example.com/banner.js\n/\\/banner-\\d+\\.js/\n";
+        let compiled = parse_and_compile(&src(sample), "metrics-test");
+        // *cdn* has no candidate token now -> empty-token fallback line.
+        assert!(
+            compiled
+                .compiled_network_tsv
+                .contains("\t*cdn*\t0\t"),
+            "tsv: {}",
+            compiled.compiled_network_tsv
+        );
+        assert_eq!(compiled.plain_fallback_count, 1);
+        assert_eq!(compiled.fallback_count, 2);
+        assert_eq!(compiled.format_version, SNAPSHOT_FORMAT_VERSION);
     }
 }
