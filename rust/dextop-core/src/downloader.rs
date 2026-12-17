@@ -47,7 +47,7 @@ pub struct DlError {
 impl DlError {
     fn new(message: impl Into<String>, kind: &'static str) -> Self {
         DlError {
-            message: message.into_owned(),
+            message: message.into(),
             kind,
         }
     }

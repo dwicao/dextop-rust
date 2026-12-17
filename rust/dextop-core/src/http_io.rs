@@ -311,10 +311,10 @@ pub fn wrap_tls(tcp: TcpStream, host: &str) -> Result<AnyStream, String> {
     let server_name: rustls::pki_types::ServerName<'static> =
         match host.parse::<std::net::IpAddr>() {
             Ok(std::net::IpAddr::V4(v4)) => Ok(rustls::pki_types::ServerName::IpAddress(
-                rustls::pki_types::IpAddr::V4(rustls::pki_types::Ipv4Addr::new(v4.octets())),
+                rustls::pki_types::IpAddr::V4(rustls::pki_types::Ipv4Addr::from(v4.octets())),
             )),
             Ok(std::net::IpAddr::V6(v6)) => Ok(rustls::pki_types::ServerName::IpAddress(
-                rustls::pki_types::IpAddr::V6(rustls::pki_types::Ipv6Addr::new(v6.octets())),
+                rustls::pki_types::IpAddr::V6(rustls::pki_types::Ipv6Addr::from(v6.segments())),
             )),
             Err(_) => rustls::pki_types::ServerName::try_from(host.to_string())
                 .map_err(|e| format!("bad server name {host}: {e}")),

@@ -1,11 +1,11 @@
 {
-  "versionName": "1.4.0",
-  "versionCode": 6,
-  "tag": "v1.4.0",
+  "versionName": "1.5.0",
+  "versionCode": 7,
+  "tag": "v1.5.0",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.4.0/DextopRust-v1.4.0-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.4.0/DextopRust-v1.4.0-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.4.0/DextopRust-v1.4.0-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.4.0 — Tier 1 of the Rust-maximization roadmap: a binary JNI channel (nativeCallBinary) moves bulk bytes as raw ByteArray instead of base64 inside JSON strings. Migrated: torrent piece verification (hash as hex + raw piece payload), bencode parse/encode and metainfo parse, SHA-1, all UDP/HTTP tracker request builders and response parsers, peer handshake/framing builders and handshake parsing, favicon ICO range detection, workspace binary sniffing, and the loopback proxy SOCKS5/SOCKS4a/HTTP-CONNECT request builders plus SOCKS5 client-head/domain parsing. Hashes now cross as hex (20-32 bytes, negligible) instead of base64. Base64 remains only where an external format requires it (data: URLs, MCP screenshot content, Gemini encrypted-payload storage) and for small byte-string nodes inside bencode JSON trees. No feature or behavior changes; signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.5.0/DextopRust-v1.5.0-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.5.0/DextopRust-v1.5.0-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.5.0/DextopRust-v1.5.0-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.5.0 — Tier 2 persistence and Tier 3 transport ownership. SharedPreferences, the filter-list cache, and startup properties now live in a Rust-owned store (atomic writes, one-time legacy import). The MCP server, local profile-proxy bridge, and Oblivious HTTP relay listeners run in Rust threads; Kotlin keeps only tool execution/UI callbacks via JNI upcalls. The torrent engine (UDP/HTTP tracker announces, peer wire protocol incl. BEP9 metadata fetch, positional piece storage, resume bitfield) runs in Rust behind the existing TorrentSession API. Direct HTTP(S) downloads (probe, parallel Range chunks, redirects, loopback-proxy routing, chunk-meta pause/resume) run in a Rust engine; Gecko-session fetches stay in Kotlin for cookie/private-mode correctness. Existing installs keep their settings, filter lists, and partial downloads via transparent legacy import. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-17"
 }

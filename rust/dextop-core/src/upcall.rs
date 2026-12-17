@@ -111,7 +111,7 @@ pub fn forward_upstream(
                 ],
             )?;
             let obj = result.l()?;
-            let jstr = JString::from(obj);
+            let jstr = env.cast_local::<JString>(obj)?;
             let text: String = env.get_string(&jstr)?.into();
             Ok(text)
         },
@@ -148,7 +148,7 @@ pub fn execute_tool(name: &str, arguments: &Value) -> Option<(Value, bool)> {
                 &[JValue::Object(&name_j), JValue::Object(&args_j)],
             )?;
             let obj = result.l()?;
-            let jstr = JString::from(obj);
+            let jstr = env.cast_local::<JString>(obj)?;
             let text: String = env.get_string(&jstr)?.into();
             Ok(text)
         },
