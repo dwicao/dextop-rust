@@ -131,3 +131,4 @@ class ObliviousHttpRelayBridge(
             .put("bodyB64", java.util.Base64.getEncoder().encodeToString(res.body))
             .toString()
     }
+}
