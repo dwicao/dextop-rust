@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import com.dextop.rust.BuildConfig
+import com.dextop.rust.RustCore
 import com.dextop.rust.crash.CrashLogger
 import com.dextop.rust.crash.WebDebugLogger
 import com.dextop.rust.profiles.BrowserProfile
