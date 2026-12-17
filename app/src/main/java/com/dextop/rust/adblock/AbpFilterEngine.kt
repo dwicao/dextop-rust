@@ -137,7 +137,8 @@ object AbpFilterEngine {
         private val specificRulesByDomain: Map<String, LinkedHashSet<String>>,
         private val specificExceptionsByDomain: Map<String, LinkedHashSet<String>>,
         private val excludedRulesByDomain: Map<String, LinkedHashSet<String>>,
-        private val globalCosmeticExceptions: Set<String>
+        private val globalCosmeticExceptions: Set<String>,
+        private val specificCssByDomain: Map<String, String> = emptyMap()
     ) {
         val totalRuleCount: Int
             get() = networkRuleCount + genericCosmeticCount + specificCosmeticCount
@@ -163,7 +164,18 @@ object AbpFilterEngine {
                 included.removeAll(excluded)
             }
 
-            val css = buildChunkedCosmeticCss(included)
+            val css = if (excluded.isEmpty() && specificCssByDomain.isNotEmpty() &&
+                candidates.all { key ->
+                    specificCssByDomain.containsKey(key) || specificRulesByDomain[key].isNullOrEmpty()
+                }
+            ) {
+                // Fast path: per-domain CSS was pre-joined in Rust; only
+                // used when no exclusions need selector-level removal and
+                // every contributing candidate is covered.
+                candidates.joinToString("") { specificCssByDomain[it].orEmpty() }
+            } else {
+                buildChunkedCosmeticCss(included)
+            }
             val excludedList = if (excluded.isEmpty()) emptyList() else excluded.toList()
             return SiteCosmeticResult(siteCss = css, excludedGenericSelectors = excludedList)
         }
@@ -227,7 +239,26 @@ object AbpFilterEngine {
             "abp.parseAndCompile",
             JSONObject().put("sources", sourcesJson).put("revision", revision)
         ).getJSONObject("snapshot")
+        return snapshotFromJson(snap, revision)
+    }
 
+    /**
+     * Loads a previously compiled snapshot from the Rust-side binary cache
+     * (keyed by the compile revision fingerprint), skipping list re-parse
+     * on cold starts. Returns null on miss or unavailable Rust core.
+     */
+    fun loadCachedSnapshot(revision: String): CompiledFilterSnapshot? {
+        if (!RustCore.available) return null
+        val result = RustCore.callOrNull(
+            "abp.loadCachedSnapshot",
+            JSONObject().put("revision", revision)
+        ) ?: return null
+        if (!result.optBoolean("hit")) return null
+        val snap = result.optJSONObject("snapshot") ?: return null
+        return runCatching { snapshotFromJson(snap, revision) }.getOrNull()
+    }
+
+    internal fun snapshotFromJson(snap: JSONObject, revision: String): CompiledFilterSnapshot {
         fun pairs(key: String): Map<String, LinkedHashSet<String>> {
             val arr = snap.optJSONArray(key) ?: return emptyMap()
             val out = LinkedHashMap<String, LinkedHashSet<String>>()
@@ -241,6 +272,12 @@ object AbpFilterEngine {
         }
 
         val globalExcArr = snap.optJSONArray("globalCosmeticExceptions") ?: JSONArray()
+        val cssArr = snap.optJSONArray("specificCssByDomain") ?: JSONArray()
+        val cssByDomain = LinkedHashMap<String, String>()
+        for (i in 0 until cssArr.length()) {
+            val pair = cssArr.optJSONArray(i) ?: continue
+            cssByDomain[pair.optString(0)] = pair.optString(1)
+        }
         return CompiledFilterSnapshot(
             revision = revision,
             compiledNetworkTsv = snap.optString("compiledNetworkTsv"),
@@ -253,7 +290,8 @@ object AbpFilterEngine {
             excludedRulesByDomain = pairs("excludedRulesByDomain"),
             globalCosmeticExceptions = LinkedHashSet(
                 List(globalExcArr.length()) { i -> globalExcArr.optString(i) }
-            )
+            ),
+            specificCssByDomain = cssByDomain
         )
     }
 

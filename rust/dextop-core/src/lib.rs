@@ -34,7 +34,7 @@ pub mod url_resolver;
 pub mod url_rewriter;
 pub mod workspace;
 
-pub const CORE_VERSION: &str = "1.5.0";
+pub const CORE_VERSION: &str = "1.5.1";
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -298,6 +298,31 @@ fn session_create_args(
 
 fn session_or_err(id: &str) -> Result<std::sync::Arc<torrent_session::SessionInner>, String> {
     torrent_session::get_session(id).ok_or_else(|| "unknown torrent session".to_string())
+}
+
+fn abp_snapshot_json(compiled: &abp_engine::CompiledSnapshot) -> Value {
+    let pairs_json = |pairs: &[(String, Vec<String>)]| {
+        pairs
+            .iter()
+            .map(|(d, sels)| json!([d, sels]))
+            .collect::<Vec<_>>()
+    };
+    json!({
+        "compiledNetworkTsv": compiled.compiled_network_tsv,
+        "genericSelectorsText": compiled.generic_selectors_text,
+        "networkRuleCount": compiled.network_rule_count,
+        "genericCosmeticCount": compiled.generic_cosmetic_count,
+        "specificCosmeticCount": compiled.specific_cosmetic_count,
+        "specificRulesByDomain": pairs_json(&compiled.specific_rules_by_domain),
+        "specificExceptionsByDomain": pairs_json(&compiled.specific_exceptions_by_domain),
+        "excludedRulesByDomain": pairs_json(&compiled.excluded_rules_by_domain),
+        "globalCosmeticExceptions": compiled.global_cosmetic_exceptions,
+        "specificCssByDomain": compiled
+            .specific_css_by_domain
+            .iter()
+            .map(|(d, css)| json!([d, css]))
+            .collect::<Vec<_>>(),
+    })
 }
 
 // --- dispatch ---------------------------------------------------------------------
@@ -1061,25 +1086,17 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 .unwrap_or_default();
             let revision = arg_str(args, "revision").unwrap_or_default();
             let compiled = abp_engine::parse_and_compile(&sources, &revision);
-            let pairs_json = |pairs: &[(String, Vec<String>)]| {
-                pairs
-                    .iter()
-                    .map(|(d, sels)| json!([d, sels]))
-                    .collect::<Vec<_>>()
-            };
-            Ok(json!({
-                "snapshot": {
-                    "compiledNetworkTsv": compiled.compiled_network_tsv,
-                    "genericSelectorsText": compiled.generic_selectors_text,
-                    "networkRuleCount": compiled.network_rule_count,
-                    "genericCosmeticCount": compiled.generic_cosmetic_count,
-                    "specificCosmeticCount": compiled.specific_cosmetic_count,
-                    "specificRulesByDomain": pairs_json(&compiled.specific_rules_by_domain),
-                    "specificExceptionsByDomain": pairs_json(&compiled.specific_exceptions_by_domain),
-                    "excludedRulesByDomain": pairs_json(&compiled.excluded_rules_by_domain),
-                    "globalCosmeticExceptions": compiled.global_cosmetic_exceptions,
+            abp_engine::save_snapshot_cache(&revision, &compiled);
+            Ok(json!({"snapshot": abp_snapshot_json(&compiled)}))
+        }
+        "abp.loadCachedSnapshot" => {
+            let revision = arg_str(args, "revision").unwrap_or_default();
+            match abp_engine::load_snapshot_cache(&revision) {
+                Some(compiled) => {
+                    Ok(json!({"hit": true, "snapshot": abp_snapshot_json(&compiled)}))
                 }
-            }))
+                None => Ok(json!({"hit": false})),
+            }
         }
 
         // TabManager pure decisions

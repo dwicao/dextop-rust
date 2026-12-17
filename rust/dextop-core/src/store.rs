@@ -84,6 +84,19 @@ pub fn text_write(name: &str, text: &str) -> Result<bool, String> {
     Ok(atomic_write(&path, text.as_bytes()))
 }
 
+pub fn bytes_write(name: &str, bytes: &[u8]) -> Result<bool, String> {
+    let path = resolve(name)?;
+    Ok(atomic_write(&path, bytes))
+}
+
+pub fn bytes_read(name: &str) -> Result<Option<Vec<u8>>, String> {
+    let path = resolve(name)?;
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(_) => Ok(None),
+    }
+}
+
 pub fn text_read(name: &str) -> Result<Option<String>, String> {
     let path = resolve(name)?;
     match std::fs::read(&path) {

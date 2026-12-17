@@ -8,7 +8,8 @@
 //! LinkedHashSet insertion-order semantics of the Kotlin original are
 //! preserved with an ordered-set helper.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
 
 pub const TYPE_SCRIPT: i64 = 1 << 0;
 pub const TYPE_IMAGE: i64 = 1 << 1;
@@ -47,7 +48,7 @@ const COMMON_NOISE_TOKENS: &[&str] = &["http", "https", "www", "com", "net", "or
 #[derive(Default)]
 struct OrderedSet {
     vec: Vec<String>,
-    set: HashSet<String>,
+    set: FxHashSet<String>,
 }
 
 impl OrderedSet {
@@ -81,7 +82,7 @@ impl OrderedSet {
 #[derive(Default)]
 struct DomainMap {
     entries: Vec<(String, OrderedSet)>,
-    index: HashMap<String, usize>,
+    index: FxHashMap<String, usize>,
 }
 
 impl DomainMap {
@@ -96,7 +97,7 @@ impl DomainMap {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct CompiledSnapshot {
     pub compiled_network_tsv: String,
     pub generic_selectors_text: String,
@@ -107,6 +108,9 @@ pub struct CompiledSnapshot {
     pub specific_exceptions_by_domain: Vec<(String, Vec<String>)>,
     pub excluded_rules_by_domain: Vec<(String, Vec<String>)>,
     pub global_cosmetic_exceptions: Vec<String>,
+    /// Per-domain pre-joined cosmetic CSS (same rendering the Kotlin
+    /// `buildChunkedCosmeticCss` produced from `specific_rules_by_domain`).
+    pub specific_css_by_domain: Vec<(String, String)>,
 }
 
 struct ParsedNetworkOptionsOwned {
@@ -119,6 +123,16 @@ struct ParsedNetworkOptionsOwned {
     supported: bool,
 }
 
+/// One `@TK` bucket entry collected during parsing. The bucket key token
+/// is chosen only after all rules are seen (rarest-token selection), so
+/// entries carry every candidate literal token extracted from the pattern.
+struct TkEntry {
+    pattern: String,
+    is_regex: bool,
+    candidates: Vec<String>,
+    opts_suffix: String,
+}
+
 pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> CompiledSnapshot {
     let _ = revision; // revision is carried by the Kotlin snapshot wrapper
     let mut h1_hosts = OrderedSet::default();
@@ -126,7 +140,7 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
     let mut hx_hosts = OrderedSet::default();
     let mut ho_lines: Vec<String> = Vec::new();
     let mut hp_lines: Vec<String> = Vec::new();
-    let mut tk_lines: Vec<String> = Vec::new();
+    let mut tk_entries: Vec<TkEntry> = Vec::new();
 
     let mut generic_cosmetic = OrderedSet::default();
     let mut global_cosmetic_exc = OrderedSet::default();
@@ -289,18 +303,65 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
             if is_regex {
                 let regex_body = &raw_pattern[1..raw_pattern.len() - 1];
                 if !regex_body.contains('\t') && !regex_body.contains('\n') {
-                    tk_lines.push(format!("\t{regex_body}\t1\t{opts_suffix}"));
+                    // Regex rules keep the empty bucket key (JS fallback
+                    // scan): a literal token from the regex source is not
+                    // guaranteed to appear in every matching URL.
+                    tk_entries.push(TkEntry {
+                        pattern: regex_body.to_string(),
+                        is_regex: true,
+                        candidates: Vec::new(),
+                        opts_suffix: opts_suffix.clone(),
+                    });
                     network_rule_count += 1;
                 }
             } else {
-                let token = pick_best_token(&lower_pattern);
-                tk_lines.push(format!(
-                    "{token}\t{}\t0\t{opts_suffix}",
-                    sanitize_tsv(&lower_pattern)
-                ));
+                tk_entries.push(TkEntry {
+                    pattern: lower_pattern.clone(),
+                    is_regex: false,
+                    candidates: extract_tokens(&lower_pattern),
+                    opts_suffix: opts_suffix.clone(),
+                });
                 network_rule_count += 1;
             }
         }
+    }
+
+    // Rarest-token bucket keys for @TK: count each candidate token once
+    // per rule, then key every rule by its least frequent candidate
+    // (ties: longest token, then lexicographic) so JS token lookup only
+    // surfaces a handful of candidates per request URL.
+    let mut token_freq: FxHashMap<&str, u32> = FxHashMap::default();
+    for entry in &tk_entries {
+        for tok in &entry.candidates {
+            *token_freq.entry(tok.as_str()).or_insert(0) += 1;
+        }
+    }
+    let mut tk_lines: Vec<String> = Vec::with_capacity(tk_entries.len());
+    for entry in &tk_entries {
+        if entry.is_regex {
+            tk_lines.push(format!(
+                "\t{}\t1\t{}",
+                entry.pattern, entry.opts_suffix
+            ));
+            continue;
+        }
+        let token = entry
+            .candidates
+            .iter()
+            .min_by_key(|tok| {
+                (
+                    token_freq.get(tok.as_str()).copied().unwrap_or(0),
+                    std::cmp::Reverse(tok.len()),
+                    tok.as_str(),
+                )
+            })
+            .map(|tok| tok.as_str())
+            .unwrap_or("");
+        tk_lines.push(format!(
+            "{token}\t{}\t0\t{}",
+            sanitize_tsv(&entry.pattern),
+            entry.opts_suffix
+        ));
     }
 
     if !global_cosmetic_exc.vec.is_empty() {
@@ -348,16 +409,23 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
             .collect()
     };
 
+    let specific_pairs = to_pairs(specific_rules);
+    let specific_css_by_domain: Vec<(String, String)> = specific_pairs
+        .iter()
+        .map(|(domain, selectors)| (domain.clone(), build_cosmetic_css(selectors)))
+        .collect();
+
     CompiledSnapshot {
         compiled_network_tsv: network,
         generic_selectors_text: generic_cosmetic.vec.join("\n"),
         network_rule_count,
         generic_cosmetic_count: generic_cosmetic.len() as i64,
         specific_cosmetic_count,
-        specific_rules_by_domain: to_pairs(specific_rules),
+        specific_rules_by_domain: specific_pairs,
         specific_exceptions_by_domain: to_pairs(specific_exceptions),
         excluded_rules_by_domain: to_pairs(excluded_rules),
         global_cosmetic_exceptions: global_cosmetic_exc.vec,
+        specific_css_by_domain,
     }
 }
 
@@ -594,8 +662,10 @@ fn is_simple_host(s: &str) -> bool {
             .all(|&b| alnum(b) || b == b'.' || b == b'-')
 }
 
-fn pick_best_token(lower_pattern: &str) -> String {
-    let mut best = String::new();
+/// All candidate bucket tokens (len >= 3, non-noise) of a lowercased
+/// pattern, de-duplicated in first-encounter order.
+fn extract_tokens(lower_pattern: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
     let bytes = lower_pattern.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -606,15 +676,54 @@ fn pick_best_token(lower_pattern: &str) -> String {
             }
             if i - start >= 3 {
                 let tok = &lower_pattern[start..i];
-                if !COMMON_NOISE_TOKENS.contains(&tok) && tok.len() > best.len() {
-                    best = tok.to_string();
+                if !COMMON_NOISE_TOKENS.contains(&tok) && !out.iter().any(|t| t == tok) {
+                    out.push(tok.to_string());
                 }
             }
         } else {
             i += 1;
         }
     }
-    best
+    out
+}
+
+/// Joins selectors into cosmetic CSS exactly like the Kotlin
+/// `buildChunkedCosmeticCss` (batches of 150, same rule template).
+fn build_cosmetic_css(selectors: &[String]) -> String {
+    const CHUNK_SIZE: usize = 150;
+    const RULE_SUFFIX: &str = " {\n  display: none !important;\n  visibility: hidden !important;\n  height: 0 !important;\n  min-height: 0 !important;\n  pointer-events: none !important;\n}\n";
+    let mut out = String::new();
+    for batch in selectors.chunks(CHUNK_SIZE) {
+        out.push_str(&batch.join(",\n"));
+        out.push_str(RULE_SUFFIX);
+    }
+    out
+}
+
+fn snapshot_cache_name(revision: &str) -> Option<String> {
+    if revision.is_empty() || revision.len() > 180 {
+        return None;
+    }
+    Some(format!("abpcache_{revision}"))
+}
+
+/// Persists a compiled snapshot (postcard blob) in the Rust store under
+/// the compile revision's fingerprint so cold starts can skip re-parsing
+/// every filter list. Best-effort: any failure just recompiles next time.
+pub fn save_snapshot_cache(revision: &str, snapshot: &CompiledSnapshot) {
+    let Some(name) = snapshot_cache_name(revision) else {
+        return;
+    };
+    if let Ok(bytes) = postcard::to_allocvec(snapshot) {
+        let _ = crate::store::bytes_write(&name, &bytes);
+    }
+}
+
+/// Loads a cached snapshot for `revision`; None on miss or corrupt blob.
+pub fn load_snapshot_cache(revision: &str) -> Option<CompiledSnapshot> {
+    let name = snapshot_cache_name(revision)?;
+    let bytes = crate::store::bytes_read(&name).ok()??;
+    postcard::from_bytes(&bytes).ok()
 }
 
 fn sanitize_tsv(raw: &str) -> String {
@@ -681,7 +790,7 @@ mod tests {
             semprot.com##+js(abort-current-script, Math.random)\n\
             pornhub.com##:-abp-properties(width: 300px;)\n";
         let compiled = parse_and_compile(&src(sample), "rev-2");
-        let generic: HashSet<&str> = compiled.generic_selectors_text.lines().collect();
+        let generic: FxHashSet<&str> = compiled.generic_selectors_text.lines().collect();
         assert!(generic.contains(".generic-banner-ad"));
         assert!(generic.contains(".excluded-on-safe"));
         assert!(!generic.contains(".global-suppressed-ad"));
@@ -721,12 +830,71 @@ mod tests {
         let compiled2 = parse_and_compile(&src(extra), "extra-test");
         assert!(compiled2.compiled_network_tsv.contains("velvetloom.net"));
         assert!(compiled2.compiled_network_tsv.contains("clickcandy2.com"));
-        let generic: HashSet<&str> = compiled2.generic_selectors_text.lines().collect();
+        let generic: FxHashSet<&str> = compiled2.generic_selectors_text.lines().collect();
         assert!(generic.contains(".ad-event"));
         assert!(generic.contains(".bloxkln"));
         assert!(pairs(&compiled2.specific_rules_by_domain, "youtube.com")
             .contains(&".ytp-ad-overlay-container".to_string()));
         assert!(pairs(&compiled2.specific_rules_by_domain, "otakudesu.*")
             .contains(&".box_item_ads".to_string()));
+    }
+
+    #[test]
+    fn tk_bucket_uses_rarest_token() {
+        // Token frequencies: shared=3, alpha=2, beta=1. The old
+        // longest-token heuristic would key every rule by "shared";
+        // rarest-token keying must surface only alpha/beta buckets.
+        let sample = "*shared*alpha*.js\n*shared*beta*.js\n*shared*alpha*.js\n";
+        let compiled = parse_and_compile(&src(sample), "tk-test");
+        let tsv = &compiled.compiled_network_tsv;
+        assert!(tsv.contains("beta\t*shared*beta*.js"), "tsv: {tsv}");
+        assert_eq!(tsv.matches("alpha\t*shared*alpha*.js").count(), 2, "tsv: {tsv}");
+        assert!(!tsv.contains("shared\t"), "tsv: {tsv}");
+    }
+
+    #[test]
+    fn specific_css_prejoined_matches_kotlin_rendering() {
+        let sample = "example.com##.ad1\nexample.com##.ad2\n";
+        let compiled = parse_and_compile(&src(sample), "css-test");
+        let css = compiled
+            .specific_css_by_domain
+            .iter()
+            .find(|(d, _)| d == "example.com")
+            .map(|(_, c)| c.clone())
+            .expect("example.com css");
+        assert_eq!(
+            css,
+            ".ad1,\n.ad2 {\n  display: none !important;\n  visibility: hidden !important;\n  height: 0 !important;\n  min-height: 0 !important;\n  pointer-events: none !important;\n}\n"
+        );
+    }
+
+    #[test]
+    fn snapshot_cache_round_trip_and_corrupt_miss() {
+        let dir = std::env::temp_dir().join(format!("dextop-store-test-{}", std::process::id()));
+        let dir_s = dir.to_string_lossy().into_owned();
+        assert!(crate::store::init(&dir_s));
+        let compiled = parse_and_compile(
+            &src("||ads.example.com^\nexample.com##.ad1\n"),
+            "rev-cache-test",
+        );
+        save_snapshot_cache("rev-cache-test", &compiled);
+        let loaded = load_snapshot_cache("rev-cache-test").expect("cache hit");
+        assert_eq!(loaded.compiled_network_tsv, compiled.compiled_network_tsv);
+        assert_eq!(loaded.specific_css_by_domain, compiled.specific_css_by_domain);
+        assert_eq!(loaded.network_rule_count, compiled.network_rule_count);
+        assert!(crate::store::bytes_write("abpcache_rev-corrupt-test", b"not postcard").unwrap());
+        assert!(load_snapshot_cache("rev-corrupt-test").is_none());
+        let _ = crate::store::delete("abpcache_rev-cache-test");
+        let _ = crate::store::delete("abpcache_rev-corrupt-test");
+    }
+
+    #[test]
+    fn compiles_large_synthetic_list() {
+        let mut text = String::with_capacity(80_000 * 36);
+        for i in 0..80_000 {
+            text.push_str(&format!("||ads{i}.example.com/banner{i}/ad.js\n"));
+        }
+        let compiled = parse_and_compile(&src(&text), "big-test");
+        assert_eq!(compiled.network_rule_count, 80_000);
     }
 }

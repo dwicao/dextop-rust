@@ -460,10 +460,14 @@ class FilterListRepository(
                 _state.value = _state.value.copy(items = items)
                 return@withLock
             }
-            val sources = ArrayList<AbpFilterEngine.FilterListSource>()
+            // Pass 1 (metadata only): compute the compile revision from
+            // cache stats (+ bundled asset lengths) without reading list
+            // bodies, so a Rust-side cached snapshot can be reused.
             val revBuilder = StringBuilder()
+            val bundledTexts = mutableMapOf<String, String>()
             var anyEnabled = false
             var abpindoEnabled = false
+            var hasListText = false
             for (item in items) {
                 if (!item.enabled) continue
                 anyEnabled = true
@@ -471,32 +475,44 @@ class FilterListRepository(
                     abpindoEnabled = true
                 }
                 val stat = cacheStat(item.id)
-                val cachedText = if (stat != null && stat.first > 0L) {
-                    runCatching { cacheReadText(item.id) }.getOrNull()
-                } else {
-                    null
-                }
-                val text = cachedText ?: if (item.isBuiltin) readBundledAssetText(item.id) else null
-                if (text.isNullOrBlank()) continue
-                sources.add(AbpFilterEngine.FilterListSource(item.id, text))
-                if (cachedText != null && stat != null) {
+                if (stat != null && stat.first > 0L) {
+                    hasListText = true
                     revBuilder.append(item.id).append(':').append(stat.first).append(':').append(stat.second).append(';')
-                } else {
-                    revBuilder.append(item.id).append(":bundled:").append(text.length).append(';')
+                } else if (item.isBuiltin) {
+                    val text = readBundledAssetText(item.id)
+                    if (!text.isNullOrBlank()) {
+                        bundledTexts[item.id] = text
+                        hasListText = true
+                        revBuilder.append(item.id).append(":bundled:").append(text.length).append(';')
+                    }
                 }
             }
             if (anyEnabled) {
-                sources.add(AbpFilterEngine.FilterListSource("dextop_extra_global", AbpFilterEngine.BUNDLED_EXTRA_GLOBAL_RULES))
                 revBuilder.append("extra_global:v1;")
             }
             if (abpindoEnabled) {
-                sources.add(AbpFilterEngine.FilterListSource("dextop_extra_abpindo", AbpFilterEngine.BUNDLED_EXTRA_ABPINDO_RULES))
                 revBuilder.append("extra_abpindo:v1;")
             }
-            val rev = if (sources.isEmpty()) "empty" else sha256Short(revBuilder.toString())
-            val compiled = if (sources.isEmpty()) {
+            val rev = if (!hasListText && !anyEnabled) "empty" else sha256Short(revBuilder.toString())
+            val cached = if (rev != "empty") AbpFilterEngine.loadCachedSnapshot(rev) else null
+            val compiled = cached ?: if (!hasListText && !anyEnabled) {
                 AbpFilterEngine.CompiledFilterSnapshot.empty("empty")
             } else {
+                val sources = ArrayList<AbpFilterEngine.FilterListSource>()
+                for (item in items) {
+                    if (!item.enabled) continue
+                    val text = bundledTexts[item.id]
+                        ?: runCatching { cacheReadText(item.id) }.getOrNull()
+                        ?: if (item.isBuiltin) readBundledAssetText(item.id) else null
+                    if (text.isNullOrBlank()) continue
+                    sources.add(AbpFilterEngine.FilterListSource(item.id, text))
+                }
+                if (anyEnabled) {
+                    sources.add(AbpFilterEngine.FilterListSource("dextop_extra_global", AbpFilterEngine.BUNDLED_EXTRA_GLOBAL_RULES))
+                }
+                if (abpindoEnabled) {
+                    sources.add(AbpFilterEngine.FilterListSource("dextop_extra_abpindo", AbpFilterEngine.BUNDLED_EXTRA_ABPINDO_RULES))
+                }
                 AbpFilterEngine.parseAndCompile(sources, revision = rev)
             }
             lastCompiledMetaRev = metaRev

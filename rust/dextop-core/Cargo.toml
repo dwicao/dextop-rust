@@ -10,7 +10,10 @@ name = "dextop_core"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+postcard = "1"
+rustc-hash = "2"
 jni = "0.22"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "0.26"
