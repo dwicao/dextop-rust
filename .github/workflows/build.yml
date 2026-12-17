@@ -79,7 +79,7 @@ jobs:
         run: cargo test
 
       - name: Make gradlew executable
-        run: chmod +x gradlew && chmod +x rust/android-clang.sh
+        run: chmod +x gradlew && chmod +x rust/android-clang.sh && chmod +x rust/android-ar.sh
 
       - name: Run tests, lint and assemble (single Gradle invocation)
         if: steps.meta.outputs.release != 'true'
