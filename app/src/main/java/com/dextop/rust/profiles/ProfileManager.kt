@@ -2,6 +2,7 @@ package com.dextop.rust.profiles
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.dextop.rust.RustCore
 import com.dextop.rust.adblock.AdblockStatus
 import com.dextop.rust.adblock.FingerprintProfileEngine
 import com.dextop.rust.adblock.ScreenProfilePreset
@@ -34,18 +35,34 @@ class ProfileManager(
         private const val STARTUP_PROPS_FILE = "fingerprint_startup.properties"
 
         fun filterProfiles(profiles: List<BrowserProfile>, rawQuery: String): List<BrowserProfile> {
-            val q = rawQuery.trim()
-            if (q.isEmpty()) return profiles
-            return profiles.filter { p ->
-                p.name.contains(q, ignoreCase = true) ||
-                    p.notes.contains(q, ignoreCase = true) ||
-                    p.identityPreset.label.contains(q, ignoreCase = true) ||
-                    p.effectiveGpuLabel.contains(q, ignoreCase = true) ||
-                    p.proxy.host.contains(q, ignoreCase = true) ||
-                    p.proxy.lastCheckedIp.contains(q, ignoreCase = true) ||
-                    p.proxy.lastCheckedCountryCode.contains(q, ignoreCase = true) ||
-                    p.timezoneOverride.contains(q, ignoreCase = true)
+            if (RustCore.available) {
+                val items = JSONArray().apply {
+                    profiles.forEach { p ->
+                        put(
+                            JSONObject().apply {
+                                put("name", p.name)
+                                put("notes", p.notes)
+                                put("label", p.identityPreset.label)
+                                put("gpu", p.effectiveGpuLabel)
+                                put("host", p.proxy.host)
+                                put("ip", p.proxy.lastCheckedIp)
+                                put("cc", p.proxy.lastCheckedCountryCode)
+                                put("tz", p.timezoneOverride)
+                            }
+                        )
+                    }
+                }
+                val args = JSONObject().apply {
+                    put("items", items)
+                    put("query", rawQuery)
+                }
+                val result = RustCore.callOrNull("repo.filterProfiles", args)
+                if (result != null) {
+                    val arr = result.optJSONArray("indices") ?: JSONArray()
+                    return (0 until arr.length()).mapNotNull { profiles.getOrNull(arr.optInt(it, -1)) }
+                }
             }
+            return profiles
         }
 
         fun readStartupScreenPreset(context: Context): ScreenProfilePreset {
@@ -109,20 +126,43 @@ class ProfileManager(
         proxy: ProxyConfig,
         label: String
     ): SavedProxyItem {
-        val existingIdx = current.indexOfFirst {
-            it.proxy.type == proxy.type &&
-                it.proxy.host.equals(proxy.host, ignoreCase = true) &&
-                it.proxy.port == proxy.port &&
-                it.proxy.username == proxy.username
+        if (RustCore.available) {
+            val existing = JSONArray().apply {
+                current.forEach { item ->
+                    put(
+                        JSONObject().apply {
+                            put("type", item.proxy.type.name)
+                            put("host", item.proxy.host)
+                            put("port", item.proxy.port)
+                            put("username", item.proxy.username)
+                        }
+                    )
+                }
+            }
+            val labels = JSONArray().apply { current.forEach { put(it.label) } }
+            val args = JSONObject().apply {
+                put("existing", existing)
+                put("existingLabels", labels)
+                put("type", proxy.type.name)
+                put("host", proxy.host)
+                put("port", proxy.port)
+                put("username", proxy.username)
+                put("label", label)
+            }
+            val result = RustCore.callOrNull("repo.savedProxyUpsert", args)
+            if (result != null) {
+                val index = result.optInt("index", -1)
+                val resolvedLabel = result.optString("label")
+                return if (index >= 0) {
+                    current[index].copy(label = resolvedLabel, proxy = proxy).also { current[index] = it }
+                } else {
+                    SavedProxyItem(label = resolvedLabel, proxy = proxy).also { current.add(0, it) }
+                }
+            }
         }
-        return if (existingIdx >= 0) {
-            current[existingIdx].copy(
-                label = label.trim().ifBlank { current[existingIdx].label },
-                proxy = proxy
-            ).also { current[existingIdx] = it }
-        } else {
-            SavedProxyItem(label = label.trim(), proxy = proxy).also { current.add(0, it) }
-        }
+        val item = SavedProxyItem(label = label.trim(), proxy = proxy)
+        current.add(0, item)
+        return item
     }
 
     fun bulkImportProxies(
@@ -204,16 +244,56 @@ class ProfileManager(
      * (`TZ` env var) and native `screenSizeOverride` remain 100% C++ consistent with zero JS hooks.
      */
     fun requiresRestartForNativeCoherence(target: BrowserProfile): Boolean {
-        val targetTz = FingerprintProfileEngine.normalizeTimezoneId(target.timezoneOverride)
-        val tzDiffers = !targetTz.equals(bootTimezone, ignoreCase = true)
-        val screenDiffers = target.screenPreset != bootScreenPreset
-        return tzDiffers || screenDiffers
+        if (RustCore.available) {
+            val tzAvailable = JSONArray().apply { android.icu.util.TimeZone.getAvailableIDs().forEach { put(it) } }
+            val args = JSONObject().apply {
+                put("targetTz", target.timezoneOverride)
+                put("bootTz", bootTimezone)
+                put("targetScreen", target.screenPreset.name)
+                put("bootScreen", bootScreenPreset.name)
+                put("tzAvailable", tzAvailable)
+            }
+            val result = RustCore.callOrNull("repo.requiresRestart", args)
+            if (result != null) return result.optBoolean("result")
+        }
+        return true
     }
 
     fun getProfileById(profileId: String): BrowserProfile? =
         _profiles.value.firstOrNull { it.id == profileId }
 
     private fun normalizeNewProfile(profile: BrowserProfile, currentProfileCount: Int): BrowserProfile {
+        if (RustCore.available) {
+            val tzAvailable = JSONArray().apply { android.icu.util.TimeZone.getAvailableIDs().forEach { put(it) } }
+            val args = JSONObject().apply {
+                put("id", profile.id)
+                put("name", profile.name)
+                put("count", currentProfileCount)
+                if (!profile.geckoContextId.isNullOrBlank()) put("contextId", profile.geckoContextId)
+                put("timezone", profile.timezoneOverride)
+                put("locale", profile.localeOverride)
+                put("seed", profile.profileSeed)
+                put("tzAvailable", tzAvailable)
+            }
+            val result = RustCore.callOrNull("repo.normalizeProfile", args)
+            if (result != null) {
+                val safeId = result.optString("safeId").ifBlank { UUID.randomUUID().toString() }
+                val seed = if (result.optBoolean("seedValid")) profile.profileSeed else FingerprintProfileEngine.generateProfileSeed()
+                return profile.copy(
+                    id = safeId,
+                    name = result.optString("name").ifBlank { profile.name },
+                    geckoContextId = if (safeId == BrowserProfile.DEFAULT_PROFILE_ID) {
+                        null
+                    } else {
+                        result.optString("contextId").takeIf { it.isNotBlank() }
+                            ?: BrowserProfile.newContextId(safeId)
+                    },
+                    timezoneOverride = result.optString("timezone"),
+                    localeOverride = result.optString("locale"),
+                    profileSeed = seed
+                )
+            }
+        }
         val safeId = profile.id.ifBlank { UUID.randomUUID().toString() }
         return profile.copy(
             id = safeId,
@@ -222,13 +302,6 @@ class ProfileManager(
                 null
             } else {
                 profile.geckoContextId?.takeIf { it.isNotBlank() } ?: BrowserProfile.newContextId(safeId)
-            },
-            timezoneOverride = FingerprintProfileEngine.normalizeTimezoneId(profile.timezoneOverride),
-            localeOverride = FingerprintProfileEngine.normalizeLocaleTag(profile.localeOverride),
-            profileSeed = if (FingerprintProfileEngine.isValidSeed(profile.profileSeed)) {
-                profile.profileSeed
-            } else {
-                FingerprintProfileEngine.generateProfileSeed()
             }
         )
     }

@@ -629,8 +629,240 @@ where
     }
 }
 
+pub fn is_gemini_web_url(url: Option<&str>) -> bool {
+    url.unwrap_or("").to_lowercase().starts_with("https://gemini.google.com")
+}
+
+pub fn is_fresh_gemini_app_url(url: Option<&str>) -> bool {
+    let Some(raw) = url else {
+        return false;
+    };
+    let before_query = raw.split('?').next().unwrap_or("");
+    let clean = before_query.trim_end_matches('/').to_lowercase();
+    clean == "https://gemini.google.com/app" || clean == "https://gemini.google.com"
+}
+
+/// Mirrors `DextopMcpBridge.resolveTab` over tab ids: blank requested id
+/// selects the active tab; otherwise the first exact id match.
+pub fn resolve_tab_index(
+    tab_ids: &[String],
+    active_tab_id: Option<&str>,
+    requested_tab_id: &str,
+) -> Option<usize> {
+    if !requested_tab_id.trim().is_empty() {
+        tab_ids.iter().position(|id| id == requested_tab_id)
+    } else {
+        let active = active_tab_id?;
+        tab_ids.iter().position(|id| id == active)
+    }
+}
+
+pub fn build_gemini_submit_js(prompt: &str) -> String {
+    let quoted = serde_json::to_string(prompt).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        r#"(function () {{
+  try {{
+    var blocks = document.querySelectorAll('model-response message-content, model-response .model-response-text, .response-container-content .markdown');
+    if (blocks.length === 0) blocks = document.querySelectorAll('model-response');
+    var prevResponseCount = blocks.length;
+    var prevLastText = prevResponseCount > 0 ? (blocks[prevResponseCount - 1].innerText || '').trim() : '';
+
+    var selectors = [
+      'rich-textarea div.ql-editor[contenteditable="true"]',
+      'rich-textarea [contenteditable="true"]',
+      'div.ql-editor[contenteditable="true"]',
+      'div[role="textbox"][contenteditable="true"]',
+      'textarea[aria-label*="prompt" i]',
+      'textarea'
+    ];
+    var composer = null;
+    for (var i = 0; i < selectors.length; i++) {{
+      var el = document.querySelector(selectors[i]);
+      if (el && el.offsetParent !== null) {{ composer = el; break; }}
+    }}
+    if (!composer) return JSON.stringify({{ ok: false, error: 'Composer not found on gemini.google.com' }});
+
+    var text = {quoted};
+    composer.focus();
+    if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {{
+      var desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(composer), 'value');
+      if (desc && desc.set) desc.set.call(composer, text);
+      else composer.value = text;
+      composer.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      composer.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    }} else {{
+      try {{
+        var sel = window.getSelection();
+        var range = document.createRange();
+        range.selectNodeContents(composer);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        if (!document.execCommand('insertText', false, text)) {{
+          composer.textContent = text;
+        }}
+      }} catch (e) {{
+        composer.textContent = text;
+      }}
+      composer.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: text }}));
+    }}
+
+    var sendSelectors = [
+      'button.send-button',
+      'button[aria-label*="Send" i]',
+      'button[aria-label*="Kirim" i]',
+      'button[mattooltip*="Send" i]'
+    ];
+    var sendBtn = null;
+    for (var j = 0; j < sendSelectors.length; j++) {{
+      var b = document.querySelector(sendSelectors[j]);
+      if (b && !b.disabled && b.getAttribute('aria-disabled') !== 'true') {{ sendBtn = b; break; }}
+    }}
+    if (sendBtn) {{
+      sendBtn.click();
+    }} else {{
+      composer.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }}));
+    }}
+    return JSON.stringify({{ ok: true, prevResponseCount: prevResponseCount, prevLastText: prevLastText }});
+  }} catch (e) {{
+    return JSON.stringify({{ ok: false, error: String(e && e.message ? e.message : e) }});
+  }}
+}})();"#
+    )
+}
+
+pub fn gemini_stop_js() -> &'static str {
+    r#"(function () {
+  try {
+    var stopSelectors = [
+      'button[aria-label*="Stop" i]',
+      'button[aria-label*="Hentikan" i]',
+      'button.stop-button',
+      '[data-test-id="stop-button"]'
+    ];
+    for (var j = 0; j < stopSelectors.length; j++) {
+      var s = document.querySelector(stopSelectors[j]);
+      if (s && s.offsetParent !== null) {
+        s.click();
+        return JSON.stringify({ ok: true, stopped: true });
+      }
+    }
+    var icon = document.querySelector('mat-icon[fonticon="stop"]');
+    if (icon && icon.closest('button')) {
+      icon.closest('button').click();
+      return JSON.stringify({ ok: true, stopped: true });
+    }
+    return JSON.stringify({ ok: true, stopped: false });
+  } catch (e) {
+    return JSON.stringify({ ok: false, stopped: false, error: String(e && e.message ? e.message : e) });
+  }
+})();"#
+}
+
+pub fn gemini_snapshot_js() -> &'static str {
+    r#"(function () {
+  try {
+    var href = String(window.location.href || '');
+    var needsSignIn = href.indexOf('accounts.google.com') !== -1 ||
+      Boolean(document.querySelector('a[href*="accounts.google.com/ServiceLogin"]'));
+
+    var compSelectors = [
+      'rich-textarea div.ql-editor[contenteditable="true"]',
+      'rich-textarea [contenteditable="true"]',
+      'div.ql-editor[contenteditable="true"]',
+      'div[role="textbox"][contenteditable="true"]',
+      'textarea[aria-label*="prompt" i]',
+      'textarea'
+    ];
+    var composerReady = false;
+    for (var i = 0; i < compSelectors.length; i++) {
+      var c = document.querySelector(compSelectors[i]);
+      if (c && c.offsetParent !== null) { composerReady = true; break; }
+    }
+
+    var stopSelectors = [
+      'button[aria-label*="Stop" i]',
+      'button[aria-label*="Hentikan" i]',
+      'button.stop-button',
+      'mat-icon[fonticon="stop"]',
+      '[data-test-id="stop-button"]'
+    ];
+    var streaming = false;
+    for (var j = 0; j < stopSelectors.length; j++) {
+      var s = document.querySelector(stopSelectors[j]);
+      if (s && s.offsetParent !== null) { streaming = true; break; }
+    }
+
+    var blocks = document.querySelectorAll('model-response message-content, model-response .model-response-text, .response-container-content .markdown');
+    if (blocks.length === 0) blocks = document.querySelectorAll('model-response');
+    var responseCount = blocks.length;
+    var text = '';
+    if (responseCount > 0) {
+      var clone = blocks[responseCount - 1].cloneNode(true);
+      var junk = clone.querySelectorAll('.code-block-decoration, .code-execution-status, button, [aria-label*="Copy" i], [aria-label*="Salin" i]');
+      for (var k = 0; k < junk.length; k++) {
+        if (junk[k] && junk[k].parentNode) junk[k].parentNode.removeChild(junk[k]);
+      }
+      var pres = clone.querySelectorAll('pre');
+      for (var p = 0; p < pres.length; p++) {
+        var codeEl = pres[p].querySelector('code');
+        var cls = codeEl ? (codeEl.className || '') : (pres[p].className || '');
+        var langMatch = cls.match(/language-([a-zA-Z0-9_+-]+)/);
+        var lang = langMatch ? langMatch[1] : '';
+        var codeBody = codeEl ? (codeEl.textContent || '') : (pres[p].textContent || '');
+        var replacement = document.createTextNode('\n```' + lang + '\n' + codeBody.replace(/\n$/, '') + '\n```\n');
+        pres[p].parentNode.replaceChild(replacement, pres[p]);
+      }
+      text = (clone.innerText || clone.textContent || '').trim();
+    }
+
+    var pageError = '';
+    var errEl = document.querySelector('.error-message, [data-test-id="error-banner"]');
+    if (errEl && errEl.offsetParent !== null) {
+      pageError = (errEl.innerText || errEl.textContent || '').trim().slice(0, 240);
+    }
+
+    return JSON.stringify({
+      ok: true,
+      url: href,
+      needsSignIn: needsSignIn && !composerReady,
+      composerReady: composerReady,
+      streaming: streaming,
+      responseCount: responseCount,
+      text: text,
+      pageError: pageError
+    });
+  } catch (e) {
+    return JSON.stringify({ ok: false, error: String(e && e.message ? e.message : e) });
+  }
+})();"#
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gemini_url_and_tab_resolution() {
+        assert!(super::is_gemini_web_url(Some("https://gemini.google.com/app")));
+        assert!(!super::is_gemini_web_url(Some("https://example.com")));
+        assert!(super::is_fresh_gemini_app_url(Some("https://gemini.google.com/app?x=1")));
+        assert!(super::is_fresh_gemini_app_url(Some("https://gemini.google.com/")));
+        assert!(!super::is_fresh_gemini_app_url(Some("https://gemini.google.com/u/0/app")));
+        let ids = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(super::resolve_tab_index(&ids, Some("b"), ""), Some(1));
+        assert_eq!(super::resolve_tab_index(&ids, Some("b"), "a"), Some(0));
+        assert_eq!(super::resolve_tab_index(&ids, Some("b"), "zzz"), None);
+        assert_eq!(super::resolve_tab_index(&ids, None, "  "), None);
+    }
+
+    #[test]
+    fn gemini_js_templates() {
+        let js = super::build_gemini_submit_js("say \"hi\"\nnow");
+        assert!(js.contains("var text = \"say \\\"hi\\\"\\nnow\";"));
+        assert!(js.contains("Composer not found on gemini.google.com"));
+        assert!(super::gemini_stop_js().contains("Hentikan"));
+        assert!(super::gemini_snapshot_js().contains("needsSignIn"));
+        assert!(super::gemini_snapshot_js().contains("composerReady"));
+    }
+
     #[test]
     fn server_dispatch_core() {
         use serde_json::json;

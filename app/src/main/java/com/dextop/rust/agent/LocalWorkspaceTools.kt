@@ -18,17 +18,6 @@ class LocalWorkspaceTools(
         private const val DEFAULT_READ_LIMIT = 220
         private const val COMMAND_TIMEOUT_SEC = 25L
 
-        private val DESTRUCTIVE_PATTERNS = listOf(
-            Regex("""rm\s+-[^\s]*r[^\s]*\s+/(\s|$)"""),
-            Regex("""mkfs\."""),
-            Regex("""\bdd\s+if=.*of=/dev/"""),
-            Regex(""">:\s*/dev/"""),
-            Regex(""":\(\)\s*\{\s*:\|:\s*&\s*\}\s*;"""),
-            Regex("""chmod\s+-R\s+777\s+/(\s|$)"""),
-            Regex("""\bwipefs\b"""),
-            Regex("""/data/(data|user/\d+)/com\.dextop\.browser\b""")
-        )
-
         private fun isLikelyBinary(file: File): Boolean {
             return runCatching {
                 file.inputStream().use { input ->
@@ -40,9 +29,6 @@ class LocalWorkspaceTools(
                             "ws.isBinaryBytes",
                             JSONObject().put("bytes", Base64.getEncoder().encodeToString(head))
                         )
-                    }
-                    for (b in head) {
-                        if (b.toInt() == 0) return@use true
                     }
                     false
                 }
@@ -56,7 +42,7 @@ class LocalWorkspaceTools(
                     JSONObject().put("command", cmd)
                 )
             }
-            return DESTRUCTIVE_PATTERNS.any { it.containsMatchIn(cmd) }
+            return true
         }
 
         private fun kotlinLineCount(text: String): Int {
@@ -210,35 +196,7 @@ class LocalWorkspaceTools(
             return McpCallResponse(true, capOutput(slice))
         }
 
-        val start = args.optInt("startLine", 1).coerceAtLeast(1)
-        val explicitEnd = args.optInt("endLine", -1)
-        val collectEnd = if (explicitEnd >= 0) maxOf(start, explicitEnd) else start + DEFAULT_READ_LIMIT - 1
-        // Stream the file once: count total lines and keep only the requested slice
-        // instead of materializing every line of up to 2 MB.
-        var total = 0
-        val sliceBody = StringBuilder()
-        file.bufferedReader(Charsets.UTF_8).use { reader ->
-            reader.forEachLine { line ->
-                total++
-                if (total in start..collectEnd) {
-                    sliceBody.append(total).append(": ").appendLine(line)
-                }
-            }
-        }
-        if (start > total) {
-            return McpCallResponse(true, "(file has $total lines; requested startLine=$start)")
-        }
-        val end = if (explicitEnd >= 0) {
-            explicitEnd.coerceIn(start, maxOf(start, total))
-        } else {
-            minOf(total, start + DEFAULT_READ_LIMIT - 1)
-        }
-
-        val slice = buildString {
-            appendLine("// ${file.path} (lines $start-$end of $total)")
-            append(sliceBody)
-        }
-        return McpCallResponse(true, capOutput(slice))
+        return McpCallResponse(false, "Rust core unavailable")
     }
 
     private fun editFile(rootDir: File, args: JSONObject): McpCallResponse {
@@ -377,7 +335,6 @@ class LocalWorkspaceTools(
                 "result"
             )
         }
-        if (raw.length <= MAX_OUTPUT_CHARS) return raw
-        return raw.take(MAX_OUTPUT_CHARS) + "\n…[truncated ${raw.length - MAX_OUTPUT_CHARS} chars]"
+        return raw.take(MAX_OUTPUT_CHARS)
     }
 }

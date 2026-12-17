@@ -1,0 +1,656 @@
+//! Remaining pure logic from the profile/repository/extension/favicon/font
+//! layer: profile filtering & normalization decisions, saved-proxy merge,
+//! desktop-mode migration, bookmark actions & Netscape export, extension
+//! URI/path helpers, favicon origin/ICO parsing, desktop font selection,
+//! profiles.ini parsing, and the filter-list refresh due-decision.
+
+use crate::fingerprint;
+
+// --- ProfileManager ----------------------------------------------------------
+
+/// Fields used by `ProfileManager.filterProfiles` per profile:
+/// (name, notes, identityPresetLabel, effectiveGpuLabel, proxyHost,
+/// proxyLastCheckedIp, proxyLastCheckedCountryCode, timezoneOverride)
+pub fn filter_profile_indices(
+    items: &[(&str, &str, &str, &str, &str, &str, &str, &str)],
+    raw_query: &str,
+) -> Vec<usize> {
+    let q = raw_query.trim().to_lowercase();
+    if q.is_empty() {
+        return (0..items.len()).collect();
+    }
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| {
+            f.0.to_lowercase().contains(&q)
+                || f.1.to_lowercase().contains(&q)
+                || f.2.to_lowercase().contains(&q)
+                || f.3.to_lowercase().contains(&q)
+                || f.4.to_lowercase().contains(&q)
+                || f.5.to_lowercase().contains(&q)
+                || f.6.to_lowercase().contains(&q)
+                || f.7.to_lowercase().contains(&q)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+pub struct NormalizedProfile {
+    /// Empty when the caller must generate a fresh UUID.
+    pub safe_id: String,
+    pub name: String,
+    /// None for the default profile (no Gecko context isolation).
+    pub context_id: Option<String>,
+    pub timezone: String,
+    pub locale: String,
+    pub seed_valid: bool,
+}
+
+pub fn normalize_profile_decision(
+    id: &str,
+    name: &str,
+    current_profile_count: usize,
+    gecko_context_id: Option<&str>,
+    timezone_raw: &str,
+    locale_raw: &str,
+    seed: &str,
+    tz_available: &[String],
+) -> NormalizedProfile {
+    let safe_id = id.to_string();
+    let trimmed_name = name.trim();
+    let resolved_name = if trimmed_name.is_empty() {
+        format!("Profile {}", current_profile_count + 1)
+    } else {
+        trimmed_name.to_string()
+    };
+    let context_id = if safe_id == "default" {
+        None
+    } else {
+        match gecko_context_id {
+            Some(existing) if !existing.trim().is_empty() => Some(existing.to_string()),
+            _ => Some(crate::profile::new_context_id(&safe_id)),
+        }
+    };
+    NormalizedProfile {
+        safe_id,
+        name: resolved_name,
+        context_id,
+        timezone: fingerprint::normalize_timezone_id(Some(timezone_raw), tz_available),
+        locale: fingerprint::normalize_locale_tag(Some(locale_raw)),
+        seed_valid: fingerprint::is_valid_seed(Some(seed)),
+    }
+}
+
+pub fn requires_restart_for_coherence(
+    target_tz_raw: &str,
+    boot_timezone: &str,
+    target_screen_preset: &str,
+    boot_screen_preset: &str,
+    tz_available: &[String],
+) -> bool {
+    let target_tz = fingerprint::normalize_timezone_id(Some(target_tz_raw), tz_available);
+    let tz_differs = !target_tz.eq_ignore_ascii_case(boot_timezone);
+    let screen_differs = target_screen_preset != boot_screen_preset;
+    tz_differs || screen_differs
+}
+
+/// (type, host, port, username) per existing saved proxy; returns
+/// (index or -1, resolved label).
+pub fn saved_proxy_upsert_decision(
+    existing: &[(&str, &str, i64, &str)],
+    proxy_type: &str,
+    proxy_host: &str,
+    proxy_port: i64,
+    proxy_username: &str,
+    label: &str,
+    existing_labels: &[&str],
+) -> (i64, String) {
+    let idx = existing.iter().position(|(t, h, p, u)| {
+        *t == proxy_type && h.eq_ignore_ascii_case(proxy_host) && *p == proxy_port && *u == proxy_username
+    });
+    match idx {
+        Some(i) => {
+            let trimmed = label.trim();
+            let resolved = if trimmed.is_empty() {
+                existing_labels.get(i).copied().unwrap_or("").to_string()
+            } else {
+                trimmed.to_string()
+            };
+            (i as i64, resolved)
+        }
+        None => (-1, label.trim().to_string()),
+    }
+}
+
+// --- BrowserRepository ---------------------------------------------------------
+
+pub fn resolve_desktop_mode_migration(stored_raw: Option<&str>, already_migrated: bool) -> &'static str {
+    let parsed: Option<&str> = match stored_raw {
+        Some("AUTO_DEX") => Some("AUTO_DEX"),
+        Some("ALWAYS_DESKTOP") => Some("ALWAYS_DESKTOP"),
+        Some("MOBILE") => Some("MOBILE"),
+        _ => None,
+    };
+    if already_migrated {
+        return parsed.unwrap_or("ALWAYS_DESKTOP");
+    }
+    match parsed {
+        Some("MOBILE") => "MOBILE",
+        _ => "ALWAYS_DESKTOP",
+    }
+}
+
+pub fn resolve_update_heal_needed(last_seen: Option<i64>, current: i64) -> bool {
+    matches!(last_seen, Some(v) if v != current)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BookmarkAction {
+    Ignore,
+    Remove(usize),
+    Add,
+}
+
+pub fn bookmark_action(urls: &[String], target_url: &str) -> BookmarkAction {
+    if target_url.trim().is_empty() || target_url.starts_with("about:") {
+        return BookmarkAction::Ignore;
+    }
+    match urls
+        .iter()
+        .position(|u| u.to_lowercase() == target_url.to_lowercase())
+    {
+        Some(i) => BookmarkAction::Remove(i),
+        None => BookmarkAction::Add,
+    }
+}
+
+pub fn url_in_list(urls: &[String], target: Option<&str>) -> bool {
+    let Some(target) = target else {
+        return false;
+    };
+    if target.trim().is_empty() {
+        return false;
+    }
+    let lower = target.to_lowercase();
+    urls.iter().any(|u| u.to_lowercase() == lower)
+}
+
+fn escape_attr(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn escape_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Items are (url, title, createdAtMs).
+pub fn export_bookmarks_netscape(items: &[(&str, &str, i64)]) -> String {
+    let mut out = String::new();
+    out.push_str("<!DOCTYPE NETSCAPE-Bookmark-file-1>\n");
+    out.push_str("<!-- Dextop Browser Bookmarks Export -->\n");
+    out.push_str("<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n");
+    out.push_str("<TITLE>Bookmarks</TITLE>\n");
+    out.push_str("<H1>Bookmarks</H1>\n");
+    out.push_str("<DL><p>\n");
+    for (url, title, created_at) in items {
+        let safe_url = escape_attr(url);
+        let effective_title = if title.trim().is_empty() { *url } else { title };
+        let safe_title = escape_text(effective_title);
+        let add_date = (created_at / 1000).max(0);
+        out.push_str(&format!(
+            "    <DT><A HREF=\"{safe_url}\" ADD_DATE=\"{add_date}\">{safe_title}</A>\n"
+        ));
+    }
+    out.push_str("</DL><p>\n");
+    out
+}
+
+// --- ExtensionManager ------------------------------------------------------------
+
+pub fn is_xpi_download(url: &str, mime_type: Option<&str>) -> bool {
+    let clean = url
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    clean.ends_with(".xpi")
+        || mime_type
+            .map(|m| m.eq_ignore_ascii_case("application/x-xpinstall"))
+            .unwrap_or(false)
+}
+
+pub fn resolve_extension_page_uri(raw_uri: Option<&str>, base_url: Option<&str>) -> Option<String> {
+    let candidate = raw_uri?.trim();
+    if candidate.is_empty() {
+        return None;
+    }
+    let lower = candidate.to_lowercase();
+    if lower.starts_with("moz-extension://")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("about:")
+    {
+        return Some(candidate.to_string());
+    }
+    let root = base_url?.trim();
+    if root.is_empty() {
+        return None;
+    }
+    let normalized_root = if root.ends_with('/') {
+        root.to_string()
+    } else {
+        format!("{root}/")
+    };
+    let rel = candidate.trim_start_matches('/');
+    Some(format!("{normalized_root}{rel}"))
+}
+
+// --- FaviconLoader ---------------------------------------------------------------
+
+fn uri_scheme_host_port(raw: &str) -> Option<(String, String, Option<i64>)> {
+    if raw.chars().any(|c| c <= ' ') {
+        return None;
+    }
+    let sep = raw.find("://")?;
+    let scheme = &raw[..sep];
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+    {
+        return None;
+    }
+    let authority = raw[sep + 3..].split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let host = &rest[..close];
+        if host.is_empty()
+            || !host
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.' | '%'))
+        {
+            return None;
+        }
+        let after = &rest[close + 1..];
+        let port = if let Some(p) = after.strip_prefix(':') {
+            Some(p.parse::<i64>().ok()?)
+        } else if after.is_empty() {
+            None
+        } else {
+            return None;
+        };
+        return Some((scheme.to_lowercase(), host.to_lowercase(), port));
+    }
+    let (host, port) = match host_port.rfind(':') {
+        Some(colon) => {
+            let p: i64 = host_port[colon + 1..].parse().ok()?;
+            (&host_port[..colon], Some(p))
+        }
+        None => (host_port, None),
+    };
+    if host.is_empty()
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+    {
+        return None;
+    }
+    Some((scheme.to_lowercase(), host.to_lowercase(), port))
+}
+
+pub fn favicon_origin_key(raw_url: Option<&str>) -> Option<String> {
+    let raw = raw_url?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    // Kotlin `URI()` rejects whitespace-padded input; mimic instead of trimming.
+    if raw.trim() != raw {
+        return None;
+    }
+    let (scheme, host, port) = uri_scheme_host_port(raw)?;
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let port_suffix = match port {
+        Some(p) if p > 0 => format!(":{p}"),
+        _ => String::new(),
+    };
+    Some(format!("{scheme}://{host}{port_suffix}"))
+}
+
+pub fn favicon_host_of(raw_url: Option<&str>) -> Option<String> {
+    let raw = raw_url?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    if raw.trim() != raw {
+        return None;
+    }
+    uri_scheme_host_port(raw).map(|(_, host, _)| host)
+}
+
+pub const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+pub const PNG_IEND_CHUNK: [u8; 12] = [
+    0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+pub fn index_of_sequence(haystack: &[u8], needle: &[u8], from_index: usize) -> i64 {
+    if needle.is_empty() || haystack.len().saturating_sub(from_index) < needle.len() {
+        return -1;
+    }
+    let last_start = haystack.len() - needle.len();
+    let mut i = from_index;
+    while i <= last_start {
+        if &haystack[i..i + needle.len()] == needle {
+            return i as i64;
+        }
+        i += 1;
+    }
+    -1
+}
+
+/// Returns the PNG byte range (start, end-exclusive) embedded in [bytes],
+/// mirroring `FaviconLoader.decodeEmbeddedPngFromIco`'s range selection.
+pub fn embedded_png_range(bytes: &[u8]) -> Option<(usize, usize)> {
+    // ICO directory branch
+    if bytes.len() >= 22
+        && bytes[0] == 0
+        && bytes[1] == 0
+        && (bytes[2] == 1 || bytes[2] == 2)
+        && bytes[3] == 0
+    {
+        let count = ((bytes[5] as usize) << 8) | bytes[4] as usize;
+        if (1..=64).contains(&count) && bytes.len() >= 6 + count * 16 {
+            let mut best_offset: i64 = -1;
+            let mut best_size: i64 = -1;
+            for i in 0..count {
+                let base = 6 + i * 16;
+                let u32le = |at: usize| -> u32 {
+                    (bytes[at] as u32)
+                        | ((bytes[at + 1] as u32) << 8)
+                        | ((bytes[at + 2] as u32) << 16)
+                        | ((bytes[at + 3] as u32) << 24)
+                };
+                let size = u32le(base + 8) as i64;
+                let offset = u32le(base + 12) as i64;
+                if offset >= 0
+                    && size > PNG_MAGIC.len() as i64
+                    && (offset as usize) + (size as usize) <= bytes.len()
+                {
+                    let start = offset as usize;
+                    if bytes[start..start + PNG_MAGIC.len()] == PNG_MAGIC[..]
+                        && size > best_size
+                    {
+                        best_size = size;
+                        best_offset = offset;
+                    }
+                }
+            }
+            if best_offset >= 0 && best_size > 0 {
+                let start = best_offset as usize;
+                return Some((start, start + best_size as usize));
+            }
+        }
+    }
+    // Embedded PNG scan branch
+    let start = index_of_sequence(bytes, &PNG_MAGIC, 0);
+    if start < 0 {
+        return None;
+    }
+    let start = start as usize;
+    let iend = index_of_sequence(bytes, &PNG_IEND_CHUNK, start + PNG_MAGIC.len());
+    let end = if iend > start as i64 && (iend as usize) + PNG_IEND_CHUNK.len() <= bytes.len() {
+        iend as usize + PNG_IEND_CHUNK.len()
+    } else {
+        bytes.len()
+    };
+    Some((start, end))
+}
+
+// --- DesktopFontInstaller ---------------------------------------------------------
+
+const WINDOWS_SPECIFIC_FONTS: [&str; 3] = [
+    "dextop_tahoma.ttf",
+    "dextop_lucida_sans_unicode.ttf",
+    "dextop_bookman.ttf",
+];
+const MACOS_ONLY_FONTS: [&str; 2] = ["dextop_geneva.ttf", "dextop_monaco.ttf"];
+
+pub fn fonts_for_preset(preset: &str, available_assets: &[String]) -> Vec<String> {
+    let mut excluded: Vec<&str> = Vec::new();
+    match preset {
+        // MACOS_EXCLUDED_FONTS == WINDOWS_SPECIFIC_FONTS
+        "DESKTOP_MACOS" => excluded.extend(WINDOWS_SPECIFIC_FONTS),
+        // WINDOWS_EXCLUDED = MACOS_ONLY + helvetica
+        "DESKTOP_WINDOWS_11" => {
+            excluded.extend(MACOS_ONLY_FONTS);
+            excluded.push("dextop_helvetica.ttf");
+        }
+        // LINUX_EXCLUDED = MACOS_ONLY + tahoma + lucida
+        _ => {
+            excluded.extend(MACOS_ONLY_FONTS);
+            excluded.push("dextop_tahoma.ttf");
+            excluded.push("dextop_lucida_sans_unicode.ttf");
+        }
+    }
+    let mut out: Vec<String> = available_assets
+        .iter()
+        .filter(|a| !excluded.contains(&a.as_str()))
+        .cloned()
+        .collect();
+    out.sort();
+    out
+}
+
+/// Returns (path, isRelative) candidates per INI section, in order.
+pub fn profiles_ini_candidates(ini_text: &str) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut current_path: Option<String> = None;
+    let mut current_relative = true;
+    let mut flush = |path: &Option<String>, rel: bool, out: &mut Vec<(String, bool)>| {
+        let raw = path.as_deref().unwrap_or("").trim();
+        if !raw.is_empty() {
+            out.push((raw.to_string(), rel));
+        }
+    };
+    for raw_line in ini_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            flush(&current_path, current_relative, &mut out);
+            current_path = None;
+            current_relative = true;
+            continue;
+        }
+        let Some(eq) = line.find('=') else {
+            continue;
+        };
+        if eq == 0 {
+            continue;
+        }
+        let key = line[..eq].trim();
+        let value = line[eq + 1..].trim();
+        if key.eq_ignore_ascii_case("Path") {
+            current_path = Some(value.to_string());
+        } else if key.eq_ignore_ascii_case("IsRelative") {
+            current_relative = value != "0";
+        }
+    }
+    flush(&current_path, current_relative, &mut out);
+    out
+}
+
+// --- FilterListRepository refresh decision -----------------------------------------
+// Items are (enabled, downloaded, lastUpdatedMs).
+
+pub fn refresh_due(
+    items: &[(bool, bool, i64)],
+    force: bool,
+    interval_ms: i64,
+    now_ms: i64,
+) -> (bool, Vec<usize>) {
+    if !force && interval_ms == i64::MAX {
+        return (true, Vec::new());
+    }
+    let due = items
+        .iter()
+        .enumerate()
+        .filter(|(_, (enabled, downloaded, last_updated))| {
+            *enabled && (force || !downloaded || now_ms - last_updated >= interval_ms)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    (false, due)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_filter_and_normalize() {
+        let items = [
+            ("US Work", "", "Windows 11", "RTX 3060 (D3D11)", "1.2.3.4", "", "US", ""),
+            ("Personal", "notes", "macOS", "Apple M2", "", "", "", ""),
+        ];
+        assert_eq!(filter_profile_indices(&items, "  "), vec![0, 1]);
+        assert_eq!(filter_profile_indices(&items, "windows"), vec![0]);
+        assert_eq!(filter_profile_indices(&items, "M2"), vec![1]);
+        let tz = vec!["America/New_York".to_string()];
+        let n = normalize_profile_decision("", "  ", 2, None, "america/new_york", "en_us", "bad", &tz);
+        assert_eq!(n.name, "Profile 3");
+        assert_eq!(n.timezone, "America/New_York");
+        assert_eq!(n.locale, "en-US");
+        assert!(!n.seed_valid);
+        assert_eq!(n.context_id, Some("dextop_profile_".to_string()));
+        let d = normalize_profile_decision("default", "Def", 0, Some("ctx"), "UTC", "", "0123456789abcdef", &tz);
+        assert_eq!(d.context_id, None);
+    }
+
+    #[test]
+    fn restart_and_upsert() {
+        let tz = vec!["America/New_York".to_string(), "UTC".to_string()];
+        assert!(requires_restart_for_coherence("UTC", "America/New_York", "DEVICE_DEX", "DEVICE_DEX", &tz));
+        assert!(!requires_restart_for_coherence("america/new_york", "America/New_York", "FHD_1080P", "FHD_1080P", &tz));
+        let existing = [("SOCKS5", "Proxy.Example.com", 1080, "alice")];
+        let labels = ["Old label"];
+        let (idx, label) = saved_proxy_upsert_decision(&existing, "SOCKS5", "proxy.example.com", 1080, "alice", "  ", &labels);
+        assert_eq!(idx, 0);
+        assert_eq!(label, "Old label");
+        let (idx2, label2) = saved_proxy_upsert_decision(&existing, "HTTP", "h", 80, "", " New ", &labels);
+        assert_eq!(idx2, -1);
+        assert_eq!(label2, "New");
+    }
+
+    #[test]
+    fn migration_heal_bookmarks() {
+        assert_eq!(resolve_desktop_mode_migration(Some("MOBILE"), false), "MOBILE");
+        assert_eq!(resolve_desktop_mode_migration(Some("AUTO_DEX"), false), "ALWAYS_DESKTOP");
+        assert_eq!(resolve_desktop_mode_migration(Some("AUTO_DEX"), true), "AUTO_DEX");
+        assert_eq!(resolve_desktop_mode_migration(None, true), "ALWAYS_DESKTOP");
+        assert_eq!(resolve_desktop_mode_migration(Some("bogus"), true), "ALWAYS_DESKTOP");
+        assert!(!resolve_update_heal_needed(None, 5));
+        assert!(resolve_update_heal_needed(Some(4), 5));
+        assert!(!resolve_update_heal_needed(Some(5), 5));
+        let urls = vec!["https://a.com".to_string()];
+        assert_eq!(bookmark_action(&urls, "about:blank"), BookmarkAction::Ignore);
+        assert_eq!(bookmark_action(&urls, "HTTPS://A.COM"), BookmarkAction::Remove(0));
+        assert_eq!(bookmark_action(&urls, "https://b.com"), BookmarkAction::Add);
+        assert!(url_in_list(&urls, Some("https://A.com")));
+        assert!(!url_in_list(&urls, None));
+    }
+
+    #[test]
+    fn netscape_export() {
+        let out = export_bookmarks_netscape(&[
+            ("https://a.com/?x=1&y=2", "A&B <x>", 1_700_000_000_123),
+            ("https://b.com", "", 500),
+        ]);
+        assert!(out.starts_with("<!DOCTYPE NETSCAPE-Bookmark-file-1>\n"));
+        assert!(out.contains("HREF=\"https://a.com/?x=1&amp;y=2\" ADD_DATE=\"1700000000\""));
+        assert!(out.contains(">A&amp;B &lt;x&gt;</A>"));
+        assert!(out.contains(">https://b.com</A>"));
+        assert!(out.ends_with("</DL><p>\n"));
+    }
+
+    #[test]
+    fn extension_and_favicon() {
+        assert!(is_xpi_download("https://x.com/a.XPI?dl=1", None));
+        assert!(is_xpi_download("https://x.com/a", Some("Application/X-XPInstall")));
+        assert!(!is_xpi_download("https://x.com/a.zip", None));
+        assert_eq!(
+            resolve_extension_page_uri(Some("popup.html"), Some("moz-extension://abc")),
+            Some("moz-extension://abc/popup.html".to_string())
+        );
+        assert_eq!(
+            resolve_extension_page_uri(Some("/abs.html"), Some("moz-extension://abc/")),
+            Some("moz-extension://abc/abs.html".to_string())
+        );
+        assert_eq!(resolve_extension_page_uri(None, Some("x")), None);
+        assert_eq!(
+            favicon_origin_key(Some("HTTPS://Example.COM:8443/path")),
+            Some("https://example.com:8443".to_string())
+        );
+        assert_eq!(favicon_origin_key(Some("ftp://x.com")), None);
+        assert_eq!(favicon_host_of(Some("https://Sub.Example.com/a")), Some("sub.example.com".to_string()));
+        // ICO range selection
+        let mut ico = vec![0u8, 0, 1, 0, 1, 0];
+        // entry: width,height,colors,reserved,planes(2),bpp(2),size(4),offset(4)
+        ico.extend_from_slice(&[0, 0, 0, 0, 1, 0, 24, 0]);
+        ico.extend_from_slice(&16u32.to_le_bytes()); // size
+        ico.extend_from_slice(&22u32.to_le_bytes()); // offset
+        ico.extend_from_slice(&PNG_MAGIC);
+        ico.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(embedded_png_range(&ico), Some((22, 38)));
+        // raw embedded png without IEND -> to EOF
+        let mut raw = vec![9u8, 9];
+        raw.extend_from_slice(&PNG_MAGIC);
+        raw.extend_from_slice(&[1, 2]);
+        assert_eq!(embedded_png_range(&raw), Some((2, raw.len())));
+    }
+
+    #[test]
+    fn fonts_ini_and_refresh() {
+        let assets = vec![
+            "dextop_geneva.ttf".to_string(),
+            "dextop_arial.ttf".to_string(),
+            "dextop_tahoma.ttf".to_string(),
+        ];
+        assert_eq!(
+            fonts_for_preset("DESKTOP_WINDOWS_11", &assets),
+            vec!["dextop_arial.ttf".to_string(), "dextop_tahoma.ttf".to_string()]
+        );
+        assert_eq!(
+            fonts_for_preset("DESKTOP_LINUX_X64", &assets),
+            vec!["dextop_arial.ttf".to_string()]
+        );
+        let ini = "[Profile0]\nName=x\nIsRelative=1\nPath=abc.default\n\n[Profile1]\nIsRelative=0\nPath=/abs/path\n";
+        assert_eq!(
+            profiles_ini_candidates(ini),
+            vec![
+                ("abc.default".to_string(), true),
+                ("/abs/path".to_string(), false)
+            ]
+        );
+        let items = [(true, false, 0), (true, true, 100), (false, false, 0)];
+        let (manual, due) = refresh_due(&items, false, i64::MAX, 1000);
+        assert!(manual && due.is_empty());
+        let (_, due) = refresh_due(&items, false, 500, 1000);
+        assert_eq!(due, vec![0, 1]);
+        let (_, due) = refresh_due(&items, true, 500, 1000);
+        assert_eq!(due, vec![0, 1]);
+    }
+}

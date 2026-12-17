@@ -14,6 +14,7 @@ pub mod fingerprint;
 pub mod logging;
 pub mod mcp;
 pub mod profile;
+pub mod repo;
 pub mod sha1;
 pub mod sha256;
 pub mod sponsorblock;
@@ -24,7 +25,7 @@ pub mod url_resolver;
 pub mod url_rewriter;
 pub mod workspace;
 
-pub const CORE_VERSION: &str = "1.1.0";
+pub const CORE_VERSION: &str = "1.2.0";
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -128,6 +129,17 @@ fn arg_str_set(args: &Value, key: &str) -> HashSet<String> {
         })
         .unwrap_or_default()
 }
+fn arg_str_vec(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn arg_obj(args: &Value, key: &str) -> Result<Value, String> {
     args.get(key)
         .cloned()
@@ -1570,6 +1582,460 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 "response": mcp::build_call_result(&id, &content, arg_bool(args, "isError"))
             }))
         }
+
+        // v1.2.0 Tier A/B additions
+        "repo.filterProfiles" => {
+            let items: Vec<(String, String, String, String, String, String, String, String)> = args
+                .get("items")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|o| {
+                            let g = |k: &str| o.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            (g("name"), g("notes"), g("label"), g("gpu"), g("host"), g("ip"), g("cc"), g("tz"))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let refs: Vec<(&str, &str, &str, &str, &str, &str, &str, &str)> = items
+                .iter()
+                .map(|t| (t.0.as_str(), t.1.as_str(), t.2.as_str(), t.3.as_str(), t.4.as_str(), t.5.as_str(), t.6.as_str(), t.7.as_str()))
+                .collect();
+            Ok(json!({
+                "indices": repo::filter_profile_indices(&refs, &arg_str(args, "query").unwrap_or_default())
+            }))
+        }
+        "repo.normalizeProfile" => {
+            let tz_available: Vec<String> = args
+                .get("tzAvailable")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            let n = repo::normalize_profile_decision(
+                &arg_str(args, "id").unwrap_or_default(),
+                &arg_str(args, "name").unwrap_or_default(),
+                arg_i64_default(args, "count", 0) as usize,
+                arg_opt_str(args, "contextId").as_deref(),
+                &arg_str(args, "timezone").unwrap_or_default(),
+                &arg_str(args, "locale").unwrap_or_default(),
+                &arg_str(args, "seed").unwrap_or_default(),
+                &tz_available,
+            );
+            Ok(json!({
+                "safeId": n.safe_id,
+                "name": n.name,
+                "contextId": n.context_id,
+                "timezone": n.timezone,
+                "locale": n.locale,
+                "seedValid": n.seed_valid
+            }))
+        }
+        "repo.requiresRestart" => {
+            let tz_available: Vec<String> = args
+                .get("tzAvailable")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            Ok(json!({
+                "result": repo::requires_restart_for_coherence(
+                    &arg_str(args, "targetTz")?,
+                    &arg_str(args, "bootTz")?,
+                    &arg_str(args, "targetScreen")?,
+                    &arg_str(args, "bootScreen")?,
+                    &tz_available
+                )
+            }))
+        }
+        "repo.savedProxyUpsert" => {
+            let existing_raw: Vec<(String, String, i64, String)> = args
+                .get("existing")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|o| {
+                            (
+                                o.get("type").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                o.get("host").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                o.get("port").and_then(|x| x.as_i64()).unwrap_or(0),
+                                o.get("username").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let existing: Vec<(&str, &str, i64, &str)> = existing_raw
+                .iter()
+                .map(|t| (t.0.as_str(), t.1.as_str(), t.2, t.3.as_str()))
+                .collect();
+            let labels: Vec<String> = args
+                .get("existingLabels")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect())
+                .unwrap_or_default();
+            let label_refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+            let (index, label) = repo::saved_proxy_upsert_decision(
+                &existing,
+                &arg_str(args, "type")?,
+                &arg_str(args, "host")?,
+                arg_i64(args, "port")?,
+                &arg_str(args, "username").unwrap_or_default(),
+                &arg_str(args, "label").unwrap_or_default(),
+                &label_refs,
+            );
+            Ok(json!({"index": index, "label": label}))
+        }
+        "repo.desktopMigration" => Ok(json!({
+            "result": repo::resolve_desktop_mode_migration(
+                arg_opt_str(args, "stored").as_deref(),
+                arg_bool(args, "alreadyMigrated")
+            )
+        })),
+        "repo.healNeeded" => Ok(json!({
+            "result": repo::resolve_update_heal_needed(
+                args.get("lastSeen").and_then(|v| v.as_i64()),
+                arg_i64(args, "current")?
+            )
+        })),
+        "repo.bookmarkAction" => {
+            let urls = arg_str_set(args, "urls");
+            let urls_vec: Vec<String> = urls.into_iter().collect();
+            // Order matters for the remove index: preserve caller order instead.
+            let ordered: Vec<String> = args
+                .get("urls")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or(urls_vec);
+            match repo::bookmark_action(&ordered, &arg_str(args, "target")?) {
+                repo::BookmarkAction::Ignore => Ok(json!({"action": "ignore", "index": -1})),
+                repo::BookmarkAction::Remove(i) => Ok(json!({"action": "remove", "index": i as i64})),
+                repo::BookmarkAction::Add => Ok(json!({"action": "add", "index": -1})),
+            }
+        }
+        "repo.urlInList" => Ok(json!({
+            "result": repo::url_in_list(&arg_str_vec(args, "urls"), arg_opt_str(args, "target").as_deref())
+        })),
+        "repo.exportBookmarks" => {
+            let items: Vec<(String, String, i64)> = args
+                .get("items")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|o| {
+                            (
+                                o.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                o.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                o.get("createdAt").and_then(|x| x.as_i64()).unwrap_or(0),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let refs: Vec<(&str, &str, i64)> = items
+                .iter()
+                .map(|t| (t.0.as_str(), t.1.as_str(), t.2))
+                .collect();
+            Ok(json!({"result": repo::export_bookmarks_netscape(&refs)}))
+        }
+        "ext.isXpiDownload" => Ok(json!({
+            "result": repo::is_xpi_download(&arg_str(args, "url")?, arg_opt_str(args, "mime").as_deref())
+        })),
+        "ext.resolvePageUri" => Ok(json!({
+            "uri": repo::resolve_extension_page_uri(
+                arg_opt_str(args, "raw").as_deref(),
+                arg_opt_str(args, "base").as_deref()
+            )
+        })),
+        "favicon.originKey" => Ok(json!({
+            "result": repo::favicon_origin_key(arg_opt_str(args, "url").as_deref())
+        })),
+        "favicon.hostOf" => Ok(json!({
+            "result": repo::favicon_host_of(arg_opt_str(args, "url").as_deref())
+        })),
+        "favicon.icoPngRange" => Ok(json!({
+            "range": repo::embedded_png_range(&base64_arg(args, "bytes")?)
+                .map(|(s, e)| json!([s as i64, e as i64]))
+        })),
+        "fonts.forPreset" => Ok(json!({
+            "fonts": repo::fonts_for_preset(&arg_str(args, "preset")?, &arg_str_vec(args, "available"))
+        })),
+        "fonts.profilesIniCandidates" => Ok(json!({
+            "candidates": repo::profiles_ini_candidates(&arg_str(args, "ini")?)
+                .iter()
+                .map(|(p, rel)| json!([p, rel]))
+                .collect::<Vec<_>>()
+        })),
+        "filterrepo.refreshDue" => {
+            let items: Vec<(bool, bool, i64)> = args
+                .get("items")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|o| {
+                            (
+                                o.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false),
+                                o.get("downloaded").and_then(|x| x.as_bool()).unwrap_or(false),
+                                o.get("lastUpdated").and_then(|x| x.as_i64()).unwrap_or(0),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (manual_only, due) = repo::refresh_due(
+                &items,
+                arg_bool(args, "force"),
+                arg_i64(args, "intervalMs")?,
+                arg_i64(args, "now")?,
+            );
+            Ok(json!({"manualOnly": manual_only, "due": due}))
+        }
+        "adblock.shouldSkipPrefSync" => Ok(json!({
+            "result": adblock::should_skip_pref_sync(arg_bool(args, "hasRuntime"), arg_bool(args, "unchanged"))
+        })),
+        "adblock.isValidHttpsEndpoint" => Ok(json!({
+            "result": adblock::is_valid_https_endpoint(&arg_str(args, "raw")?)
+        })),
+        "adblock.obliviousDnsPrefs" => {
+            let bypass = arg_str_vec(args, "bypassDomains");
+            let prefs = adblock::build_oblivious_dns_prefs(
+                arg_bool(args, "isActive"),
+                arg_opt_str(args, "relayOverride").as_deref(),
+                &arg_str(args, "statusRelay").unwrap_or_default(),
+                &arg_str(args, "configUri").unwrap_or_default(),
+                &arg_str(args, "targetUri").unwrap_or_default(),
+                &bypass,
+            );
+            Ok(json!({"prefs": prefs_to_json(&prefs)}))
+        }
+        "relay.parseHead" => {
+            let head = adblock::parse_relay_request_head(
+                &arg_str(args, "requestLine")?,
+                &arg_str_vec(args, "headerLines"),
+            );
+            Ok(json!({
+                "partsOk": head.parts_ok,
+                "method": head.method,
+                "isChunked": head.is_chunked,
+                "contentLength": head.content_length,
+                "closeAfter": head.close_after,
+                "contentType": head.content_type,
+                "accept": head.accept
+            }))
+        }
+        "relay.simpleResponseHead" => Ok(json!({
+            "result": adblock::simple_response_head(
+                arg_i64(args, "status")?,
+                &arg_str(args, "reason")?,
+                &arg_str(args, "contentType")?,
+                arg_i64_default(args, "bodyLength", 0) as usize,
+                arg_bool(args, "close")
+            )
+        })),
+        "download.sanitizeFilename" => Ok(json!({
+            "result": download_planner::sanitize_filename(&arg_str(args, "raw")?)
+        })),
+        "download.headerIgnoreCase" => {
+            let headers: Vec<(String, String)> = args
+                .get("headers")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| p.as_array())
+                        .filter_map(|pair| {
+                            if pair.len() >= 2 {
+                                Some((
+                                    pair[0].as_str()?.to_string(),
+                                    pair[1].as_str()?.to_string(),
+                                ))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(json!({
+                "value": download_planner::header_ignore_case(&headers, &arg_str(args, "target")?)
+            }))
+        }
+        "download.redirectDecision" => {
+            match download_planner::redirect_decision(
+                arg_i64(args, "code")?,
+                arg_bool(args, "hasLocation"),
+                arg_i64(args, "redirectsDone")?,
+                arg_i64(args, "maxRedirects")?,
+                arg_bool(args, "curHttps"),
+                arg_bool(args, "nextHttp"),
+            ) {
+                download_planner::RedirectDecision::Return => Ok(json!({"action": "return"})),
+                download_planner::RedirectDecision::Redirect => Ok(json!({"action": "redirect"})),
+                download_planner::RedirectDecision::Error(msg) => {
+                    Ok(json!({"action": "error", "message": msg}))
+                }
+            }
+        }
+        "download.nextUniqueId" => Ok(json!({
+            "result": download_planner::next_unique_id(arg_i64(args, "prev")?, arg_i64(args, "now")?)
+        })),
+
+        "torrent.verifyPiece" => {
+            let hashes: Vec<Vec<u8>> = args
+                .get("hashes")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|x| {
+                            x.as_str()
+                                .and_then(|s| b64_decode(s).ok())
+                                .unwrap_or_default()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(json!({
+                "result": torrent::verify_piece(&hashes, arg_i64(args, "index")?, &base64_arg(args, "data")?)
+            }))
+        }
+        "torrent.syntheticId" => Ok(json!({
+            "result": torrent::synthetic_download_id(&arg_str(args, "infoHashHex")?)
+        })),
+        "torrent.effectiveWanted" => Ok(json!({
+            "indices": torrent::effective_wanted_indices(
+                arg_i64_default(args, "fileCount", 0) as usize,
+                &i64_array_arg(args, "wanted")
+            )
+        })),
+        "torrent.totalSelectedBytes" => Ok(json!({
+            "result": torrent::total_selected_bytes(
+                &i64_array_arg(args, "lengths"),
+                &i64_array_arg(args, "wanted")
+            )
+        })),
+        "torrent.isActiveDownloading" => Ok(json!({
+            "result": torrent::is_active_downloading_state(&arg_str(args, "state")?)
+        })),
+        "torrent.snapshotError" => Ok(json!({
+            "result": torrent::snapshot_error_text(
+                &arg_str(args, "state")?,
+                &arg_str(args, "errorMessage").unwrap_or_default(),
+                arg_i64(args, "peerCount")?,
+                &arg_str(args, "lastTrackerError").unwrap_or_default()
+            )
+        })),
+        "torrent.downloadStatus" => Ok(json!({
+            "result": torrent::download_status_for_state(&arg_str(args, "label")?)
+        })),
+        "torrent.detailLine" => Ok(json!({
+            "result": torrent::torrent_detail_line(
+                &arg_str(args, "label")?,
+                arg_i64(args, "peerCount")?,
+                arg_i64(args, "downSpeed")?,
+                arg_i64(args, "upSpeed")?,
+                arg_i64(args, "totalBytes")?,
+                arg_i64(args, "downloadedBytes")?,
+                &arg_str(args, "errorMessage").unwrap_or_default()
+            )
+        })),
+        "proxy.parseHttpHead" => {
+            let head = profile::parse_proxy_request_head(
+                &arg_str(args, "requestLine")?,
+                &arg_str_vec(args, "headerLines"),
+            );
+            Ok(json!({
+                "partsOk": head.parts_ok,
+                "method": head.method,
+                "target": head.target,
+                "version": head.version,
+                "headers": head.headers.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>()
+            }))
+        }
+        "proxy.parseConnectTarget" => Ok(json!({
+            "target": profile::parse_connect_target(&arg_str(args, "raw")?)
+                .map(|(h, p)| json!([h, p]))
+        })),
+        "proxy.httpErrorResponse" => Ok(json!({
+            "result": profile::http_error_response(arg_i64(args, "code")?, &arg_str(args, "reason")?)
+        })),
+        "proxy.socks5GreetingOk" => Ok(json!({
+            "result": arg_i64(args, "ver")? == 0x05 && arg_i64(args, "nMethods")? > 0
+        })),
+        "proxy.socks5ClientDecision" => {
+            let header = base64_arg(args, "header")?;
+            let decision = profile::socks5_client_request_decision(&header);
+            let (kind, reply): (&str, Option<Vec<u8>>) = match decision {
+                profile::Socks5ClientDecision::Close => ("close", None),
+                profile::Socks5ClientDecision::CmdUnsupported => {
+                    ("cmdUnsupported", Some(profile::socks5_reply_bytes(0x07).to_vec()))
+                }
+                profile::Socks5ClientDecision::AddrUnsupported => {
+                    ("addrUnsupported", Some(profile::socks5_reply_bytes(0x08).to_vec()))
+                }
+                profile::Socks5ClientDecision::NeedIpv4 => ("needIpv4", None),
+                profile::Socks5ClientDecision::NeedDomain => ("needDomain", None),
+                profile::Socks5ClientDecision::NeedIpv6 => ("needIpv6", None),
+            };
+            Ok(json!({
+                "kind": kind,
+                "replyBytes": reply.map(|b| b64_encode(&b))
+            }))
+        }
+        "proxy.socks5Domain" => Ok(json!({
+            "result": profile::socks5_domain(&base64_arg(args, "bytes")?)
+        })),
+        "proxy.socks5Reply" => Ok(json!({
+            "bytes": b64_encode(&profile::socks5_reply_bytes(
+                (arg_i64(args, "code")? & 0xFF) as u8
+            ))
+        })),
+        "profile.generatorAssembly" => {
+            let a = profile::generator_assembly(
+                arg_i64_default(args, "osIndex", 0) as usize,
+                arg_i64_default(args, "gpuIndex", 0) as usize,
+                arg_i64_default(args, "coresIndex", 0) as usize,
+                arg_i64_default(args, "screenIndex", 0) as usize,
+                arg_i64_default(args, "colorIndex", 0) as usize,
+                arg_bool(args, "proxyEnabled"),
+                &arg_str(args, "proxyTimezone").unwrap_or_default(),
+                &arg_str(args, "proxyCountryCode").unwrap_or_default(),
+                args.get("proxyLat").and_then(|v| v.as_f64()),
+                args.get("proxyLon").and_then(|v| v.as_f64()),
+            );
+            Ok(json!({
+                "preset": a.preset,
+                "gpuRenderer": a.gpu_renderer,
+                "gpuShortLabel": a.gpu_short_label,
+                "cores": a.cores,
+                "screenPreset": a.screen_preset,
+                "colorTag": a.color_tag,
+                "webRtcPolicy": a.web_rtc_policy,
+                "timezoneOverride": a.timezone_override,
+                "localeOverride": a.locale_override,
+                "geolocationEnabled": a.geolocation_enabled,
+                "geolocationLat": a.geolocation_lat,
+                "geolocationLon": a.geolocation_lon
+            }))
+        }
+        "mcpbridge.isGeminiWebUrl" => Ok(json!({
+            "result": mcp::is_gemini_web_url(arg_opt_str(args, "url").as_deref())
+        })),
+        "mcpbridge.isFreshGeminiAppUrl" => Ok(json!({
+            "result": mcp::is_fresh_gemini_app_url(arg_opt_str(args, "url").as_deref())
+        })),
+        "mcpbridge.resolveTabIndex" => Ok(json!({
+            "index": mcp::resolve_tab_index(
+                &arg_str_vec(args, "ids"),
+                arg_opt_str(args, "activeId").as_deref(),
+                &arg_str(args, "requested").unwrap_or_default()
+            )
+        })),
+        "mcpbridge.geminiSubmitJs" => Ok(json!({
+            "result": mcp::build_gemini_submit_js(&arg_str(args, "prompt")?)
+        })),
+        "mcpbridge.geminiStopJs" => Ok(json!({
+            "result": mcp::gemini_stop_js()
+        })),
+        "mcpbridge.geminiSnapshotJs" => Ok(json!({
+            "result": mcp::gemini_snapshot_js()
+        })),
 
         other => Err(format!("unknown method: {other}")),
     }

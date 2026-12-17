@@ -4,6 +4,7 @@ import com.dextop.rust.RustCore
 import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.EOFException
+import java.io.IOException
 import java.io.OutputStream
 import java.util.Base64
 import java.net.InetSocketAddress
@@ -139,16 +140,7 @@ class PeerConnection(
                     .put("peerId", Base64.getEncoder().encodeToString(peerId))
             )
         }
-        val reserved = ByteArray(8)
-        reserved[5] = 0x10 // BEP10 extension protocol bit
-        val out = ByteArray(68)
-        out[0] = 19
-        val proto = "BitTorrent protocol".toByteArray(Charsets.US_ASCII)
-        System.arraycopy(proto, 0, out, 1, proto.size)
-        System.arraycopy(reserved, 0, out, 20, 8)
-        System.arraycopy(infoHash, 0, out, 28, 20)
-        System.arraycopy(peerId, 0, out, 48, 20)
-        return out
+        throw IOException("Rust core unavailable")
     }
 
     private fun readHandshake(inp: DataInputStream) {
@@ -165,14 +157,7 @@ class PeerConnection(
             remoteSupportsExtensions = result.optBoolean("supportsExtensions")
             return
         }
-        require(header[0].toInt() == 19) { "Bad peer handshake" }
-        val proto = String(header, 1, 19, Charsets.US_ASCII)
-        require(proto == "BitTorrent protocol") { "Bad peer protocol string" }
-        val theirHash = header.copyOfRange(28, 48)
-        require(theirHash.contentEquals(infoHash)) { "Infohash mismatch with peer" }
-        remotePeerIdText = header.copyOfRange(48, 68).toString(Charsets.US_ASCII)
-            .filter { !it.isISOControl() }
-        remoteSupportsExtensions = (header[25].toInt() and 0x10) != 0
+        throw IOException("Rust core unavailable")
     }
 
     // --- sending ---------------------------------------------------------
@@ -198,11 +183,7 @@ class PeerConnection(
             )
             return
         }
-        val buffer = ByteBuffer.allocate(5 + payload.size).order(ByteOrder.BIG_ENDIAN)
-        buffer.putInt(1 + payload.size)
-        buffer.put(id.toByte())
-        buffer.put(payload)
-        writeRaw(buffer.array())
+        throw IOException("Rust core unavailable")
     }
 
     private fun sendKeepAlive() {
@@ -210,7 +191,7 @@ class PeerConnection(
             writeRaw(rustBytes("peer.keepAlive", JSONObject()))
             return
         }
-        writeRaw(byteArrayOf(0, 0, 0, 0))
+        return
     }
 
     fun sendHave(piece: Int) {
@@ -225,8 +206,7 @@ class PeerConnection(
                 )
                 return@runCatching
             }
-            val payload = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(piece).array()
-            sendMessage(MSG_HAVE, payload)
+            return@runCatching
         }
     }
 
@@ -235,17 +215,7 @@ class PeerConnection(
             writeRaw(rustBytes("peer.extendedHandshake", JSONObject()))
             return
         }
-        val dict = mapOf<String, Any>(
-            "m" to mapOf<String, Any>("ut_metadata" to 1L)
-        )
-        val payload = byteArrayOf(0) + Bencode.encode(dict)
-        val framed = ByteArray(1 + payload.size)
-        framed[0] = MSG_EXTENDED.toByte()
-        System.arraycopy(payload, 0, framed, 1, payload.size)
-        val buffer = ByteBuffer.allocate(4 + framed.size).order(ByteOrder.BIG_ENDIAN)
-        buffer.putInt(framed.size)
-        buffer.put(framed)
-        writeRaw(buffer.array())
+        throw IOException("Rust core unavailable")
     }
 
     private fun sendExtendedMessage(extendedId: Int, payloadAfterId: ByteArray) {
@@ -260,14 +230,7 @@ class PeerConnection(
             )
             return
         }
-        val framed = ByteArray(2 + payloadAfterId.size)
-        framed[0] = MSG_EXTENDED.toByte()
-        framed[1] = extendedId.toByte()
-        System.arraycopy(payloadAfterId, 0, framed, 2, payloadAfterId.size)
-        val buffer = ByteBuffer.allocate(4 + framed.size).order(ByteOrder.BIG_ENDIAN)
-        buffer.putInt(framed.size)
-        buffer.put(framed)
-        writeRaw(buffer.array())
+        throw IOException("Rust core unavailable")
     }
 
     // --- driving downloads / metadata ------------------------------------

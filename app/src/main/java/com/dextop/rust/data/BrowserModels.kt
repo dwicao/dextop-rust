@@ -110,12 +110,7 @@ object UrlResolver {
     const val BLANK_PAGE_URL = "about:blank"
 
     fun isBlankNewTabUrl(rawUrl: String?): Boolean {
-        if (!RustCore.available) {
-            val trimmed = rawUrl?.trim().orEmpty()
-            return trimmed.isEmpty() || trimmed.equals(BLANK_PAGE_URL, ignoreCase = true) ||
-                trimmed.startsWith("$BLANK_PAGE_URL#", ignoreCase = true) ||
-                trimmed.startsWith("$BLANK_PAGE_URL?", ignoreCase = true)
-        }
+        if (!RustCore.available) return rawUrl.isNullOrBlank()
         return RustCore.callBool(
             "url.isBlankNewTab",
             JSONObject().put("url", rawUrl ?: JSONObject.NULL)

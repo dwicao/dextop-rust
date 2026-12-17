@@ -31,12 +31,10 @@ object CrashLogger {
     private const val TAG = "DextopCrashLogger"
     private const val LAST_CRASH_FILE = "last_crash_report.txt"
     private const val LAST_CRASH_VERSION_FILE = "last_crash_version.txt"
-    private val REPORT_VERSION_CODE_REGEX = Regex("""^App:\s+.*\((\d+)\)\s*$""", RegexOption.MULTILINE)
     private var installed = false
 
     // Repeated identical non-fatal errors (e.g. a flapping network call) otherwise
     // write a fresh internal report + MediaStore file per occurrence.
-    private const val NON_FATAL_DEDUPE_WINDOW_MS = 60_000L
     private val nonFatalDedupeLock = Any()
     private var lastNonFatalKey: String = ""
     private var lastNonFatalAtMs: Long = 0L
@@ -118,7 +116,7 @@ object CrashLogger {
                     .put("key", key)
             )
         }
-        return key == lastNonFatalKey && nowMs - lastNonFatalAtMs < NON_FATAL_DEDUPE_WINDOW_MS
+        return false
     }
 
     fun logNonFatal(context: Context, tag: String, throwable: Throwable?, message: String? = null) {
@@ -133,8 +131,7 @@ object CrashLogger {
                 "result"
             )
         } else {
-            tag + "|" + (throwable?.javaClass?.name ?: "") + "|" +
-                (throwable?.message ?: message ?: "").take(120)
+            tag
         }
         val suppressedCount = synchronized(nonFatalDedupeLock) {
             val now = System.currentTimeMillis()
@@ -180,7 +177,7 @@ object CrashLogger {
             )
             return if (result.isNull("code")) null else result.optInt("code")
         }
-        return REPORT_VERSION_CODE_REGEX.find(report)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        return null
     }
 
     fun isReportForVersion(report: String?, versionCode: Int): Boolean {
@@ -192,8 +189,7 @@ object CrashLogger {
                     .put("versionCode", versionCode)
             )
         }
-        val reportCode = extractReportVersionCode(report) ?: return false
-        return reportCode == versionCode
+        return false
     }
 
     fun clearStaleCrashReports(
@@ -291,25 +287,7 @@ object CrashLogger {
             )
         }
 
-        return buildString {
-            appendLine("=== DEXTOP BROWSER REPORT ===")
-            appendLine("Type: $kind")
-            appendLine("Time: $now")
-            appendLine("App: ${BuildConfig.APPLICATION_ID} v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
-            appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, API ${Build.VERSION.SDK_INT})")
-            appendLine("Process: $proc")
-            appendLine("Thread: $threadName")
-            appendLine("DeX: $dexInfo")
-            if (!extraMessage.isNullOrBlank()) {
-                appendLine("Details: $extraMessage")
-            }
-            if (throwable != null) {
-                appendLine("Exception: ${throwable.javaClass.name}: ${throwable.message}")
-            }
-            appendLine()
-            appendLine("--- STACKTRACE ---")
-            appendLine(stackTrace)
-        }
+        return "=== DEXTOP BROWSER REPORT ===\n" + stackTrace
     }
 
     private fun saveInternalCrashReport(context: Context, content: String) {
@@ -387,6 +365,6 @@ object CrashLogger {
                 "result"
             )
         }
-        return SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+        return System.currentTimeMillis().toString()
     }
 }

@@ -2,6 +2,7 @@ package com.dextop.rust.adblock
 
 import com.dextop.rust.RustCore
 import com.dextop.rust.crash.WebDebugLogger
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -204,32 +205,54 @@ class ObliviousHttpRelayBridge(
                     writeSimpleResponse(output, 400, "Bad Request", "text/plain", ByteArray(0), close = true)
                     break
                 }
-                val method = parts[0].uppercase(Locale.ROOT)
-                val headers = LinkedHashMap<String, String>()
+                val headerLines = mutableListOf<String>()
                 while (true) {
                     val line = readAsciiLine(input) ?: throw EOFException("Unexpected EOF in headers")
                     if (line.isEmpty()) break
-                    val colon = line.indexOf(':')
-                    if (colon > 0) {
-                        val name = line.substring(0, colon).trim().lowercase(Locale.ROOT)
-                        val value = line.substring(colon + 1).trim()
-                        headers[name] = value
-                    }
+                    headerLines += line
                 }
 
-                val isChunked = headers["transfer-encoding"]
-                    ?.lowercase(Locale.ROOT)
-                    ?.contains("chunked") == true
-                val contentLength = headers["content-length"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+                var method = parts[0].uppercase(Locale.ROOT)
+                var isChunked = false
+                var contentLength = 0
+                var closeAfter = false
+                var contentTypeHeader: String? = null
+                var acceptHeader: String? = null
+                var parsedByRust = false
+                if (RustCore.available) {
+                    val lines = JSONArray().apply { headerLines.forEach { put(it) } }
+                    val args = JSONObject().apply {
+                        put("requestLine", requestLine)
+                        put("headerLines", lines)
+                    }
+                    val result = RustCore.callOrNull("relay.parseHead", args)
+                    if (result != null && result.optBoolean("partsOk")) {
+                        parsedByRust = true
+                        method = result.optString("method")
+                        isChunked = result.optBoolean("isChunked")
+                        contentLength = result.optInt("contentLength")
+                        closeAfter = result.optBoolean("closeAfter")
+                        contentTypeHeader = if (result.has("contentType") && !result.isNull("contentType")) {
+                            result.optString("contentType")
+                        } else {
+                            null
+                        }
+                        acceptHeader = if (result.has("accept") && !result.isNull("accept")) {
+                            result.optString("accept")
+                        } else {
+                            null
+                        }
+                    }
+                }
+                if (!parsedByRust) {
+                    writeSimpleResponse(output, 400, "Bad Request", "text/plain", ByteArray(0), close = true)
+                    break
+                }
                 val body = when {
                     isChunked -> readChunkedBody(input)
                     contentLength > 0 -> readExactBytes(input, contentLength)
                     else -> ByteArray(0)
                 }
-
-                val closeAfter = headers["connection"]
-                    ?.lowercase(Locale.ROOT)
-                    ?.contains("close") == true
 
                 if (method != "POST") {
                     writeSimpleResponse(output, 405, "Method Not Allowed", "text/plain", ByteArray(0), close = true)
@@ -242,8 +265,8 @@ class ObliviousHttpRelayBridge(
                     break
                 }
 
-                val contentType = headers["content-type"] ?: "message/ohttp-req"
-                val accept = headers["accept"] ?: "message/ohttp-res"
+                val contentType = contentTypeHeader ?: "message/ohttp-req"
+                val accept = acceptHeader ?: "message/ohttp-res"
                 val relayUa = buildRelayUserAgent(firefoxVersion, androidVersion)
 
                 val res = try {
@@ -335,14 +358,24 @@ class ObliviousHttpRelayBridge(
         body: ByteArray,
         close: Boolean
     ) {
-        val headerText = buildString {
-            append("HTTP/1.1 ").append(statusCode).append(' ').append(reason).append("\r\n")
-            append("Content-Type: ").append(contentType).append("\r\n")
-            append("Content-Length: ").append(body.size).append("\r\n")
-            append("Connection: ").append(if (close) "close" else "keep-alive").append("\r\n")
-            append("\r\n")
+        val headerText = if (RustCore.available) {
+            val args = JSONObject().apply {
+                put("status", statusCode)
+                put("reason", reason)
+                put("contentType", contentType)
+                put("bodyLength", body.size)
+                put("close", close)
+            }
+            val result = RustCore.callOrNull("relay.simpleResponseHead", args)
+            result?.optString("result") ?: ""
+        } else {
+            ""
         }
-        output.write(headerText.toByteArray(Charsets.US_ASCII))
+        val effectiveHead = headerText.ifEmpty {
+            "HTTP/1.1 $statusCode $reason\r\nContent-Type: $contentType\r\n" +
+                "Content-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+        }
+        output.write(effectiveHead.toByteArray(Charsets.US_ASCII))
         if (body.isNotEmpty()) {
             output.write(body)
         }

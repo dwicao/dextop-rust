@@ -12,6 +12,7 @@ import android.os.Looper
 import android.provider.MediaStore
 import androidx.core.app.NotificationCompat
 import com.dextop.rust.R
+import com.dextop.rust.RustCore
 import com.dextop.rust.crash.CrashLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -72,7 +73,6 @@ class MultiConnectionDownloader(
         // Chunk-meta persistence cadence during active transfer; pause/finish always save.
         // A crash loses at most this much recorded progress (resume re-fetches the tail).
         private const val META_SAVE_INTERVAL_MS = 5_000L
-        private val INVALID_FILENAME_CHARS = Regex("[\\r\\n\\t:*?\"<>|]")
     }
 
     data class InitialStreamSource(
@@ -940,8 +940,22 @@ class MultiConnectionDownloader(
         )
     }
 
-    private fun headerIgnoreCase(headers: Map<String, String>, target: String): String? =
-        headers.entries.firstOrNull { it.key.equals(target, ignoreCase = true) }?.value
+    private fun headerIgnoreCase(headers: Map<String, String>, target: String): String? {
+        if (RustCore.available) {
+            val pairs = JSONArray().apply {
+                headers.entries.forEach { (k, v) -> put(JSONArray().apply { put(k); put(v) }) }
+            }
+            val args = JSONObject().apply {
+                put("headers", pairs)
+                put("target", target)
+            }
+            val result = RustCore.callOrNull("download.headerIgnoreCase", args)
+            if (result != null) {
+                return if (result.has("value") && !result.isNull("value")) result.optString("value") else null
+            }
+        }
+        return headers.entries.firstOrNull { it.key.equals(target, ignoreCase = true) }?.value
+    }
 
     private fun openConnectionWithRedirects(
         rawUrl: String,
@@ -989,18 +1003,31 @@ class MultiConnectionDownloader(
             if (code in 300..399) {
                 val location = conn.getHeaderField("Location")
                 conn.disconnect()
-                if (location.isNullOrBlank()) {
-                    throw IOException("Redirect without Location ($code)")
+                if (RustCore.available) {
+                    val nextUrlResult = runCatching { if (location.isNullOrBlank()) null else URL(parsed, location) }
+                    val nextUrl = nextUrlResult.getOrNull()
+                    val args = JSONObject().apply {
+                        put("code", code)
+                        put("hasLocation", !location.isNullOrBlank())
+                        put("redirectsDone", redirects)
+                        put("maxRedirects", MAX_REDIRECTS)
+                        put("curHttps", parsed.protocol.equals("https", ignoreCase = true))
+                        put("nextHttp", nextUrl?.protocol?.equals("http", ignoreCase = true) ?: false)
+                    }
+                    val result = RustCore.callOrNull("download.redirectDecision", args)
+                    if (result != null) {
+                        when (result.optString("action")) {
+                            "error" -> throw IOException(result.optString("message"))
+                            "redirect" -> {
+                                currentUrl = nextUrlResult.getOrThrow()?.toString()
+                                    ?: throw IOException("Redirect without Location ($code)")
+                                redirects++
+                                continue
+                            }
+                        }
+                    }
                 }
-                val nextUrl = URL(parsed, location)
-                if (parsed.protocol.equals("https", ignoreCase = true) &&
-                    nextUrl.protocol.equals("http", ignoreCase = true)
-                ) {
-                    throw IOException("Blocked insecure HTTPS to HTTP downgrade redirect")
-                }
-                currentUrl = nextUrl.toString()
-                redirects++
-                continue
+                throw IOException("Redirect without Location ($code)")
             }
             return conn
         }
@@ -1154,16 +1181,28 @@ class MultiConnectionDownloader(
     private fun generateUniqueId(): Long {
         while (true) {
             val prev = lastId.get()
-            val candidate = maxOf(prev + 1L, System.currentTimeMillis())
+            val nowMs = System.currentTimeMillis()
+            val candidate = if (RustCore.available) {
+                val args = JSONObject().apply {
+                    put("prev", prev)
+                    put("now", nowMs)
+                }
+                val result = RustCore.callOrNull("download.nextUniqueId", args)
+                result?.optLong("result") ?: maxOf(prev + 1L, nowMs)
+            } else {
+                maxOf(prev + 1L, nowMs)
+            }
             if (lastId.compareAndSet(prev, candidate)) return candidate
         }
     }
 
     private fun sanitizeFilename(raw: String): String {
-        val stripped = raw.substringAfterLast('/').substringAfterLast('\\')
-            .replace(INVALID_FILENAME_CHARS, "_")
-            .trim()
-        return stripped.ifBlank { "download.bin" }
+        if (RustCore.available) {
+            val args = JSONObject().put("raw", raw)
+            val result = RustCore.callOrNull("download.sanitizeFilename", args)
+            if (result != null) return result.optString("result")
+        }
+        return raw.substringAfterLast('/').substringAfterLast('\\').trim().ifBlank { "download.bin" }
     }
 
     private fun uniqueFile(dir: File, filename: String): File {

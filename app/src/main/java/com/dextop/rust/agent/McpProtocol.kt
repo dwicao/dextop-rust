@@ -46,11 +46,7 @@ object McpProtocol {
     }
 
     fun buildInitializeRequest(id: Int = 1): JSONObject {
-        if (!RustCore.available) {
-            return JSONObject()
-                .put("jsonrpc", "2.0").put("id", id).put("method", "initialize")
-                .put("params", JSONObject().put("protocolVersion", "2024-11-05"))
-        }
+        if (!RustCore.available) return JSONObject()
         val json = RustCore.callString(
             "mcp.buildInitializeRequest",
             JSONObject().put("id", id),
@@ -60,19 +56,13 @@ object McpProtocol {
     }
 
     fun buildInitializedNotification(): JSONObject {
-        if (!RustCore.available) {
-            return JSONObject().put("jsonrpc", "2.0").put("method", "notifications/initialized")
-        }
+        if (!RustCore.available) return JSONObject()
         val json = RustCore.callString("mcp.buildInitializedNotification", JSONObject(), "json")
         return JSONObject(json)
     }
 
     fun buildToolsListRequest(id: Int = 2): JSONObject {
-        if (!RustCore.available) {
-            return JSONObject()
-                .put("jsonrpc", "2.0").put("id", id).put("method", "tools/list")
-                .put("params", JSONObject())
-        }
+        if (!RustCore.available) return JSONObject()
         val json = RustCore.callString(
             "mcp.buildToolsListRequest",
             JSONObject().put("id", id),
@@ -86,11 +76,7 @@ object McpProtocol {
         toolName: String,
         arguments: JSONObject
     ): JSONObject {
-        if (!RustCore.available) {
-            return JSONObject()
-                .put("jsonrpc", "2.0").put("id", id).put("method", "tools/call")
-                .put("params", JSONObject().put("name", toolName).put("arguments", arguments))
-        }
+        if (!RustCore.available) return JSONObject()
         val json = RustCore.callString(
             "mcp.buildToolsCallRequest",
             JSONObject().put("id", id).put("tool", toolName).put("arguments", arguments),

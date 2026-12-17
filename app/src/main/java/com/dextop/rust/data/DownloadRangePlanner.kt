@@ -142,7 +142,7 @@ object DownloadRangePlanner {
     }
 
     fun isTransientHttpStatus(code: Int): Boolean {
-        if (!RustCore.available) return code == 408 || code == 429 || code in 500..504
+        if (!RustCore.available) return false
         return RustCore.callBool(
             "download.isTransientHttpStatus",
             JSONObject().put("code", code)
@@ -150,11 +150,7 @@ object DownloadRangePlanner {
     }
 
     fun retryDelayMs(attempt: Int): Long {
-        if (!RustCore.available) return when (attempt) {
-            0 -> 1_500L
-            1 -> 3_500L
-            else -> 6_000L
-        }
+        if (!RustCore.available) return 6_000L
         return RustCore.callLong(
             "download.retryDelayMs",
             JSONObject().put("attempt", attempt)

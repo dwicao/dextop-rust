@@ -49,21 +49,15 @@ object DexEnvironment {
         preference: DesktopModePreference
     ): DexState {
         if (!RustCore.available) {
-            val isWide = screenWidthDp >= WIDE_VIEWPORT_DP
-            val isDesktopEnv = samsungDex || deskUiMode || hasExternalDisplay || inDesktopWindow || hasHardwareInput
-            val effective = when (preference) {
-                DesktopModePreference.ALWAYS_DESKTOP -> true
-                DesktopModePreference.MOBILE -> false
-                DesktopModePreference.AUTO_DEX -> isDesktopEnv || isWide
-            }
+            val forced = preference == DesktopModePreference.ALWAYS_DESKTOP
             return DexState(
                 isSamsungDex = samsungDex,
                 isDeskUiMode = deskUiMode || inDesktopWindow,
                 hasExternalDisplay = hasExternalDisplay,
                 hasHardwareKeyboardOrMouse = hasHardwareInput,
-                isWideViewport = isWide,
-                effectiveDesktopLayout = effective,
-                effectiveDesktopUserAgent = effective
+                isWideViewport = screenWidthDp >= WIDE_VIEWPORT_DP,
+                effectiveDesktopLayout = forced,
+                effectiveDesktopUserAgent = forced
             )
         }
         val state = RustCore.call(

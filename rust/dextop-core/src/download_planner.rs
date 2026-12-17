@@ -332,8 +332,104 @@ pub fn is_torrent_download(
     }
 }
 
+pub fn sanitize_filename(raw: &str) -> String {
+    let after_slash = raw.rsplit('/').next().unwrap_or("");
+    let stripped: String = after_slash
+        .rsplit('\\')
+        .next()
+        .unwrap_or("")
+        .chars()
+        .map(|c| {
+            if matches!(c, '\r' | '\n' | '\t' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        "download.bin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn header_ignore_case(headers: &[(String, String)], target: &str) -> Option<String> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(target))
+        .map(|(_, v)| v.clone())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RedirectDecision {
+    Return,
+    Redirect,
+    Error(String),
+}
+
+/// Mirrors the redirect branch decisions in
+/// `MultiConnectionDownloader.openConnectionWithRedirects`.
+pub fn redirect_decision(
+    code: i64,
+    has_location: bool,
+    redirects_done: i64,
+    max_redirects: i64,
+    current_is_https: bool,
+    next_is_http: bool,
+) -> RedirectDecision {
+    if !(300..=399).contains(&code) {
+        return RedirectDecision::Return;
+    }
+    if !has_location {
+        return RedirectDecision::Error(format!("Redirect without Location ({code})"));
+    }
+    if current_is_https && next_is_http {
+        return RedirectDecision::Error(
+            "Blocked insecure HTTPS to HTTP downgrade redirect".to_string(),
+        );
+    }
+    if redirects_done + 1 >= max_redirects {
+        return RedirectDecision::Error(format!("Too many redirects ({max_redirects})"));
+    }
+    RedirectDecision::Redirect
+}
+
+pub fn next_unique_id(prev: i64, now_ms: i64) -> i64 {
+    (prev + 1).max(now_ms)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sanitize_and_redirect() {
+        assert_eq!(super::sanitize_filename("/a/b/file:name?.bin"), "file_name_.bin");
+        assert_eq!(super::sanitize_filename("C:\\dir\\x.txt"), "x.txt");
+        assert_eq!(super::sanitize_filename("  "), "download.bin");
+        assert_eq!(
+            super::header_ignore_case(&[("Content-Length".into(), "5".into())], "content-length"),
+            Some("5".to_string())
+        );
+        use super::RedirectDecision::*;
+        assert_eq!(super::redirect_decision(200, false, 0, 6, true, false), Return);
+        assert_eq!(
+            super::redirect_decision(302, false, 0, 6, true, false),
+            Error("Redirect without Location (302)".to_string())
+        );
+        assert_eq!(
+            super::redirect_decision(302, true, 0, 6, true, true),
+            Error("Blocked insecure HTTPS to HTTP downgrade redirect".to_string())
+        );
+        assert_eq!(super::redirect_decision(302, true, 2, 6, true, false), Redirect);
+        assert_eq!(
+            super::redirect_decision(302, true, 5, 6, false, false),
+            Error("Too many redirects (6)".to_string())
+        );
+        assert_eq!(super::next_unique_id(10, 5), 11);
+        assert_eq!(super::next_unique_id(10, 99), 99);
+    }
+
     use super::*;
 
     // Ported from DownloadRangePlannerTest.kt

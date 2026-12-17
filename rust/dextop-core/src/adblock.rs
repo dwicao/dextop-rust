@@ -312,8 +312,213 @@ pub fn build_intl_accept_languages_pref(raw: Option<&str>, strict_english_only: 
     }
 }
 
+pub fn should_skip_pref_sync(has_attached_runtime: bool, specs_unchanged: bool) -> bool {
+    has_attached_runtime && specs_unchanged
+}
+
+/// Mirrors `AdblockManager.isValidHttpsEndpoint` (java.net.URI host rules).
+pub fn is_valid_https_endpoint(raw_url: &str) -> bool {
+    let trimmed = raw_url.trim();
+    if trimmed.len() < 8 || !trimmed[..8].eq_ignore_ascii_case("https://") {
+        return false;
+    }
+    if trimmed.chars().any(|c| c <= ' ') {
+        return false;
+    }
+    let authority = trimmed[8..].split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host_valid = if let Some(rest) = host_port.strip_prefix('[') {
+        match rest.find(']') {
+            Some(close) => {
+                let inner = &rest[..close];
+                !inner.is_empty()
+                    && inner
+                        .chars()
+                        .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.' | '%'))
+            }
+            None => false,
+        }
+    } else {
+        let host = host_port.split(':').next().unwrap_or("");
+        !host.is_empty()
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+    };
+    host_valid
+}
+
+/// Gecko TRR Oblivious-HTTP preferences (see `AdblockManager.buildObliviousDnsGeckoPrefs`).
+pub fn build_oblivious_dns_prefs(
+    is_ohttp_active: bool,
+    relay_uri_override: Option<&str>,
+    status_relay_uri: &str,
+    config_uri: &str,
+    target_uri: &str,
+    bypass_domains: &[String],
+) -> Vec<crate::fingerprint::PrefSpec> {
+    use crate::fingerprint::{spec_pub, PrefValue};
+    let effective_relay = relay_uri_override
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(status_relay_uri);
+    if is_ohttp_active && !effective_relay.trim().is_empty() {
+        let excluded = bypass_domains.join(",");
+        vec![
+            spec_pub("network.trr.useGET", Some(PrefValue::Bool(false))),
+            spec_pub(
+                "network.trr.ohttp.relay_uri",
+                Some(PrefValue::Str(effective_relay.to_string())),
+            ),
+            spec_pub(
+                "network.trr.ohttp.config_uri",
+                Some(PrefValue::Str(config_uri.to_string())),
+            ),
+            spec_pub(
+                "network.trr.ohttp.uri",
+                Some(PrefValue::Str(target_uri.to_string())),
+            ),
+            spec_pub(
+                "network.trr.excluded-domains",
+                Some(PrefValue::Str(excluded)),
+            ),
+            spec_pub("network.trr.use_ohttp", Some(PrefValue::Bool(true))),
+        ]
+    } else {
+        vec![
+            spec_pub("network.trr.use_ohttp", Some(PrefValue::Bool(false))),
+            spec_pub("network.trr.useGET", None),
+            spec_pub("network.trr.ohttp.relay_uri", None),
+            spec_pub("network.trr.ohttp.config_uri", None),
+            spec_pub("network.trr.ohttp.uri", None),
+            spec_pub("network.trr.excluded-domains", None),
+        ]
+    }
+}
+
+// --- OHTTP relay request-head parsing (Tier B) -------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct RelayHead {
+    pub parts_ok: bool,
+    pub method: String,
+    pub is_chunked: bool,
+    pub content_length: i64,
+    pub close_after: bool,
+    pub content_type: Option<String>,
+    pub accept: Option<String>,
+}
+
+fn parse_header_lines(header_lines: &[String]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in header_lines {
+        if let Some(colon) = line.find(':') {
+            if colon > 0 {
+                let name = line[..colon].trim().to_lowercase();
+                let value = line[colon + 1..].trim().to_string();
+                out.push((name, value));
+            }
+        }
+    }
+    out
+}
+
+/// Mirrors the header decisions in `ObliviousHttpRelayBridge.handleClient`.
+pub fn parse_relay_request_head(request_line: &str, header_lines: &[String]) -> RelayHead {
+    let parts: Vec<&str> = request_line.split(' ').collect();
+    let headers = parse_header_lines(header_lines);
+    // Kotlin stores headers in a map, so duplicate names resolve to the last value.
+    let get = |name: &str| {
+        headers
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    };
+    let is_chunked = get("transfer-encoding")
+        .map(|v| v.to_lowercase().contains("chunked"))
+        .unwrap_or(false);
+    let content_length = get("content-length")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|v| v.max(0))
+        .unwrap_or(0);
+    let close_after = get("connection")
+        .map(|v| v.to_lowercase().contains("close"))
+        .unwrap_or(false);
+    RelayHead {
+        parts_ok: parts.len() >= 2,
+        method: parts.first().copied().unwrap_or("").to_uppercase(),
+        is_chunked,
+        content_length,
+        close_after,
+        content_type: get("content-type"),
+        accept: get("accept"),
+    }
+}
+
+pub fn simple_response_head(
+    status_code: i64,
+    reason: &str,
+    content_type: &str,
+    body_len: usize,
+    close: bool,
+) -> String {
+    format!(
+        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {body_len}\r\nConnection: {}\r\n\r\n",
+        if close { "close" } else { "keep-alive" }
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn oblivious_prefs_and_endpoint() {
+        use crate::fingerprint::PrefValue;
+        assert!(super::is_valid_https_endpoint("https://dns.example.com/dns-query"));
+        assert!(super::is_valid_https_endpoint("HTTPS://1.1.1.1/dns-query"));
+        assert!(!super::is_valid_https_endpoint("http://dns.example.com"));
+        assert!(!super::is_valid_https_endpoint("https://"));
+        assert!(!super::is_valid_https_endpoint("https://exa mple.com"));
+        let off = super::build_oblivious_dns_prefs(false, None, "https://relay", "cfg", "tgt", &[]);
+        assert_eq!(off.len(), 6);
+        assert_eq!(off[0].name, "network.trr.use_ohttp");
+        assert_eq!(off[0].value, Some(PrefValue::Bool(false)));
+        assert_eq!(off[1].value, None);
+        let on = super::build_oblivious_dns_prefs(
+            true,
+            Some(" https://override "),
+            "https://relay",
+            "cfg",
+            "tgt",
+            &["a.com".to_string(), "b.com".to_string()],
+        );
+        assert_eq!(on[1].value, Some(PrefValue::Str("https://override".to_string())));
+        assert_eq!(on[4].value, Some(PrefValue::Str("a.com,b.com".to_string())));
+        assert!(super::should_skip_pref_sync(true, true));
+        assert!(!super::should_skip_pref_sync(true, false));
+    }
+
+    #[test]
+    fn relay_head_parsing() {
+        let head = super::parse_relay_request_head(
+            "POST / HTTP/1.1",
+            &[
+                "Transfer-Encoding: chunked".to_string(),
+                "Content-Type: message/ohttp-req".to_string(),
+                "Connection: close".to_string(),
+            ],
+        );
+        assert!(head.parts_ok);
+        assert_eq!(head.method, "POST");
+        assert!(head.is_chunked);
+        assert!(head.close_after);
+        assert_eq!(head.content_type.as_deref(), Some("message/ohttp-req"));
+        let bad = super::parse_relay_request_head("POST", &[]);
+        assert!(!bad.parts_ok);
+        assert!(super::simple_response_head(502, "Bad Gateway", "text/plain", 0, true)
+            .starts_with("HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\n"));
+    }
+
     use super::*;
 
     fn set(items: &[&str]) -> HashSet<String> {

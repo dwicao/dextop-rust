@@ -295,15 +295,28 @@ class AdblockManager(context: Context) {
         private const val MAX_RECENT_DOMAINS = 25
         private const val MAX_TOP_DOMAINS = 40
 
-        internal fun shouldSkipPrefSync(hasAttachedRuntime: Boolean, specsUnchanged: Boolean): Boolean =
-            hasAttachedRuntime && specsUnchanged
-
-        internal fun scopedPrefKey(profileId: String, baseKey: String): String =
-            if (profileId.isBlank() || profileId == BrowserProfile.DEFAULT_PROFILE_ID) {
-                baseKey
-            } else {
-                "p_${profileId}_$baseKey"
+        internal fun shouldSkipPrefSync(hasAttachedRuntime: Boolean, specsUnchanged: Boolean): Boolean {
+            if (com.dextop.rust.RustCore.available) {
+                val args = org.json.JSONObject().apply {
+                    put("hasRuntime", hasAttachedRuntime)
+                    put("unchanged", specsUnchanged)
+                }
+                val result = com.dextop.rust.RustCore.callOrNull("adblock.shouldSkipPrefSync", args)
+                if (result != null) return result.optBoolean("result")
             }
+            return false
+        }
+
+        internal fun scopedPrefKey(profileId: String, baseKey: String): String {
+            if (com.dextop.rust.RustCore.available) {
+                val args = org.json.JSONObject().apply {
+                    put("profileId", profileId)
+                    put("baseKey", baseKey)
+                }
+                return com.dextop.rust.RustCore.callString("repo.scopedKey", args, "result")
+            }
+            return baseKey
+        }
 
         val DEFAULT_SPONSORBLOCK_CATEGORIES = listOf(
             "sponsor",
@@ -315,12 +328,12 @@ class AdblockManager(context: Context) {
         )
 
         fun isValidHttpsEndpoint(rawUrl: String): Boolean {
-            val trimmed = rawUrl.trim()
-            if (!trimmed.startsWith("https://", ignoreCase = true)) return false
-            return runCatching {
-                val parsed = java.net.URI(trimmed)
-                parsed.scheme.equals("https", ignoreCase = true) && !parsed.host.isNullOrBlank()
-            }.getOrDefault(false)
+            if (com.dextop.rust.RustCore.available) {
+                val args = org.json.JSONObject().put("raw", rawUrl)
+                val result = com.dextop.rust.RustCore.callOrNull("adblock.isValidHttpsEndpoint", args)
+                if (result != null) return result.optBoolean("result")
+            }
+            return false
         }
 
         /**
@@ -332,28 +345,36 @@ class AdblockManager(context: Context) {
             status: AdblockStatus,
             relayUriOverride: String? = null
         ): List<GeckoPrefSpec> {
-            val effectiveRelay = relayUriOverride?.trim()?.takeIf { it.isNotEmpty() }
-                ?: status.activeOhttpRelayUri
-            return if (status.isOhttpDnsActive && effectiveRelay.isNotBlank()) {
-                val excludedDomains = status.ohttpBypassDomains.joinToString(",")
-                listOf(
-                    GeckoPrefSpec("network.trr.useGET", GeckoPrefValue.Bool(false)),
-                    GeckoPrefSpec("network.trr.ohttp.relay_uri", GeckoPrefValue.Str(effectiveRelay)),
-                    GeckoPrefSpec("network.trr.ohttp.config_uri", GeckoPrefValue.Str(status.activeOhttpConfigUri)),
-                    GeckoPrefSpec("network.trr.ohttp.uri", GeckoPrefValue.Str(status.activeOhttpTargetUri)),
-                    GeckoPrefSpec("network.trr.excluded-domains", GeckoPrefValue.Str(excludedDomains)),
-                    GeckoPrefSpec("network.trr.use_ohttp", GeckoPrefValue.Bool(true))
-                )
-            } else {
-                listOf(
-                    GeckoPrefSpec("network.trr.use_ohttp", GeckoPrefValue.Bool(false)),
-                    GeckoPrefSpec("network.trr.useGET", null),
-                    GeckoPrefSpec("network.trr.ohttp.relay_uri", null),
-                    GeckoPrefSpec("network.trr.ohttp.config_uri", null),
-                    GeckoPrefSpec("network.trr.ohttp.uri", null),
-                    GeckoPrefSpec("network.trr.excluded-domains", null)
-                )
+            if (com.dextop.rust.RustCore.available) {
+                val bypass = org.json.JSONArray().apply { status.ohttpBypassDomains.forEach { put(it) } }
+                val args = org.json.JSONObject().apply {
+                    put("isActive", status.isOhttpDnsActive)
+                    if (relayUriOverride != null) put("relayOverride", relayUriOverride)
+                    put("statusRelay", status.activeOhttpRelayUri)
+                    put("configUri", status.activeOhttpConfigUri)
+                    put("targetUri", status.activeOhttpTargetUri)
+                    put("bypassDomains", bypass)
+                }
+                val result = com.dextop.rust.RustCore.callOrNull("adblock.obliviousDnsPrefs", args)
+                if (result != null) {
+                    val arr = result.optJSONArray("prefs") ?: org.json.JSONArray()
+                    return List(arr.length()) { idx ->
+                        val entry = arr.optJSONObject(idx) ?: org.json.JSONObject()
+                        val value = if (entry.isNull("value")) null else entry.optJSONObject("value")
+                        GeckoPrefSpec(
+                            name = entry.optString("name"),
+                            value = value?.let { v ->
+                                when (v.optString("t")) {
+                                    "s" -> GeckoPrefValue.Str(v.optString("v"))
+                                    "b" -> GeckoPrefValue.Bool(v.optBoolean("v"))
+                                    else -> GeckoPrefValue.IntVal(v.optInt("v"))
+                                }
+                            }
+                        )
+                    }
+                }
             }
+            return listOf(GeckoPrefSpec("network.trr.use_ohttp", GeckoPrefValue.Bool(false)))
         }
 
         data class StartupFingerprintEnv(

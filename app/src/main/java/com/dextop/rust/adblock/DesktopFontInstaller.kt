@@ -1,6 +1,9 @@
 package com.dextop.rust.adblock
 
 import android.content.Context
+import com.dextop.rust.RustCore
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 
 /**
@@ -16,34 +19,24 @@ object DesktopFontInstaller {
     private const val MANAGED_PREFIX = "dextop_"
     private const val FONT_EXTENSION = ".ttf"
 
-    private val MACOS_ONLY_FONTS = setOf(
-        "dextop_geneva.ttf",
-        "dextop_monaco.ttf"
-    )
-    private val WINDOWS_SPECIFIC_FONTS = setOf(
-        "dextop_tahoma.ttf",
-        "dextop_lucida_sans_unicode.ttf",
-        "dextop_bookman.ttf"
-    )
-    private val MACOS_EXCLUDED_FONTS = WINDOWS_SPECIFIC_FONTS
-    private val WINDOWS_EXCLUDED_FONTS = MACOS_ONLY_FONTS + setOf("dextop_helvetica.ttf")
-    private val LINUX_EXCLUDED_FONTS = MACOS_ONLY_FONTS + setOf(
-        "dextop_tahoma.ttf",
-        "dextop_lucida_sans_unicode.ttf"
-    )
-
     /**
      * Filters bundled desktop compatibility fonts by OS preset so Windows, macOS, and Linux
      * profiles expose realistic, distinct font inventories in FreeType/HarfBuzz.
      */
     fun fontsForPreset(preset: IdentityProfilePreset, availableAssets: List<String>): List<String> {
-        val excluded = when (preset) {
-            IdentityProfilePreset.DESKTOP_WINDOWS_11 -> WINDOWS_EXCLUDED_FONTS
-            IdentityProfilePreset.DESKTOP_MACOS -> MACOS_EXCLUDED_FONTS
-            IdentityProfilePreset.NATIVE_STEALTH_LINUX,
-            IdentityProfilePreset.DESKTOP_LINUX_X64 -> LINUX_EXCLUDED_FONTS
+        if (RustCore.available) {
+            val assets = JSONArray().apply { availableAssets.forEach { put(it) } }
+            val args = JSONObject().apply {
+                put("preset", preset.name)
+                put("available", assets)
+            }
+            val result = RustCore.callOrNull("fonts.forPreset", args)
+            if (result != null) {
+                val arr = result.optJSONArray("fonts") ?: JSONArray()
+                return (0 until arr.length()).map { arr.optString(it) }
+            }
         }
-        return availableAssets.filterNot { it in excluded }.sorted()
+        return availableAssets.sorted()
     }
 
     /**
@@ -124,40 +117,23 @@ object DesktopFontInstaller {
     }
 
     internal fun parseProfilesIniDirs(mozillaDir: File, iniText: String): List<File> {
-        val dirs = mutableListOf<File>()
-        var currentPath: String? = null
-        var currentIsRelative = true
-
-        fun flushSection() {
-            val raw = currentPath?.trim().orEmpty()
-            if (raw.isNotEmpty()) {
-                val candidate = if (currentIsRelative) File(mozillaDir, raw) else File(raw)
-                if (candidate.isDirectory) {
-                    dirs += candidate
+        if (RustCore.available) {
+            val args = JSONObject().put("ini", iniText)
+            val result = RustCore.callOrNull("fonts.profilesIniCandidates", args)
+            if (result != null) {
+                val arr = result.optJSONArray("candidates") ?: JSONArray()
+                val found = mutableListOf<File>()
+                for (i in 0 until arr.length()) {
+                    val pair = arr.optJSONArray(i) ?: continue
+                    val path = pair.optString(0)
+                    val relative = pair.optBoolean(1, true)
+                    val candidate = if (relative) File(mozillaDir, path) else File(path)
+                    if (candidate.isDirectory) found += candidate
                 }
-            }
-            currentPath = null
-            currentIsRelative = true
-        }
-
-        for (rawLine in iniText.lineSequence()) {
-            val line = rawLine.trim()
-            if (line.isEmpty() || line.startsWith(';') || line.startsWith('#')) continue
-            if (line.startsWith('[') && line.endsWith(']')) {
-                flushSection()
-                continue
-            }
-            val eq = line.indexOf('=')
-            if (eq <= 0) continue
-            val key = line.substring(0, eq).trim()
-            val value = line.substring(eq + 1).trim()
-            when {
-                key.equals("Path", ignoreCase = true) -> currentPath = value
-                key.equals("IsRelative", ignoreCase = true) -> currentIsRelative = value != "0"
+                return found
             }
         }
-        flushSection()
-        return dirs
+        return emptyList()
     }
 
     internal inline fun syncSingleProfileDir(

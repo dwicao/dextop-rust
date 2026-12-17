@@ -872,12 +872,7 @@ class TabManager(
             candidates: List<HibernateCandidate>,
             includeMedia: Boolean
         ): List<String> {
-            if (!RustCore.available) {
-                return candidates
-                    .filter { !it.isActive && !it.isPinned && !it.isLoading && (includeMedia || !it.isMediaPlaying) }
-                    .sortedBy { it.lastActiveAtMs }
-                    .map { it.id }
-            }
+            if (!RustCore.available) return emptyList()
             val arr = RustCore.callArray(
                 "tabs.orderHibernateVictims",
                 JSONObject()
@@ -948,7 +943,7 @@ class TabManager(
             tabDesktopMode: Boolean,
             targetDesktopMode: Boolean
         ): Boolean {
-            if (!RustCore.available) return !hasManualOverride && tabDesktopMode != targetDesktopMode
+            if (!RustCore.available) return false
             return RustCore.callBool(
                 "tabs.shouldAutoSync",
                 JSONObject()
@@ -1094,16 +1089,7 @@ class TabManager(
             isPinned: (T) -> Boolean
         ): List<T> {
             if (anchorIdx !in items.indices) return emptyList()
-            if (!RustCore.available) {
-                return items.filterIndexed { index, item ->
-                    if (isPinned(item)) return@filterIndexed false
-                    when (direction) {
-                        BulkCloseDirection.LEFT -> index < anchorIdx
-                        BulkCloseDirection.RIGHT -> index > anchorIdx
-                        BulkCloseDirection.OTHERS -> index != anchorIdx
-                    }
-                }
-            }
+            if (!RustCore.available) return emptyList()
             val arr = RustCore.callArray(
                 "tabs.bulkCloseIndices",
                 JSONObject()
@@ -1122,12 +1108,7 @@ class TabManager(
             isMatch: (T) -> Boolean
         ): List<T> {
             val remainingIndices = items.indices.filter { !isMatch(items[it]) }
-            if (!RustCore.available) {
-                val remaining = remainingIndices.map { items[it] }
-                val pinned = remaining.filter(isPinned)
-                val unpinned = remaining.filterNot(isPinned)
-                return pinned + toggledItem + unpinned
-            }
+            if (!RustCore.available) return items
             val result = RustCore.call(
                 "tabs.partitionAfterPinToggle",
                 JSONObject().put(
@@ -1150,14 +1131,7 @@ class TabManager(
             idOf: (T) -> String,
             isPinned: (T) -> Boolean
         ): List<T> {
-            if (!RustCore.available) {
-                val byId = items.associateBy(idOf)
-                val seen = HashSet<String>()
-                val ordered = orderedIds.mapNotNull { id -> byId[id]?.takeIf { seen.add(id) } }
-                val rest = items.filter { idOf(it) !in seen }
-                val all = ordered + rest
-                return all.filter(isPinned) + all.filterNot(isPinned)
-            }
+            if (!RustCore.available) return items
             val arr = RustCore.callArray(
                 "tabs.reorderByIds",
                 JSONObject()
@@ -1172,12 +1146,7 @@ class TabManager(
         fun filterTabsByQuery(tabs: List<BrowserTab>, query: String): List<BrowserTab> {
             val clean = query.trim()
             if (clean.isEmpty()) return tabs
-            if (!RustCore.available) {
-                return tabs.filter { tab ->
-                    tab.title.contains(clean, ignoreCase = true) ||
-                        tab.url.contains(clean, ignoreCase = true)
-                }
-            }
+            if (!RustCore.available) return tabs
             val arr = RustCore.callArray(
                 "tabs.filterByQuery",
                 JSONObject()
@@ -1194,9 +1163,7 @@ class TabManager(
             elapsedSinceLastCrashMs: Long,
             crashWindowMs: Long = 15_000L
         ): Boolean {
-            if (!RustCore.available) {
-                return elapsedSinceLastCrashMs > crashWindowMs || previousCrashCountInWindow < 1
-            }
+            if (!RustCore.available) return false
             return RustCore.callBool(
                 "tabs.shouldAutoRecoverCrash",
                 JSONObject()
@@ -1212,9 +1179,7 @@ class TabManager(
             windowMs: Long = 3_000L,
             maxPopupsInWindow: Int = 2
         ): Boolean {
-            if (!RustCore.available) {
-                return recentTimestampsMs.count { (nowMs - it) in 0..windowMs } >= maxPopupsInWindow
-            }
+            if (!RustCore.available) return false
             return RustCore.callBool(
                 "tabs.shouldThrottlePopupBurst",
                 JSONObject()
@@ -1246,8 +1211,7 @@ class TabManager(
                         .put("nowMs", nowMs)
                 )
             }
-            return !AdblockRuleMatcher.isGoogleSignInHost(uri) &&
-                shouldThrottlePopupBurst(recentTimestampsMs, nowMs)
+            return false
         }
 
         fun buildLoadErrorHtml(
@@ -1286,106 +1250,9 @@ class TabManager(
                     "html"
                 )
             }
-            val (heading, subtitle) = when (errorCode) {
-                WebRequestError.ERROR_HTTPS_ONLY ->
-                    "HTTPS-Only Protection Blocked This Page" to
-                        "This site does not support an encrypted HTTPS connection, and HTTPS-Only protection is enabled for this session."
-                WebRequestError.ERROR_BAD_HSTS_CERT,
-                WebRequestError.ERROR_SECURITY_SSL,
-                WebRequestError.ERROR_SECURITY_BAD_CERT ->
-                    "Connection Not Trusted" to
-                        "The security certificate for this site could not be verified. Check your network connection or device clock."
-                WebRequestError.ERROR_UNKNOWN_HOST,
-                WebRequestError.ERROR_OFFLINE ->
-                    "You Appear to Be Offline" to
-                        "Could not resolve or reach this host. Check your Wi-Fi or mobile data connection."
-                WebRequestError.ERROR_NET_TIMEOUT ->
-                    "Connection Timed Out" to
-                        "The server took too long to respond."
-                WebRequestError.ERROR_CONNECTION_REFUSED ->
-                    "Connection Refused" to
-                        "The remote server actively refused the connection."
-                else -> when (errorCategory) {
-                    WebRequestError.ERROR_CATEGORY_SECURITY ->
-                        "Secure Connection Error" to "A security policy prevented loading this page (code $errorCode)."
-                    WebRequestError.ERROR_CATEGORY_NETWORK ->
-                        "Network Error" to "A network failure interrupted this page load (code $errorCode)."
-                    else ->
-                        "Unable to Load Page" to "GeckoView encountered an error loading this address (code $errorCode)."
-                }
-            }
-            val safeUriText = escapeHtml(uri.orEmpty().ifBlank { "unknown" })
-            val canRetryDirectly = uri != null &&
-                (uri.startsWith("http://", ignoreCase = true) || uri.startsWith("https://", ignoreCase = true))
-            val retryHref = if (canRetryDirectly) escapeHtml(uri) else ""
-            val retryButton = if (retryHref.isNotEmpty()) {
-                """<a class="btn" href="$retryHref">Coba Lagi</a>"""
-            } else {
-                ""
-            }
-            val autoRetryNotice = if (retrying && attempt <= MAX_LOAD_RETRY) {
-                "<p style=\"font-size:12px;color:#2563eb;margin-top:12px;\">Mencoba otomatis dalam ${LOAD_RETRY_DELAY_MS / 1000} detik (percobaan $attempt/${MAX_LOAD_RETRY})…</p>"
-            } else {
-                ""
-            }
-            return """
-                <!DOCTYPE html>
-                <html>
-                <head>
-                    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-                    <title>$heading</title>
-                    <style>
-                        :root { color-scheme: light dark; }
-                        body {
-                            font-family: system-ui, -apple-system, sans-serif;
-                            margin: 0; padding: 32px 20px;
-                            display: flex; justify-content: center; align-items: center; min-height: 75vh;
-                            background: #f3f5f8; color: #121721;
-                        }
-                        .card {
-                            max-width: 520px; width: 100%; background: #fff;
-                            border-radius: 14px; padding: 24px; box-shadow: 0 6px 24px rgba(0,0,0,0.08);
-                        }
-                        h1 { font-size: 20px; margin: 0 0 10px 0; }
-                        p { font-size: 14px; line-height: 1.5; color: #566074; margin: 0 0 14px 0; }
-                        .url { font-family: monospace; font-size: 12px; word-break: break-all; background: #e7ebf1; padding: 8px 10px; border-radius: 8px; margin-bottom: 18px; }
-                        .btn {
-                            display: inline-block; background: #2563eb; color: #fff; text-decoration: none;
-                            padding: 10px 18px; border-radius: 8px; font-weight: 600; font-size: 14px;
-                        }
-                        @media (prefers-color-scheme: dark) {
-                            body { background: #11161f; color: #eef2f7; }
-                            .card { background: #1a2230; }
-                            p { color: #a7b3c6; }
-                            .url { background: #252f42; color: #cfd8e3; }
-                        }
-                    </style>
-                </head>
-                <body>
-                    <div class="card">
-                        <h1>$heading</h1>
-                        <p>$subtitle</p>
-                        <div class="url">$safeUriText</div>
-                        $autoRetryNotice
-                        $retryButton
-                    </div>
-                </body>
-                </html>
-            """.trimIndent()
+            return "<html><body><h1>Page failed to load</h1></body></html>"
         }
 
-        private fun escapeHtml(raw: String): String = buildString(raw.length) {
-            for (ch in raw) {
-                when (ch) {
-                    '&' -> append("&amp;")
-                    '<' -> append("&lt;")
-                    '>' -> append("&gt;")
-                    '"' -> append("&quot;")
-                    '\'' -> append("&#39;")
-                    else -> append(ch)
-                }
-            }
-        }
     }
 
     fun reopenLastClosedTab(): BrowserTab? {

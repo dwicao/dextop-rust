@@ -1,10 +1,11 @@
 {
-  "versionName": "1.1.0",
-  "versionCode": 3,
-  "tag": "v1.1.0",
+  "versionName": "1.2.0",
+  "versionCode": 4,
+  "tag": "v1.2.0",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.1.0/DextopRust-v1.1.0-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.1.0/DextopRust-v1.1.0-release.apk.sha256",
-  "releaseNotes": "Dextop Rust v1.1.0 — Tier 1+2 Rust expansion: fingerprint identity engine (presets, locale/timezone normalization, RFP overrides, full native Gecko prefs list), crash/web-debug log formatting and redaction, profile & proxy logic (proxy parsing, geo-IP parsing, GPU catalog, proxy Gecko prefs, SOCKS5/SOCKS4a/HTTP-CONNECT request builders, basic auth), workspace-tool safety guards and read slicing, MCP endpoint URL safety, filter-list repository helpers, torrent peer handshake/framing codec, and the MCP server JSON-RPC dispatch core with loopback/auth header guards now run in libdextop_core.so. Kotlin keeps Android/GeckoView glue and IO. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.2.0/DextopRust-v1.2.0-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.2.0/DextopRust-v1.2.0-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.2.0/DextopRust-v1.2.0-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.2.0 — coverage-maximizing Rust expansion: profile catalog filtering/normalization/restart coherence and saved-proxy upserts, bookmark actions and Netscape export, extension XPI/page-URI helpers, favicon origin/host and embedded-PNG range detection, desktop font preset filtering and profiles.ini parsing, AdblockManager pref-sync/HTTPS-endpoint/Oblivious-DNS helpers, filter-list refresh-due decisions, torrent piece verification and snapshot/record derivations, downloader filename/header/redirect decisions, stealth-profile generator assembly, Gemini MCP URL/submit/stop/snapshot JS builders and tab resolution, OHTTP relay head parsing and response heads, loopback proxy SOCKS5/HTTP client-head parsing and CONNECT targets. Full-logic Kotlin fallbacks inside facades are removed; Kotlin keeps GeckoView/Android glue, sockets, file IO, and thin safe guards. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-17"
 }

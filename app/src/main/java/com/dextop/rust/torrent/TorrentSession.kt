@@ -1,5 +1,8 @@
 package com.dextop.rust.torrent
 
+import com.dextop.rust.RustCore
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.net.InetSocketAddress
 import java.util.concurrent.ConcurrentHashMap
@@ -112,10 +115,14 @@ class TorrentSession(
                 .getOrDefault(emptyList())
                 .orEmpty()
 
-    fun isActiveDownloading(): Boolean =
-        state == TorrentState.FETCHING_METADATA ||
-            state == TorrentState.DOWNLOADING ||
-            state == TorrentState.SEEDING
+    fun isActiveDownloading(): Boolean {
+        if (RustCore.available) {
+            val args = JSONObject().put("state", state.name)
+            val result = RustCore.callOrNull("torrent.isActiveDownloading", args)
+            if (result != null) return result.optBoolean("result")
+        }
+        return false
+    }
 
     fun start() {
         if (disposed) return
@@ -225,17 +232,32 @@ class TorrentSession(
         val meta = metainfo
         val totalSelected = if (meta == null) {
             0L
+        } else if (RustCore.available) {
+            val lengths = JSONArray().apply { meta.files.forEach { put(it.length) } }
+            val wanted = JSONArray().apply { wantedFiles.forEach { put(it) } }
+            val args = JSONObject().apply {
+                put("lengths", lengths)
+                put("wanted", wanted)
+            }
+            val result = RustCore.callOrNull("torrent.totalSelectedBytes", args)
+            result?.optLong("result") ?: 0L
         } else {
             val wanted = effectiveWantedFiles(meta)
             meta.files.indices.filter { it in wanted }.sumOf { meta.files[it].length }
         }
         updateSpeeds()
         val peerCount = peers.size
-        val error = when {
-            state == TorrentState.ERROR -> errorMessage
-            peerCount == 0 && (state == TorrentState.DOWNLOADING || state == TorrentState.FETCHING_METADATA) ->
-                lastTrackerError.ifBlank { "Looking for peers…" }
-            else -> errorMessage
+        val error = if (RustCore.available) {
+            val args = JSONObject().apply {
+                put("state", state.name)
+                put("errorMessage", errorMessage)
+                put("peerCount", peerCount)
+                put("lastTrackerError", lastTrackerError)
+            }
+            val result = RustCore.callOrNull("torrent.snapshotError", args)
+            result?.optString("result") ?: errorMessage
+        } else {
+            errorMessage
         }
         return Snapshot(
             state = state,
@@ -256,8 +278,21 @@ class TorrentSession(
 
     // --- storage / picker setup -------------------------------------------
 
-    private fun effectiveWantedFiles(meta: TorrentMetainfo): Set<Int> =
-        if (wantedFiles.isEmpty()) meta.files.indices.toSet() else wantedFiles
+    private fun effectiveWantedFiles(meta: TorrentMetainfo): Set<Int> {
+        if (RustCore.available) {
+            val wanted = JSONArray().apply { wantedFiles.forEach { put(it) } }
+            val args = JSONObject().apply {
+                put("fileCount", meta.files.size)
+                put("wanted", wanted)
+            }
+            val result = RustCore.callOrNull("torrent.effectiveWanted", args)
+            if (result != null) {
+                val arr = result.optJSONArray("indices") ?: JSONArray()
+                return (0 until arr.length()).map { arr.optInt(it) }.toSet()
+            }
+        }
+        return if (wantedFiles.isEmpty()) meta.files.indices.toSet() else wantedFiles
+    }
 
     @Synchronized
     private fun ensureStorageAndPicker() {

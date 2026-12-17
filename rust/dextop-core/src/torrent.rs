@@ -1080,8 +1080,171 @@ pub fn extended_message_frame(extended_id: u8, payload_after_id: &[u8]) -> Vec<u
     out
 }
 
+pub fn verify_piece(piece_hashes: &[Vec<u8>], piece_index: i64, data: &[u8]) -> bool {
+    if piece_index < 0 || piece_index as usize >= piece_hashes.len() {
+        return false;
+    }
+    let digest = crate::sha1::sha1(data);
+    digest.as_slice() == piece_hashes[piece_index as usize].as_slice()
+}
+
+/// Java `String.hashCode` over UTF-16 code units.
+pub fn java_string_hash_code(s: &str) -> i64 {
+    let mut h: i32 = 0;
+    for unit in s.encode_utf16() {
+        h = h.wrapping_mul(31).wrapping_add(unit as i32);
+    }
+    h as i64
+}
+
+pub fn synthetic_download_id(info_hash_hex: &str) -> i64 {
+    -((java_string_hash_code(info_hash_hex) & 0x7FFF_FFFF) + 1)
+}
+
+pub fn effective_wanted_indices(file_count: usize, wanted_files: &[i64]) -> Vec<i64> {
+    if wanted_files.is_empty() {
+        (0..file_count as i64).collect()
+    } else {
+        wanted_files.to_vec()
+    }
+}
+
+pub fn total_selected_bytes(file_lengths: &[i64], wanted_files: &[i64]) -> i64 {
+    let wanted = effective_wanted_indices(file_lengths.len(), wanted_files);
+    wanted
+        .iter()
+        .filter_map(|&i| {
+            if i >= 0 && (i as usize) < file_lengths.len() {
+                Some(file_lengths[i as usize])
+            } else {
+                None
+            }
+        })
+        .sum()
+}
+
+pub fn is_active_downloading_state(state: &str) -> bool {
+    matches!(state, "FETCHING_METADATA" | "DOWNLOADING" | "SEEDING")
+}
+
+pub fn snapshot_error_text(
+    state: &str,
+    error_message: &str,
+    peer_count: i64,
+    last_tracker_error: &str,
+) -> String {
+    if state == "ERROR" {
+        return error_message.to_string();
+    }
+    if peer_count == 0 && (state == "DOWNLOADING" || state == "FETCHING_METADATA") {
+        if last_tracker_error.trim().is_empty() {
+            // Kotlin: lastTrackerError.ifBlank { "Looking for peers…" }
+            // (ifBlank checks blank, not only empty)
+            if last_tracker_error.chars().all(|c| c.is_whitespace()) {
+                return "Looking for peers…".to_string();
+            }
+        }
+        return last_tracker_error.to_string();
+    }
+    error_message.to_string()
+}
+
+pub fn download_status_for_state(state_label: &str) -> &'static str {
+    match state_label {
+        "DOWNLOADING" | "SEEDING" => "RUNNING",
+        "PAUSED" => "PAUSED",
+        "COMPLETED" => "COMPLETED",
+        "ERROR" => "FAILED",
+        _ => "QUEUED",
+    }
+}
+
+pub fn torrent_detail_line(
+    state_label: &str,
+    peer_count: i64,
+    download_speed: i64,
+    upload_speed: i64,
+    total_bytes: i64,
+    downloaded_bytes: i64,
+    error_message: &str,
+) -> String {
+    match state_label {
+        "FETCHING_METADATA" => format!("Fetching torrent info • {peer_count} peers"),
+        "AWAITING_FILES" => "Choose files to download".to_string(),
+        "DOWNLOADING" => {
+            let mut out = "Torrent • ".to_string();
+            let speed = crate::download_planner::format_speed(download_speed);
+            if !speed.is_empty() {
+                out.push_str(&format!("{speed} ↓ • "));
+            }
+            if upload_speed > 0 {
+                out.push_str(&format!(
+                    "{} ↑ • ",
+                    crate::download_planner::format_speed(upload_speed)
+                ));
+            }
+            out.push_str(&format!("{peer_count} peers"));
+            let eta = crate::download_planner::format_eta(
+                (total_bytes - downloaded_bytes).max(0),
+                download_speed,
+            );
+            if !eta.is_empty() {
+                out.push_str(&format!(" • ETA {eta}"));
+            }
+            out
+        }
+        "SEEDING" => format!(
+            "Seeding • {} ↑ • {peer_count} peers",
+            crate::download_planner::format_speed(upload_speed)
+        ),
+        "PAUSED" => format!("Torrent paused • {peer_count} peers"),
+        "COMPLETED" => "Torrent completed".to_string(),
+        "ERROR" => format!(
+            "Torrent failed: {}",
+            if error_message.trim().is_empty() {
+                "Unknown error"
+            } else {
+                error_message
+            }
+        ),
+        _ => "Torrent".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn torrent_pure_helpers() {
+        let hash = crate::sha1::sha1(b"abc");
+        let hashes = vec![hash.clone()];
+        assert!(super::verify_piece(&hashes, 0, b"abc"));
+        assert!(!super::verify_piece(&hashes, 0, b"abd"));
+        assert!(!super::verify_piece(&hashes, 5, b"abc"));
+        assert!(!super::verify_piece(&hashes, -1, b"abc"));
+        // Java hashCode("abc") = 96354
+        assert_eq!(super::java_string_hash_code("abc"), 96354);
+        assert_eq!(super::synthetic_download_id("abc"), -96355);
+        assert_eq!(super::effective_wanted_indices(3, &[]), vec![0, 1, 2]);
+        assert_eq!(super::effective_wanted_indices(3, &[2]), vec![2]);
+        assert_eq!(super::total_selected_bytes(&[10, 20, 30], &[]), 60);
+        assert_eq!(super::total_selected_bytes(&[10, 20, 30], &[2]), 30);
+        assert!(super::is_active_downloading_state("DOWNLOADING"));
+        assert!(!super::is_active_downloading_state("PAUSED"));
+        assert_eq!(super::snapshot_error_text("DOWNLOADING", "err", 0, ""), "Looking for peers…");
+        assert_eq!(super::snapshot_error_text("DOWNLOADING", "err", 0, "tracker down"), "tracker down");
+        assert_eq!(super::snapshot_error_text("ERROR", "boom", 3, ""), "boom");
+        assert_eq!(super::download_status_for_state("FETCHING_METADATA"), "QUEUED");
+        assert_eq!(super::download_status_for_state("SEEDING"), "RUNNING");
+        assert_eq!(
+            super::torrent_detail_line("ERROR", 0, 0, 0, 0, 0, ""),
+            "Torrent failed: Unknown error"
+        );
+        assert_eq!(
+            super::torrent_detail_line("AWAITING_FILES", 0, 0, 0, 0, 0, ""),
+            "Choose files to download"
+        );
+    }
+
     #[test]
     fn peer_handshake_roundtrip() {
         let hash = [7u8; 20];

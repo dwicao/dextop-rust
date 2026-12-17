@@ -52,7 +52,7 @@ data class ProxyConfig(
                 JSONObject().put("type", type.name).put("host", host).put("port", port)
             )
         } else {
-            type != ProxyType.DIRECT && host.trim().isNotEmpty() && port in 1..65535
+            false
         }
 
     val hasAuth: Boolean
@@ -72,18 +72,7 @@ data class ProxyConfig(
                 "result"
             )
         }
-        if (!isEnabled) return "Direct"
-        val loc = buildList {
-            if (lastCheckedCountryCode.isNotBlank()) add(lastCheckedCountryCode.uppercase(Locale.ROOT))
-            if (lastCheckedIp.isNotBlank()) add(lastCheckedIp)
-        }.joinToString(" · ")
-        val endpoint = "$host:$port"
-        val latency = if (lastCheckedLatencyMs >= 0L) " (${lastCheckedLatencyMs}ms)" else ""
-        return if (loc.isNotBlank()) {
-            "${type.shortLabel} · $loc$latency"
-        } else {
-            "${type.shortLabel} · $endpoint$latency"
-        }
+        return "Direct"
     }
 
     fun compactBadgeLabel(): String {
@@ -98,9 +87,7 @@ data class ProxyConfig(
                 "result"
             )
         }
-        if (!isEnabled) return ""
-        val cc = lastCheckedCountryCode.trim().uppercase(Locale.ROOT)
-        return if (cc.isNotEmpty()) "${type.shortLabel} $cc" else type.shortLabel
+        return ""
     }
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -160,7 +147,6 @@ data class ProxyConfig(
  * - host:port
  */
 object ProxyParser {
-    private val SCHEME_REGEX = Regex("^([a-zA-Z0-9+.-]+)://(.+)$")
     private fun proxyFromRustJson(obj: JSONObject): ProxyConfig = ProxyConfig(
         type = ProxyType.fromStored(obj.optString("type", ProxyType.HTTP.name)),
         host = obj.optString("host"),
@@ -178,78 +164,7 @@ object ProxyParser {
             if (result.isNull("proxy")) return null
             return proxyFromRustJson(result.getJSONObject("proxy"))
         }
-        val raw = rawInput.trim()
-        if (raw.isEmpty()) return null
-
-        val schemeMatch = SCHEME_REGEX.matchEntire(raw)
-        val parsedType: ProxyType
-        val remainder: String
-        if (schemeMatch != null) {
-            val scheme = schemeMatch.groupValues[1].lowercase(Locale.ROOT)
-            parsedType = when (scheme) {
-                "http" -> ProxyType.HTTP
-                "https" -> ProxyType.HTTPS
-                "socks", "socks5", "socks5h" -> ProxyType.SOCKS5
-                "socks4", "socks4a" -> ProxyType.SOCKS4A
-                else -> return null
-            }
-            remainder = schemeMatch.groupValues[2].trim().substringBefore('/')
-        } else {
-            parsedType = if (defaultType == ProxyType.DIRECT) ProxyType.HTTP else defaultType
-            remainder = raw.substringBefore('/')
-        }
-
-        // Case 1: user:pass@host:port or user@host:port
-        val atIdx = remainder.lastIndexOf('@')
-        if (atIdx > 0) {
-            val creds = remainder.substring(0, atIdx)
-            val hostPort = remainder.substring(atIdx + 1)
-            val (host, port) = parseHostPort(hostPort) ?: return null
-            val colonIdx = creds.indexOf(':')
-            val user = decodeUriComponent(if (colonIdx >= 0) creds.substring(0, colonIdx) else creds)
-            val pass = decodeUriComponent(if (colonIdx >= 0) creds.substring(colonIdx + 1) else "")
-            return ProxyConfig(
-                type = parsedType,
-                host = host,
-                port = port,
-                username = user,
-                password = pass
-            )
-        }
-
-        // Case 2: IPv6 bracket form [::1]:1080 or [::1]:1080:user:pass
-        if (remainder.startsWith("[")) {
-            val closeBracket = remainder.indexOf(']')
-            if (closeBracket <= 1) return null
-            val host = remainder.substring(1, closeBracket).trim()
-            val after = remainder.substring(closeBracket + 1)
-            if (!after.startsWith(":")) return null
-            val parts = after.substring(1).split(':')
-            val port = parts.firstOrNull()?.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
-            val user = parts.getOrNull(1).orEmpty()
-            val pass = if (parts.size > 2) parts.drop(2).joinToString(":") else ""
-            return ProxyConfig(type = parsedType, host = host, port = port, username = user, password = pass)
-        }
-
-        // Case 3: host:port or host:port:user:pass
-        val parts = remainder.split(':')
-        return when {
-            parts.size == 2 -> {
-                val host = parts[0].trim()
-                val port = parts[1].trim().toIntOrNull() ?: return null
-                if (host.isEmpty() || port !in 1..65535) return null
-                ProxyConfig(type = parsedType, host = host, port = port)
-            }
-            parts.size >= 4 -> {
-                val host = parts[0].trim()
-                val port = parts[1].trim().toIntOrNull() ?: return null
-                if (host.isEmpty() || port !in 1..65535) return null
-                val user = parts[2]
-                val pass = parts.drop(3).joinToString(":")
-                ProxyConfig(type = parsedType, host = host, port = port, username = user, password = pass)
-            }
-            else -> null
-        }
+        return null
     }
 
     /**
@@ -265,34 +180,9 @@ object ProxyParser {
             )
             return List(arr.length()) { proxyFromRustJson(arr.getJSONObject(it)) }
         }
-        if (rawLines.isBlank()) return emptyList()
-        return rawLines.lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && !it.startsWith("#") && !it.startsWith("//") }
-            .mapNotNull { line -> parse(line, defaultType) }
-            .toList()
+        return emptyList()
     }
 
-    private fun parseHostPort(raw: String): Pair<String, Int>? {
-        val clean = raw.trim()
-        if (clean.startsWith("[")) {
-            val closeIdx = clean.indexOf(']')
-            if (closeIdx <= 1) return null
-            val host = clean.substring(1, closeIdx).trim()
-            val portStr = clean.substring(closeIdx + 1).removePrefix(":")
-            val port = portStr.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
-            return host to port
-        }
-        val colonIdx = clean.lastIndexOf(':')
-        if (colonIdx <= 0) return null
-        val host = clean.substring(0, colonIdx).trim()
-        val port = clean.substring(colonIdx + 1).trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
-        if (host.isEmpty()) return null
-        return host to port
-    }
-
-    private fun decodeUriComponent(raw: String): String =
-        runCatching { URI("http://$raw@localhost").userInfo ?: raw }.getOrDefault(raw)
 }
 
 data class GeolocationSpoof(
@@ -311,10 +201,7 @@ data class GeolocationSpoof(
                     .put("lon", if (longitude.isNaN()) 0.0 else longitude)
             )
         }
-        return enabled &&
-            !latitude.isNaN() && !longitude.isNaN() &&
-            latitude in -90.0..90.0 &&
-            longitude in -180.0..180.0
+        return false
     }
 
     fun toGeckoProviderDataUri(): String {
@@ -328,11 +215,7 @@ data class GeolocationSpoof(
                 "result"
             )
         }
-        val safeAcc = accuracyMeters.coerceIn(10.0, 50_000.0)
-        val latStr = String.format(Locale.US, "%.6f", latitude)
-        val lonStr = String.format(Locale.US, "%.6f", longitude)
-        val accStr = String.format(Locale.US, "%.1f", safeAcc)
-        return """data:application/json,{"location":{"lat":$latStr,"lng":$lonStr},"accuracy":$accStr}"""
+        return ""
     }
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -378,40 +261,22 @@ enum class ProfileColorTag(val label: String, val colorHex: Int) {
 object DesktopGpuCatalog {
     data class GpuOption(val shortLabel: String, val renderer: String)
 
-    val WINDOWS_GPUS = listOf(
-        GpuOption("RTX 3060 (D3D11)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)"),
-        GpuOption("RTX 4070 (D3D11)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 Direct3D11 vs_5_0 ps_5_0, D3D11)"),
-        GpuOption("RTX 4060 (D3D11)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Direct3D11 vs_5_0 ps_5_0, D3D11)"),
-        GpuOption("GTX 1660 SUPER", "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 SUPER Direct3D11 vs_5_0 ps_5_0, D3D11)"),
-        GpuOption("Intel Iris Xe", "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)"),
-        GpuOption("Intel UHD 630", "ANGLE (Intel, Intel(R) UHD Graphics 630 Direct3D11 vs_5_0 ps_5_0, D3D11)"),
-        GpuOption("AMD RX 6700 XT", "ANGLE (AMD, AMD Radeon RX 6700 XT Direct3D11 vs_5_0 ps_5_0, D3D11)")
-    )
-
-    val MACOS_GPUS = listOf(
-        GpuOption("Apple M2", "Apple M2"),
-        GpuOption("Apple M3", "Apple M3"),
-        GpuOption("Apple M1", "Apple M1"),
-        GpuOption("Apple M1 Pro", "Apple M1 Pro"),
-        GpuOption("Apple M2 Pro", "Apple M2 Pro"),
-        GpuOption("Intel Iris Plus 645", "Intel(R) Iris(TM) Plus Graphics 645")
-    )
-
-    val LINUX_GPUS = listOf(
-        GpuOption("Mesa Intel UHD 630", "Mesa Intel(R) UHD Graphics 630 (CFL GT2)"),
-        GpuOption("Mesa Intel Iris Xe", "Mesa Intel(R) Xe Graphics (TGL GT2)"),
-        GpuOption("Mesa Intel HD 620", "Mesa Intel(R) HD Graphics 620 (KBL GT2)"),
-        GpuOption("AMD Radeon RX 6600", "AMD Radeon RX 6600 (radeonsi, navi23, LLVM 17.0.6, DRM 3.54)"),
-        GpuOption("AMD Radeon Graphics", "AMD Radeon Graphics (radeonsi, renoir, LLVM 17.0.6, DRM 3.54)")
-    )
-
     val CPU_CORE_OPTIONS = listOf(4, 6, 8, 12, 16)
 
-    fun optionsForPreset(preset: IdentityProfilePreset): List<GpuOption> = when (preset) {
-        IdentityProfilePreset.DESKTOP_WINDOWS_11 -> WINDOWS_GPUS
-        IdentityProfilePreset.DESKTOP_MACOS -> MACOS_GPUS
-        IdentityProfilePreset.NATIVE_STEALTH_LINUX,
-        IdentityProfilePreset.DESKTOP_LINUX_X64 -> LINUX_GPUS
+    fun optionsForPreset(preset: IdentityProfilePreset): List<GpuOption> {
+        if (RustCore.available) {
+            val result = RustCore.callOrNull(
+                "gpu.optionsForPreset",
+                JSONObject().put("preset", preset.name)
+            )
+            val arr = result?.optJSONArray("options")
+            if (arr != null) {
+                return (0 until arr.length()).mapNotNull { i ->
+                    arr.optJSONArray(i)?.let { GpuOption(it.optString(0), it.optString(1)) }
+                }
+            }
+        }
+        return listOf(GpuOption("Unknown GPU", ""))
     }
 
     fun shortLabelFor(preset: IdentityProfilePreset, renderer: String): String {
@@ -422,9 +287,7 @@ object DesktopGpuCatalog {
                 "result"
             )
         }
-        if (renderer.isBlank()) return optionsForPreset(preset).first().shortLabel
-        return optionsForPreset(preset).firstOrNull { it.renderer == renderer }?.shortLabel
-            ?: renderer.take(28)
+        return renderer.take(28)
     }
 }
 
@@ -470,8 +333,6 @@ data class BrowserProfile(
                 "profile.effectiveCores",
                 JSONObject().put("override", hardwareConcurrencyOverride)
             )
-        } else if (hardwareConcurrencyOverride in 2..32) {
-            hardwareConcurrencyOverride
         } else {
             8
         }
@@ -493,7 +354,7 @@ data class BrowserProfile(
                 "result"
             )
         }
-        return "${identityPreset.shortLabel} · $effectiveGpuLabel · ${effectiveHardwareConcurrency}c · $screen"
+        return identityPreset.shortLabel
     }
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -599,9 +460,7 @@ data class SavedProxyItem(
                 "result"
             )
         }
-        val base = label.trim().ifBlank { "${proxy.type.shortLabel} · ${proxy.host}:${proxy.port}" }
-        val cc = proxy.lastCheckedCountryCode.trim().uppercase(Locale.ROOT)
-        return if (cc.isNotEmpty() && !base.contains(cc)) "$base [$cc]" else base
+        return label.trim().ifBlank { "${proxy.type.shortLabel} · ${proxy.host}:${proxy.port}" }
     }
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -672,15 +531,6 @@ data class ProfileExportBundle(
 object BrowserProfileGenerator {
     private val rng = SecureRandom()
 
-    private val REALISTIC_DESKTOP_SCREENS = listOf(
-        ScreenProfilePreset.FHD_1080P,
-        ScreenProfilePreset.FHD_1080P,
-        ScreenProfilePreset.QHD_1440P,
-        ScreenProfilePreset.LAPTOP_1536,
-        ScreenProfilePreset.LAPTOP_1440,
-        ScreenProfilePreset.LAPTOP_1366
-    )
-
     private val REALISTIC_OS_POOL = listOf(
         IdentityProfilePreset.DESKTOP_WINDOWS_11,
         IdentityProfilePreset.DESKTOP_WINDOWS_11,
@@ -694,18 +544,59 @@ object BrowserProfileGenerator {
         proxy: ProxyConfig = ProxyConfig(),
         colorTag: ProfileColorTag? = null
     ): BrowserProfile {
+        if (RustCore.available) {
+            val assembled = assembleViaRust(preferredOs, proxy, colorTag)
+            if (assembled != null) {
+                val (os, result) = assembled
+                val id = UUID.randomUUID().toString()
+                val now = System.currentTimeMillis()
+                return BrowserProfile(
+                    id = id,
+                    name = name.ifBlank { "Stealth ${os.shortLabel}" },
+                    colorTag = runCatching { ProfileColorTag.valueOf(result.optString("colorTag")) }
+                        .getOrDefault(colorTag ?: ProfileColorTag.BLUE),
+                    geckoContextId = BrowserProfile.newContextId(id),
+                    createdAt = now,
+                    lastUsedAt = now,
+                    identityPreset = os,
+                    fingerprintingMode = FingerprintingMode.STANDARD,
+                    stealthModeEnabled = true,
+                    deterministicNoiseEnabled = false,
+                    profileSeed = FingerprintProfileEngine.generateProfileSeed(),
+                    screenPreset = runCatching { ScreenProfilePreset.valueOf(result.optString("screenPreset")) }
+                        .getOrDefault(ScreenProfilePreset.FHD_1080P),
+                    colorSchemeOverride = ColorSchemeOverride.SYSTEM,
+                    webRtcPolicy = runCatching { WebRtcPolicy.valueOf(result.optString("webRtcPolicy")) }
+                        .getOrDefault(WebRtcPolicy.PUBLIC_INTERFACE_ONLY),
+                    timezoneOverride = result.optString("timezoneOverride"),
+                    localeOverride = result.optString("localeOverride"),
+                    preventLanguageFingerprinting = true,
+                    spoofWebGlEnabled = true,
+                    webglRendererOverride = result.optString("gpuRenderer"),
+                    spoofDeviceSpecsEnabled = true,
+                    hardwareConcurrencyOverride = result.optInt("cores"),
+                    blockSensorsAndBattery = true,
+                    geolocation = if (result.optBoolean("geolocationEnabled")) {
+                        GeolocationSpoof(
+                            true,
+                            result.optDouble("geolocationLat"),
+                            result.optDouble("geolocationLon"),
+                            120.0
+                        )
+                    } else {
+                        GeolocationSpoof()
+                    },
+                    proxy = proxy
+                )
+            }
+        }
         val id = UUID.randomUUID().toString()
-        val os = preferredOs ?: REALISTIC_OS_POOL[rng.nextInt(REALISTIC_OS_POOL.size)]
-        val gpuPool = DesktopGpuCatalog.optionsForPreset(os)
-        val gpu = gpuPool[rng.nextInt(gpuPool.size)]
-        val cores = DesktopGpuCatalog.CPU_CORE_OPTIONS[rng.nextInt(DesktopGpuCatalog.CPU_CORE_OPTIONS.size)]
-        val screen = REALISTIC_DESKTOP_SCREENS[rng.nextInt(REALISTIC_DESKTOP_SCREENS.size)]
-        val color = colorTag ?: ProfileColorTag.entries[rng.nextInt(ProfileColorTag.entries.size)]
+        val os = preferredOs ?: IdentityProfilePreset.DESKTOP_LINUX_X64
         val now = System.currentTimeMillis()
         return BrowserProfile(
             id = id,
             name = name.ifBlank { "Stealth ${os.shortLabel}" },
-            colorTag = color,
+            colorTag = colorTag ?: ProfileColorTag.BLUE,
             geckoContextId = BrowserProfile.newContextId(id),
             createdAt = now,
             lastUsedAt = now,
@@ -714,89 +605,70 @@ object BrowserProfileGenerator {
             stealthModeEnabled = true,
             deterministicNoiseEnabled = false,
             profileSeed = FingerprintProfileEngine.generateProfileSeed(),
-            screenPreset = screen,
+            screenPreset = ScreenProfilePreset.FHD_1080P,
             colorSchemeOverride = ColorSchemeOverride.SYSTEM,
             webRtcPolicy = if (proxy.isEnabled) WebRtcPolicy.DISABLE_NON_PROXIED_UDP else WebRtcPolicy.PUBLIC_INTERFACE_ONLY,
             timezoneOverride = proxy.lastCheckedTimezone,
             localeOverride = CountryLocaleMapper.localeForCountryCode(proxy.lastCheckedCountryCode),
             preventLanguageFingerprinting = true,
             spoofWebGlEnabled = true,
-            webglRendererOverride = gpu.renderer,
             spoofDeviceSpecsEnabled = true,
-            hardwareConcurrencyOverride = cores,
             blockSensorsAndBattery = true,
-            geolocation = if (proxy.lastCheckedLat != null && proxy.lastCheckedLon != null) {
-                GeolocationSpoof(true, proxy.lastCheckedLat, proxy.lastCheckedLon, 120.0)
-            } else {
-                GeolocationSpoof()
-            },
             proxy = proxy
         )
     }
 
+    private fun assembleViaRust(
+        preferredOs: IdentityProfilePreset?,
+        proxy: ProxyConfig,
+        preferredColor: ProfileColorTag?
+    ): Pair<IdentityProfilePreset, JSONObject>? {
+        val osIndex = when {
+            preferredOs == null -> rng.nextInt(REALISTIC_OS_POOL.size)
+            else -> REALISTIC_OS_POOL.indexOf(preferredOs).takeIf { it >= 0 }
+                ?: REALISTIC_OS_POOL.indexOfFirst { it == IdentityProfilePreset.DESKTOP_LINUX_X64 }
+        }
+        val os = preferredOs ?: REALISTIC_OS_POOL[osIndex]
+        val gpuPoolSize = DesktopGpuCatalog.optionsForPreset(os).size.coerceAtLeast(1)
+        val args = JSONObject().apply {
+            put("osIndex", osIndex)
+            put("gpuIndex", rng.nextInt(gpuPoolSize))
+            put("coresIndex", rng.nextInt(DesktopGpuCatalog.CPU_CORE_OPTIONS.size))
+            put("screenIndex", rng.nextInt(6))
+            put("colorIndex", preferredColor?.ordinal ?: rng.nextInt(ProfileColorTag.entries.size))
+            put("proxyEnabled", proxy.isEnabled)
+            put("proxyTimezone", proxy.lastCheckedTimezone)
+            put("proxyCountryCode", proxy.lastCheckedCountryCode)
+            if (proxy.lastCheckedLat != null) put("proxyLat", proxy.lastCheckedLat)
+            if (proxy.lastCheckedLon != null) put("proxyLon", proxy.lastCheckedLon)
+        }
+        val result = RustCore.callOrNull("profile.generatorAssembly", args) ?: return null
+        if (result.optString("gpuRenderer").isEmpty()) return null
+        return os to result
+    }
+
     fun randomizeFingerprint(existing: BrowserProfile): BrowserProfile {
-        val os = REALISTIC_OS_POOL[rng.nextInt(REALISTIC_OS_POOL.size)]
-        val gpuPool = DesktopGpuCatalog.optionsForPreset(os)
-        val gpu = gpuPool[rng.nextInt(gpuPool.size)]
-        val cores = DesktopGpuCatalog.CPU_CORE_OPTIONS[rng.nextInt(DesktopGpuCatalog.CPU_CORE_OPTIONS.size)]
-        val screen = REALISTIC_DESKTOP_SCREENS[rng.nextInt(REALISTIC_DESKTOP_SCREENS.size)]
+        if (RustCore.available) {
+            val assembled = assembleViaRust(null, existing.proxy, null)
+            if (assembled != null) {
+                val (os, result) = assembled
+                return existing.copy(
+                    identityPreset = os,
+                    profileSeed = FingerprintProfileEngine.generateProfileSeed(),
+                    webglRendererOverride = result.optString("gpuRenderer"),
+                    hardwareConcurrencyOverride = result.optInt("cores"),
+                    screenPreset = runCatching { ScreenProfilePreset.valueOf(result.optString("screenPreset")) }
+                        .getOrDefault(existing.screenPreset)
+                )
+            }
+        }
         return existing.copy(
-            identityPreset = os,
-            profileSeed = FingerprintProfileEngine.generateProfileSeed(),
-            webglRendererOverride = gpu.renderer,
-            hardwareConcurrencyOverride = cores,
-            screenPreset = screen
+            profileSeed = FingerprintProfileEngine.generateProfileSeed()
         )
     }
 }
 
 object CountryLocaleMapper {
-    private val MAP = mapOf(
-        "US" to "en-US",
-        "GB" to "en-GB",
-        "UK" to "en-GB",
-        "CA" to "en-CA",
-        "AU" to "en-AU",
-        "NZ" to "en-NZ",
-        "IE" to "en-IE",
-        "SG" to "en-SG",
-        "ID" to "id-ID",
-        "MY" to "ms-MY",
-        "PH" to "en-PH",
-        "IN" to "en-IN",
-        "DE" to "de-DE",
-        "AT" to "de-AT",
-        "CH" to "de-CH",
-        "FR" to "fr-FR",
-        "BE" to "fr-BE",
-        "NL" to "nl-NL",
-        "ES" to "es-ES",
-        "MX" to "es-MX",
-        "AR" to "es-AR",
-        "IT" to "it-IT",
-        "PT" to "pt-PT",
-        "BR" to "pt-BR",
-        "JP" to "ja-JP",
-        "KR" to "ko-KR",
-        "TW" to "zh-TW",
-        "HK" to "zh-HK",
-        "CN" to "zh-CN",
-        "VN" to "vi-VN",
-        "TH" to "th-TH",
-        "PL" to "pl-PL",
-        "SE" to "sv-SE",
-        "NO" to "nb-NO",
-        "DK" to "da-DK",
-        "FI" to "fi-FI",
-        "CZ" to "cs-CZ",
-        "TR" to "tr-TR",
-        "RU" to "ru-RU",
-        "UA" to "uk-UA",
-        "AE" to "en-AE",
-        "SA" to "ar-SA",
-        "ZA" to "en-ZA"
-    )
-
     fun localeForCountryCode(countryCode: String?): String {
         if (RustCore.available) {
             return RustCore.callString(
@@ -805,8 +677,6 @@ object CountryLocaleMapper {
                 "result"
             )
         }
-        val code = countryCode?.trim()?.uppercase(Locale.ROOT).orEmpty()
-        if (code.isEmpty()) return ""
-        return MAP[code] ?: "en-US"
+        return ""
     }
 }

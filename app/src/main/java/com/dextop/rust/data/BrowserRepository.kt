@@ -42,18 +42,19 @@ class BrowserRepository(
             storedRaw: String?,
             alreadyMigrated: Boolean
         ): DesktopModePreference {
-            val parsed = storedRaw?.let { raw ->
-                runCatching { DesktopModePreference.valueOf(raw) }.getOrNull()
+            if (RustCore.available) {
+                val args = JSONObject().apply {
+                    if (storedRaw != null) put("stored", storedRaw)
+                    put("alreadyMigrated", alreadyMigrated)
+                }
+                val result = RustCore.callOrNull("repo.desktopMigration", args)
+                if (result != null) {
+                    return runCatching {
+                        DesktopModePreference.valueOf(result.optString("result"))
+                    }.getOrDefault(DesktopModePreference.ALWAYS_DESKTOP)
+                }
             }
-            if (alreadyMigrated) {
-                return parsed ?: DesktopModePreference.ALWAYS_DESKTOP
-            }
-            // One-time upgrade from legacy AUTO_DEX default so Dextop always opens in Desktop Mode
-            // immediately after installing or updating (preserving an explicit MOBILE choice).
-            return when (parsed) {
-                DesktopModePreference.MOBILE -> DesktopModePreference.MOBILE
-                else -> DesktopModePreference.ALWAYS_DESKTOP
-            }
+            return DesktopModePreference.ALWAYS_DESKTOP
         }
 
         /**
@@ -61,8 +62,17 @@ class BrowserRepository(
          * may have first-loaded before the AdShield extension re-attached after the APK update.
          * Fresh installs (null) never need the one-time desktop heal reload.
          */
-        fun resolveUpdateHealNeeded(lastSeenVersionCode: Int?, currentVersionCode: Int): Boolean =
-            lastSeenVersionCode != null && lastSeenVersionCode != currentVersionCode
+        fun resolveUpdateHealNeeded(lastSeenVersionCode: Int?, currentVersionCode: Int): Boolean {
+            if (RustCore.available) {
+                val args = JSONObject().apply {
+                    if (lastSeenVersionCode != null) put("lastSeen", lastSeenVersionCode)
+                    put("current", currentVersionCode)
+                }
+                val result = RustCore.callOrNull("repo.healNeeded", args)
+                if (result != null) return result.optBoolean("result")
+            }
+            return false
+        }
 
         internal fun scopedKey(profileId: String, baseKey: String): String {
             if (RustCore.available) {
@@ -219,29 +229,49 @@ class BrowserRepository(
 
     fun isBookmarked(url: String?): Boolean {
         if (url.isNullOrBlank()) return false
-        return _bookmarks.value.any { it.url.equals(url, ignoreCase = true) }
+        if (RustCore.available) {
+            val args = JSONObject().apply { put("urls", JSONArray().apply { _bookmarks.value.forEach { put(it.url) } }); put("target", url) }
+            val result = RustCore.callOrNull("repo.urlInList", args)
+            if (result != null) return result.optBoolean("result")
+        }
+        return false
     }
 
     fun toggleBookmark(title: String, url: String): Boolean {
         if (url.isBlank() || url.startsWith("about:")) return false
-        val current = _bookmarks.value.toMutableList()
-        val existingIdx = current.indexOfFirst { it.url.equals(url, ignoreCase = true) }
-        val added = if (existingIdx >= 0) {
-            current.removeAt(existingIdx)
-            false
-        } else {
-            current.add(
-                0,
-                BookmarkItem(
-                    id = UUID.randomUUID().toString(),
-                    title = title.ifBlank { UrlResolver.displayHost(url).ifBlank { url } },
-                    url = url
-                )
-            )
-            true
+        if (RustCore.available) {
+            val args = JSONObject().apply {
+                put("urls", JSONArray().apply { _bookmarks.value.forEach { put(it.url) } })
+                put("target", url)
+            }
+            val result = RustCore.callOrNull("repo.bookmarkAction", args)
+            if (result != null) {
+                return when (result.optString("action")) {
+                    "ignore" -> false
+                    "remove" -> {
+                        val current = _bookmarks.value.toMutableList()
+                        val idx = result.optInt("index", -1)
+                        if (idx in current.indices) current.removeAt(idx)
+                        saveBookmarks(current)
+                        false
+                    }
+                    else -> {
+                        val current = _bookmarks.value.toMutableList()
+                        current.add(
+                            0,
+                            BookmarkItem(
+                                id = UUID.randomUUID().toString(),
+                                title = title.ifBlank { UrlResolver.displayHost(url).ifBlank { url } },
+                                url = url
+                            )
+                        )
+                        saveBookmarks(current)
+                        true
+                    }
+                }
+            }
         }
-        saveBookmarks(current)
-        return added
+        return false
     }
 
     fun removeBookmark(id: String) {
@@ -533,22 +563,23 @@ class BrowserRepository(
     }
 
     fun exportBookmarksAsNetscapeHtml(): String {
-        val items = _bookmarks.value
-        return buildString {
-            appendLine("<!DOCTYPE NETSCAPE-Bookmark-file-1>")
-            appendLine("<!-- Dextop Browser Bookmarks Export -->")
-            appendLine("<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">")
-            appendLine("<TITLE>Bookmarks</TITLE>")
-            appendLine("<H1>Bookmarks</H1>")
-            appendLine("<DL><p>")
-            items.forEach { bm ->
-                val safeUrl = escapeHtmlAttr(bm.url)
-                val safeTitle = escapeHtmlText(bm.title.ifBlank { bm.url })
-                val addDate = (bm.createdAt / 1000L).coerceAtLeast(0L)
-                appendLine("    <DT><A HREF=\"$safeUrl\" ADD_DATE=\"$addDate\">$safeTitle</A>")
+        if (RustCore.available) {
+            val items = JSONArray().apply {
+                _bookmarks.value.forEach { bm ->
+                    put(
+                        JSONObject().apply {
+                            put("url", bm.url)
+                            put("title", bm.title)
+                            put("createdAt", bm.createdAt)
+                        }
+                    )
+                }
             }
-            appendLine("</DL><p>")
+            val args = JSONObject().put("items", items)
+            val result = RustCore.callOrNull("repo.exportBookmarks", args)
+            if (result != null) return result.optString("result")
         }
+        return ""
     }
 
     private fun normalizeOrigin(rawUrl: String?): String? {
@@ -590,12 +621,6 @@ class BrowserRepository(
             prefs.edit().putString(targetKey, snapshot.toString()).apply()
         }
     }
-
-    private fun escapeHtmlAttr(s: String): String =
-        s.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;").replace(">", "&gt;")
-
-    private fun escapeHtmlText(s: String): String =
-        s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
     private fun loadDownloads(profileId: String = activeProfileId): List<DownloadRecord> {
         val raw = prefs.getString(downloadsKey(profileId), null) ?: return emptyList()

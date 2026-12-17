@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import com.dextop.rust.DextopApp
+import com.dextop.rust.RustCore
 import com.dextop.rust.adblock.AdblockRuleMatcher
 import com.dextop.rust.tabs.BrowserTab
 import com.dextop.rust.tabs.TabManager
@@ -583,13 +584,21 @@ class DextopMcpBridge(private val app: DextopApp) {
     }
 
     private fun isGeminiWebUrl(url: String?): Boolean {
-        val u = url?.lowercase().orEmpty()
-        return u.startsWith("https://gemini.google.com")
+        if (RustCore.available) {
+            val args = JSONObject().apply { if (url != null) put("url", url) }
+            val result = RustCore.callOrNull("mcpbridge.isGeminiWebUrl", args)
+            if (result != null) return result.optBoolean("result")
+        }
+        return false
     }
 
     private fun isFreshGeminiAppUrl(url: String?): Boolean {
-        val clean = url?.substringBefore('?')?.trimEnd('/')?.lowercase().orEmpty()
-        return clean == "https://gemini.google.com/app" || clean == "https://gemini.google.com"
+        if (RustCore.available) {
+            val args = JSONObject().apply { if (url != null) put("url", url) }
+            val result = RustCore.callOrNull("mcpbridge.isFreshGeminiAppUrl", args)
+            if (result != null) return result.optBoolean("result")
+        }
+        return false
     }
 
     private suspend fun executeGeminiWebStatus(
@@ -613,7 +622,7 @@ class DextopMcpBridge(private val app: DextopApp) {
                 .put("message", "No gemini.google.com tab open in Dextop")
         )
 
-        val statusRes = app.adblockManager.executeScriptInTab(tab.url, GEMINI_SNAPSHOT_JS, 10_000L)
+        val statusRes = app.adblockManager.executeScriptInTab(tab.url, geminiSnapshotJs(), 10_000L)
         val resolvedUrl = statusRes.optString("url", tab.url)
         val payload = JSONObject()
             .put("ok", statusRes.optBoolean("ok", true))
@@ -655,13 +664,13 @@ class DextopMcpBridge(private val app: DextopApp) {
 
         val startAt = System.currentTimeMillis()
         // Wait briefly for SPA hydration if composer isn't mounted immediately after navigation
-        var readyCheck = app.adblockManager.executeScriptInTab(tab.url, GEMINI_SNAPSHOT_JS, 8_000L)
+        var readyCheck = app.adblockManager.executeScriptInTab(tab.url, geminiSnapshotJs(), 8_000L)
         while (!readyCheck.optBoolean("composerReady", false) &&
             !readyCheck.optBoolean("needsSignIn", false) &&
             System.currentTimeMillis() - startAt < 10_000L
         ) {
             delay(450L)
-            readyCheck = app.adblockManager.executeScriptInTab(tab.url, GEMINI_SNAPSHOT_JS, 8_000L)
+            readyCheck = app.adblockManager.executeScriptInTab(tab.url, geminiSnapshotJs(), 8_000L)
         }
 
         if (readyCheck.optBoolean("needsSignIn", false)) {
@@ -716,7 +725,7 @@ class DextopMcpBridge(private val app: DextopApp) {
 
         while (System.currentTimeMillis() - startAt < timeoutMs) {
             delay(650L)
-            val snap = app.adblockManager.executeScriptInTab(tab.url, GEMINI_SNAPSHOT_JS, 8_000L)
+            val snap = app.adblockManager.executeScriptInTab(tab.url, geminiSnapshotJs(), 8_000L)
             if (snap.optBoolean("needsSignIn", false)) {
                 return DextopMcpServer.ToolExecutionResult.json(
                     JSONObject().put("ok", false).put("error", "Session redirected to sign-in."),
@@ -800,7 +809,7 @@ class DextopMcpBridge(private val app: DextopApp) {
             isError = true
         )
 
-        val snap = app.adblockManager.executeScriptInTab(tab.url, GEMINI_SNAPSHOT_JS, 8_000L)
+        val snap = app.adblockManager.executeScriptInTab(tab.url, geminiSnapshotJs(), 8_000L)
         if (snap.optBoolean("needsSignIn", false)) {
             return DextopMcpServer.ToolExecutionResult.json(
                 JSONObject()
@@ -857,7 +866,7 @@ class DextopMcpBridge(private val app: DextopApp) {
             JSONObject().put("ok", false).put("stopped", false).put("error", "Gemini Web tab not found"),
             isError = true
         )
-        val res = app.adblockManager.executeScriptInTab(tab.url, GEMINI_STOP_JS, 5_000L)
+        val res = app.adblockManager.executeScriptInTab(tab.url, geminiStopJs(), 5_000L)
         return DextopMcpServer.ToolExecutionResult.json(
             JSONObject()
                 .put("ok", res.optBoolean("ok", true))
@@ -867,194 +876,49 @@ class DextopMcpBridge(private val app: DextopApp) {
         )
     }
 
+    private fun geminiStopJs(): String =
+        if (RustCore.available) {
+            RustCore.callString("mcpbridge.geminiStopJs", JSONObject(), "result")
+        } else {
+            ""
+        }
+
+    private fun geminiSnapshotJs(): String =
+        if (RustCore.available) {
+            RustCore.callString("mcpbridge.geminiSnapshotJs", JSONObject(), "result")
+        } else {
+            ""
+        }
+
     private fun buildGeminiSubmitJs(prompt: String): String {
-        val quotedPrompt = JSONObject.quote(prompt)
-        return """
-            (function () {
-              try {
-                var blocks = document.querySelectorAll('model-response message-content, model-response .model-response-text, .response-container-content .markdown');
-                if (blocks.length === 0) blocks = document.querySelectorAll('model-response');
-                var prevResponseCount = blocks.length;
-                var prevLastText = prevResponseCount > 0 ? (blocks[prevResponseCount - 1].innerText || '').trim() : '';
-
-                var selectors = [
-                  'rich-textarea div.ql-editor[contenteditable="true"]',
-                  'rich-textarea [contenteditable="true"]',
-                  'div.ql-editor[contenteditable="true"]',
-                  'div[role="textbox"][contenteditable="true"]',
-                  'textarea[aria-label*="prompt" i]',
-                  'textarea'
-                ];
-                var composer = null;
-                for (var i = 0; i < selectors.length; i++) {
-                  var el = document.querySelector(selectors[i]);
-                  if (el && el.offsetParent !== null) { composer = el; break; }
-                }
-                if (!composer) return JSON.stringify({ ok: false, error: 'Composer not found on gemini.google.com' });
-
-                var text = $quotedPrompt;
-                composer.focus();
-                if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
-                  var desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(composer), 'value');
-                  if (desc && desc.set) desc.set.call(composer, text);
-                  else composer.value = text;
-                  composer.dispatchEvent(new Event('input', { bubbles: true }));
-                  composer.dispatchEvent(new Event('change', { bubbles: true }));
-                } else {
-                  try {
-                    var sel = window.getSelection();
-                    var range = document.createRange();
-                    range.selectNodeContents(composer);
-                    sel.removeAllRanges();
-                    sel.addRange(range);
-                    if (!document.execCommand('insertText', false, text)) {
-                      composer.textContent = text;
-                    }
-                  } catch (e) {
-                    composer.textContent = text;
-                  }
-                  composer.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
-                }
-
-                var sendSelectors = [
-                  'button.send-button',
-                  'button[aria-label*="Send" i]',
-                  'button[aria-label*="Kirim" i]',
-                  'button[mattooltip*="Send" i]'
-                ];
-                var sendBtn = null;
-                for (var j = 0; j < sendSelectors.length; j++) {
-                  var b = document.querySelector(sendSelectors[j]);
-                  if (b && !b.disabled && b.getAttribute('aria-disabled') !== 'true') { sendBtn = b; break; }
-                }
-                if (sendBtn) {
-                  sendBtn.click();
-                } else {
-                  composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-                }
-                return JSON.stringify({ ok: true, prevResponseCount: prevResponseCount, prevLastText: prevLastText });
-              } catch (e) {
-                return JSON.stringify({ ok: false, error: String(e && e.message ? e.message : e) });
-              }
-            })();
-        """.trimIndent()
+        if (RustCore.available) {
+            val args = JSONObject().put("prompt", prompt)
+            val result = RustCore.callOrNull("mcpbridge.geminiSubmitJs", args)
+            if (result != null) return result.optString("result")
+        }
+        return ""
     }
 
     companion object {
-        private val GEMINI_STOP_JS = """
-            (function () {
-              try {
-                var stopSelectors = [
-                  'button[aria-label*="Stop" i]',
-                  'button[aria-label*="Hentikan" i]',
-                  'button.stop-button',
-                  '[data-test-id="stop-button"]'
-                ];
-                for (var j = 0; j < stopSelectors.length; j++) {
-                  var s = document.querySelector(stopSelectors[j]);
-                  if (s && s.offsetParent !== null) {
-                    s.click();
-                    return JSON.stringify({ ok: true, stopped: true });
-                  }
-                }
-                var icon = document.querySelector('mat-icon[fonticon="stop"]');
-                if (icon && icon.closest('button')) {
-                  icon.closest('button').click();
-                  return JSON.stringify({ ok: true, stopped: true });
-                }
-                return JSON.stringify({ ok: true, stopped: false });
-              } catch (e) {
-                return JSON.stringify({ ok: false, stopped: false, error: String(e && e.message ? e.message : e) });
-              }
-            })();
-        """.trimIndent()
-
-        private val GEMINI_SNAPSHOT_JS = """
-            (function () {
-              try {
-                var href = String(window.location.href || '');
-                var needsSignIn = href.indexOf('accounts.google.com') !== -1 ||
-                  Boolean(document.querySelector('a[href*="accounts.google.com/ServiceLogin"]'));
-
-                var compSelectors = [
-                  'rich-textarea div.ql-editor[contenteditable="true"]',
-                  'rich-textarea [contenteditable="true"]',
-                  'div.ql-editor[contenteditable="true"]',
-                  'div[role="textbox"][contenteditable="true"]',
-                  'textarea[aria-label*="prompt" i]',
-                  'textarea'
-                ];
-                var composerReady = false;
-                for (var i = 0; i < compSelectors.length; i++) {
-                  var c = document.querySelector(compSelectors[i]);
-                  if (c && c.offsetParent !== null) { composerReady = true; break; }
-                }
-
-                var stopSelectors = [
-                  'button[aria-label*="Stop" i]',
-                  'button[aria-label*="Hentikan" i]',
-                  'button.stop-button',
-                  'mat-icon[fonticon="stop"]',
-                  '[data-test-id="stop-button"]'
-                ];
-                var streaming = false;
-                for (var j = 0; j < stopSelectors.length; j++) {
-                  var s = document.querySelector(stopSelectors[j]);
-                  if (s && s.offsetParent !== null) { streaming = true; break; }
-                }
-
-                var blocks = document.querySelectorAll('model-response message-content, model-response .model-response-text, .response-container-content .markdown');
-                if (blocks.length === 0) blocks = document.querySelectorAll('model-response');
-                var responseCount = blocks.length;
-                var text = '';
-                if (responseCount > 0) {
-                  var clone = blocks[responseCount - 1].cloneNode(true);
-                  var junk = clone.querySelectorAll('.code-block-decoration, .code-execution-status, button, [aria-label*="Copy" i], [aria-label*="Salin" i]');
-                  for (var k = 0; k < junk.length; k++) {
-                    if (junk[k] && junk[k].parentNode) junk[k].parentNode.removeChild(junk[k]);
-                  }
-                  var pres = clone.querySelectorAll('pre');
-                  for (var p = 0; p < pres.length; p++) {
-                    var codeEl = pres[p].querySelector('code');
-                    var cls = codeEl ? (codeEl.className || '') : (pres[p].className || '');
-                    var langMatch = cls.match(/language-([a-zA-Z0-9_+-]+)/);
-                    var lang = langMatch ? langMatch[1] : '';
-                    var codeBody = codeEl ? (codeEl.textContent || '') : (pres[p].textContent || '');
-                    var replacement = document.createTextNode('\n```' + lang + '\n' + codeBody.replace(/\n$/, '') + '\n```\n');
-                    pres[p].parentNode.replaceChild(replacement, pres[p]);
-                  }
-                  text = (clone.innerText || clone.textContent || '').trim();
-                }
-
-                var pageError = '';
-                var errEl = document.querySelector('.error-message, [data-test-id="error-banner"]');
-                if (errEl && errEl.offsetParent !== null) {
-                  pageError = (errEl.innerText || errEl.textContent || '').trim().slice(0, 240);
-                }
-
-                return JSON.stringify({
-                  ok: true,
-                  url: href,
-                  needsSignIn: needsSignIn && !composerReady,
-                  composerReady: composerReady,
-                  streaming: streaming,
-                  responseCount: responseCount,
-                  text: text,
-                  pageError: pageError
-                });
-              } catch (e) {
-                return JSON.stringify({ ok: false, error: String(e && e.message ? e.message : e) });
-              }
-            })();
-        """.trimIndent()
     }
 
     private fun resolveTab(tabManager: TabManager, tabId: String): BrowserTab? {
-        return if (tabId.isNotBlank()) {
-            tabManager.tabs.value.firstOrNull { it.id == tabId }
-        } else {
-            tabManager.activeTab()
+        if (RustCore.available) {
+            val tabs = tabManager.tabs.value
+            val ids = JSONArray().apply { tabs.forEach { put(it.id) } }
+            val args = JSONObject().apply {
+                put("ids", ids)
+                val activeId = tabManager.activeTab()?.id
+                if (activeId != null) put("activeId", activeId)
+                put("requested", tabId)
+            }
+            val result = RustCore.callOrNull("mcpbridge.resolveTabIndex", args)
+            if (result != null) {
+                val idx = result.optInt("index", -1)
+                return tabs.getOrNull(idx)
+            }
         }
+        return tabManager.activeTab()
     }
 
     private suspend fun waitForTabLoad(tabManager: TabManager, tabId: String, timeoutMs: Long) {

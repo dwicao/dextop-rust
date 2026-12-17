@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import com.dextop.rust.RustCore
 import com.dextop.rust.adblock.AdblockManager
 import com.dextop.rust.crash.CrashLogger
 import kotlinx.coroutines.Dispatchers
@@ -82,24 +83,29 @@ class ExtensionManager(context: Context) {
         )
 
         fun isXpiDownload(url: String, mimeType: String?): Boolean {
-            val cleanPath = url.substringBefore('?').substringBefore('#').lowercase()
-            return cleanPath.endsWith(".xpi") ||
-                mimeType.equals("application/x-xpinstall", ignoreCase = true)
+            if (RustCore.available) {
+                val args = JSONObject().apply {
+                    put("url", url)
+                    if (mimeType != null) put("mime", mimeType)
+                }
+                val result = RustCore.callOrNull("ext.isXpiDownload", args)
+                if (result != null) return result.optBoolean("result")
+            }
+            return false
         }
 
         fun resolveExtensionPageUri(rawUri: String?, baseUrl: String?): String? {
-            val candidate = rawUri?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-            if (candidate.startsWith("moz-extension://", ignoreCase = true) ||
-                candidate.startsWith("http://", ignoreCase = true) ||
-                candidate.startsWith("https://", ignoreCase = true) ||
-                candidate.startsWith("about:", ignoreCase = true)
-            ) {
-                return candidate
+            if (RustCore.available) {
+                val args = JSONObject().apply {
+                    if (rawUri != null) put("raw", rawUri)
+                    if (baseUrl != null) put("base", baseUrl)
+                }
+                val result = RustCore.callOrNull("ext.resolvePageUri", args)
+                if (result != null) {
+                    return if (result.has("uri") && !result.isNull("uri")) result.optString("uri") else null
+                }
             }
-            val root = baseUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-            val normalizedRoot = if (root.endsWith("/")) root else "$root/"
-            val rel = candidate.trimStart('/')
-            return normalizedRoot + rel
+            return null
         }
     }
 

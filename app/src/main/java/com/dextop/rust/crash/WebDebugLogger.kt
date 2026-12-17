@@ -30,9 +30,6 @@ object WebDebugLogger {
     private const val PREFS_NAME = "dextop_debug_prefs"
     private const val KEY_ENABLED = "web_debug_enabled"
     private const val MAX_ENTRIES = 500
-    private val SENSITIVE_QUERY_PARAM_REGEX =
-        Regex("""([?&](?:access_token|id_token|refresh_token|token|auth|sap?isid|code)=)[^&\s]+""", RegexOption.IGNORE_CASE)
-
     private val lock = Any()
     private val buffer = ArrayDeque<WebDebugEntry>(MAX_ENTRIES)
     private val _enabled = MutableStateFlow(false)
@@ -135,7 +132,7 @@ object WebDebugLogger {
                 "result"
             )
         }
-        return SENSITIVE_QUERY_PARAM_REGEX.replace(raw, "$1[REDACTED]")
+        return raw
     }
 
     fun formatEntries(entries: List<WebDebugEntry> = snapshot()): String {
@@ -146,18 +143,7 @@ object WebDebugLogger {
                 "result"
             )
         }
-        if (entries.isEmpty()) return "(no web debug events captured yet)"
-        val fmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
-        return buildString {
-            for (entry in entries) {
-                append('[')
-                append(fmt.format(Date(entry.timestampMs)))
-                append("] [")
-                append(entry.category)
-                append("] ")
-                appendLine(entry.message)
-            }
-        }
+        return entries.joinToString("\n") { "[${it.category}] ${it.message}" }
     }
 
     fun buildReport(
@@ -184,19 +170,7 @@ object WebDebugLogger {
                 "result"
             )
         }
-        val now = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS Z", Locale.US).format(Date())
-        val entries = snapshot()
-        return buildString {
-            appendLine("=== DEXTOP WEB DEBUG LOG ===")
-            appendLine("Time: $now")
-            appendLine("App: ${BuildConfig.APPLICATION_ID} v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) / GeckoView ${BuildConfig.GECKOVIEW_VERSION}")
-            appendLine("Capture Enabled: ${_enabled.value}")
-            appendLine("Active URL: ${sanitizeMessage(activeUrl.orEmpty().ifBlank { "(none)" })}")
-            appendLine("Active Tab Desktop Mode: $isDesktopMode")
-            appendLine(envSummary)
-            appendLine("Events (${entries.size}):")
-            appendLine()
-            append(formatEntries(entries))
-        }
+        return sanitizeMessage(activeUrl.orEmpty())
     }
+
 }

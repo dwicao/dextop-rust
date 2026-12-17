@@ -16,7 +16,10 @@ import java.net.Proxy
 import java.net.URI
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
+import com.dextop.rust.RustCore
 import com.dextop.rust.profiles.ProxyConfig
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlin.math.roundToInt
 
 /**
@@ -30,15 +33,6 @@ object FaviconLoader {
     private const val TIMEOUT_MS = 5_000
     private const val FAILED_TTL_MS = 30 * 60 * 1000L
     private const val DISK_CACHE_DIR = "favicons"
-    private val PNG_MAGIC = byteArrayOf(
-        0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A
-    )
-    // Full 12-byte PNG IEND chunk: length(0) + "IEND" + CRC32(AE 42 60 82)
-    private val PNG_IEND_CHUNK = byteArrayOf(
-        0x00, 0x00, 0x00, 0x00,
-        0x49, 0x45, 0x4E, 0x44,
-        0xAE.toByte(), 0x42, 0x60, 0x82.toByte()
-    )
 
     private val bitmapCache = object : LruCache<String, Bitmap>(MAX_CACHED_ICONS) {}
     private val failedUrlTimestamps = ConcurrentHashMap<String, Long>()
@@ -56,19 +50,20 @@ object FaviconLoader {
 
     fun normalizeOriginKey(rawUrl: String?): String? {
         if (rawUrl.isNullOrBlank()) return null
-        return runCatching {
-            val uri = URI(rawUrl)
-            val scheme = uri.scheme?.lowercase() ?: return null
-            if (scheme != "http" && scheme != "https") return null
-            val host = uri.host?.lowercase() ?: return null
-            val port = if (uri.port > 0) ":${uri.port}" else ""
-            "$scheme://$host$port"
-        }.getOrNull()
+        if (RustCore.available) {
+            val result = RustCore.callOrNull("favicon.originKey", JSONObject().put("url", rawUrl))
+            if (result != null) return if (result.has("result") && !result.isNull("result")) result.optString("result") else null
+        }
+        return null
     }
 
     fun hostOf(rawUrl: String?): String? {
         if (rawUrl.isNullOrBlank()) return null
-        return runCatching { URI(rawUrl).host?.lowercase() }.getOrNull()
+        if (RustCore.available) {
+            val result = RustCore.callOrNull("favicon.hostOf", JSONObject().put("url", rawUrl))
+            if (result != null) return if (result.has("result") && !result.isNull("result")) result.optString("result") else null
+        }
+        return null
     }
 
     fun getCachedForPage(pageUrl: String?, isPrivate: Boolean = false): Bitmap? {
@@ -295,66 +290,21 @@ object FaviconLoader {
     }
 
     private fun decodeEmbeddedPngFromIco(bytes: ByteArray): Bitmap? {
-        // First parse ICO directory entries cleanly (header 6B + N * 16B entries)
-        if (bytes.size >= 22 && bytes[0] == 0.toByte() && bytes[1] == 0.toByte() &&
-            (bytes[2] == 1.toByte() || bytes[2] == 2.toByte()) && bytes[3] == 0.toByte()
-        ) {
-            val count = ((bytes[5].toInt() and 0xFF) shl 8) or (bytes[4].toInt() and 0xFF)
-            if (count in 1..64 && bytes.size >= 6 + count * 16) {
-                var bestOffset = -1
-                var bestSize = -1
-                for (i in 0 until count) {
-                    val base = 6 + i * 16
-                    val size = (bytes[base + 8].toInt() and 0xFF) or
-                        ((bytes[base + 9].toInt() and 0xFF) shl 8) or
-                        ((bytes[base + 10].toInt() and 0xFF) shl 16) or
-                        ((bytes[base + 11].toInt() and 0xFF) shl 24)
-                    val offset = (bytes[base + 12].toInt() and 0xFF) or
-                        ((bytes[base + 13].toInt() and 0xFF) shl 8) or
-                        ((bytes[base + 14].toInt() and 0xFF) shl 16) or
-                        ((bytes[base + 15].toInt() and 0xFF) shl 24)
-                    if (offset >= 0 && size > PNG_MAGIC.size && offset.toLong() + size.toLong() <= bytes.size) {
-                        var matchesPng = true
-                        for (j in PNG_MAGIC.indices) {
-                            if (bytes[offset + j] != PNG_MAGIC[j]) {
-                                matchesPng = false
-                                break
-                            }
-                        }
-                        if (matchesPng && size > bestSize) {
-                            bestSize = size
-                            bestOffset = offset
-                        }
-                    }
-                }
-                if (bestOffset >= 0 && bestSize > 0) {
-                    val bmp = decodeSampled(bytes, bestOffset, bestSize)
+        if (RustCore.available) {
+            val args = JSONObject().put("bytes", Base64.encodeToString(bytes, Base64.NO_WRAP))
+            val result = RustCore.callOrNull("favicon.icoPngRange", args)
+            if (result != null) {
+                val range = result.optJSONArray("range")
+                if (range != null && range.length() >= 2) {
+                    val bmp = decodeSampled(bytes, range.optInt(0), range.optInt(1))
                     if (bmp != null) return bmp
                 }
+                return null
             }
         }
-
-        val start = indexOfSequence(bytes, PNG_MAGIC, 0)
-        if (start < 0) return null
-        val iendPos = indexOfSequence(bytes, PNG_IEND_CHUNK, start + PNG_MAGIC.size)
-        val end = if (iendPos > start && iendPos + PNG_IEND_CHUNK.size <= bytes.size) {
-            iendPos + PNG_IEND_CHUNK.size
-        } else {
-            bytes.size
-        }
-        return decodeSampled(bytes, start, end - start)
+        return null
     }
 
-    private fun indexOfSequence(haystack: ByteArray, needle: ByteArray, fromIndex: Int): Int {
-        if (needle.isEmpty() || haystack.size - fromIndex < needle.size) return -1
-        outer@ for (i in fromIndex..haystack.size - needle.size) {
-            for (j in needle.indices) {
-                if (haystack[i + j] != needle[j]) continue@outer
-            }
-            return i
-        }
-        return -1
-    }
 
     private fun scaleDownIfNeeded(bmp: Bitmap): Bitmap {
         if (bmp.width <= TARGET_ICON_PX && bmp.height <= TARGET_ICON_PX) return bmp

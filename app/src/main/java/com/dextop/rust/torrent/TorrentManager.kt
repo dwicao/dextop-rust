@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import com.dextop.rust.RustCore
 import com.dextop.rust.crash.WebDebugLogger
 import com.dextop.rust.data.DownloadRangePlanner
 import com.dextop.rust.data.DownloadRecord
@@ -46,42 +47,44 @@ data class TorrentRecord(
             0
         }
 
-    fun toDownloadState(): DownloadStatus = when (stateLabel) {
-        TorrentState.DOWNLOADING.name, TorrentState.SEEDING.name -> DownloadStatus.RUNNING
-        TorrentState.PAUSED.name -> DownloadStatus.PAUSED
-        TorrentState.COMPLETED.name -> DownloadStatus.COMPLETED
-        TorrentState.ERROR.name -> DownloadStatus.FAILED
-        else -> DownloadStatus.QUEUED // FETCHING_METADATA / AWAITING_FILES
+    fun toDownloadState(): DownloadStatus {
+        if (RustCore.available) {
+            val args = JSONObject().put("label", stateLabel)
+            val result = RustCore.callOrNull("torrent.downloadStatus", args)
+            if (result != null) {
+                return runCatching { DownloadStatus.valueOf(result.optString("result")) }
+                    .getOrDefault(DownloadStatus.QUEUED)
+            }
+        }
+        return DownloadStatus.QUEUED
     }
 
-    fun detailLine(): String = when (stateLabel) {
-        TorrentState.FETCHING_METADATA.name -> "Fetching torrent info • $peerCount peers"
-        TorrentState.AWAITING_FILES.name -> "Choose files to download"
-        TorrentState.DOWNLOADING.name -> buildString {
-            append("Torrent • ")
-            val speed = DownloadRangePlanner.formatSpeed(downloadSpeedBytesPerSec)
-            if (speed.isNotEmpty()) append("$speed ↓ • ")
-            if (uploadSpeedBytesPerSec > 0L) {
-                append("${DownloadRangePlanner.formatSpeed(uploadSpeedBytesPerSec)} ↑ • ")
+    fun detailLine(): String {
+        if (RustCore.available) {
+            val args = JSONObject().apply {
+                put("label", stateLabel)
+                put("peerCount", peerCount)
+                put("downSpeed", downloadSpeedBytesPerSec)
+                put("upSpeed", uploadSpeedBytesPerSec)
+                put("totalBytes", totalBytes)
+                put("downloadedBytes", downloadedBytes)
+                put("errorMessage", errorMessage)
             }
-            append("$peerCount peers")
-            val eta = DownloadRangePlanner.formatEta(
-                (totalBytes - downloadedBytes).coerceAtLeast(0L),
-                downloadSpeedBytesPerSec
-            )
-            if (eta.isNotEmpty()) append(" • ETA $eta")
+            val result = RustCore.callOrNull("torrent.detailLine", args)
+            if (result != null) return result.optString("result")
         }
-        TorrentState.SEEDING.name ->
-            "Seeding • ${DownloadRangePlanner.formatSpeed(uploadSpeedBytesPerSec)} ↑ • $peerCount peers"
-        TorrentState.PAUSED.name -> "Torrent paused • $peerCount peers"
-        TorrentState.COMPLETED.name -> "Torrent completed"
-        TorrentState.ERROR.name -> "Torrent failed: ${errorMessage.ifBlank { "Unknown error" }}"
-        else -> "Torrent"
+        return "Torrent"
     }
 
     /** Stable negative id so torrent rows never collide with HTTP download ids. */
-    fun syntheticDownloadId(): Long =
-        -((infoHashHex.hashCode().toLong() and 0x7FFFFFFFL) + 1L)
+    fun syntheticDownloadId(): Long {
+        if (RustCore.available) {
+            val args = JSONObject().put("infoHashHex", infoHashHex)
+            val result = RustCore.callOrNull("torrent.syntheticId", args)
+            if (result != null) return result.optLong("result")
+        }
+        return -((infoHashHex.hashCode().toLong() and 0x7FFFFFFFL) + 1L)
+    }
 
     fun toDownloadRecord(): DownloadRecord = DownloadRecord(
         id = syntheticDownloadId(),

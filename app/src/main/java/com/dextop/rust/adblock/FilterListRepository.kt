@@ -26,6 +26,7 @@ import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.Locale
 import java.util.zip.GZIPInputStream
+import com.dextop.rust.RustCore
 import com.dextop.rust.profiles.ProxyConfig
 
 /**
@@ -490,24 +491,54 @@ class FilterListRepository(
             val meta = readAllMeta()
             val items = buildItemsSnapshot(meta)
             val intervalMs = currentInterval().intervalMs
-            if (!force && intervalMs == Long.MAX_VALUE) {
-                // Manual-only cadence: never auto-download; the dialog's update button
-                // (force = true) remains available.
-                _state.value = _state.value.copy(items = items, isUpdating = false)
-                return
+            if (RustCore.available) {
+                val payload = JSONArray().apply {
+                    items.forEach { item ->
+                        put(
+                            JSONObject().apply {
+                                put("enabled", item.enabled)
+                                put("downloaded", item.downloaded)
+                                put("lastUpdated", item.lastUpdatedMs)
+                            }
+                        )
+                    }
+                }
+                val args = JSONObject().apply {
+                    put("items", payload)
+                    put("force", force)
+                    put("intervalMs", intervalMs)
+                    put("now", now)
+                }
+                val result = RustCore.callOrNull("filterrepo.refreshDue", args)
+                if (result != null) {
+                    if (result.optBoolean("manualOnly")) {
+                        // Manual-only cadence: never auto-download; the dialog's update button
+                        // (force = true) remains available.
+                        _state.value = _state.value.copy(items = items, isUpdating = false)
+                        return
+                    }
+                    val dueArr = result.optJSONArray("due") ?: JSONArray()
+                    val due = (0 until dueArr.length()).mapNotNull { items.getOrNull(dueArr.optInt(it, -1)) }
+                    if (due.isEmpty()) {
+                        _state.value = _state.value.copy(items = items, isUpdating = false)
+                        return
+                    }
+                    _state.value = _state.value.copy(isUpdating = true, lastSyncError = null, items = items)
+                    refreshDueNow(due, meta, force, now)
+                    return
+                }
             }
-            val due = items.filter { item ->
-                item.enabled && (
-                    force ||
-                        !item.downloaded ||
-                        (now - item.lastUpdatedMs >= intervalMs)
-                    )
-            }
-            if (due.isEmpty()) {
-                _state.value = _state.value.copy(items = items, isUpdating = false)
-                return
-            }
-            _state.value = _state.value.copy(isUpdating = true, lastSyncError = null, items = items)
+            _state.value = _state.value.copy(items = items, isUpdating = false)
+        }
+    }
+
+    private suspend fun refreshDueNow(
+        due: List<FilterListItemStatus>,
+        meta: MutableMap<String, ListCacheMeta>,
+        force: Boolean,
+        now: Long
+    ) {
+            _state.value = _state.value.copy(isUpdating = true, lastSyncError = null, items = buildItemsSnapshot(meta))
 
             var anyChanged = false
             var firstError: String? = null
@@ -565,7 +596,6 @@ class FilterListRepository(
                 lastSyncError = firstError,
                 items = buildItemsSnapshot(meta)
             )
-        }
     }
 
     private sealed class DownloadOutcome {

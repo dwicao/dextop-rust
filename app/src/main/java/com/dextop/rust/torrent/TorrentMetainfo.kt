@@ -53,13 +53,7 @@ class TorrentMetainfo(
 
     /** First/last piece indices covering file [fileIndex] (empty file -> -1..-2). */
     fun filePieceRange(fileIndex: Int): IntRange {
-        if (!RustCore.available) {
-            val file = files[fileIndex]
-            if (file.length <= 0L) return -1..-2
-            val first = (file.offset / pieceLength).toInt()
-            val last = ((file.offset + file.length - 1L) / pieceLength).toInt()
-            return first..last
-        }
+        if (!RustCore.available) return -1..-2
         val file = files[fileIndex]
         val result = RustCore.call(
             "torrent.filePieceRange",

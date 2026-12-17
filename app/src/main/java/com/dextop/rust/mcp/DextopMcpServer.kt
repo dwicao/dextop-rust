@@ -465,101 +465,8 @@ class DextopMcpServer(
                     else -> classified.optJSONObject("response")
                 }
             }
-            val id = req.opt("id")
-            val hasId = req.has("id") && id != null && id !== JSONObject.NULL
-            val method = req.optString("method", "")
-            val params = req.optJSONObject("params") ?: JSONObject()
+            return null
 
-            if (!hasId) {
-                return null
-            }
-
-            return when (method) {
-                "initialize" -> {
-                    val reqProto = params.optString("protocolVersion", "2025-03-26")
-                    val proto = if (reqProto.startsWith("202")) reqProto else "2025-03-26"
-                    JSONObject()
-                        .put("jsonrpc", "2.0")
-                        .put("id", id)
-                        .put(
-                            "result",
-                            JSONObject()
-                                .put("protocolVersion", proto)
-                                .put(
-                                    "capabilities",
-                                    JSONObject().put(
-                                        "tools",
-                                        JSONObject().put("listChanged", false)
-                                    )
-                                )
-                                .put(
-                                    "serverInfo",
-                                    JSONObject()
-                                        .put("name", "dextop-browser")
-                                        .put("version", serverVersion)
-                                )
-                        )
-                }
-
-                "ping" -> JSONObject()
-                    .put("jsonrpc", "2.0")
-                    .put("id", id)
-                    .put("result", JSONObject())
-
-                "resources/list" -> JSONObject()
-                    .put("jsonrpc", "2.0")
-                    .put("id", id)
-                    .put("result", JSONObject().put("resources", JSONArray()))
-
-                "prompts/list" -> JSONObject()
-                    .put("jsonrpc", "2.0")
-                    .put("id", id)
-                    .put("result", JSONObject().put("prompts", JSONArray()))
-
-                "tools/list" -> JSONObject()
-                    .put("jsonrpc", "2.0")
-                    .put("id", id)
-                    .put("result", JSONObject().put("tools", toolDefinitions()))
-
-                "tools/call" -> {
-                    val toolName = params.optString("name", "")
-                    val args = params.optJSONObject("arguments") ?: JSONObject()
-                    if (toolName.isBlank()) {
-                        JSONObject()
-                            .put("jsonrpc", "2.0")
-                            .put("id", id)
-                            .put(
-                                "error",
-                                JSONObject()
-                                    .put("code", -32602)
-                                    .put("message", "Missing tool name")
-                            )
-                    } else {
-                        val exec = runCatching { toolExecutor(toolName, args) }.getOrElse { err ->
-                            ToolExecutionResult.text(err.message ?: err.toString(), isError = true)
-                        }
-                        JSONObject()
-                            .put("jsonrpc", "2.0")
-                            .put("id", id)
-                            .put(
-                                "result",
-                                JSONObject()
-                                    .put("content", exec.content)
-                                    .put("isError", exec.isError)
-                            )
-                    }
-                }
-
-                else -> JSONObject()
-                    .put("jsonrpc", "2.0")
-                    .put("id", id)
-                    .put(
-                        "error",
-                        JSONObject()
-                            .put("code", -32601)
-                            .put("message", "Method not found: $method")
-                    )
-            }
         }
 
         /**
@@ -586,101 +493,8 @@ class DextopMcpServer(
                     else -> classified.optJSONObject("response")
                 }
             }
-            val id = req.opt("id")
-            val hasId = req.has("id") && id != null && id !== JSONObject.NULL
-            val method = req.optString("method", "")
-            val params = req.optJSONObject("params") ?: JSONObject()
+            return null
 
-            if (!hasId) {
-                return null
-            }
-
-            return when (method) {
-                "initialize" -> {
-                    val reqProto = params.optString("protocolVersion", "2025-03-26")
-                    val proto = if (reqProto.startsWith("202")) reqProto else "2025-03-26"
-                    JSONObject()
-                        .put("jsonrpc", "2.0")
-                        .put("id", id)
-                        .put(
-                            "result",
-                            JSONObject()
-                                .put("protocolVersion", proto)
-                                .put(
-                                    "capabilities",
-                                    JSONObject().put(
-                                        "tools",
-                                        JSONObject().put("listChanged", false)
-                                    )
-                                )
-                                .put(
-                                    "serverInfo",
-                                    JSONObject()
-                                        .put("name", "dextop-browser")
-                                        .put("version", serverVersion)
-                                )
-                        )
-                }
-
-                "ping" -> JSONObject()
-                    .put("jsonrpc", "2.0")
-                    .put("id", id)
-                    .put("result", JSONObject())
-
-                "resources/list" -> JSONObject()
-                    .put("jsonrpc", "2.0")
-                    .put("id", id)
-                    .put("result", JSONObject().put("resources", JSONArray()))
-
-                "prompts/list" -> JSONObject()
-                    .put("jsonrpc", "2.0")
-                    .put("id", id)
-                    .put("result", JSONObject().put("prompts", JSONArray()))
-
-                "tools/list" -> JSONObject()
-                    .put("jsonrpc", "2.0")
-                    .put("id", id)
-                    .put("result", JSONObject().put("tools", toolDefinitions()))
-
-                "tools/call" -> {
-                    val toolName = params.optString("name", "")
-                    val args = params.optJSONObject("arguments") ?: JSONObject()
-                    if (toolName.isBlank()) {
-                        JSONObject()
-                            .put("jsonrpc", "2.0")
-                            .put("id", id)
-                            .put(
-                                "error",
-                                JSONObject()
-                                    .put("code", -32602)
-                                    .put("message", "Missing tool name")
-                            )
-                    } else {
-                        val exec = runCatching { toolExecutor(toolName, args) }.getOrElse { err ->
-                            ToolExecutionResult.text(err.message ?: err.toString(), isError = true)
-                        }
-                        JSONObject()
-                            .put("jsonrpc", "2.0")
-                            .put("id", id)
-                            .put(
-                                "result",
-                                JSONObject()
-                                    .put("content", exec.content)
-                                    .put("isError", exec.isError)
-                            )
-                    }
-                }
-
-                else -> JSONObject()
-                    .put("jsonrpc", "2.0")
-                    .put("id", id)
-                    .put(
-                        "error",
-                        JSONObject()
-                            .put("code", -32601)
-                            .put("message", "Method not found: $method")
-                    )
-            }
         }
 
         fun buildAntigravityConfigSnippet(state: McpServerState): String {
@@ -694,20 +508,7 @@ class DextopMcpServer(
                     "result"
                 )
             }
-            val serverObj = JSONObject()
-                .put("disabled", false)
-                .put("type", "http")
-                .put("serverUrl", state.endpointUrl)
-                .put("url", state.endpointUrl)
-            if (state.requireAuth && state.authToken.isNotBlank()) {
-                serverObj.put(
-                    "headers",
-                    JSONObject().put("Authorization", "Bearer ${state.authToken}")
-                )
-            }
-            return JSONObject()
-                .put("mcpServers", JSONObject().put("dextop-browser", serverObj))
-                .toString(2)
+            return ""
         }
 
         private fun generateToken(): String {
@@ -723,14 +524,7 @@ class DextopMcpServer(
                     JSONObject().put("host", hostHeader ?: JSONObject.NULL)
                 )
             }
-            if (hostHeader.isNullOrBlank()) return true
-            val cleaned = hostHeader.trim().lowercase(Locale.ROOT)
-            val bare = if (cleaned.startsWith("[")) {
-                cleaned.substringBefore("]").removePrefix("[")
-            } else {
-                cleaned.substringBefore(":")
-            }
-            return bare == "127.0.0.1" || bare == "localhost" || bare == "::1"
+            return false
         }
 
         fun isAllowedOriginHeader(originHeader: String?): Boolean {
@@ -740,15 +534,7 @@ class DextopMcpServer(
                     JSONObject().put("origin", originHeader ?: JSONObject.NULL)
                 )
             }
-            if (originHeader.isNullOrBlank()) return true
-            val lower = originHeader.trim().lowercase(Locale.ROOT)
-            if (lower == "null") return false
-            if (lower.startsWith("moz-extension://") || lower.startsWith("chrome-extension://")) {
-                return true
-            }
-            val uri = runCatching { java.net.URI(lower) }.getOrNull() ?: return false
-            val host = uri.host?.lowercase(Locale.ROOT) ?: return false
-            return host == "127.0.0.1" || host == "localhost" || host == "::1"
+            return false
         }
 
         fun constantTimeBearerMatches(authHeader: String?, expectedToken: String): Boolean {
@@ -760,10 +546,7 @@ class DextopMcpServer(
                         .put("token", expectedToken)
                 )
             }
-            if (authHeader.isNullOrBlank() || expectedToken.isBlank()) return false
-            val expectedBytes = "Bearer $expectedToken".toByteArray(Charsets.UTF_8)
-            val actualBytes = authHeader.toByteArray(Charsets.UTF_8)
-            return MessageDigest.isEqual(expectedBytes, actualBytes)
+            return false
         }
     }
 

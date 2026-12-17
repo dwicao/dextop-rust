@@ -1,5 +1,9 @@
 package com.dextop.rust.torrent
 
+import android.util.Base64
+import com.dextop.rust.RustCore
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
@@ -124,9 +128,19 @@ class TorrentStorage(
     }
 
     fun verifyPiece(pieceIndex: Int, data: ByteArray): Boolean {
-        if (pieceIndex !in metainfo.pieceHashes.indices) return false
-        val digest = MessageDigest.getInstance("SHA-1").digest(data)
-        return digest.contentEquals(metainfo.pieceHashes[pieceIndex])
+        if (RustCore.available) {
+            val hashes = JSONArray().apply {
+                metainfo.pieceHashes.forEach { put(Base64.encodeToString(it, Base64.NO_WRAP)) }
+            }
+            val args = JSONObject().apply {
+                put("hashes", hashes)
+                put("index", pieceIndex)
+                put("data", Base64.encodeToString(data, Base64.NO_WRAP))
+            }
+            val result = RustCore.callOrNull("torrent.verifyPiece", args)
+            if (result != null) return result.optBoolean("result")
+        }
+        return false
     }
 
     fun verifyPieceOnDisk(pieceIndex: Int): Boolean = runCatching {

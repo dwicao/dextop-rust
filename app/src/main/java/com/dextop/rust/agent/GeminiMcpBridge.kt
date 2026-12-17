@@ -70,18 +70,7 @@ class GeminiMcpBridge(context: Context) {
                     JSONObject().put("raw", rawUrl)
                 )
             }
-            val trimmed = rawUrl.trim()
-            if (trimmed.isEmpty()) return true
-            val uri = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return false
-            val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
-            val host = uri.host?.lowercase(Locale.ROOT) ?: return false
-            if (scheme == "https") return true
-            if (scheme != "http") return false
-            return host == "127.0.0.1" ||
-                host == "localhost" ||
-                host == "::1" ||
-                host.startsWith("192.168.") ||
-                host.startsWith("10.")
+            return false
         }
     }
 

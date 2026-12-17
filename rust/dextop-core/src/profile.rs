@@ -511,6 +511,7 @@ pub fn gpu_options_for_preset(preset: &str) -> Vec<(String, String)> {
         "DESKTOP_WINDOWS_11" => &[
             ("RTX 3060 (D3D11)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)"),
             ("RTX 4070 (D3D11)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+            ("RTX 4060 (D3D11)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Direct3D11 vs_5_0 ps_5_0, D3D11)"),
             ("GTX 1660 SUPER", "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 SUPER Direct3D11 vs_5_0 ps_5_0, D3D11)"),
             ("Intel Iris Xe", "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)"),
             ("Intel UHD 630", "ANGLE (Intel, Intel(R) UHD Graphics 630 Direct3D11 vs_5_0 ps_5_0, D3D11)"),
@@ -780,8 +781,244 @@ pub fn build_proxy_gecko_prefs(
     prefs
 }
 
+// --- Client-side proxy request parsing (Tier B) ---------------------------------
+
+#[derive(Debug, Clone)]
+pub struct ProxyRequestHead {
+    pub parts_ok: bool,
+    pub method: String,
+    pub target: String,
+    pub version: String,
+    pub headers: Vec<(String, String)>,
+}
+
+/// Mirrors the request-line/header decisions in
+/// `LocalProxyBridge.handleHttpProxyClient` (lines already read from stream).
+pub fn parse_proxy_request_head(request_line: &str, header_lines: &[String]) -> ProxyRequestHead {
+    let parts: Vec<&str> = request_line.split(' ').collect();
+    let mut headers = Vec::new();
+    for line in header_lines {
+        if let Some(colon) = line.find(':') {
+            if colon > 0 {
+                headers.push((
+                    line[..colon].trim().to_string(),
+                    line[colon + 1..].trim().to_string(),
+                ));
+            }
+        }
+    }
+    ProxyRequestHead {
+        parts_ok: parts.len() >= 3,
+        method: parts.first().copied().unwrap_or("").to_uppercase(),
+        target: parts.get(1).copied().unwrap_or("").to_string(),
+        version: parts.get(2).copied().unwrap_or("").to_string(),
+        headers,
+    }
+}
+
+pub fn parse_connect_target(raw: &str) -> Option<(String, i64)> {
+    let clean = raw.trim();
+    if let Some(rest) = clean.strip_prefix('[') {
+        let close = rest.find(']')?;
+        if close == 0 {
+            return None;
+        }
+        let host = rest[..close].to_string();
+        let port_str = rest[close + 1..].strip_prefix(':').unwrap_or(&rest[close + 1..]);
+        let port: i64 = port_str.parse().unwrap_or(443);
+        if (1..=65535).contains(&port) {
+            return Some((host, port));
+        }
+        return None;
+    }
+    let colon = match clean.rfind(':') {
+        Some(c) => c,
+        None => return Some((clean.to_string(), 443)),
+    };
+    if colon == 0 {
+        return Some((clean.to_string(), 443));
+    }
+    let host = &clean[..colon];
+    let port: i64 = clean[colon + 1..].parse().ok()?;
+    if host.trim().is_empty() || !(1..=65535).contains(&port) {
+        return None;
+    }
+    Some((host.to_string(), port))
+}
+
+pub fn http_error_response(code: i64, reason: &str) -> String {
+    let body = format!("{code} {reason}\n");
+    format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Socks5ClientDecision {
+    Close,
+    CmdUnsupported,
+    AddrUnsupported,
+    NeedIpv4,
+    NeedDomain,
+    NeedIpv6,
+}
+
+pub fn socks5_client_request_decision(header: &[u8]) -> Socks5ClientDecision {
+    if header.len() < 4 || header[0] != 0x05 {
+        return Socks5ClientDecision::Close;
+    }
+    if header[1] != 0x01 {
+        return Socks5ClientDecision::CmdUnsupported;
+    }
+    match header[3] {
+        0x01 => Socks5ClientDecision::NeedIpv4,
+        0x03 => Socks5ClientDecision::NeedDomain,
+        0x04 => Socks5ClientDecision::NeedIpv6,
+        _ => Socks5ClientDecision::AddrUnsupported,
+    }
+}
+
+pub fn socks5_reply_bytes(code: u8) -> [u8; 10] {
+    [0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+}
+
+pub fn socks5_domain(bytes: &[u8]) -> String {
+    // Java `String(bytes, US_ASCII)` replaces unmappable bytes with U+FFFD.
+    bytes
+        .iter()
+        .map(|&b| if b < 0x80 { b as char } else { '\u{FFFD}' })
+        .collect()
+}
+
+// --- Stealth profile generator assembly ------------------------------------------
+
+pub const REALISTIC_DESKTOP_SCREENS: [&str; 6] = [
+    "FHD_1080P",
+    "FHD_1080P",
+    "QHD_1440P",
+    "LAPTOP_1536",
+    "LAPTOP_1440",
+    "LAPTOP_1366",
+];
+pub const REALISTIC_OS_POOL: [&str; 4] = [
+    "DESKTOP_WINDOWS_11",
+    "DESKTOP_WINDOWS_11",
+    "DESKTOP_MACOS",
+    "DESKTOP_LINUX_X64",
+];
+pub const CPU_CORE_OPTIONS: [i64; 5] = [4, 6, 8, 12, 16];
+pub const PROFILE_COLOR_TAGS: [&str; 8] = [
+    "BLUE", "EMERALD", "VIOLET", "AMBER", "ROSE", "CYAN", "INDIGO", "ORANGE",
+];
+
+#[derive(Debug, Clone)]
+pub struct GeneratorAssembly {
+    pub preset: String,
+    pub gpu_renderer: String,
+    pub gpu_short_label: String,
+    pub cores: i64,
+    pub screen_preset: String,
+    pub color_tag: String,
+    pub web_rtc_policy: String,
+    pub timezone_override: String,
+    pub locale_override: String,
+    pub geolocation_enabled: bool,
+    pub geolocation_lat: f64,
+    pub geolocation_lon: f64,
+}
+
+/// Assembles the random stealth-profile field choices (indices picked by the
+/// Kotlin facade's SecureRandom). Mirrors `BrowserProfileGenerator`.
+pub fn generator_assembly(
+    os_index: usize,
+    gpu_index: usize,
+    cores_index: usize,
+    screen_index: usize,
+    color_index: usize,
+    proxy_enabled: bool,
+    proxy_timezone: &str,
+    proxy_country_code: &str,
+    proxy_lat: Option<f64>,
+    proxy_lon: Option<f64>,
+) -> GeneratorAssembly {
+    let preset = REALISTIC_OS_POOL[os_index % REALISTIC_OS_POOL.len()].to_string();
+    let gpus = gpu_options_for_preset(&preset);
+    let gpu = gpus[gpu_index % gpus.len()].clone();
+    GeneratorAssembly {
+        preset: preset.clone(),
+        gpu_renderer: gpu.1.clone(),
+        gpu_short_label: gpu.0.clone(),
+        cores: CPU_CORE_OPTIONS[cores_index % CPU_CORE_OPTIONS.len()],
+        screen_preset: REALISTIC_DESKTOP_SCREENS[screen_index % REALISTIC_DESKTOP_SCREENS.len()].to_string(),
+        color_tag: PROFILE_COLOR_TAGS[color_index % PROFILE_COLOR_TAGS.len()].to_string(),
+        web_rtc_policy: if proxy_enabled {
+            "DISABLE_NON_PROXIED_UDP".to_string()
+        } else {
+            "PUBLIC_INTERFACE_ONLY".to_string()
+        },
+        timezone_override: proxy_timezone.to_string(),
+        locale_override: country_locale(Some(proxy_country_code)),
+        geolocation_enabled: proxy_lat.is_some() && proxy_lon.is_some(),
+        geolocation_lat: proxy_lat.unwrap_or(0.0),
+        geolocation_lon: proxy_lon.unwrap_or(0.0),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn proxy_head_and_connect_parsing() {
+        let head = super::parse_proxy_request_head(
+            "CONNECT example.com:443 HTTP/1.1",
+            &["Host: example.com:443".to_string(), "Proxy-Authorization: Basic x".to_string()],
+        );
+        assert!(head.parts_ok);
+        assert_eq!(head.method, "CONNECT");
+        assert_eq!(head.target, "example.com:443");
+        assert_eq!(head.headers.len(), 2);
+        let bad = super::parse_proxy_request_head("GET /only", &[]);
+        assert!(!bad.parts_ok);
+        assert_eq!(
+            super::parse_connect_target("example.com:8443"),
+            Some(("example.com".to_string(), 8443))
+        );
+        assert_eq!(
+            super::parse_connect_target("example.com"),
+            Some(("example.com".to_string(), 443))
+        );
+        assert_eq!(
+            super::parse_connect_target("[::1]:1080"),
+            Some(("::1".to_string(), 1080))
+        );
+        assert_eq!(super::parse_connect_target("example.com:99999"), None);
+        assert!(super::http_error_response(400, "Bad Request").starts_with("HTTP/1.1 400 Bad Request\r\n"));
+        assert!(super::socks5_reply_bytes(0x07)[1] == 0x07);
+    }
+
+    #[test]
+    fn socks5_client_decisions() {
+        use super::Socks5ClientDecision::*;
+        assert_eq!(super::socks5_client_request_decision(&[0x05, 0x01, 0x00, 0x03]), NeedDomain);
+        assert_eq!(super::socks5_client_request_decision(&[0x05, 0x02, 0x00, 0x01]), CmdUnsupported);
+        assert_eq!(super::socks5_client_request_decision(&[0x04, 0x01, 0x00, 0x01]), Close);
+        assert_eq!(super::socks5_client_request_decision(&[0x05, 0x01, 0x00, 0x09]), AddrUnsupported);
+        assert_eq!(super::socks5_domain(b"example.com"), "example.com");
+    }
+
+    #[test]
+    fn generator_assembly_pools() {
+        let a = super::generator_assembly(0, 2, 3, 2, 1, true, "Europe/Berlin", "DE", Some(52.5), Some(13.4));
+        assert_eq!(a.preset, "DESKTOP_WINDOWS_11");
+        assert_eq!(a.gpu_short_label, "RTX 4060 (D3D11)");
+        assert_eq!(a.cores, 12);
+        assert_eq!(a.screen_preset, "QHD_1440P");
+        assert_eq!(a.color_tag, "EMERALD");
+        assert_eq!(a.web_rtc_policy, "DISABLE_NON_PROXIED_UDP");
+        assert_eq!(a.locale_override, "de-DE");
+        assert!(a.geolocation_enabled);
+    }
+
     #[test]
     fn socks_builders() {
         assert_eq!(socks5_greeting_bytes(true), vec![0x05, 0x02, 0x00, 0x02]);
