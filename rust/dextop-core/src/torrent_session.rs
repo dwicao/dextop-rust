@@ -165,7 +165,7 @@ impl FileStorage {
 
     fn handle_for(&self, index: usize) -> Option<std::fs::File> {
         let mut handles = self.handles.lock().unwrap();
-        if let Some(f) = handles.get(index) {
+        if let Some(f) = handles.get(&index) {
             // Files are not Sync-shared across clones; callers use try_clone.
             return f.try_clone().ok();
         }
@@ -1131,11 +1131,11 @@ fn announce_udp(
         downloaded,
         left,
         uploaded,
-        event as i32,
+        event,
         0,
         transaction_id,
-        listen_port as i32,
-    );
+        listen_port as i64,
+    )?;
     socket
         .send_to(&announce_req, addr)
         .map_err(|e| format!("udp announce send: {e}"))?;

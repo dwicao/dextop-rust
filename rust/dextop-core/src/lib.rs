@@ -10,6 +10,7 @@ pub mod abp_engine;
 pub mod adblock;
 pub mod dex;
 pub mod download_planner;
+pub mod downloader;
 pub mod fingerprint;
 pub mod http_io;
 pub mod logging;
@@ -439,6 +440,45 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         })),
         "download.isRetryableMessage" => Ok(json!({
             "result": download_planner::is_retryable_message(&arg_str(args, "message")?)
+        })),
+        "download.start" => {
+            let headers = args
+                .get("headers")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|pair| {
+                            let pair = pair.as_array()?;
+                            let k = pair.first()?.as_str()?;
+                            let v = pair.get(1)?.as_str()?;
+                            Some((k.to_string(), v.to_string()))
+                        })
+                        .collect::<Vec<(String, String)>>()
+                })
+                .unwrap_or_default();
+            downloader::start(downloader::StartArgs {
+                id: arg_i64(args, "id")?,
+                url: arg_str(args, "url")?,
+                part_path: arg_str(args, "partPath")?,
+                meta_path: arg_str(args, "metaPath")?,
+                headers,
+                expected_filename: arg_str(args, "expectedFilename").unwrap_or_default(),
+                expected_mime: arg_str(args, "expectedMimeType").unwrap_or_default(),
+                proxy_host: arg_str(args, "proxyHost").unwrap_or_default(),
+                proxy_port: arg_i64_default(args, "proxyPort", 0) as u16,
+                proxy_type: arg_str(args, "proxyType").unwrap_or_default(),
+                default_user_agent: arg_str(args, "defaultUserAgent").unwrap_or_default(),
+            })?;
+            Ok(json!({"ok": true}))
+        }
+        "download.status" => Ok(downloader::status(arg_i64(args, "id")?)
+            .ok_or_else(|| "unknown download job".to_string())?),
+        "download.pause" => {
+            downloader::pause(arg_i64(args, "id")?);
+            Ok(json!({"ok": true}))
+        }
+        "download.cancel" => Ok(json!({
+            "result": downloader::cancel(arg_i64(args, "id")?)
         })),
         "download.extractFilename" => Ok(json!({
             "result": opt_str_value(download_planner::extract_content_disposition_filename(

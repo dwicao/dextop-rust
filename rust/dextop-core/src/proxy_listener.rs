@@ -496,7 +496,7 @@ fn open_via_socks5(target_host: &str, target_port: u16, cfg: &ProxyCfg) -> Resul
         .map_err(|e| format!("socks5 greeting write: {e}"))?;
     socket.flush().map_err(|e| format!("socks5 greeting flush: {e}"))?;
     let mut one = [0u8; 1];
-    let read_byte = |s: &mut AnyStream| -> Result<u8, String> {
+    let mut read_byte = |s: &mut AnyStream| -> Result<u8, String> {
         match s.read(&mut one) {
             Ok(1) => Ok(one[0]),
             _ => Err("SOCKS5 upstream closed".to_string()),

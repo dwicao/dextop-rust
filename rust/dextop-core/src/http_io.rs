@@ -133,7 +133,7 @@ pub enum AnyStream {
     /// TLS stream plus a clone of the underlying socket taken before
     /// wrapping, used to force-unblock the peer copy thread on teardown.
     Tls(
-        Box<rustls::StreamOwned<rustls::client::ClientConnection>>,
+        Box<rustls::StreamOwned<rustls::client::ClientConnection, TcpStream>>,
         Option<TcpStream>,
     ),
 }
@@ -143,7 +143,7 @@ impl AnyStream {
     pub fn shutdown_handle(&self) -> Option<TcpStream> {
         match self {
             AnyStream::Plain(s) => s.try_clone().ok(),
-            AnyStream::Tls(_, handle) => handle.clone(),
+            AnyStream::Tls(_, handle) => handle.as_ref().and_then(|s| s.try_clone().ok()),
         }
     }
 
@@ -295,20 +295,27 @@ fn tls_config() -> &'static std::sync::Arc<rustls::ClientConfig> {
     CFG.get_or_init(|| {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        rustls::ClientConfig::builder_with_provider(
-            std::sync::Arc::new(rustls::crypto::ring::default_provider()),
+        std::sync::Arc::new(
+            rustls::ClientConfig::builder_with_provider(
+                std::sync::Arc::new(rustls::crypto::ring::default_provider()),
+            )
+            .with_safe_default_protocol_versions()
+            .expect("tls12+tls13 versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
         )
-        .with_safe_default_protocol_versions()
-        .expect("tls12+tls13 versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth()
     })
 }
 
 pub fn wrap_tls(tcp: TcpStream, host: &str) -> Result<AnyStream, String> {
     let server_name: rustls::pki_types::ServerName<'static> =
         match host.parse::<std::net::IpAddr>() {
-            Ok(ip) => Ok(rustls::pki_types::ServerName::IpAddress(ip)),
+            Ok(std::net::IpAddr::V4(v4)) => Ok(rustls::pki_types::ServerName::IpAddress(
+                rustls::pki_types::IpAddr::V4(rustls::pki_types::Ipv4Addr::new(v4.octets())),
+            )),
+            Ok(std::net::IpAddr::V6(v6)) => Ok(rustls::pki_types::ServerName::IpAddress(
+                rustls::pki_types::IpAddr::V6(rustls::pki_types::Ipv6Addr::new(v6.octets())),
+            )),
             Err(_) => rustls::pki_types::ServerName::try_from(host.to_string())
                 .map_err(|e| format!("bad server name {host}: {e}")),
         }?;

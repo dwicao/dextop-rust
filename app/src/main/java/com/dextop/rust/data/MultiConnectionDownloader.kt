@@ -50,6 +50,12 @@ import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URL
+import java.io.EOFException
+import java.net.ConnectException
+import java.net.ProtocolException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import javax.net.ssl.SSLHandshakeException
 import com.dextop.rust.profiles.ProxyConfig
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -243,6 +249,7 @@ class MultiConnectionDownloader(
     fun pause(id: Long) {
         activeControls[id]?.let { ctrl ->
             ctrl.pauseRequested.set(true)
+            RustCore.callOrNull("download.pause", JSONObject().put("id", id))
             ctrl.cancelResources()
             ctrl.job?.cancel()
         }
@@ -275,6 +282,7 @@ class MultiConnectionDownloader(
     fun remove(id: Long) {
         activeControls[id]?.let { ctrl ->
             ctrl.cancelRequested.set(true)
+            RustCore.callOrNull("download.cancel", JSONObject().put("id", id))
             ctrl.cancelResources()
             ctrl.job?.cancel()
         }
@@ -296,6 +304,7 @@ class MultiConnectionDownloader(
         val previousCtrl = activeControls[id]
         previousCtrl?.cancelRequested?.set(true)
         previousCtrl?.cancelResources()
+        previousCtrl?.let { RustCore.callOrNull("download.cancel", JSONObject().put("id", id)) }
         val previousJob = previousCtrl?.job
 
         val ctrl = ActiveControl()
@@ -382,6 +391,19 @@ class MultiConnectionDownloader(
 
         val metaFile = metaFileFor(id)
         val pending = pendingStreams.remove(id)
+
+        // Direct-transport downloads (no Gecko runtime attached) run in the
+        // Rust engine; the Gecko session path below is unchanged because it
+        // owns cookies/private-mode fetch semantics.
+        if (pending == null && geckoExecutor == null) {
+            val rustIsHttp = initial.url.startsWith("http://", ignoreCase = true) ||
+                initial.url.startsWith("https://", ignoreCase = true)
+            if (!rustIsHttp) {
+                throw IOException("Temporary page download cannot be resumed; start the download from the page again")
+            }
+            runRustDownload(id, ctrl, initial, partFile, metaFile)
+            return
+        }
 
         val probe: ProbeResult
         var chunks: MutableList<DownloadChunk>
@@ -609,6 +631,136 @@ class MultiConnectionDownloader(
         metaFile.delete()
         partFile.delete()
 
+        val finished = updateRecord(id) { rec ->
+            rec.copy(
+                totalBytes = if (rec.totalBytes > 0L) rec.totalBytes else finalSize,
+                downloadedBytes = finalSize,
+                status = DownloadStatus.COMPLETED,
+                speedBytesPerSec = 0L,
+                savedPathOrUri = exportedLocation
+            )
+        }
+        if (finished != null) {
+            postNotification(
+                id = id.toInt(),
+                title = finished.filename,
+                text = "Download complete (${DownloadRangePlanner.formatBytes(finalSize)})"
+            )
+            completionCallbacks.remove(id)?.invoke(finished)
+        }
+    }
+
+    /**
+     * Direct-transport execution via the Rust download engine: probe,
+     * Range chunks, redirects, loopback-proxy routing and chunk-meta
+     * persistence all run in Rust worker threads; this polls status and
+     * keeps the existing record/notification/export behavior.
+     */
+    private suspend fun runRustDownload(
+        id: Long,
+        ctrl: ActiveControl,
+        initial: DownloadRecord,
+        partFile: File,
+        metaFile: File
+    ) {
+        val proxyPair = localProxyProvider?.invoke()
+        val activeProxy = proxyPair?.first
+        val localPort = proxyPair?.second ?: 0
+        var proxyHost = ""
+        var proxyPort = 0
+        var proxyType = ""
+        if (activeProxy?.isEnabled == true) {
+            if (localPort !in 1..65535) {
+                throw IOException("Active profile proxy bridge unavailable (fail-closed)")
+            }
+            proxyHost = "127.0.0.1"
+            proxyPort = localPort
+            proxyType = if (activeProxy.type.isSocks) "socks" else "http"
+        }
+        val headersJson = JSONArray()
+        initial.requestHeaders.forEach { (k, v) ->
+            headersJson.put(JSONArray().apply { put(k); put(v) })
+        }
+        RustCore.callOrNull(
+            "download.start",
+            JSONObject()
+                .put("id", id)
+                .put("url", initial.url)
+                .put("partPath", partFile.absolutePath)
+                .put("metaPath", metaFile.absolutePath)
+                .put("headers", headersJson)
+                .put("expectedFilename", initial.filename)
+                .put("expectedMimeType", initial.mimeType)
+                .put("proxyHost", proxyHost)
+                .put("proxyPort", proxyPort)
+                .put("proxyType", proxyType)
+                .put(
+                    "defaultUserAgent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:${com.dextop.rust.BuildConfig.FIREFOX_VERSION}) Gecko/20100101 Firefox/${com.dextop.rust.BuildConfig.FIREFOX_VERSION}"
+                )
+        ) ?: throw IOException("Rust download engine unavailable")
+        try {
+            while (true) {
+                val st = RustCore.callOrNull("download.status", JSONObject().put("id", id))
+                    ?: throw IOException("Rust download status unavailable")
+                when (st.optString("state")) {
+                    "DONE" -> break
+                    "FAILED" -> {
+                        val msg = st.optString("error").ifBlank { "Download failed" }
+                        throw when (st.optString("errorKind")) {
+                            "timeout" -> SocketTimeoutException(msg)
+                            "connect" -> ConnectException(msg)
+                            "unknownHost" -> UnknownHostException(msg)
+                            "eof" -> EOFException(msg)
+                            "protocol" -> ProtocolException(msg)
+                            "tls" -> SSLHandshakeException(msg)
+                            else -> IOException(msg)
+                        }
+                    }
+                    "PAUSED" -> {
+                        updateRecord(id) {
+                            it.copy(
+                                downloadedBytes = st.optLong("downloadedBytes"),
+                                status = DownloadStatus.PAUSED,
+                                speedBytesPerSec = 0L
+                            )
+                        }
+                        return
+                    }
+                    else -> {
+                        updateRecord(id) { rec ->
+                            val probedType = st.optString("contentType")
+                            rec.copy(
+                                totalBytes = st.optLong("totalBytes").takeIf { it > 0 } ?: rec.totalBytes,
+                                downloadedBytes = st.optLong("downloadedBytes"),
+                                speedBytesPerSec = st.optLong("speedBytesPerSec"),
+                                status = DownloadStatus.RUNNING,
+                                connections = st.optInt("connections", rec.connections),
+                                supportsRange = st.optBoolean("supportsRange", rec.supportsRange),
+                                mimeType = when {
+                                    rec.mimeType.isNotBlank() && rec.mimeType != "application/octet-stream" -> rec.mimeType
+                                    probedType.isNotBlank() -> probedType
+                                    else -> rec.mimeType
+                                },
+                                localPartPath = partFile.absolutePath,
+                                errorMessage = ""
+                            )
+                        }
+                        delay(UI_UPDATE_INTERVAL_MS)
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            runCatching { RustCore.callOrNull("download.pause", JSONObject().put("id", id)) }
+            throw ce
+        }
+        val finalSize = partFile.length()
+        val finishedRecord = _downloads.value.firstOrNull { it.id == id }
+        val activeMime = finishedRecord?.mimeType?.takeIf { it.isNotBlank() }
+            ?: "application/octet-stream"
+        val exportedLocation = exportCompletedFile(partFile, initial.filename, activeMime)
+        metaFile.delete()
+        partFile.delete()
         val finished = updateRecord(id) { rec ->
             rec.copy(
                 totalBytes = if (rec.totalBytes > 0L) rec.totalBytes else finalSize,

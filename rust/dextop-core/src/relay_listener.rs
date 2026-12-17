@@ -269,12 +269,12 @@ fn handle_client(stream: TcpStream) {
             )
             .ok()
             .map(|r| {
+                let ct = r.header("content-type").unwrap_or_else(|| "message/ohttp-res".to_string());
                 let reason = if r.reason.is_empty() {
                     if r.status == 200 { "OK".to_string() } else { "Error".to_string() }
                 } else {
                     r.reason
                 };
-                let ct = r.header("content-type").unwrap_or_else(|| "message/ohttp-res".to_string());
                 (r.status, reason, ct, r.body)
             })
         };
