@@ -115,7 +115,7 @@ class ProfileAndProxyTest {
             localeOverride = "en-US",
             preventLanguageFingerprinting = true,
             spoofWebGlEnabled = true,
-            webglRendererOverride = DesktopGpuCatalog.WINDOWS_GPUS[1].renderer,
+            webglRendererOverride = DesktopGpuCatalog.optionsForPreset(IdentityProfilePreset.DESKTOP_WINDOWS_11)[1].renderer,
             spoofDeviceSpecsEnabled = true,
             hardwareConcurrencyOverride = 12,
             blockSensorsAndBattery = true,
@@ -150,7 +150,7 @@ class ProfileAndProxyTest {
         )
         assertNotNull(win.geckoContextId)
         assertTrue(win.geckoContextId!!.startsWith("dextop_profile_"))
-        assertTrue(DesktopGpuCatalog.WINDOWS_GPUS.any { it.renderer == win.webglRendererOverride })
+        assertTrue(DesktopGpuCatalog.optionsForPreset(IdentityProfilePreset.DESKTOP_WINDOWS_11).any { it.renderer == win.webglRendererOverride })
         assertTrue(win.hardwareConcurrencyOverride in DesktopGpuCatalog.CPU_CORE_OPTIONS)
         assertTrue(FingerprintProfileEngine.isValidSeed(win.profileSeed))
 
@@ -158,7 +158,7 @@ class ProfileAndProxyTest {
             name = "Mac Profile",
             preferredOs = IdentityProfilePreset.DESKTOP_MACOS
         )
-        assertTrue(DesktopGpuCatalog.MACOS_GPUS.any { it.renderer == mac.webglRendererOverride })
+        assertTrue(DesktopGpuCatalog.optionsForPreset(IdentityProfilePreset.DESKTOP_MACOS).any { it.renderer == mac.webglRendererOverride })
         assertTrue(win.geckoContextId != mac.geckoContextId)
     }
 
@@ -201,7 +201,7 @@ class ProfileAndProxyTest {
             identityPreset = IdentityProfilePreset.DESKTOP_WINDOWS_11,
             webRtcPolicy = WebRtcPolicy.DEFAULT_OBFUSCATED,
             spoofWebGlEnabled = true,
-            webglRendererOverride = DesktopGpuCatalog.WINDOWS_GPUS[1].renderer,
+            webglRendererOverride = DesktopGpuCatalog.optionsForPreset(IdentityProfilePreset.DESKTOP_WINDOWS_11)[1].renderer,
             spoofDeviceSpecsEnabled = true,
             hardwareConcurrencyOverride = 16,
             geolocationEnabled = true,
@@ -218,7 +218,7 @@ class ProfileAndProxyTest {
         ).associate { it.name to it.value }
 
         assertEquals(
-            GeckoPrefValue.Str(DesktopGpuCatalog.WINDOWS_GPUS[1].renderer),
+            GeckoPrefValue.Str(DesktopGpuCatalog.optionsForPreset(IdentityProfilePreset.DESKTOP_WINDOWS_11)[1].renderer),
             prefs["webgl.override-unmasked-renderer"]
         )
         assertEquals(GeckoPrefValue.IntVal(16), prefs["dom.maxHardwareConcurrency"])
