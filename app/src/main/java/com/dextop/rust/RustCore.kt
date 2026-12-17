@@ -53,10 +53,21 @@ object RustCore {
     fun callOrNull(method: String, args: JSONObject = JSONObject()): JSONObject? =
         runCatching { call(method, args) }.getOrNull()
 
-    /** Binary call returning raw bytes; throws [RustCoreException] on error. */
-    fun callBinary(method: String, args: JSONObject = JSONObject(), payload: ByteArray? = null): ByteArray =
-        nativeCallBinary(method, args.toString(), payload)
+    /**
+     * Binary call returning raw bytes; throws [RustCoreException] on error.
+     * Rust results carry a 1-byte tag: 1 = payload follows, 0 = UTF-8 error
+     * message follows (mirrors the JSON channel's `{"error": ...}`).
+     */
+    fun callBinary(method: String, args: JSONObject = JSONObject(), payload: ByteArray? = null): ByteArray {
+        val raw = nativeCallBinary(method, args.toString(), payload)
             ?: throw RustCoreException("Binary Rust call failed: $method")
+        if (raw.isEmpty()) throw RustCoreException("Empty binary result for $method")
+        return if (raw[0].toInt() == 0) {
+            throw RustCoreException(String(raw, 1, raw.size - 1, Charsets.UTF_8))
+        } else {
+            raw.copyOfRange(1, raw.size)
+        }
+    }
 
     fun callBinaryOrNull(method: String, args: JSONObject = JSONObject(), payload: ByteArray? = null): ByteArray? =
         runCatching { callBinary(method, args, payload) }.getOrNull()

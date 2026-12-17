@@ -2434,9 +2434,22 @@ mod jni_bridge {
                     payload_bytes = buf.iter().map(|&b| b as u8).collect();
                 }
             }
-            let out = match crate::dispatch_binary(&method_text, &args, &payload_bytes) {
-                Ok(bytes) => bytes,
-                Err(_) => return Ok(std::ptr::null_mut()),
+            // Tagged envelope: 0x01 + payload bytes, or 0x00 + UTF-8 error
+            // message so Rust dispatch errors reach Kotlin intact (the JSON
+            // channel reports them as {"error": ...}).
+            let out: Vec<u8> = match crate::dispatch_binary(&method_text, &args, &payload_bytes) {
+                Ok(bytes) => {
+                    let mut v = Vec::with_capacity(bytes.len() + 1);
+                    v.push(1);
+                    v.extend_from_slice(&bytes);
+                    v
+                }
+                Err(message) => {
+                    let mut v = Vec::with_capacity(message.len() + 1);
+                    v.push(0);
+                    v.extend_from_slice(message.as_bytes());
+                    v
+                }
             };
             let arr = env.new_byte_array(out.len())?;
             if !out.is_empty() {
