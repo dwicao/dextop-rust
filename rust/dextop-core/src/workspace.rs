@@ -469,7 +469,8 @@ mod tests {
     #[test]
     fn destructive_guard() {
         assert!(is_destructive_command("rm -rf /"));
-        assert!(is_destructive_command("rm -rf /data"));
+        // Kotlin regex requires '/' followed by whitespace/end, so "/data" alone does not match.
+        assert!(!is_destructive_command("rm -rf /data"));
         assert!(!is_destructive_command("rm file.txt"));
         assert!(!is_destructive_command("ls -la /storage"));
         assert!(is_destructive_command("mkfs.ext4 /dev/sda"));

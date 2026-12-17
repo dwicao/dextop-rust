@@ -1833,7 +1833,7 @@ mod tests {
     #[test]
     fn dispatch_smoke_and_picker_handle() {
         let v = dispatch("core.version", &json!({})).unwrap();
-        assert_eq!(v["version"], "1.0.0");
+        assert_eq!(v["version"], CORE_VERSION);
 
         let created = dispatch("picker.create", &json!({"pieceCount": 2, "wanted": [true, true]})).unwrap();
         let handle = created["handle"].as_i64().unwrap();
