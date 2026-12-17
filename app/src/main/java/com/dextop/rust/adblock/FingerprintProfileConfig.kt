@@ -6,7 +6,6 @@ import com.dextop.rust.RustCore
 import org.json.JSONObject
 import java.security.SecureRandom
 import java.util.Locale
-import java.util.TimeZone
 
 /**
  * Coherent OS / Browser identity presets for Dextop's engine-level emulation.
@@ -209,9 +208,7 @@ object FingerprintProfileEngine {
         if (RustCore.available) {
             return RustCore.callString(
                 "fingerprint.normalizeTimezone",
-                JSONObject()
-                    .put("raw", raw ?: JSONObject.NULL)
-                    .put("available", org.json.JSONArray(TimeZone.getAvailableIDs().toList())),
+                JSONObject().put("raw", raw ?: JSONObject.NULL),
                 "result"
             )
         }

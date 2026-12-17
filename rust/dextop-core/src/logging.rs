@@ -72,6 +72,12 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
+/// Sanitize + truncate in one pass for the hot `WebDebugLogger.log` path
+/// (previously two JNI round-trips per log line).
+pub fn clean_message(raw: &str, max: usize) -> String {
+    truncate_chars(&sanitize_message(raw), max)
+}
+
 // --- civil date conversion (Howard Hinnant's algorithms) ----------------------
 
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
@@ -333,6 +339,14 @@ pub fn should_suppress_non_fatal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_message_sanitizes_and_truncates() {
+        let out = clean_message("GET /x?token=secret&ok=1 trailing", 12);
+        assert!(!out.contains("secret"));
+        assert_eq!(out.chars().count(), 12);
+        assert_eq!(clean_message("short", 1200), "short");
+    }
 
     #[test]
     fn sanitize_redacts_sensitive_only() {

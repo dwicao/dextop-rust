@@ -237,6 +237,41 @@ pub fn estimate_bytes_saved(resource_type: Option<&str>) -> i64 {
     }
 }
 
+/// One-shot resolution of a blocked-resource event: page host, blocked
+/// host, and saved-resource estimates. Previously this cost up to four JNI
+/// round-trips per blocked resource (2× normalizeHost + 2× estimate).
+pub struct BlockedEvent {
+    pub page_host: Option<String>,
+    pub blocked_host: String,
+    pub delta_bytes: i64,
+    pub delta_time_ms: i64,
+}
+
+pub fn blocked_event(
+    page_url: Option<&str>,
+    page_host_raw: Option<&str>,
+    blocked_host_raw: &str,
+    normalize_blocked: bool,
+    resource_type: Option<&str>,
+) -> BlockedEvent {
+    let page_host = match page_host_raw {
+        Some(h) => normalize_host(Some(h)),
+        None => normalize_host(page_url),
+    };
+    let blocked_host = if normalize_blocked {
+        normalize_host(Some(blocked_host_raw))
+            .unwrap_or_else(|| blocked_host_raw.to_string())
+    } else {
+        blocked_host_raw.to_string()
+    };
+    BlockedEvent {
+        page_host,
+        blocked_host,
+        delta_bytes: estimate_bytes_saved(resource_type),
+        delta_time_ms: estimate_time_saved_ms(resource_type),
+    }
+}
+
 pub fn estimate_time_saved_ms(resource_type: Option<&str>) -> i64 {
     match resource_type.map(|s| s.to_lowercase()).as_deref() {
         Some("script") | Some("sub_frame") | Some("media") | Some("youtube-ad-payload") => 75,
@@ -471,6 +506,32 @@ pub fn simple_response_head(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn blocked_event_resolves_hosts_and_estimates() {
+        let ev = super::blocked_event(
+            Some("https://News.Example.com:8443/article?x=1"),
+            None,
+            "https://Ads.Example.NET/pixel.gif",
+            true,
+            Some("image"),
+        );
+        assert_eq!(ev.page_host.as_deref(), Some("news.example.com"));
+        assert_eq!(ev.blocked_host, "ads.example.net");
+        assert_eq!(ev.delta_bytes, 32_000);
+        assert_eq!(ev.delta_time_ms, 45);
+
+        // Extension path: hosts arrive pre-normalized from JS.
+        let ev2 = super::blocked_event(None, Some("example.com"), "tracker", false, Some("script"));
+        assert_eq!(ev2.page_host.as_deref(), Some("example.com"));
+        assert_eq!(ev2.blocked_host, "tracker");
+        assert_eq!(ev2.delta_bytes, 45_000);
+        assert_eq!(ev2.delta_time_ms, 75);
+
+        let ev3 = super::blocked_event(None, None, "about:blank", true, None);
+        assert_eq!(ev3.page_host, None);
+        assert_eq!(ev3.blocked_host, "about:blank");
+    }
+
     #[test]
     fn oblivious_prefs_and_endpoint() {
         use crate::fingerprint::PrefValue;

@@ -245,13 +245,11 @@ class ProfileManager(
      */
     fun requiresRestartForNativeCoherence(target: BrowserProfile): Boolean {
         if (RustCore.available) {
-            val tzAvailable = JSONArray().apply { android.icu.util.TimeZone.getAvailableIDs().forEach { put(it) } }
             val args = JSONObject().apply {
                 put("targetTz", target.timezoneOverride)
                 put("bootTz", bootTimezone)
                 put("targetScreen", target.screenPreset.name)
                 put("bootScreen", bootScreenPreset.name)
-                put("tzAvailable", tzAvailable)
             }
             val result = RustCore.callOrNull("repo.requiresRestart", args)
             if (result != null) return result.optBoolean("result")
@@ -264,7 +262,6 @@ class ProfileManager(
 
     private fun normalizeNewProfile(profile: BrowserProfile, currentProfileCount: Int): BrowserProfile {
         if (RustCore.available) {
-            val tzAvailable = JSONArray().apply { android.icu.util.TimeZone.getAvailableIDs().forEach { put(it) } }
             val args = JSONObject().apply {
                 put("id", profile.id)
                 put("name", profile.name)
@@ -273,7 +270,6 @@ class ProfileManager(
                 put("timezone", profile.timezoneOverride)
                 put("locale", profile.localeOverride)
                 put("seed", profile.profileSeed)
-                put("tzAvailable", tzAvailable)
             }
             val result = RustCore.callOrNull("repo.normalizeProfile", args)
             if (result != null) {

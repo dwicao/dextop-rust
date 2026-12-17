@@ -34,8 +34,31 @@ class PiecePicker(
     @Volatile
     private var closed = false
 
+    // HAVE batching: availability updates are applied in Rust in batches
+    // (flushed at 64 entries and before every pick/counts decision) instead
+    // of one JNI round-trip per HAVE message.
+    private val batchLock = Any()
+    private val pendingHaves = ArrayList<Int>()
+    // Pieces already acquired atomically by pickSetAcquire; the session's
+    // acquirePiece callback for these must not double-acquire in Rust.
+    private val preAcquired = HashSet<Int>()
+
+    private fun flushPendingHaves() {
+        val batch: List<Int>
+        synchronized(batchLock) {
+            if (pendingHaves.isEmpty()) return
+            batch = ArrayList(pendingHaves)
+            pendingHaves.clear()
+        }
+        RustCore.call(
+            "picker.onHaveBatch",
+            JSONObject().put("handle", handle).put("pieces", JSONArray(batch))
+        )
+    }
+
     private fun counts(): JSONObject {
         check(!closed) { "PiecePicker closed" }
+        flushPendingHaves()
         return RustCore.call("picker.counts", JSONObject().put("handle", handle))
     }
 
@@ -75,7 +98,12 @@ class PiecePicker(
     }
 
     fun onHave(piece: Int) {
-        RustCore.call("picker.onHave", JSONObject().put("handle", handle).put("piece", piece))
+        val shouldFlush: Boolean
+        synchronized(batchLock) {
+            pendingHaves.add(piece)
+            shouldFlush = pendingHaves.size >= HAVE_BATCH_FLUSH_THRESHOLD
+        }
+        if (shouldFlush) flushPendingHaves()
     }
 
     fun onPeerPiecesGone(pieces: Set<Int>) {
@@ -95,6 +123,8 @@ class PiecePicker(
     }
 
     fun acquireInFlight(piece: Int) {
+        val alreadyAcquired = synchronized(batchLock) { preAcquired.remove(piece) }
+        if (alreadyAcquired) return
         RustCore.call("picker.acquireInFlight", JSONObject().put("handle", handle).put("piece", piece))
     }
 
@@ -106,13 +136,21 @@ class PiecePicker(
         RustCore.call("picker.clearInFlight", JSONObject().put("handle", handle).put("piece", piece))
     }
 
-    /** Set-based variant of [pick] used by the peer wire protocol. */
+    /**
+     * Set-based variant of [pick] used by the peer wire protocol. Picks and
+     * acquires atomically in Rust (one JNI call instead of pick+acquire);
+     * the matching [acquireInFlight] call from the session becomes a no-op
+     * for pieces returned here.
+     */
     fun pick(havePieces: Set<Int>): Int? {
+        flushPendingHaves()
         val piece = RustCore.call(
-            "picker.pickSet",
+            "picker.pickSetAcquire",
             JSONObject().put("handle", handle).put("pieces", JSONArray(havePieces.toList()))
         ).optInt("piece", -1)
-        return piece.takeIf { it >= 0 }
+        if (piece < 0) return null
+        synchronized(batchLock) { preAcquired.add(piece) }
+        return piece
     }
 
     /**
@@ -121,6 +159,7 @@ class PiecePicker(
      * duplicated in endgame (when nothing else is available).
      */
     fun pick(peerHas: BooleanArray): Int? {
+        flushPendingHaves()
         val piece = RustCore.call(
             "picker.pickBitfield",
             JSONObject().put("handle", handle).put("peerHas", peerHas.toJsonArray())
@@ -153,6 +192,8 @@ class PiecePicker(
     }
 
     companion object {
+        private const val HAVE_BATCH_FLUSH_THRESHOLD = 64
+
         /** Wanted-piece bitmap for the given wanted file indices. */
         fun wantedPiecesForFiles(metainfo: TorrentMetainfo, wantedFiles: Set<Int>): BooleanArray {
             check(RustCore.available) { "Rust core unavailable" }

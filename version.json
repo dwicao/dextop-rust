@@ -1,11 +1,11 @@
 {
-  "versionName": "1.2.0",
-  "versionCode": 4,
-  "tag": "v1.2.0",
+  "versionName": "1.3.0",
+  "versionCode": 5,
+  "tag": "v1.3.0",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.2.0/DextopRust-v1.2.0-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.2.0/DextopRust-v1.2.0-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.2.0/DextopRust-v1.2.0-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.2.0 — coverage-maximizing Rust expansion: profile catalog filtering/normalization/restart coherence and saved-proxy upserts, bookmark actions and Netscape export, extension XPI/page-URI helpers, favicon origin/host and embedded-PNG range detection, desktop font preset filtering and profiles.ini parsing, AdblockManager pref-sync/HTTPS-endpoint/Oblivious-DNS helpers, filter-list refresh-due decisions, torrent piece verification and snapshot/record derivations, downloader filename/header/redirect decisions, stealth-profile generator assembly, Gemini MCP URL/submit/stop/snapshot JS builders and tab resolution, OHTTP relay head parsing and response heads, loopback proxy SOCKS5/HTTP client-head parsing and CONNECT targets. Full-logic Kotlin fallbacks inside facades are removed; Kotlin keeps GeckoView/Android glue, sockets, file IO, and thin safe guards. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.3.0/DextopRust-v1.3.0-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.3.0/DextopRust-v1.3.0-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.3.0/DextopRust-v1.3.0-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.3.0 — performance pass on JNI hot paths (no feature changes): torrent piece verification now sends a single piece hash instead of all piece hashes on every call (was O(pieces^2) JSON per piece), and SHA-1/SHA-256 stream block-by-block instead of copying the full padded message. Debug logging cleans+truncates in one Rust call instead of two. Timezone normalization uses a 598-ID list embedded in Rust instead of serializing ~600 IDs across JNI per call. Piece picker batches HAVE notifications (64-entry flush) and picks+acquires atomically in one call, closing the pick/acquire race window. Adblock blocked-event resolution (hosts + bytes/time-saved estimates) is one Rust call instead of up to four. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-17"
 }

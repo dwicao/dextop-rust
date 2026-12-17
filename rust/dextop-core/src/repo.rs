@@ -56,7 +56,6 @@ pub fn normalize_profile_decision(
     timezone_raw: &str,
     locale_raw: &str,
     seed: &str,
-    tz_available: &[String],
 ) -> NormalizedProfile {
     let safe_id = id.to_string();
     let trimmed_name = name.trim();
@@ -77,7 +76,7 @@ pub fn normalize_profile_decision(
         safe_id,
         name: resolved_name,
         context_id,
-        timezone: fingerprint::normalize_timezone_id(Some(timezone_raw), tz_available),
+        timezone: fingerprint::normalize_timezone_id(Some(timezone_raw)),
         locale: fingerprint::normalize_locale_tag(Some(locale_raw)),
         seed_valid: fingerprint::is_valid_seed(Some(seed)),
     }
@@ -88,9 +87,8 @@ pub fn requires_restart_for_coherence(
     boot_timezone: &str,
     target_screen_preset: &str,
     boot_screen_preset: &str,
-    tz_available: &[String],
 ) -> bool {
-    let target_tz = fingerprint::normalize_timezone_id(Some(target_tz_raw), tz_available);
+    let target_tz = fingerprint::normalize_timezone_id(Some(target_tz_raw));
     let tz_differs = !target_tz.eq_ignore_ascii_case(boot_timezone);
     let screen_differs = target_screen_preset != boot_screen_preset;
     tz_differs || screen_differs
@@ -529,22 +527,20 @@ mod tests {
         assert_eq!(filter_profile_indices(&items, "  "), vec![0, 1]);
         assert_eq!(filter_profile_indices(&items, "windows"), vec![0]);
         assert_eq!(filter_profile_indices(&items, "M2"), vec![1]);
-        let tz = vec!["America/New_York".to_string()];
-        let n = normalize_profile_decision("", "  ", 2, None, "america/new_york", "en_us", "bad", &tz);
+        let n = normalize_profile_decision("", "  ", 2, None, "america/new_york", "en_us", "bad");
         assert_eq!(n.name, "Profile 3");
         assert_eq!(n.timezone, "America/New_York");
         assert_eq!(n.locale, "en-US");
         assert!(!n.seed_valid);
         assert_eq!(n.context_id, Some("dextop_profile_".to_string()));
-        let d = normalize_profile_decision("default", "Def", 0, Some("ctx"), "UTC", "", "0123456789abcdef", &tz);
+        let d = normalize_profile_decision("default", "Def", 0, Some("ctx"), "UTC", "", "0123456789abcdef");
         assert_eq!(d.context_id, None);
     }
 
     #[test]
     fn restart_and_upsert() {
-        let tz = vec!["America/New_York".to_string(), "UTC".to_string()];
-        assert!(requires_restart_for_coherence("UTC", "America/New_York", "DEVICE_DEX", "DEVICE_DEX", &tz));
-        assert!(!requires_restart_for_coherence("america/new_york", "America/New_York", "FHD_1080P", "FHD_1080P", &tz));
+        assert!(requires_restart_for_coherence("UTC", "America/New_York", "DEVICE_DEX", "DEVICE_DEX"));
+        assert!(!requires_restart_for_coherence("america/new_york", "America/New_York", "FHD_1080P", "FHD_1080P"));
         let existing = [("SOCKS5", "Proxy.Example.com", 1080, "alice")];
         let labels = ["Old label"];
         let (idx, label) = saved_proxy_upsert_decision(&existing, "SOCKS5", "proxy.example.com", 1080, "alice", "  ", &labels);

@@ -127,13 +127,10 @@ class TorrentStorage(
     }
 
     fun verifyPiece(pieceIndex: Int, data: ByteArray): Boolean {
+        if (pieceIndex !in metainfo.pieceHashes.indices) return false
         if (RustCore.available) {
-            val hashes = JSONArray().apply {
-                metainfo.pieceHashes.forEach { put(java.util.Base64.getEncoder().encodeToString(it)) }
-            }
             val args = JSONObject().apply {
-                put("hashes", hashes)
-                put("index", pieceIndex)
+                put("hash", java.util.Base64.getEncoder().encodeToString(metainfo.pieceHashes[pieceIndex]))
                 put("data", java.util.Base64.getEncoder().encodeToString(data))
             }
             val result = RustCore.callOrNull("torrent.verifyPiece", args)

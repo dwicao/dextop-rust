@@ -92,11 +92,12 @@ object WebDebugLogger {
     fun log(category: String, message: String, force: Boolean = false) {
         if (!force && !_enabled.value) return
         val cleanMsg = if (RustCore.available) {
-            RustCore.callString(
-                "log.truncate",
-                JSONObject().put("raw", sanitizeMessage(message)).put("max", 1200),
-                "result"
-            )
+            val args = JSONObject().apply {
+                put("raw", message)
+                put("max", 1200)
+            }
+            val result = RustCore.callOrNull("log.cleanMessage", args)
+            result?.optString("result") ?: sanitizeMessage(message).take(1200)
         } else {
             sanitizeMessage(message).take(1200)
         }

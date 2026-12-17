@@ -1106,10 +1106,15 @@ class AdblockManager(context: Context) {
         when (json.optString("type")) {
             "blocked" -> {
                 if (json.optBoolean("isPrivate", false)) return
-                val pageHost = AdblockRuleMatcher.normalizeHost(json.optString("pageHost")) ?: "global"
-                val blockedHost = json.optString("blockedHost").ifBlank { "tracker" }
                 val resourceType = json.optString("resourceType").ifBlank { "other" }
-                recordBlockedHit(pageHost, blockedHost, resourceType, isTracker = false, isFingerprinting = false)
+                val ev = resolveBlockedEvent(
+                    pageUrl = null,
+                    pageHostRaw = json.optString("pageHost"),
+                    blockedHostRaw = json.optString("blockedHost").ifBlank { "tracker" },
+                    normalizeBlocked = false,
+                    resourceType = resourceType
+                )
+                recordBlockedHit(ev.pageHost, ev.blockedHost, ev.deltaBytes, ev.deltaTimeMs, isTracker = false, isFingerprinting = false)
             }
             "webDebugLog" -> {
                 if (json.optBoolean("isPrivate", false)) return
@@ -1132,9 +1137,14 @@ class AdblockManager(context: Context) {
             }
             "fingerprintingBlocked" -> {
                 if (json.optBoolean("isPrivate", false)) return
-                val pageHost = AdblockRuleMatcher.normalizeHost(json.optString("pageHost")) ?: "global"
-                val vector = json.optString("vector").ifBlank { "fp-shield" }
-                recordBlockedHit(pageHost, vector, "fingerprinting", isTracker = true, isFingerprinting = true)
+                val ev = resolveBlockedEvent(
+                    pageUrl = null,
+                    pageHostRaw = json.optString("pageHost"),
+                    blockedHostRaw = json.optString("vector").ifBlank { "fp-shield" },
+                    normalizeBlocked = false,
+                    resourceType = "fingerprinting"
+                )
+                recordBlockedHit(ev.pageHost, ev.blockedHost, ev.deltaBytes, ev.deltaTimeMs, isTracker = true, isFingerprinting = true)
             }
             "favicon" -> {
                 if (json.optBoolean("isPrivate", false)) return
@@ -1247,15 +1257,74 @@ class AdblockManager(context: Context) {
     }
 
     fun recordNativeBlock(pageUrl: String?, blockedUrl: String) {
-        val pageHost = AdblockRuleMatcher.normalizeHost(pageUrl) ?: "global"
-        val blockedHost = AdblockRuleMatcher.normalizeHost(blockedUrl) ?: blockedUrl
-        recordBlockedHit(pageHost, blockedHost, "native-tracker", isTracker = true, isFingerprinting = false)
+        val ev = resolveBlockedEvent(
+            pageUrl = pageUrl,
+            pageHostRaw = null,
+            blockedHostRaw = blockedUrl,
+            normalizeBlocked = true,
+            resourceType = "native-tracker"
+        )
+        recordBlockedHit(ev.pageHost, ev.blockedHost, ev.deltaBytes, ev.deltaTimeMs, isTracker = true, isFingerprinting = false)
+    }
+
+    private data class BlockedEventResolved(
+        val pageHost: String,
+        val blockedHost: String,
+        val deltaBytes: Long,
+        val deltaTimeMs: Long
+    )
+
+    // One JNI round-trip resolves page host + blocked host + savings estimates
+    // (previously up to 4 calls per blocked resource).
+    private fun resolveBlockedEvent(
+        pageUrl: String?,
+        pageHostRaw: String?,
+        blockedHostRaw: String,
+        normalizeBlocked: Boolean,
+        resourceType: String?
+    ): BlockedEventResolved {
+        if (RustCore.available) {
+            val result = runCatching {
+                RustCore.call(
+                    "adblock.blockedEvent",
+                    JSONObject()
+                        .put("pageUrl", pageUrl ?: JSONObject.NULL)
+                        .put("pageHost", pageHostRaw ?: JSONObject.NULL)
+                        .put("blockedHost", blockedHostRaw)
+                        .put("normalizeBlocked", normalizeBlocked)
+                        .put("resourceType", resourceType ?: JSONObject.NULL)
+                )
+            }.getOrNull()
+            if (result != null) {
+                return BlockedEventResolved(
+                    pageHost = if (result.isNull("pageHost")) "global" else result.optString("pageHost"),
+                    blockedHost = result.optString("blockedHost", blockedHostRaw),
+                    deltaBytes = result.optLong("deltaBytes"),
+                    deltaTimeMs = result.optLong("deltaTimeMs")
+                )
+            }
+        }
+        return BlockedEventResolved(
+            pageHost = (if (pageHostRaw != null) {
+                AdblockRuleMatcher.normalizeHost(pageHostRaw)
+            } else {
+                AdblockRuleMatcher.normalizeHost(pageUrl)
+            }) ?: "global",
+            blockedHost = if (normalizeBlocked) {
+                AdblockRuleMatcher.normalizeHost(blockedHostRaw) ?: blockedHostRaw
+            } else {
+                blockedHostRaw
+            },
+            deltaBytes = AdblockRuleMatcher.estimateBytesSaved(resourceType),
+            deltaTimeMs = AdblockRuleMatcher.estimateTimeSavedMs(resourceType)
+        )
     }
 
     private fun recordBlockedHit(
         pageHost: String,
         blockedHost: String,
-        resourceType: String?,
+        deltaBytes: Long,
+        deltaTimeMs: Long,
         isTracker: Boolean,
         isFingerprinting: Boolean
     ) {
@@ -1280,9 +1349,6 @@ class AdblockManager(context: Context) {
                 topDomainCounts.keys.retainAll(keepKeys)
             }
         }
-
-        val deltaBytes = AdblockRuleMatcher.estimateBytesSaved(resourceType)
-        val deltaTimeMs = AdblockRuleMatcher.estimateTimeSavedMs(resourceType)
 
         // Keep lifetime counters in a mutable accumulator; only push to the StateFlow (which
         // triggers UI recomposition) at most ~4 times per second to avoid jank on busy pages.

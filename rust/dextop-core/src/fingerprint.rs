@@ -63,15 +63,18 @@ pub fn is_valid_seed(seed: Option<&str>) -> bool {
     }
 }
 
-pub fn normalize_timezone_id(raw: Option<&str>, available_ids: &[String]) -> String {
+/// Normalizes against the embedded IANA list (`crate::timezones`) instead of
+/// a caller-supplied ID array: previously every call serialized Android's
+/// ~600 `TimeZone.getAvailableIDs()` over JNI just to match one string.
+pub fn normalize_timezone_id(raw: Option<&str>) -> String {
     let trimmed = raw.unwrap_or("").trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    available_ids
+    crate::timezones::AVAILABLE_TIMEZONE_IDS
         .iter()
         .find(|id| id.eq_ignore_ascii_case(trimmed))
-        .cloned()
+        .map(|id| id.to_string())
         .unwrap_or_default()
 }
 
@@ -758,10 +761,11 @@ mod tests {
         assert!(!is_valid_seed(Some("bad-seed")));
         assert_eq!(normalize_locale_tag(Some("en_us")), "en-US");
         assert_eq!(normalize_locale_tag(Some("12345")), "");
-        let ids = vec!["America/New_York".to_string()];
         assert_eq!(
-            normalize_timezone_id(Some("america/new_york"), &ids),
+            normalize_timezone_id(Some("america/new_york")),
             "America/New_York"
         );
+        assert_eq!(normalize_timezone_id(Some("Not/AZone")), "");
+        assert_eq!(normalize_timezone_id(Some("  Asia/Jakarta ")), "Asia/Jakarta");
     }
 }

@@ -681,6 +681,17 @@ impl PiecePicker {
         }
     }
 
+    /// Batched HAVE application: identical per-piece accounting to repeated
+    /// [`Self::on_have`] calls under one lock acquisition.
+    pub fn on_have_batch(&self, pieces: &[i64]) {
+        let mut g = self.inner.lock().unwrap();
+        for &piece in pieces {
+            if piece >= 0 && (piece as usize) < g.piece_count {
+                g.availability[piece as usize] += 1;
+            }
+        }
+    }
+
     pub fn on_peer_pieces_gone(&self, pieces: &HashSet<i64>) {
         let mut g = self.inner.lock().unwrap();
         for &piece in pieces {
@@ -753,6 +764,15 @@ impl PiecePicker {
         } else {
             None
         }
+    }
+
+    /// Pick + acquire atomically under one lock: replaces the Kotlin
+    /// pick-then-acquire pair (two JNI round-trips and a race window where
+    /// another peer could take the piece in between).
+    pub fn pick_set_acquire(&self, have_pieces: &HashSet<i64>) -> Option<i64> {
+        let picked = self.pick_set(have_pieces)?;
+        self.acquire_in_flight(picked);
+        Some(picked)
     }
 
     pub fn pick_bitfield(&self, peer_has: &[bool]) -> Option<i64> {
@@ -1080,12 +1100,12 @@ pub fn extended_message_frame(extended_id: u8, payload_after_id: &[u8]) -> Vec<u
     out
 }
 
-pub fn verify_piece(piece_hashes: &[Vec<u8>], piece_index: i64, data: &[u8]) -> bool {
-    if piece_index < 0 || piece_index as usize >= piece_hashes.len() {
-        return false;
-    }
+/// Verifies one piece against its expected SHA-1 hash. Passing a single
+/// hash (instead of the whole piece-hash list) keeps the JNI payload O(1)
+/// per verification instead of O(piece count).
+pub fn verify_piece_single(expected_hash: &[u8], data: &[u8]) -> bool {
     let digest = crate::sha1::sha1(data);
-    digest.as_slice() == piece_hashes[piece_index as usize].as_slice()
+    digest.as_slice() == expected_hash
 }
 
 /// Java `String.hashCode` over UTF-16 code units.
@@ -1216,11 +1236,9 @@ mod tests {
     #[test]
     fn torrent_pure_helpers() {
         let hash = crate::sha1::sha1(b"abc");
-        let hashes: Vec<Vec<u8>> = vec![hash.to_vec()];
-        assert!(super::verify_piece(&hashes, 0, b"abc"));
-        assert!(!super::verify_piece(&hashes, 0, b"abd"));
-        assert!(!super::verify_piece(&hashes, 5, b"abc"));
-        assert!(!super::verify_piece(&hashes, -1, b"abc"));
+        assert!(super::verify_piece_single(&hash, b"abc"));
+        assert!(!super::verify_piece_single(&hash, b"abd"));
+        assert!(!super::verify_piece_single(&[], b"abc"));
         // Java hashCode("abc") = 96354
         assert_eq!(super::java_string_hash_code("abc"), 96354);
         assert_eq!(super::synthetic_download_id("abc"), -96355);
@@ -1485,6 +1503,20 @@ mod tests {
         let err = parse_metainfo(&bytes).unwrap_err();
         assert!(err.contains("Piece hash count"), "unexpected error: {err}");
         global.clear();
+    }
+
+    #[test]
+    fn piece_picker_batch_have_and_pick_acquire() {
+        let picker = PiecePicker::new(4, vec![true, true, true, true]).unwrap();
+        picker.on_have_batch(&[0, 1, 1, 2]);
+        // Availability: piece0=1, piece1=2, piece2=1, piece3=0.
+        let have: HashSet<i64> = [0, 1, 2, 3].into_iter().collect();
+        // Rarest fresh first (piece 3, avail 0), acquired atomically.
+        assert_eq!(picker.pick_set_acquire(&have), Some(3));
+        // Next pick skips in-flight piece 3, takes avail-1 piece (0 before 2).
+        assert_eq!(picker.pick_set_acquire(&have), Some(0));
+        picker.on_have_batch(&[]);
+        assert_eq!(picker.pick_set(&have), Some(2));
     }
 
     #[test]

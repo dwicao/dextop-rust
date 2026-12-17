@@ -19,13 +19,14 @@ pub mod sha1;
 pub mod sha256;
 pub mod sponsorblock;
 pub mod tabs;
+pub mod timezones;
 pub mod torrent;
 pub mod update;
 pub mod url_resolver;
 pub mod url_rewriter;
 pub mod workspace;
 
-pub const CORE_VERSION: &str = "1.2.0";
+pub const CORE_VERSION: &str = "1.3.0";
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -433,6 +434,21 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         "adblock.estimateTimeSavedMs" => Ok(json!({
             "result": adblock::estimate_time_saved_ms(arg_opt_str(args, "resourceType").as_deref())
         })),
+        "adblock.blockedEvent" => {
+            let ev = adblock::blocked_event(
+                arg_opt_str(args, "pageUrl").as_deref(),
+                arg_opt_str(args, "pageHost").as_deref(),
+                &arg_str(args, "blockedHost")?,
+                arg_bool(args, "normalizeBlocked"),
+                arg_opt_str(args, "resourceType").as_deref(),
+            );
+            Ok(json!({
+                "pageHost": ev.page_host,
+                "blockedHost": ev.blocked_host,
+                "deltaBytes": ev.delta_bytes,
+                "deltaTimeMs": ev.delta_time_ms
+            }))
+        }
         "adblock.formatDataSaved" => Ok(json!({
             "result": adblock::format_data_saved(arg_i64(args, "bytes")?)
         })),
@@ -837,6 +853,10 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             get_picker(args)?.on_have(arg_i64(args, "piece")?);
             Ok(json!({"result": true}))
         }
+        "picker.onHaveBatch" => {
+            get_picker(args)?.on_have_batch(&i64_array_arg(args, "pieces"));
+            Ok(json!({"result": true}))
+        }
         "picker.onPeerPiecesGone" => {
             let picker = get_picker(args)?;
             let pieces: HashSet<i64> = args
@@ -883,6 +903,15 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
                 .unwrap_or_default();
             Ok(json!({"piece": picker.pick_set(&pieces).unwrap_or(-1)}))
+        }
+        "picker.pickSetAcquire" => {
+            let picker = get_picker(args)?;
+            let pieces: HashSet<i64> = args
+                .get("pieces")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+                .unwrap_or_default();
+            Ok(json!({"piece": picker.pick_set_acquire(&pieces).unwrap_or(-1)}))
         }
         "picker.pickBitfield" => {
             let picker = get_picker(args)?;
@@ -1103,16 +1132,9 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         "fingerprint.isValidSeed" => Ok(json!({
             "result": fingerprint::is_valid_seed(arg_opt_str(args, "seed").as_deref())
         })),
-        "fingerprint.normalizeTimezone" => {
-            let available: Vec<String> = args
-                .get("available")
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-                .unwrap_or_default();
-            Ok(json!({
-                "result": fingerprint::normalize_timezone_id(arg_opt_str(args, "raw").as_deref(), &available)
-            }))
-        }
+        "fingerprint.normalizeTimezone" => Ok(json!({
+            "result": fingerprint::normalize_timezone_id(arg_opt_str(args, "raw").as_deref())
+        })),
         "fingerprint.normalizeLocale" => Ok(json!({
             "result": fingerprint::normalize_locale_tag(arg_opt_str(args, "raw").as_deref())
         })),
@@ -1178,6 +1200,9 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         })),
         "log.truncate" => Ok(json!({
             "result": logging::truncate_chars(&arg_str(args, "raw")?, arg_i64_default(args, "max", 1200) as usize)
+        })),
+        "log.cleanMessage" => Ok(json!({
+            "result": logging::clean_message(&arg_str(args, "raw")?, arg_i64_default(args, "max", 1200) as usize)
         })),
         "log.formatHms" => Ok(json!({
             "result": logging::format_hms(arg_i64(args, "epochMs")?, arg_i64(args, "offsetMs")?)
@@ -1606,11 +1631,6 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             }))
         }
         "repo.normalizeProfile" => {
-            let tz_available: Vec<String> = args
-                .get("tzAvailable")
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-                .unwrap_or_default();
             let n = repo::normalize_profile_decision(
                 &arg_str(args, "id").unwrap_or_default(),
                 &arg_str(args, "name").unwrap_or_default(),
@@ -1619,7 +1639,6 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 &arg_str(args, "timezone").unwrap_or_default(),
                 &arg_str(args, "locale").unwrap_or_default(),
                 &arg_str(args, "seed").unwrap_or_default(),
-                &tz_available,
             );
             Ok(json!({
                 "safeId": n.safe_id,
@@ -1630,22 +1649,14 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 "seedValid": n.seed_valid
             }))
         }
-        "repo.requiresRestart" => {
-            let tz_available: Vec<String> = args
-                .get("tzAvailable")
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-                .unwrap_or_default();
-            Ok(json!({
-                "result": repo::requires_restart_for_coherence(
-                    &arg_str(args, "targetTz")?,
-                    &arg_str(args, "bootTz")?,
-                    &arg_str(args, "targetScreen")?,
-                    &arg_str(args, "bootScreen")?,
-                    &tz_available
-                )
-            }))
-        }
+        "repo.requiresRestart" => Ok(json!({
+            "result": repo::requires_restart_for_coherence(
+                &arg_str(args, "targetTz")?,
+                &arg_str(args, "bootTz")?,
+                &arg_str(args, "targetScreen")?,
+                &arg_str(args, "bootScreen")?,
+            )
+        })),
         "repo.savedProxyUpsert" => {
             let existing_raw: Vec<(String, String, i64, String)> = args
                 .get("existing")
@@ -1878,21 +1889,9 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         })),
 
         "torrent.verifyPiece" => {
-            let hashes: Vec<Vec<u8>> = args
-                .get("hashes")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .map(|x| {
-                            x.as_str()
-                                .and_then(|s| b64_decode(s).ok())
-                                .unwrap_or_default()
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let expected = base64_arg(args, "hash")?;
             Ok(json!({
-                "result": torrent::verify_piece(&hashes, arg_i64(args, "index")?, &base64_arg(args, "data")?)
+                "result": torrent::verify_piece_single(&expected, &base64_arg(args, "data")?)
             }))
         }
         "torrent.syntheticId" => Ok(json!({
