@@ -2428,18 +2428,20 @@ mod jni_bridge {
             let mut payload_bytes: Vec<u8> = Vec::new();
             if !payload.is_null() {
                 let len = env.get_array_length(&payload)? as usize;
-                payload_bytes.resize(len, 0);
                 if len > 0 {
-                    env.get_byte_array_region(&payload, 0, &mut payload_bytes)?;
+                    let mut buf = vec![0i8; len];
+                    env.get_byte_array_region(&payload, 0, &mut buf)?;
+                    payload_bytes = buf.iter().map(|&b| b as u8).collect();
                 }
             }
             let out = match crate::dispatch_binary(&method_text, &args, &payload_bytes) {
                 Ok(bytes) => bytes,
                 Err(_) => return Ok(std::ptr::null_mut()),
             };
-            let arr = env.new_byte_array(out.len() as i32)?;
+            let arr = env.new_byte_array(out.len())?;
             if !out.is_empty() {
-                env.set_byte_array_region(&arr, 0, &out)?;
+                let out_i8: Vec<i8> = out.iter().map(|&b| b as i8).collect();
+                env.set_byte_array_region(&arr, 0, &out_i8)?;
             }
             Ok(arr.as_raw() as jni::sys::jbyteArray)
         })
