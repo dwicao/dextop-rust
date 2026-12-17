@@ -18,6 +18,7 @@ pub mod repo;
 pub mod sha1;
 pub mod sha256;
 pub mod sponsorblock;
+pub mod store;
 pub mod tabs;
 pub mod timezones;
 pub mod torrent;
@@ -276,6 +277,31 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             "version": CORE_VERSION,
             "core": "dextop-core/1.0.0",
         })),
+
+        // Store (Rust-owned persistence; see store.rs)
+        "store.init" => Ok(json!({"result": store::init(&arg_str(args, "dir")?)})),
+        "store.read" => {
+            let name = arg_str(args, "name")?;
+            Ok(json!({"json": store::doc_read(&name)?}))
+        }
+        "store.write" => {
+            let name = arg_str(args, "name")?;
+            let doc = args.get("json").cloned().unwrap_or(Value::Null);
+            Ok(json!({"result": store::doc_write(&name, &doc)?}))
+        }
+        "store.stat" => {
+            let name = arg_str(args, "name")?;
+            store::stat_json(&name)
+        }
+        "store.delete" => {
+            let name = arg_str(args, "name")?;
+            Ok(json!({"result": store::delete(&name)?}))
+        }
+        "store.importFile" => {
+            let name = arg_str(args, "name")?;
+            let path = arg_str(args, "path")?;
+            Ok(json!({"result": store::import_file(&name, &path)?}))
+        }
 
         // URL
         "url.rewriteDesktop" => Ok(json!({
@@ -2138,6 +2164,17 @@ pub fn dispatch_binary(method: &str, args: &Value, payload: &[u8]) -> Result<Vec
         }
         "torrent.bencodeEncode" | "torrent.trackerConnectRequest" => {
             binary_out(method, args, "dataB64")
+        }
+        "store.readText" => {
+            let name = arg_str(args, "name")?;
+            store::text_read(&name)?
+                .map(|s| s.into_bytes())
+                .ok_or_else(|| "store entry missing".to_string())
+        }
+        "store.writeText" => {
+            let name = arg_str(args, "name")?;
+            let text = std::str::from_utf8(payload).map_err(|_| "payload not UTF-8".to_string())?;
+            Ok(vec![store::text_write(&name, text)? as u8])
         }
         "proxy.socks5Greeting"
         | "proxy.socks5Auth"

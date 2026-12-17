@@ -91,7 +91,7 @@ class BrowserRepository(
     }
 
     private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        RustStore.sharedPrefs(context.applicationContext, PREFS_NAME)
     private val downloadsLock = Any()
     private val persistExecutor = Executors.newSingleThreadExecutor()
 

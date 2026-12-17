@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import com.dextop.rust.BuildConfig
 import com.dextop.rust.RustCore
+import com.dextop.rust.data.RustStore
 import com.dextop.rust.crash.CrashLogger
 import com.dextop.rust.crash.WebDebugLogger
 import com.dextop.rust.profiles.BrowserProfile
@@ -485,11 +486,10 @@ class AdblockManager(context: Context) {
          * allowing TZ & Locale to be exported to ICU/SpiderMonkey natively across main and :tab processes.
          */
         fun readStartupEnv(context: Context): StartupFingerprintEnv {
-            val file = File(context.applicationContext.filesDir, STARTUP_PROPS_FILE)
-            if (!file.exists()) return StartupFingerprintEnv()
+            val text = RustStore.readStartupPropsText(context) ?: return StartupFingerprintEnv()
             return runCatching {
                 val props = Properties()
-                file.inputStream().use { props.load(it) }
+                props.load(java.io.StringReader(text))
                 StartupFingerprintEnv(
                     timezoneOverride = FingerprintProfileEngine.normalizeTimezoneId(
                         props.getProperty("timezoneOverride")
@@ -509,7 +509,7 @@ class AdblockManager(context: Context) {
     private val appContext: Context = context.applicationContext
 
     private val prefs: SharedPreferences =
-        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        RustStore.sharedPrefs(appContext, PREFS_NAME)
 
     // Declared BEFORE _status: property initializers run in textual order, and any code
     // reached during _status initialization must not read still-uninitialized properties.
@@ -1045,15 +1045,16 @@ class AdblockManager(context: Context) {
         screenPresetName: String = _status.value.screenPreset.name
     ) {
         runCatching {
-            val file = File(appContext.filesDir, STARTUP_PROPS_FILE)
             val props = Properties()
-            if (file.exists()) {
-                runCatching { file.inputStream().use { props.load(it) } }
+            RustStore.readStartupPropsText(appContext)?.let { text ->
+                runCatching { props.load(java.io.StringReader(text)) }
             }
             props.setProperty("timezoneOverride", timezone)
             props.setProperty("localeOverride", locale)
             props.setProperty("screenPreset", screenPresetName)
-            file.outputStream().use { props.store(it, "Dextop startup fingerprint env") }
+            val sw = java.io.StringWriter()
+            props.store(sw, "Dextop startup fingerprint env")
+            RustStore.writeText(RustStore.STARTUP_PROPS_NAME, sw.toString())
         }
     }
 

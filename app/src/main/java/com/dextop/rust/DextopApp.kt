@@ -17,6 +17,7 @@ import com.dextop.rust.agent.McpProtocol
 import com.dextop.rust.crash.CrashLogger
 import com.dextop.rust.crash.WebDebugLogger
 import com.dextop.rust.data.BrowserRepository
+import com.dextop.rust.data.RustStore
 import com.dextop.rust.data.MultiConnectionDownloader
 import com.dextop.rust.dex.DexEnvironment
 import com.dextop.rust.dex.DexState
@@ -86,6 +87,10 @@ class DextopApp : Application() {
         } catch (t: Throwable) {
             WebDebugLogger.log("RustCore", "probe failed: ${t.message}")
         }
+
+        // Rust-owned persistence must be ready before any repository or
+        // startup-env reader touches it (including in child processes).
+        RustStore.init(this)
 
         // Apply profile timezone before child (:tab / :isolatedTab) processes or Gecko ICU initialize.
         val startupEnv = AdblockManager.readStartupEnv(this)

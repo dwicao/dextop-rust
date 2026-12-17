@@ -6,6 +6,7 @@ import com.dextop.rust.RustCore
 import com.dextop.rust.adblock.AdblockStatus
 import com.dextop.rust.adblock.FingerprintProfileEngine
 import com.dextop.rust.adblock.ScreenProfilePreset
+import com.dextop.rust.data.RustStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -66,11 +67,11 @@ class ProfileManager(
         }
 
         fun readStartupScreenPreset(context: Context): ScreenProfilePreset {
-            val file = File(context.applicationContext.filesDir, STARTUP_PROPS_FILE)
-            if (!file.exists()) return ScreenProfilePreset.DEVICE_DEX
+            val text = RustStore.readStartupPropsText(context)
+                ?: return ScreenProfilePreset.DEVICE_DEX
             return runCatching {
                 val props = Properties()
-                file.inputStream().use { props.load(it) }
+                props.load(java.io.StringReader(text))
                 ScreenProfilePreset.fromStored(props.getProperty("screenPreset"))
             }.getOrDefault(ScreenProfilePreset.DEVICE_DEX)
         }
@@ -78,7 +79,7 @@ class ProfileManager(
 
     private val appContext = context.applicationContext
     private val prefs: SharedPreferences =
-        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        RustStore.sharedPrefs(appContext, PREFS_NAME)
     private val lock = Any()
 
     private val _profiles = MutableStateFlow<List<BrowserProfile>>(emptyList())
@@ -440,14 +441,15 @@ class ProfileManager(
 
     private fun persistStartupEnvForProfile(profile: BrowserProfile) {
         runCatching {
-            val file = File(appContext.filesDir, STARTUP_PROPS_FILE)
             val props = Properties().apply {
                 setProperty("timezoneOverride", profile.timezoneOverride)
                 setProperty("localeOverride", profile.localeOverride)
                 setProperty("screenPreset", profile.screenPreset.name)
                 setProperty("activeProfileId", profile.id)
             }
-            file.outputStream().use { props.store(it, "Dextop active profile startup env") }
+            val sw = java.io.StringWriter()
+            props.store(sw, "Dextop active profile startup env")
+            RustStore.writeText(RustStore.STARTUP_PROPS_NAME, sw.toString())
         }
     }
 

@@ -1,0 +1,338 @@
+package com.dextop.rust.data
+
+import android.content.Context
+import android.content.SharedPreferences
+import com.dextop.rust.RustCore
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+
+/**
+ * Rust-owned persistence (Tier 2).
+ *
+ * [init] hands the app files directory to the Rust store once; preference
+ * documents and text blobs then live as atomic JSON/text files under
+ * `<filesDir>/dextop-store/` managed by `dextop-core::store`. The
+ * [sharedPrefs] facade is a drop-in `SharedPreferences` replacement backed
+ * by a Rust document (in-memory map + write-behind single-thread executor,
+ * mirroring `apply()` semantics). On first use a legacy SharedPreferences
+ * file's contents are imported into the Rust document; the legacy file is
+ * left untouched as a rollback safety net. When the native store is
+ * unavailable (e.g. plain JVM tests) the facade degrades to in-memory only.
+ */
+object RustStore {
+
+    @Volatile
+    private var ready = false
+    private val initLock = Any()
+    private val docCache = ConcurrentHashMap<String, JSONObject>()
+    private val prefInstances = ConcurrentHashMap<String, SharedPreferences>()
+    private val importsDone = ConcurrentHashMap.newKeySet<String>()
+    private val writer = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "rust-store-writer").apply { isDaemon = true }
+    }
+
+    fun init(context: Context) {
+        if (ready) return
+        synchronized(initLock) {
+            if (ready || !RustCore.available) return
+            val dir = context.applicationContext.filesDir
+            val ok = runCatching {
+                RustCore.callBool("store.init", JSONObject().put("dir", dir.absolutePath))
+            }.getOrDefault(false)
+            ready = ok
+        }
+    }
+
+    fun isReady(): Boolean = ready && RustCore.available
+
+    private fun sanitize(raw: String): String = buildString(raw.length) {
+        for (c in raw) append(if (c.isLetterOrDigit() || c == '.' || c == '_' || c == '-') c else '_')
+    }
+
+    fun sharedPrefs(context: Context, name: String): SharedPreferences {
+        val docName = "prefs_" + sanitize(name) + ".json"
+        prefInstances[docName]?.let { return it }
+        val created = createSharedPrefs(context, docName, name)
+        prefInstances[docName] = created
+        return created
+    }
+
+    private fun createSharedPrefs(context: Context, docName: String, legacyName: String): SharedPreferences {
+        if (!isReady()) return RustSharedPreferences(docName, emptyMap(), persistent = false)
+        val existing = readDoc(docName)
+        if (existing != null) {
+            return RustSharedPreferences(docName, jsonToMap(existing), persistent = true)
+        }
+        val legacyAll = runCatching {
+            context.applicationContext.getSharedPreferences(legacyName, Context.MODE_PRIVATE).all
+        }.getOrNull()
+        val imported = legacyAll.orEmpty().mapValues { (_, v) -> normalizeValue(v) }.filterValues { it != null }
+        val prefs = RustSharedPreferences(docName, imported, persistent = true)
+        if (imported.isNotEmpty()) {
+            writeDoc(docName, prefs.snapshotJson(), sync = true)
+        }
+        return prefs
+    }
+
+    internal fun normalizeValue(v: Any?): Any? = when (v) {
+        null -> null
+        is Set<*> -> LinkedHashSet(v.map { it.toString() })
+        is JSONArray -> LinkedHashSet(List(v.length()) { i -> v.optString(i) })
+        is JSONObject -> null
+        else -> v
+    }
+
+    internal fun jsonToMap(doc: JSONObject): Map<String, Any?> {
+        val out = LinkedHashMap<String, Any?>()
+        for (key in doc.keys()) {
+            val v = doc.opt(key) ?: continue
+            if (v === JSONObject.NULL) continue
+            val normalized = normalizeValue(v)
+            if (normalized != null) out[key] = normalized
+        }
+        return out
+    }
+
+    fun readDoc(name: String): JSONObject? {
+        docCache[name]?.let { return it }
+        if (!isReady()) return null
+        val result = RustCore.callOrNull("store.read", JSONObject().put("name", name)) ?: return null
+        val json = result.opt("json") as? JSONObject ?: return null
+        docCache[name] = json
+        return json
+    }
+
+    /** Persists [doc]; async unless [sync], which waits for the write. */
+    fun writeDoc(name: String, doc: JSONObject, sync: Boolean = false): Boolean {
+        docCache[name] = doc
+        if (!isReady()) return false
+        val task = writer.submit<Boolean> {
+            runCatching {
+                val result = RustCore.callOrNull(
+                    "store.write",
+                    JSONObject().put("name", name).put("json", doc)
+                )
+                result?.optBoolean("result") ?: false
+            }.getOrDefault(false)
+        }
+        return if (sync) runCatching { task.get() }.getOrDefault(false) else true
+    }
+
+    // --- text blobs (filter caches, startup props) via the binary channel ---
+
+    fun readText(name: String): String? {
+        if (!isReady()) return null
+        val bytes = RustCore.callBinaryOrNull("store.readText", JSONObject().put("name", name))
+            ?: return null
+        return String(bytes, Charsets.UTF_8)
+    }
+
+    fun writeText(name: String, text: String): Boolean {
+        if (!isReady()) return false
+        val out = RustCore.callBinaryOrNull(
+            "store.writeText",
+            JSONObject().put("name", name),
+            text.toByteArray(Charsets.UTF_8)
+        )
+        return out != null && out.isNotEmpty() && out[0].toInt() != 0
+    }
+
+    /** (sizeBytes, mtimeMs) or null when absent. */
+    fun stat(name: String): Pair<Long, Long>? {
+        if (!isReady()) return null
+        val result = RustCore.callOrNull("store.stat", JSONObject().put("name", name)) ?: return null
+        val size = result.optLong("size", -1L)
+        if (size < 0L) return null
+        return size to result.optLong("mtimeMs", 0L)
+    }
+
+    fun delete(name: String): Boolean {
+        if (!isReady()) return false
+        val result = RustCore.callOrNull("store.delete", JSONObject().put("name", name))
+        return result?.optBoolean("result") ?: false
+    }
+
+    /** One-time legacy file import: copies [fromPath] in when absent. */
+    fun importFileOnce(name: String, fromPath: String) {
+        if (!importsDone.add(name)) return
+        if (!isReady()) return
+        runCatching {
+            RustCore.callOrNull(
+                "store.importFile",
+                JSONObject().put("name", name).put("path", fromPath)
+            )
+        }
+    }
+
+    /** Blocks until queued async writes have been handed to Rust. */
+    fun awaitIdle() {
+        runCatching { writer.submit { }.get() }
+    }
+
+    const val STARTUP_PROPS_NAME = "startup_props.properties"
+    const val STARTUP_PROPS_FILE_LEGACY = "fingerprint_startup.properties"
+
+    /**
+     * Startup fingerprint properties text (timezone/locale/screen preset),
+     * from the Rust store with one-time legacy file import and legacy-file
+     * fallback. Returns null when nothing was ever persisted.
+     */
+    fun readStartupPropsText(context: Context): String? {
+        readText(STARTUP_PROPS_NAME)?.let { return it }
+        val legacy = File(context.applicationContext.filesDir, STARTUP_PROPS_FILE_LEGACY)
+        if (!legacy.exists()) return null
+        importFileOnce(STARTUP_PROPS_NAME, legacy.absolutePath)
+        readText(STARTUP_PROPS_NAME)?.let { return it }
+        return runCatching { legacy.readText(Charsets.UTF_8) }.getOrNull()
+    }
+}
+
+/**
+ * `SharedPreferences` backed by a Rust store document. Reads come from the
+ * in-memory map; `apply()` writes behind on RustStore's single writer
+ * thread, `commit()` waits for the write and reports success.
+ */
+class RustSharedPreferences internal constructor(
+    private val docName: String,
+    initial: Map<String, Any?>,
+    private val persistent: Boolean
+) : SharedPreferences {
+
+    private val lock = Any()
+    private val data = ConcurrentHashMap<String, Any>()
+    private val listeners = CopyOnWriteArrayList<SharedPreferences.OnSharedPreferenceChangeListener>()
+
+    init {
+        for ((k, v) in initial) {
+            val normalized = RustStore.normalizeValue(v) ?: continue
+            data[k] = normalized
+        }
+    }
+
+    fun snapshotJson(): JSONObject {
+        val obj = JSONObject()
+        for ((k, v) in data) {
+            obj.put(k, if (v is Set<*>) JSONArray(v.toList()) else v)
+        }
+        return obj
+    }
+
+    override fun getAll(): MutableMap<String, *> {
+        val out = HashMap<String, Any>()
+        for ((k, v) in data) out[k] = if (v is Set<*>) LinkedHashSet(v) else v
+        return out
+    }
+
+    override fun getString(key: String, defValue: String?): String? =
+        data[key] as? String ?: defValue
+
+    @Suppress("UNCHECKED_CAST")
+    override fun getStringSet(key: String, defValues: MutableSet<String>?): MutableSet<String>? {
+        val v = data[key] as? Set<String> ?: return defValues
+        return LinkedHashSet(v)
+    }
+
+    override fun getInt(key: String, defValue: Int): Int =
+        (data[key] as? Number)?.toInt() ?: defValue
+
+    override fun getLong(key: String, defValue: Long): Long =
+        (data[key] as? Number)?.toLong() ?: defValue
+
+    override fun getFloat(key: String, defValue: Float): Float =
+        (data[key] as? Number)?.toFloat() ?: defValue
+
+    override fun getBoolean(key: String, defValue: Boolean): Boolean =
+        data[key] as? Boolean ?: defValue
+
+    override fun contains(key: String): Boolean = data.containsKey(key)
+
+    override fun edit(): SharedPreferences.Editor = RustEditor()
+
+    override fun registerOnSharedPreferenceChangeListener(
+        listener: SharedPreferences.OnSharedPreferenceChangeListener
+    ) {
+        listeners.add(listener)
+    }
+
+    override fun unregisterOnSharedPreferenceChangeListener(
+        listener: SharedPreferences.OnSharedPreferenceChangeListener
+    ) {
+        listeners.remove(listener)
+    }
+
+    private inner class RustEditor : SharedPreferences.Editor {
+        private val staged = LinkedHashMap<String, Any?>()
+        private var clearAll = false
+
+        override fun putString(key: String, value: String?): SharedPreferences.Editor {
+            staged[key] = value; return this
+        }
+
+        override fun putStringSet(key: String, values: MutableSet<String>?): SharedPreferences.Editor {
+            staged[key] = values?.let { LinkedHashSet(it) }; return this
+        }
+
+        override fun putInt(key: String, value: Int): SharedPreferences.Editor {
+            staged[key] = value; return this
+        }
+
+        override fun putLong(key: String, value: Long): SharedPreferences.Editor {
+            staged[key] = value; return this
+        }
+
+        override fun putFloat(key: String, value: Float): SharedPreferences.Editor {
+            staged[key] = value; return this
+        }
+
+        override fun putBoolean(key: String, value: Boolean): SharedPreferences.Editor {
+            staged[key] = value; return this
+        }
+
+        override fun remove(key: String): SharedPreferences.Editor {
+            staged[key] = null; return this
+        }
+
+        override fun clear(): SharedPreferences.Editor {
+            clearAll = true; staged.clear(); return this
+        }
+
+        override fun commit(): Boolean = finish(sync = true)
+
+        override fun apply() {
+            finish(sync = false)
+        }
+
+        private fun finish(sync: Boolean): Boolean {
+            val changed = ArrayList<String>()
+            val snapshot: JSONObject
+            synchronized(lock) {
+                if (clearAll) {
+                    changed.addAll(data.keys)
+                    data.clear()
+                }
+                for ((k, v) in staged) {
+                    if (v == null) {
+                        if (data.remove(k) != null) changed.add(k)
+                    } else {
+                        if (data[k] != v) changed.add(k)
+                        data[k] = v
+                    }
+                }
+                snapshot = snapshotJson()
+            }
+            staged.clear()
+            clearAll = false
+            val ok = if (persistent) RustStore.writeDoc(docName, snapshot, sync = sync) else true
+            if (changed.isNotEmpty()) {
+                for (listener in listeners) {
+                    for (k in changed) listener.onSharedPreferenceChanged(this@RustSharedPreferences, k)
+                }
+            }
+            return ok
+        }
+    }
+}

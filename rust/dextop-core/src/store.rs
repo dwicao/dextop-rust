@@ -1,0 +1,180 @@
+//! File-backed document store owned by the Rust core.
+//!
+//! Kotlin hands the app files directory to `store.init` once at startup;
+//! from then on preference documents and text blobs (filter-list caches,
+//! startup properties) live as flat files under `<dir>/dextop-store/` and
+//! are written atomically (tmp file + rename), replacing the previous
+//! `SharedPreferences` XML files and hand-rolled `File` cache writes.
+//! Names are restricted to a flat `[A-Za-z0-9._-]` namespace so a hostile
+//! or buggy caller can never escape the store directory.
+
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+static ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub fn init(dir: &str) -> bool {
+    let root = PathBuf::from(dir).join("dextop-store");
+    if std::fs::create_dir_all(&root).is_err() {
+        return false;
+    }
+    match ROOT.lock() {
+        Ok(mut g) => {
+            *g = Some(root);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+pub fn initialized() -> bool {
+    matches!(ROOT.lock(), Ok(g) if g.is_some())
+}
+
+fn resolve(name: &str) -> Result<PathBuf, String> {
+    if name.is_empty()
+        || name.len() > 200
+        || name.contains("..")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    {
+        return Err(format!("invalid store name: {name}"));
+    }
+    let root = ROOT
+        .lock()
+        .map_err(|_| "store lock poisoned".to_string())?
+        .clone()
+        .ok_or_else(|| "store not initialized".to_string())?;
+    Ok(root.join(name))
+}
+
+fn atomic_write(path: &PathBuf, bytes: &[u8]) -> bool {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp{seq}"));
+    if std::fs::write(&tmp, bytes).is_err() {
+        return false;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
+pub fn doc_write(name: &str, value: &Value) -> Result<bool, String> {
+    let path = resolve(name)?;
+    let text = value.to_string();
+    Ok(atomic_write(&path, text.as_bytes()))
+}
+
+pub fn doc_read(name: &str) -> Result<Option<Value>, String> {
+    let path = resolve(name)?;
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+        Err(_) => Ok(None),
+    }
+}
+
+pub fn text_write(name: &str, text: &str) -> Result<bool, String> {
+    let path = resolve(name)?;
+    Ok(atomic_write(&path, text.as_bytes()))
+}
+
+pub fn text_read(name: &str) -> Result<Option<String>, String> {
+    let path = resolve(name)?;
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(String::from_utf8(bytes).ok()),
+        Err(_) => Ok(None),
+    }
+}
+
+/// (size bytes, mtime epoch millis); None when the entry does not exist.
+pub fn stat(name: &str) -> Result<Option<(u64, u64)>, String> {
+    let path = resolve(name)?;
+    let meta = match std::fs::metadata(&path) {
+        Ok(m) => m,
+        Err(_) => return Ok(None),
+    };
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Ok(Some((meta.len(), mtime_ms)))
+}
+
+pub fn delete(name: &str) -> Result<bool, String> {
+    let path = resolve(name)?;
+    Ok(std::fs::remove_file(&path).is_ok())
+}
+
+/// Copies `from_path` into the store under `name` when `name` is absent
+/// (one-time legacy migration). Returns true when the entry now exists.
+pub fn import_file(name: &str, from_path: &str) -> Result<bool, String> {
+    let dest = resolve(name)?;
+    if dest.exists() {
+        return Ok(true);
+    }
+    let bytes = match std::fs::read(from_path) {
+        Ok(b) => b,
+        Err(_) => return Ok(false),
+    };
+    Ok(atomic_write(&dest, &bytes))
+}
+
+pub fn stat_json(name: &str) -> Result<Value, String> {
+    match stat(name)? {
+        Some((size, mtime_ms)) => Ok(json!({"size": size, "mtimeMs": mtime_ms})),
+        None => Ok(json!({"size": -1, "mtimeMs": -1})),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn store_round_trip_and_guards() {
+        let dir = std::env::temp_dir().join(format!("dextop-store-test-{}", std::process::id()));
+        let dir_s = dir.to_string_lossy().to_string();
+        assert!(init(&dir_s));
+        assert!(initialized());
+
+        assert!(doc_write("prefs_test.json", &json!({"a": 1, "b": "x"})).unwrap());
+        assert_eq!(
+            doc_read("prefs_test.json").unwrap(),
+            Some(json!({"a": 1, "b": "x"}))
+        );
+        assert_eq!(doc_read("missing.json").unwrap(), None);
+
+        assert!(text_write("blob.txt", "hello").unwrap());
+        assert_eq!(text_read("blob.txt").unwrap().as_deref(), Some("hello"));
+        let st = stat("blob.txt").unwrap().unwrap();
+        assert_eq!(st.0, 5);
+
+        // Legacy import: copies once, keeps existing store content after.
+        let legacy = dir.join("legacy.txt");
+        std::fs::write(&legacy, b"legacy-bytes").unwrap();
+        assert!(import_file("blob2.txt", legacy.to_str().unwrap()).unwrap());
+        assert_eq!(text_read("blob2.txt").unwrap().as_deref(), Some("legacy-bytes"));
+        std::fs::write(&legacy, b"changed").unwrap();
+        assert!(import_file("blob2.txt", legacy.to_str().unwrap()).unwrap());
+        assert_eq!(text_read("blob2.txt").unwrap().as_deref(), Some("legacy-bytes"));
+
+        assert!(delete("blob.txt").unwrap());
+        assert_eq!(text_read("blob.txt").unwrap(), None);
+
+        // Path traversal and separators are rejected.
+        assert!(doc_write("../evil.json", &json!({})).is_err());
+        assert!(doc_write("a/b.json", &json!({})).is_err());
+        assert!(doc_write("", &json!({})).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

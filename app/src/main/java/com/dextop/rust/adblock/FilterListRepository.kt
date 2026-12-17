@@ -28,6 +28,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.Locale
 import java.util.zip.GZIPInputStream
 import com.dextop.rust.RustCore
+import com.dextop.rust.data.RustStore
 import com.dextop.rust.profiles.ProxyConfig
 
 /**
@@ -85,7 +86,6 @@ class FilterListRepository(
     private val onSnapshotCompiled: (AbpFilterEngine.CompiledFilterSnapshot) -> Unit
 ) {
     private val appContext = context.applicationContext
-    private val cacheDir = File(appContext.filesDir, "adblock_lists")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val compileMutex = Mutex()
     private val refreshMutex = Mutex()
@@ -178,14 +178,37 @@ class FilterListRepository(
         prefs.edit().putString(KEY_LIST_META_JSON, obj.toString()).apply()
     }
 
-    private fun cacheFileForId(id: String): File {
-        val safeName = if (id.matches(SAFE_LIST_ID_REGEX)) {
+    private fun safeListFileName(id: String): String =
+        if (id.matches(SAFE_LIST_ID_REGEX)) {
             "$id.txt"
         } else {
             val digest = MessageDigest.getInstance("SHA-256").digest(id.toByteArray(Charsets.UTF_8))
             "custom_" + digest.take(12).joinToString("") { "%02x".format(it) } + ".txt"
         }
-        return File(cacheDir, safeName)
+
+    // Filter-list bodies live in the Rust store (Tier 2); the legacy
+    // filesDir/adblock_lists files are imported once on first stat.
+    private fun cacheStoreName(id: String): String =
+        "filtercache_" + safeListFileName(id).removeSuffix(".txt")
+
+    private fun legacyCacheFile(id: String): File =
+        File(File(appContext.filesDir, "adblock_lists"), safeListFileName(id))
+
+    /** (sizeBytes, mtimeMs) of the cached body, importing legacy file once. */
+    private fun cacheStat(id: String): Pair<Long, Long>? {
+        val name = cacheStoreName(id)
+        RustStore.stat(name)?.let { return it }
+        val legacy = legacyCacheFile(id)
+        if (legacy.exists()) {
+            RustStore.importFileOnce(name, legacy.absolutePath)
+            return RustStore.stat(name)
+        }
+        return null
+    }
+
+    private fun cacheReadText(id: String): String? {
+        cacheStat(id) ?: return null
+        return RustStore.readText(cacheStoreName(id))
     }
 
     // Bundled assets are immutable for the lifetime of an install; probe once per id.
@@ -257,9 +280,9 @@ class FilterListRepository(
     private fun buildItemsSnapshot(meta: Map<String, ListCacheMeta> = readAllMeta()): List<FilterListItemStatus> {
         val items = ArrayList<FilterListItemStatus>()
         for (builtin in BuiltinFilterList.entries) {
-            val f = cacheFileForId(builtin.id)
+            val stat = cacheStat(builtin.id)
             val m = meta[builtin.id]
-            val cachedOnDisk = f.exists() && f.length() > 0L
+            val cachedOnDisk = stat != null && stat.first > 0L
             val bundled = !cachedOnDisk && hasBundledAsset(builtin.id)
             items.add(
                 FilterListItemStatus(
@@ -271,7 +294,7 @@ class FilterListRepository(
                     enabled = isBuiltinEnabled(builtin),
                     downloaded = cachedOnDisk || bundled,
                     lastUpdatedMs = m?.lastUpdatedMs ?: 0L,
-                    byteSize = if (cachedOnDisk) f.length() else if (bundled) bundledAssetByteHint(builtin.id) else 0L,
+                    byteSize = if (cachedOnDisk) stat!!.first else if (bundled) bundledAssetByteHint(builtin.id) else 0L,
                     lastError = m?.lastError
                 )
             )
@@ -279,7 +302,7 @@ class FilterListRepository(
         val disabledCustom = getDisabledCustomUrls()
         for (customUrl in getCustomUrls()) {
             val id = customUrl
-            val f = cacheFileForId(id)
+            val stat = cacheStat(id)
             val m = meta[id]
             items.add(
                 FilterListItemStatus(
@@ -289,9 +312,9 @@ class FilterListRepository(
                     url = customUrl,
                     isBuiltin = false,
                     enabled = !disabledCustom.contains(customUrl),
-                    downloaded = f.exists() && f.length() > 0L,
+                    downloaded = stat != null && stat.first > 0L,
                     lastUpdatedMs = m?.lastUpdatedMs ?: 0L,
-                    byteSize = if (f.exists()) f.length() else 0L,
+                    byteSize = stat?.first ?: 0L,
                     lastError = m?.lastError
                 )
             )
@@ -301,7 +324,6 @@ class FilterListRepository(
 
     fun initializeAsync() {
         scope.launch {
-            if (!cacheDir.exists()) cacheDir.mkdirs()
             _state.value = _state.value.copy(items = buildItemsSnapshot())
             recompileFromDiskCache()
             refreshStaleOrMissing(force = false)
@@ -356,7 +378,10 @@ class FilterListRepository(
             .putStringSet(KEY_CUSTOM_DISABLED, disabled)
             .apply()
         scope.launch {
-            runCatching { cacheFileForId(url).delete() }
+            runCatching {
+                RustStore.delete(cacheStoreName(url))
+                legacyCacheFile(url).delete()
+            }
             val meta = readAllMeta()
             meta.remove(url)
             saveAllMeta(meta)
@@ -389,12 +414,12 @@ class FilterListRepository(
             var abpindoEnabled = false
             for (item in items) {
                 if (item.enabled && item.id == BuiltinFilterList.ABPINDO.id) abpindoEnabled = true
-                val file = cacheFileForId(item.id)
+                val stat = cacheStat(item.id)
                 val part = JSONObject()
                     .put("id", item.id)
                     .put("enabled", item.enabled)
-                if (file.exists() && file.length() > 0L) {
-                    part.put("cachedLen", file.length()).put("cachedMtime", file.lastModified())
+                if (stat != null && stat.first > 0L) {
+                    part.put("cachedLen", stat.first).put("cachedMtime", stat.second)
                 } else {
                     part.put("hint", bundledAssetByteHint(item.id))
                 }
@@ -413,9 +438,9 @@ class FilterListRepository(
             if (!item.enabled) continue
             anyEnabled = true
             if (item.id == BuiltinFilterList.ABPINDO.id) abpindoEnabled = true
-            val file = cacheFileForId(item.id)
-            if (file.exists() && file.length() > 0L) {
-                sb.append(item.id).append(':').append(file.length()).append(':').append(file.lastModified()).append(';')
+            val stat = cacheStat(item.id)
+            if (stat != null && stat.first > 0L) {
+                sb.append(item.id).append(':').append(stat.first).append(':').append(stat.second).append(';')
             } else {
                 sb.append(item.id).append(":bundled:").append(bundledAssetByteHint(item.id)).append(';')
             }
@@ -445,17 +470,17 @@ class FilterListRepository(
                 if (item.id == BuiltinFilterList.ABPINDO.id) {
                     abpindoEnabled = true
                 }
-                val file = cacheFileForId(item.id)
-                val cachedText = if (file.exists() && file.length() > 0L) {
-                    runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
+                val stat = cacheStat(item.id)
+                val cachedText = if (stat != null && stat.first > 0L) {
+                    runCatching { cacheReadText(item.id) }.getOrNull()
                 } else {
                     null
                 }
                 val text = cachedText ?: if (item.isBuiltin) readBundledAssetText(item.id) else null
                 if (text.isNullOrBlank()) continue
                 sources.add(AbpFilterEngine.FilterListSource(item.id, text))
-                if (cachedText != null) {
-                    revBuilder.append(item.id).append(':').append(file.length()).append(':').append(file.lastModified()).append(';')
+                if (cachedText != null && stat != null) {
+                    revBuilder.append(item.id).append(':').append(stat.first).append(':').append(stat.second).append(';')
                 } else {
                     revBuilder.append(item.id).append(":bundled:").append(text.length).append(';')
                 }
@@ -557,8 +582,7 @@ class FilterListRepository(
             for ((item, outcome) in results) {
                 when (outcome) {
                     is DownloadOutcome.Updated -> {
-                        val file = cacheFileForId(item.id)
-                        writeAtomicUtf8(file, outcome.text)
+                        RustStore.writeText(cacheStoreName(item.id), outcome.text)
                         meta[item.id] = ListCacheMeta(
                             lastUpdatedMs = now,
                             etag = outcome.etag,
@@ -681,16 +705,6 @@ class FilterListRepository(
             return DownloadOutcome.Failed(err.message ?: err.javaClass.simpleName)
         } finally {
             conn?.disconnect()
-        }
-    }
-
-    private fun writeAtomicUtf8(target: File, content: String) {
-        if (!cacheDir.exists()) cacheDir.mkdirs()
-        val tmp = File(cacheDir, "${target.name}.tmp")
-        tmp.writeText(content, Charsets.UTF_8)
-        if (!tmp.renameTo(target)) {
-            target.writeText(content, Charsets.UTF_8)
-            tmp.delete()
         }
     }
 
