@@ -3,7 +3,6 @@ package com.dextop.rust.torrent
 import com.dextop.rust.RustCore
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.Base64
 
 /** One file inside a torrent (path segments relative to the torrent root). */
 data class TorrentFileEntry(
@@ -89,10 +88,8 @@ class TorrentMetainfo(
         fun parse(bytes: ByteArray): TorrentMetainfo {
             check(RustCore.available) { "Rust core unavailable" }
             val result = runCatching {
-                RustCore.call(
-                    "torrent.metainfoParse",
-                    JSONObject().put("dataB64", Base64.getEncoder().encodeToString(bytes))
-                )
+                val raw = RustCore.callBinary("torrent.metainfoParse", JSONObject(), bytes)
+                JSONObject(String(raw, Charsets.UTF_8))
             }.getOrElse { throw IllegalArgumentException(it.message) }
             return metainfoFromJson(result.getJSONObject("metainfo"))
         }

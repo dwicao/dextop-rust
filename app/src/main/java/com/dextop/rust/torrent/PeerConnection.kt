@@ -6,7 +6,6 @@ import java.io.DataInputStream
 import java.io.EOFException
 import java.io.IOException
 import java.io.OutputStream
-import java.util.Base64
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
@@ -129,15 +128,18 @@ class PeerConnection(
     // --- handshake -------------------------------------------------------
 
     private fun rustBytes(method: String, args: JSONObject): ByteArray =
-        Base64.getDecoder().decode(RustCore.callString(method, args, "bytes"))
+        RustCore.callBinary(method, args)
+
+    private fun rustBytes(method: String, args: JSONObject, payload: ByteArray): ByteArray =
+        RustCore.callBinary(method, args, payload)
 
     private fun buildHandshake(): ByteArray {
         if (RustCore.available) {
             return rustBytes(
                 "peer.buildHandshake",
                 JSONObject()
-                    .put("infoHash", Base64.getEncoder().encodeToString(infoHash))
-                    .put("peerId", Base64.getEncoder().encodeToString(peerId))
+                    .put("infoHashHex", infoHash.toHex())
+                    .put("peerIdHex", peerId.toHex())
             )
         }
         throw IOException("Rust core unavailable")
@@ -147,12 +149,9 @@ class PeerConnection(
         val header = ByteArray(68)
         inp.readFully(header)
         if (RustCore.available) {
-            val result = RustCore.call(
-                "peer.parseHandshake",
-                JSONObject()
-                    .put("header", Base64.getEncoder().encodeToString(header))
-                    .put("infoHash", Base64.getEncoder().encodeToString(infoHash))
-            )
+            val args = JSONObject().put("infoHashHex", infoHash.toHex())
+            val result = RustCore.callBinaryJson("peer.parseHandshake", args, header)
+                ?: throw IOException("Rust handshake parse failed")
             remotePeerIdText = result.optString("peerIdText")
             remoteSupportsExtensions = result.optBoolean("supportsExtensions")
             return
@@ -176,9 +175,8 @@ class PeerConnection(
             writeRaw(
                 rustBytes(
                     "peer.frameMessage",
-                    JSONObject()
-                        .put("id", id)
-                        .put("payload", Base64.getEncoder().encodeToString(payload))
+                    JSONObject().put("id", id),
+                    payload
                 )
             )
             return
@@ -223,9 +221,8 @@ class PeerConnection(
             writeRaw(
                 rustBytes(
                     "peer.extendedMessage",
-                    JSONObject()
-                        .put("id", extendedId)
-                        .put("payload", Base64.getEncoder().encodeToString(payloadAfterId))
+                    JSONObject().put("id", extendedId),
+                    payloadAfterId
                 )
             )
             return

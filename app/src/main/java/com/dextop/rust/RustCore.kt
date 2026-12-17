@@ -34,6 +34,13 @@ object RustCore {
     /** JNI entry point implemented in Rust (`Java_com_dextop_rust_RustCore_nativeCall`). */
     external fun nativeCall(method: String, argsJson: String): String
 
+    /**
+     * Binary companion entry (`Java_com_dextop_rust_RustCore_nativeCallBinary`):
+     * bulk bytes travel as a raw [ByteArray] instead of base64 inside the JSON
+     * args/result. Returns null when Rust reports an error.
+     */
+    external fun nativeCallBinary(method: String, argsJson: String, payload: ByteArray?): ByteArray?
+
     /** Calls [method] with [args] and returns the result object. */
     fun call(method: String, args: JSONObject = JSONObject()): JSONObject {
         val raw = nativeCall(method, args.toString())
@@ -45,6 +52,20 @@ object RustCore {
 
     fun callOrNull(method: String, args: JSONObject = JSONObject()): JSONObject? =
         runCatching { call(method, args) }.getOrNull()
+
+    /** Binary call returning raw bytes; throws [RustCoreException] on error. */
+    fun callBinary(method: String, args: JSONObject = JSONObject(), payload: ByteArray? = null): ByteArray =
+        nativeCallBinary(method, args.toString(), payload)
+            ?: throw RustCoreException("Binary Rust call failed: $method")
+
+    fun callBinaryOrNull(method: String, args: JSONObject = JSONObject(), payload: ByteArray? = null): ByteArray? =
+        runCatching { callBinary(method, args, payload) }.getOrNull()
+
+    /** Binary call whose result is a JSON document encoded as UTF-8 bytes. */
+    fun callBinaryJson(method: String, args: JSONObject = JSONObject(), payload: ByteArray? = null): JSONObject? =
+        callBinaryOrNull(method, args, payload)?.let { bytes ->
+            runCatching { JSONObject(String(bytes, Charsets.UTF_8)) }.getOrNull()
+        }
 
     fun callString(method: String, args: JSONObject, key: String): String =
         call(method, args).optString(key)

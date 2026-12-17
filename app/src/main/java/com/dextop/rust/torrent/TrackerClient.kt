@@ -9,7 +9,6 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.URI
 import java.net.URL
-import java.util.Base64
 
 data class AnnounceResult(
     val peers: List<InetSocketAddress>,
@@ -64,18 +63,16 @@ object TrackerClient {
     ): AnnounceResult {
         check(RustCore.available) { "Rust core unavailable" }
         val query = runCatching {
-            RustCore.callString(
-                "torrent.trackerHttpQuery",
-                JSONObject()
-                    .put("infoHashB64", infoHash.b64())
-                    .put("peerIdB64", peerId.b64())
-                    .put("listenPort", listenPort)
-                    .put("uploaded", uploaded)
-                    .put("downloaded", downloaded)
-                    .put("left", left)
-                    .put("event", event),
-                "query"
-            )
+            val args = JSONObject()
+                .put("infoHashHex", infoHash.toHex())
+                .put("peerIdHex", peerId.toHex())
+                .put("listenPort", listenPort)
+                .put("uploaded", uploaded)
+                .put("downloaded", downloaded)
+                .put("left", left)
+                .put("event", event)
+            RustCore.callBinaryJson("torrent.trackerHttpQuery", args)?.optString("query")
+                ?: throw IllegalArgumentException("trackerHttpQuery failed")
         }.getOrElse { throw IllegalArgumentException(it.message) }
         val connection = (URL(trackerUrl + query).openConnection() as HttpURLConnection).apply {
             connectTimeout = timeoutMs
@@ -86,10 +83,8 @@ object TrackerClient {
         try {
             val body = connection.inputStream.use { it.readBytes() }
             val result = runCatching {
-                RustCore.call(
-                    "torrent.trackerParseHttpResponse",
-                    JSONObject().put("dataB64", body.b64())
-                )
+                RustCore.callBinaryJson("torrent.trackerParseHttpResponse", JSONObject(), body)
+                    ?: throw IllegalStateException("trackerParseHttpResponse failed")
             }.getOrElse { throw IllegalStateException(it.message) }
             return AnnounceResult(
                 peers = result.peersToAddresses(),
@@ -153,22 +148,18 @@ object TrackerClient {
 
     internal fun buildUdpConnectRequest(transactionId: Int): ByteArray {
         check(RustCore.available) { "Rust core unavailable" }
-        val result = RustCore.call(
+        return RustCore.callBinary(
             "torrent.trackerConnectRequest",
             JSONObject().put("transactionId", transactionId)
         )
-        return Base64.getDecoder().decode(result.optString("dataB64"))
     }
 
     internal fun parseUdpConnectResponse(data: ByteArray, expectedTransactionId: Int): Long {
         check(RustCore.available) { "Rust core unavailable" }
         val result = runCatching {
-            RustCore.call(
-                "torrent.trackerParseConnectResponse",
-                JSONObject()
-                    .put("dataB64", data.b64())
-                    .put("transactionId", expectedTransactionId)
-            )
+            val args = JSONObject().put("transactionId", expectedTransactionId)
+            val bytes = RustCore.callBinary("torrent.trackerParseConnectResponse", args, data)
+            JSONObject(String(bytes, Charsets.UTF_8))
         }.getOrElse { throw IllegalArgumentException(it.message) }
         return result.optLong("connectionId")
     }
@@ -188,13 +179,13 @@ object TrackerClient {
     ): ByteArray {
         check(RustCore.available) { "Rust core unavailable" }
         val result = runCatching {
-            RustCore.call(
+            RustCore.callBinary(
                 "torrent.trackerAnnounceRequest",
                 JSONObject()
                     .put("connectionId", connectionId)
                     .put("transactionId", transactionId)
-                    .put("infoHashB64", infoHash.b64())
-                    .put("peerIdB64", peerId.b64())
+                    .put("infoHashHex", infoHash.toHex())
+                    .put("peerIdHex", peerId.toHex())
                     .put("downloaded", downloaded)
                     .put("left", left)
                     .put("uploaded", uploaded)
@@ -204,18 +195,15 @@ object TrackerClient {
                     .put("listenPort", listenPort)
             )
         }.getOrElse { throw IllegalArgumentException(it.message) }
-        return Base64.getDecoder().decode(result.optString("dataB64"))
+        return result
     }
 
     internal fun parseUdpAnnounceResponse(data: ByteArray, expectedTransactionId: Int): AnnounceResult {
         check(RustCore.available) { "Rust core unavailable" }
         val result = runCatching {
-            RustCore.call(
-                "torrent.trackerParseAnnounceResponse",
-                JSONObject()
-                    .put("dataB64", data.b64())
-                    .put("transactionId", expectedTransactionId)
-            )
+            val args = JSONObject().put("transactionId", expectedTransactionId)
+            val bytes = RustCore.callBinary("torrent.trackerParseAnnounceResponse", args, data)
+            JSONObject(String(bytes, Charsets.UTF_8))
         }.getOrElse { throw IllegalArgumentException(it.message) }
         return AnnounceResult(
             peers = result.peersToAddresses(),
@@ -226,14 +214,10 @@ object TrackerClient {
     internal fun parseCompactPeers(raw: ByteArray?): List<InetSocketAddress> {
         if (raw == null || raw.size < 6) return emptyList()
         check(RustCore.available) { "Rust core unavailable" }
-        val result = RustCore.call(
-            "torrent.trackerParseCompactPeers",
-            JSONObject().put("dataB64", raw.b64())
-        )
+        val bytes = RustCore.callBinary("torrent.trackerParseCompactPeers", JSONObject(), raw)
+        val result = JSONObject(String(bytes, Charsets.UTF_8))
         return result.peersToAddresses()
     }
-
-    private fun ByteArray.b64(): String = Base64.getEncoder().encodeToString(this)
 
     private fun JSONObject.peersToAddresses(): List<InetSocketAddress> {
         val arr = optJSONArray("peers") ?: return emptyList()

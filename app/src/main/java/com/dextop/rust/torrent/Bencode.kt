@@ -18,10 +18,8 @@ object Bencode {
     fun parse(data: ByteArray): Any {
         check(RustCore.available) { "Rust core unavailable" }
         val result = runCatching {
-            RustCore.call(
-                "torrent.bencodeParse",
-                JSONObject().put("dataB64", Base64.getEncoder().encodeToString(data))
-            )
+            val bytes = RustCore.callBinary("torrent.bencodeParse", JSONObject(), data)
+            JSONObject(String(bytes, Charsets.UTF_8))
         }.getOrElse { throw IllegalArgumentException(it.message) }
         return treeToValue(result.getJSONObject("tree"))
     }
@@ -34,23 +32,19 @@ object Bencode {
     fun parsePrefix(data: ByteArray, offset: Int = 0): Pair<Any, Int> {
         check(RustCore.available) { "Rust core unavailable" }
         val result = runCatching {
-            RustCore.call(
-                "torrent.bencodeParsePrefix",
-                JSONObject()
-                    .put("dataB64", Base64.getEncoder().encodeToString(data))
-                    .put("offset", offset)
-            )
+            val args = JSONObject().put("offset", offset)
+            val bytes = RustCore.callBinary("torrent.bencodeParsePrefix", args, data)
+            JSONObject(String(bytes, Charsets.UTF_8))
         }.getOrElse { throw IllegalArgumentException(it.message) }
         return treeToValue(result.getJSONObject("tree")) to result.optInt("consumed")
     }
 
     fun encode(value: Any): ByteArray {
         check(RustCore.available) { "Rust core unavailable" }
-        val result = RustCore.call(
+        return RustCore.callBinary(
             "torrent.bencodeEncode",
             JSONObject().put("tree", valueToTree(value))
         )
-        return Base64.getDecoder().decode(result.optString("dataB64"))
     }
 
     internal fun valueToTree(value: Any?): JSONObject = when (value) {
@@ -120,11 +114,7 @@ internal fun ByteArray?.utf8OrNull(): String? =
 /** SHA-1 digest, computed by the Rust core. */
 internal fun sha1(data: ByteArray): ByteArray {
     check(RustCore.available) { "Rust core unavailable" }
-    val result = RustCore.call(
-        "torrent.sha1Hex",
-        JSONObject().put("dataB64", Base64.getEncoder().encodeToString(data))
-    )
-    return hexToBytes(result.optString("hex")) ?: ByteArray(0)
+    return RustCore.callBinary("torrent.sha1", JSONObject(), data)
 }
 
 internal fun ByteArray.toHex(): String {

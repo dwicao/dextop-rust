@@ -60,13 +60,10 @@ class LocalProxyBridge {
         }
 
         private fun rustBytes(method: String, args: JSONObject): ByteArray =
-            Base64.getDecoder().decode(RustCore.callString(method, args, "bytes"))
+            RustCore.callBinary(method, args)
 
-        private fun rustNullableBytes(method: String, args: JSONObject): ByteArray? {
-            val result = RustCore.call(method, args)
-            if (result.isNull("bytes")) return null
-            return Base64.getDecoder().decode(result.optString("bytes"))
-        }
+        private fun rustNullableBytes(method: String, args: JSONObject): ByteArray? =
+            RustCore.callBinaryOrNull(method, args)
 
         private fun prefsFromRustArray(arr: JSONArray): List<GeckoPrefSpec> =
             List(arr.length()) { idx ->
@@ -530,11 +527,7 @@ class LocalProxyBridge {
         val reqHdr = readExact(input, 4)
         val atyp = reqHdr[3].toInt() and 0xFF
         if (RustCore.available) {
-            val args = JSONObject().put(
-                "header",
-                Base64.getEncoder().encodeToString(reqHdr)
-            )
-            val result = RustCore.callOrNull("proxy.socks5ClientDecision", args)
+            val result = RustCore.callBinaryJson("proxy.socks5ClientDecision", JSONObject(), reqHdr)
             if (result == null) return
             when (result.optString("kind")) {
                 "close" -> return
@@ -564,11 +557,7 @@ class LocalProxyBridge {
                 if (len <= 0) return
                 val rawDomain = readExact(input, len)
                 if (RustCore.available) {
-                    val args = JSONObject().put(
-                        "bytes",
-                        Base64.getEncoder().encodeToString(rawDomain)
-                    )
-                    val result = RustCore.callOrNull("proxy.socks5Domain", args)
+                    val result = RustCore.callBinaryJson("proxy.socks5Domain", JSONObject(), rawDomain)
                     result?.optString("result") ?: ""
                 } else {
                     ""
@@ -608,9 +597,8 @@ class LocalProxyBridge {
     private fun socks5ReplyBytes(code: Int): ByteArray {
         if (RustCore.available) {
             val args = JSONObject().put("code", code)
-            val result = RustCore.callOrNull("proxy.socks5Reply", args)
-            val b64 = result?.optString("bytes").orEmpty()
-            if (b64.isNotEmpty()) return Base64.getDecoder().decode(b64)
+            val reply = RustCore.callBinaryOrNull("proxy.socks5Reply", args)
+            if (reply != null && reply.isNotEmpty()) return reply
         }
         return byteArrayOf(0x05, code.toByte(), 0x00, 0x01, 0, 0, 0, 0, 0, 0)
     }

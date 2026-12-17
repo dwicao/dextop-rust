@@ -3,7 +3,6 @@ package com.dextop.rust.agent
 import com.dextop.rust.RustCore
 import org.json.JSONObject
 import java.io.File
-import java.util.Base64
 import java.util.concurrent.TimeUnit
 
 /**
@@ -25,10 +24,8 @@ class LocalWorkspaceTools(
                     val read = input.read(buf)
                     val head = if (read > 0) buf.copyOf(read) else ByteArray(0)
                     if (RustCore.available) {
-                        return@use RustCore.callBool(
-                            "ws.isBinaryBytes",
-                            JSONObject().put("bytes", Base64.getEncoder().encodeToString(head))
-                        )
+                        val result = RustCore.callBinaryJson("ws.isBinaryBytes", JSONObject(), head)
+                        return@use result?.optBoolean("result") ?: false
                     }
                     false
                 }

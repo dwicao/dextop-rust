@@ -291,8 +291,7 @@ object FaviconLoader {
 
     private fun decodeEmbeddedPngFromIco(bytes: ByteArray): Bitmap? {
         if (RustCore.available) {
-            val args = JSONObject().put("bytes", java.util.Base64.getEncoder().encodeToString(bytes))
-            val result = RustCore.callOrNull("favicon.icoPngRange", args)
+            val result = RustCore.callBinaryJson("favicon.icoPngRange", JSONObject(), bytes)
             if (result != null) {
                 val range = result.optJSONArray("range")
                 if (range != null && range.length() >= 2) {

@@ -1,11 +1,11 @@
 {
-  "versionName": "1.3.0",
-  "versionCode": 5,
-  "tag": "v1.3.0",
+  "versionName": "1.4.0",
+  "versionCode": 6,
+  "tag": "v1.4.0",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.3.0/DextopRust-v1.3.0-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.3.0/DextopRust-v1.3.0-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.3.0/DextopRust-v1.3.0-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.3.0 — performance pass on JNI hot paths (no feature changes): torrent piece verification now sends a single piece hash instead of all piece hashes on every call (was O(pieces^2) JSON per piece), and SHA-1/SHA-256 stream block-by-block instead of copying the full padded message. Debug logging cleans+truncates in one Rust call instead of two. Timezone normalization uses a 598-ID list embedded in Rust instead of serializing ~600 IDs across JNI per call. Piece picker batches HAVE notifications (64-entry flush) and picks+acquires atomically in one call, closing the pick/acquire race window. Adblock blocked-event resolution (hosts + bytes/time-saved estimates) is one Rust call instead of up to four. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.4.0/DextopRust-v1.4.0-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.4.0/DextopRust-v1.4.0-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.4.0/DextopRust-v1.4.0-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.4.0 — Tier 1 of the Rust-maximization roadmap: a binary JNI channel (nativeCallBinary) moves bulk bytes as raw ByteArray instead of base64 inside JSON strings. Migrated: torrent piece verification (hash as hex + raw piece payload), bencode parse/encode and metainfo parse, SHA-1, all UDP/HTTP tracker request builders and response parsers, peer handshake/framing builders and handshake parsing, favicon ICO range detection, workspace binary sniffing, and the loopback proxy SOCKS5/SOCKS4a/HTTP-CONNECT request builders plus SOCKS5 client-head/domain parsing. Hashes now cross as hex (20-32 bytes, negligible) instead of base64. Base64 remains only where an external format requires it (data: URLs, MCP screenshot content, Gemini encrypted-payload storage) and for small byte-string nodes inside bencode JSON trees. No feature or behavior changes; signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-17"
 }

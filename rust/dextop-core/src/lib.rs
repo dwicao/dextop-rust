@@ -26,7 +26,7 @@ pub mod url_resolver;
 pub mod url_rewriter;
 pub mod workspace;
 
-pub const CORE_VERSION: &str = "1.3.0";
+pub const CORE_VERSION: &str = "1.4.0";
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -2044,6 +2044,129 @@ fn base64_arg(args: &Value, key: &str) -> Result<Vec<u8>, String> {
     b64_decode(&arg_str(args, key)?)
 }
 
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    let clean = s.trim();
+    if clean.len() % 2 != 0 {
+        return None;
+    }
+    let b = clean.as_bytes();
+    let mut out = Vec::with_capacity(b.len() / 2);
+    for i in (0..b.len()).step_by(2) {
+        out.push(u8::from_str_radix(std::str::from_utf8(&b[i..i + 2]).ok()?, 16).ok()?);
+    }
+    Some(out)
+}
+
+// --- Binary dispatch -------------------------------------------------------
+// Companion channel to `dispatch`: bulk bytes travel as a raw JNI byte array
+// instead of base64 inside a JSON string (+33% size, UTF-16 jstring copies).
+// Existing JSON methods remain for control-plane calls; this routes the
+// binary-heavy torrent/peer/proxy/favicon paths. `"bytes"`/`"dataB64"`
+// results are decoded once here so Kotlin receives raw frames.
+
+fn binary_out(method: &str, args: &Value, key: &str) -> Result<Vec<u8>, String> {
+    let v = dispatch(method, args)?;
+    let s = v
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing `{key}` in `{method}` result"))?;
+    b64_decode(s)
+}
+
+fn binary_in(method: &str, args: &Value, arg_key: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
+    let mut a = args.as_object().cloned().unwrap_or_default();
+    a.insert(arg_key.to_string(), json!(b64_encode(payload)));
+    let v = dispatch(method, &Value::Object(a))?;
+    Ok(v.to_string().into_bytes())
+}
+
+fn binary_in_out(
+    method: &str,
+    args: &Value,
+    arg_key: &str,
+    payload: &[u8],
+    out_key: &str,
+) -> Result<Vec<u8>, String> {
+    let mut a = args.as_object().cloned().unwrap_or_default();
+    a.insert(arg_key.to_string(), json!(b64_encode(payload)));
+    binary_out(method, &Value::Object(a), out_key)
+}
+
+/// Rewrites `{from_hex}` (hex string) args into `{to_b64}` (base64) so the
+/// existing JSON dispatch arms can be reused unchanged.
+fn hex_args_to_b64(args: &Value, pairs: &[(&str, &str)]) -> Result<Value, String> {
+    let mut a = args.as_object().cloned().unwrap_or_default();
+    for (hex_key, b64_key) in pairs {
+        let hex = a
+            .remove(*hex_key)
+            .and_then(|v| v.as_str().map(str::to_string))
+            .ok_or_else(|| format!("missing `{hex_key}`"))?;
+        let bytes = hex_decode(&hex).ok_or_else(|| format!("bad hex in `{hex_key}`"))?;
+        a.insert(b64_key.to_string(), json!(b64_encode(&bytes)));
+    }
+    Ok(Value::Object(a))
+}
+
+pub fn dispatch_binary(method: &str, args: &Value, payload: &[u8]) -> Result<Vec<u8>, String> {
+    match method {
+        "torrent.verifyPiece" => {
+            let hash = hex_decode(&arg_str(args, "hashHex")?)
+                .ok_or_else(|| "bad `hashHex`".to_string())?;
+            Ok(vec![torrent::verify_piece_single(&hash, payload) as u8])
+        }
+        "torrent.sha1" => Ok(crate::sha1::sha1(payload).to_vec()),
+        "peer.buildHandshake" => {
+            let a = hex_args_to_b64(args, &[("infoHashHex", "infoHash"), ("peerIdHex", "peerId")])?;
+            binary_out(method, &a, "bytes")
+        }
+        "peer.parseHandshake" => {
+            let a = hex_args_to_b64(args, &[("infoHashHex", "infoHash")])?;
+            binary_in(method, &a, "header", payload)
+        }
+        "peer.frameMessage" | "peer.extendedMessage" => {
+            binary_in_out(method, args, "payload", payload, "bytes")
+        }
+        "peer.keepAlive" | "peer.haveMessage" | "peer.extendedHandshake" => {
+            binary_out(method, args, "bytes")
+        }
+        "torrent.trackerAnnounceRequest" => {
+            let a = hex_args_to_b64(
+                args,
+                &[("infoHashHex", "infoHashB64"), ("peerIdHex", "peerIdB64")],
+            )?;
+            binary_out(method, &a, "dataB64")
+        }
+        "torrent.bencodeEncode" | "torrent.trackerConnectRequest" => {
+            binary_out(method, args, "dataB64")
+        }
+        "proxy.socks5Greeting"
+        | "proxy.socks5Auth"
+        | "proxy.socks5Connect"
+        | "proxy.socks4aRequest"
+        | "proxy.httpConnect"
+        | "proxy.socks5Reply" => binary_out(method, args, "bytes"),
+        "torrent.trackerHttpQuery" => {
+            let a = hex_args_to_b64(
+                args,
+                &[("infoHashHex", "infoHashB64"), ("peerIdHex", "peerIdB64")],
+            )?;
+            binary_in(method, &a, "dataB64", payload)
+        }
+        "torrent.bencodeParse"
+        | "torrent.bencodeParsePrefix"
+        | "torrent.metainfoParse"
+        | "torrent.trackerParseConnectResponse"
+        | "torrent.trackerParseAnnounceResponse"
+        | "torrent.trackerParseHttpResponse"
+        | "torrent.trackerParseCompactPeers" => binary_in(method, args, "dataB64", payload),
+        "favicon.icoPngRange" | "ws.isBinaryBytes" | "proxy.socks5Domain" => {
+            binary_in(method, args, "bytes", payload)
+        }
+        "proxy.socks5ClientDecision" => binary_in(method, args, "header", payload),
+        other => Err(format!("unknown binary method: {other}")),
+    }
+}
+
 fn proxy_to_json(p: &profile::ParsedProxy) -> Value {
     json!({
         "type": p.type_name,
@@ -2280,6 +2403,48 @@ mod jni_bridge {
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
     }
+
+    /// Binary companion entry:
+    /// `external fun nativeCallBinary(method: String, argsJson: String, payload: ByteArray?): ByteArray?`
+    /// Returns null on dispatch error. Bulk bytes cross as a raw `byte[]`
+    /// instead of base64 inside the JSON string.
+    #[allow(deprecated)]
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeCallBinary(
+        mut env: JNIEnv,
+        _this: JObject,
+        method: JString,
+        args_json: JString,
+        payload: jni::objects::JByteArray,
+    ) -> jni::sys::jbyteArray {
+        env.with_env(|env| -> Result<jni::sys::jbyteArray, jni::errors::Error> {
+            let method_text: String = env.get_string(&method)?.into();
+            let args_text: String = env.get_string(&args_json)?.into();
+            let args: serde_json::Value = if args_text.trim().is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::from_str(&args_text).unwrap_or_else(|_| serde_json::json!({}))
+            };
+            let mut payload_bytes: Vec<u8> = Vec::new();
+            if !payload.is_null() {
+                let len = env.get_array_length(&payload)? as usize;
+                payload_bytes.resize(len, 0);
+                if len > 0 {
+                    env.get_byte_array_region(&payload, 0, &mut payload_bytes)?;
+                }
+            }
+            let out = match crate::dispatch_binary(&method_text, &args, &payload_bytes) {
+                Ok(bytes) => bytes,
+                Err(_) => return Ok(std::ptr::null_mut()),
+            };
+            let arr = env.new_byte_array(out.len() as i32)?;
+            if !out.is_empty() {
+                env.set_byte_array_region(&arr, 0, &out)?;
+            }
+            Ok(arr.as_raw() as jni::sys::jbyteArray)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
 }
 
 #[cfg(test)]
@@ -2314,5 +2479,32 @@ mod tests {
     #[test]
     fn dispatch_unknown_method_errors() {
         assert!(dispatch("nope.nope", &json!({})).is_err());
+    }
+
+    #[test]
+    fn dispatch_binary_verify_sha1_and_frame() {
+        let hash = crate::sha1::sha1(b"abc");
+        let hash_hex = crate::sha1::to_hex(&hash);
+        let ok = dispatch_binary("torrent.verifyPiece", &json!({"hashHex": hash_hex}), b"abc").unwrap();
+        assert_eq!(ok, vec![1]);
+        let bad = dispatch_binary("torrent.verifyPiece", &json!({"hashHex": hash_hex}), b"abd").unwrap();
+        assert_eq!(bad, vec![0]);
+
+        let digest = dispatch_binary("torrent.sha1", &json!({}), b"abc").unwrap();
+        assert_eq!(digest, hash.to_vec());
+
+        // Binary frameMessage (raw payload) must equal the JSON+b64 path.
+        let via_json = dispatch("peer.frameMessage", &json!({"id": 5, "payload": b64_encode(b"hi")})).unwrap();
+        let expected = b64_decode(via_json["bytes"].as_str().unwrap()).unwrap();
+        let via_bin = dispatch_binary("peer.frameMessage", &json!({"id": 5}), b"hi").unwrap();
+        assert_eq!(via_bin, expected);
+
+        // Binary-in JSON-out: bencodeParse of "i42e".
+        let parsed = dispatch_binary("torrent.bencodeParse", &json!({}), b"i42e").unwrap();
+        let v: Value = serde_json::from_slice(&parsed).unwrap();
+        assert_eq!(v["tree"]["t"], "i");
+        assert_eq!(v["tree"]["v"], 42);
+
+        assert!(dispatch_binary("nope.nope", &json!({}), b"").is_err());
     }
 }
