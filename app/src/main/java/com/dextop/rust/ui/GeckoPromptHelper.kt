@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.Settings
 import android.text.InputType
@@ -579,8 +580,10 @@ class GeckoPromptHelper(
         return null
     }
 
-    private fun hasAllFilesAccess(): Boolean =
-        runCatching { Environment.isExternalStorageManager() }.getOrDefault(false)
+    private fun hasAllFilesAccess(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
+        return runCatching { Environment.isExternalStorageManager() }.getOrDefault(false)
+    }
 
     private fun launchAllFilesSettings(onChecked: () -> Unit) {
         onAllFilesChecked = onChecked
