@@ -82,6 +82,22 @@ object DexEnvironment {
         )
     }
 
+    /**
+     * Bottom-anchored omnibox decision. The manual Bottom Navigation
+     * toggle wins over the automatic portrait+compact rule, but never
+     * over fullscreen/PiP (hideAllChrome) or DeX caption-bar windows.
+     */
+    internal fun shouldUseBottomOmnibox(
+        forced: Boolean,
+        hideAllChrome: Boolean,
+        isInCaptionBarMode: Boolean,
+        effectiveDesktopLayout: Boolean,
+        isPortrait: Boolean,
+    ): Boolean {
+        if (hideAllChrome || isInCaptionBarMode) return false
+        return forced || (!effectiveDesktopLayout && isPortrait)
+    }
+
     fun inspect(
         context: Context,
         config: Configuration = context.resources.configuration,

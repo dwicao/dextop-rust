@@ -31,6 +31,7 @@ class BrowserRepository(
         private const val KEY_DESKTOP_DEFAULT_MIGRATED_V45 = "desktop_default_migrated_v45"
         private const val KEY_LAST_SEEN_VERSION_CODE = "last_seen_version_code"
         private const val KEY_SHOW_BOOKMARKS_BAR = "show_bookmarks_bar"
+        private const val KEY_BOTTOM_NAVIGATION_FORCED = "bottom_navigation_forced"
         private const val KEY_SAVED_TABS = "saved_open_tabs_json"
         private const val KEY_SITE_PERMISSIONS = "site_permissions_json"
         private const val MAX_HISTORY_ITEMS = 300
@@ -148,6 +149,19 @@ class BrowserRepository(
         get() = prefs.getBoolean(KEY_SHOW_BOOKMARKS_BAR, true)
         set(value) {
             prefs.edit().putBoolean(KEY_SHOW_BOOKMARKS_BAR, value).apply()
+        }
+
+    /**
+     * Manual Bottom Navigation override (overflow menu toggle). When
+     * true, chrome uses the bottom-anchored omnibox even if the
+     * environment classifies the device as desktop layout (e.g. the
+     * default ALWAYS_DESKTOP preference on a phone). Chrome placement
+     * only; desktop/mobile page mode is unaffected.
+     */
+    var bottomNavigationForced: Boolean
+        get() = prefs.getBoolean(KEY_BOTTOM_NAVIGATION_FORCED, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_BOTTOM_NAVIGATION_FORCED, value).apply()
         }
 
     /**

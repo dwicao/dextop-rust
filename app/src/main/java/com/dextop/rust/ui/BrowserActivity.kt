@@ -750,15 +750,19 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         // reclaimed top space); wide windows and DeX keep top chrome.
         // Caption-bar mode only occurs in wide windows, so the desktop
         // layout flag already excludes it; the explicit check is a guard.
-        val useBottomOmnibox = !hideAllChrome && !isInCaptionBarMode &&
-            !dexState.effectiveDesktopLayout &&
-            resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
+        val useBottomOmnibox = DexEnvironment.shouldUseBottomOmnibox(
+            forced = app.repository.bottomNavigationForced,
+            hideAllChrome = hideAllChrome,
+            isInCaptionBarMode = isInCaptionBarMode,
+            effectiveDesktopLayout = dexState.effectiveDesktopLayout,
+            isPortrait = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT,
+        )
         if (useBottomOmnibox != bottomOmniboxMode) {
             bottomOmniboxMode = useBottomOmnibox
             moveOmniboxToBottomBar(useBottomOmnibox)
             WebDebugLogger.log(
                 "CHROME_LAYOUT",
-                "bottomOmnibox=$useBottomOmnibox widthDp=${resources.configuration.screenWidthDp}",
+                "bottomOmnibox=$useBottomOmnibox forced=${app.repository.bottomNavigationForced} widthDp=${resources.configuration.screenWidthDp}",
             )
         }
 
@@ -767,8 +771,8 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
 
         // In portrait-bottom mode the bar rides above the keyboard
         // (it holds the omnibox); elsewhere it hides while typing.
-        val useMobileBottomBar = !hideAllChrome && !dexState.effectiveDesktopLayout &&
-            (useBottomOmnibox || !isImeVisible)
+        val useMobileBottomBar = !hideAllChrome &&
+            (useBottomOmnibox || (!dexState.effectiveDesktopLayout && !isImeVisible))
         binding.mobileBottomBar.visibility = if (useMobileBottomBar) View.VISIBLE else View.GONE
 
         binding.mobileOmniboxSlot.visibility = if (useBottomOmnibox) View.VISIBLE else View.GONE
@@ -1995,6 +1999,8 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             tabManager.activeTab()?.isDesktopMode == true
         popup.menu.findItem(R.id.action_toggle_bookmarks_bar)?.isChecked =
             app.repository.showBookmarksBar
+        popup.menu.findItem(R.id.action_bottom_navigation)?.isChecked =
+            app.repository.bottomNavigationForced
         popup.menu.findItem(R.id.action_default_browser)?.title =
             if (isDefaultBrowser()) "Default Browser (Active ✓)" else "Set as Default Browser"
 
@@ -2023,6 +2029,12 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 }
                 R.id.action_home -> {
                     tabManager.loadInActiveTab(app.repository.homeUrl)
+                    true
+                }
+                R.id.action_bottom_navigation -> {
+                    app.repository.bottomNavigationForced =
+                        !app.repository.bottomNavigationForced
+                    applyDexChromeLayout()
                     true
                 }
                 R.id.action_desktop_site -> {

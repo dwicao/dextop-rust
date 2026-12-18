@@ -1,11 +1,11 @@
 {
-  "versionName": "1.10.0",
-  "versionCode": 14,
-  "tag": "v1.10.0",
+  "versionName": "1.10.1",
+  "versionCode": 15,
+  "tag": "v1.10.1",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.10.0/DextopRust-v1.10.0-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.10.0/DextopRust-v1.10.0-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.10.0/DextopRust-v1.10.0-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.10.0 — portrait phones get a bottom-anchored address bar. In portrait on a compact screen, the omnibox now moves into the bottom bar (back / forward / address field / tabs button with count / menu) and the top tab strip and toolbar hide, reclaiming vertical space and putting navigation within thumb reach; the bar rides above the keyboard while typing instead of hiding. Rotating to landscape or docking in Samsung DeX / a wide window restores the existing top chrome exactly — DeX layout is unchanged. The bottom tabs button now responds over its full cell instead of only the small count badge, and the overflow menu gains Reload and Home entries so every action stays reachable in portrait. Mode switches are logged under CHROME_LAYOUT for diagnosis. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.10.1/DextopRust-v1.10.1-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.10.1/DextopRust-v1.10.1-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.10.1/DextopRust-v1.10.1-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.10.1 — manual Bottom Navigation toggle. v1.10.0's automatic portrait bottom address bar never engaged on phones classified as desktop layout (the default Desktop Mode preference is ALWAYS_DESKTOP, which forces desktop classification on every device). The overflow menu now has a checkable Bottom Navigation item: turn it on and the omnibox moves to the bottom bar with the top tabs hidden — immediately, in any orientation, persisted across restarts — regardless of the detected layout class. Turn it off to return to automatic behavior. Fullscreen/PiP and Samsung DeX caption-bar windows still keep their guards, and page desktop/mobile mode (User-Agent) is unaffected. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-18"
 }

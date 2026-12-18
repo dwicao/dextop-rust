@@ -25,6 +25,10 @@
         android:id="@+id/action_home"
         android:title="Home" />
     <item
+        android:id="@+id/action_bottom_navigation"
+        android:checkable="true"
+        android:title="Bottom Navigation" />
+    <item
         android:id="@+id/action_desktop_site"
         android:checkable="true"
         android:title="Desktop Site" />

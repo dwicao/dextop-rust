@@ -99,4 +99,76 @@ class DesktopModePreferenceTest {
             BrowserRepository.resolveDesktopModeMigration(null, alreadyMigrated = false)
         )
     }
+
+    @Test
+    fun shouldUseBottomOmnibox_manualToggleOverridesDesktopClassification() {
+        // The reported phone case: ALWAYS_DESKTOP classification, but the
+        // user forced Bottom Navigation on — bottom mode must win.
+        assertTrue(
+            DexEnvironment.shouldUseBottomOmnibox(
+                forced = true,
+                hideAllChrome = false,
+                isInCaptionBarMode = false,
+                effectiveDesktopLayout = true,
+                isPortrait = true,
+            )
+        )
+        // Forced also sticks in landscape (manual choice, not rotation-based).
+        assertTrue(
+            DexEnvironment.shouldUseBottomOmnibox(
+                forced = true,
+                hideAllChrome = false,
+                isInCaptionBarMode = false,
+                effectiveDesktopLayout = true,
+                isPortrait = false,
+            )
+        )
+        // Guards still win over the toggle.
+        assertFalse(
+            DexEnvironment.shouldUseBottomOmnibox(
+                forced = true,
+                hideAllChrome = true,
+                isInCaptionBarMode = false,
+                effectiveDesktopLayout = false,
+                isPortrait = true,
+            )
+        )
+        assertFalse(
+            DexEnvironment.shouldUseBottomOmnibox(
+                forced = true,
+                hideAllChrome = false,
+                isInCaptionBarMode = true,
+                effectiveDesktopLayout = true,
+                isPortrait = true,
+            )
+        )
+        // Automatic rule unchanged when the toggle is off.
+        assertTrue(
+            DexEnvironment.shouldUseBottomOmnibox(
+                forced = false,
+                hideAllChrome = false,
+                isInCaptionBarMode = false,
+                effectiveDesktopLayout = false,
+                isPortrait = true,
+            )
+        )
+        assertFalse(
+            DexEnvironment.shouldUseBottomOmnibox(
+                forced = false,
+                hideAllChrome = false,
+                isInCaptionBarMode = false,
+                effectiveDesktopLayout = true,
+                isPortrait = true,
+            )
+        )
+        assertFalse(
+            DexEnvironment.shouldUseBottomOmnibox(
+                forced = false,
+                hideAllChrome = false,
+                isInCaptionBarMode = false,
+                effectiveDesktopLayout = false,
+                isPortrait = false,
+            )
+        )
+    }
 }
