@@ -94,6 +94,7 @@ class GeckoPromptHelper(
 
     private val openFileLauncher: ActivityResultLauncher<Array<String>> =
         activity.registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+            restorePip()
             WebDebugLogger.log("FILEPROMPT", "system single result uri=$uri")
             val prompt = pendingFilePrompt
             val result = pendingFileResult
@@ -110,6 +111,7 @@ class GeckoPromptHelper(
 
     private val openMultipleFilesLauncher: ActivityResultLauncher<Array<String>> =
         activity.registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
+            restorePip()
             WebDebugLogger.log("FILEPROMPT", "system multiple result count=${uris.size}")
             val prompt = pendingFilePrompt
             val result = pendingFileResult
@@ -682,10 +684,19 @@ class GeckoPromptHelper(
         return null to message
     }
 
+    private fun suppressPip() {
+        (activity as? BrowserActivity)?.suppressPipAutoEnter()
+    }
+
+    private fun restorePip() {
+        (activity as? BrowserActivity)?.restorePipAutoEnter()
+    }
+
     private fun launchSystemPicker(
         prompt: GeckoSession.PromptDelegate.FilePrompt,
         mimeTypes: Array<String>
     ) {
+        suppressPip()
         runCatching {
             if (prompt.type == GeckoSession.PromptDelegate.FilePrompt.Type.MULTIPLE) {
                 openMultipleFilesLauncher.launch(mimeTypes)
@@ -693,6 +704,7 @@ class GeckoPromptHelper(
                 openFileLauncher.launch(mimeTypes)
             }
         }.onFailure { err ->
+            restorePip()
             WebDebugLogger.log("FILEPROMPT", "system launch failed: ${err.message}")
             Toast.makeText(activity, "Could not open file picker", Toast.LENGTH_SHORT).show()
             val p = pendingFilePrompt
@@ -895,8 +907,12 @@ class GeckoPromptHelper(
             .setOnCancelListener { completeWith(emptyList()) }
             .create()
         dialog = built
+        built.setOnDismissListener { restorePip() }
         refresh()
+        suppressPip()
         runCatching { built.show() }.onFailure { err ->
+            // Dialog never shown: no dismiss event will fire.
+            restorePip()
             WebDebugLogger.log("FILEPROMPT", "picker show failed: ${err.message}")
             launchSystemPicker(prompt, mimeTypes)
         }

@@ -184,6 +184,9 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     private var isInCaptionBarMode = false
     private var isInPipMode = false
     private var isImeVisible = false
+    // While >0 (file picker, SAF dialogs, ...), PiP auto-enter is
+    // suppressed; the last eligibility is re-pushed on restore.
+    @Volatile private var pipSuppressCount = 0
 
     // Portrait phones: omnibox lives in the bottom bar and the top
     // chrome is hidden. The omnibox's original slot is captured on
@@ -238,6 +241,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
 
     private val pickXpiLauncher =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            restorePipAutoEnter()
             if (uri == null) return@registerForActivityResult
             Toast.makeText(this, "Installing Firefox extension…", Toast.LENGTH_SHORT).show()
             lifecycleScope.launch {
@@ -419,8 +423,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        val active = tabManager.activeTab()
-        if (!isInPipMode && (isFullscreen || active?.isMediaPlaying == true)) {
+        if (!isInPipMode && isPipEligible()) {
             val autoEnter = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
             WebDebugLogger.log(
                 "MEDIA_DEBUG",
@@ -709,6 +712,16 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     }
 
     override fun onStop() {
+        // Keep the playing tab's Gecko session active while the
+        // foreground playback service carries audio in the background.
+        if (::tabManager.isInitialized && tabManager.isAnyMediaPlaying()) {
+            WebDebugLogger.log(
+                "MEDIA_DEBUG",
+                "onStop: re-assert playing tab session active",
+                force = true,
+            )
+            tabManager.ensurePlayingTabSessionActive()
+        }
         super.onStop()
     }
 
@@ -901,6 +914,8 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 )
                 serviceIntent.putExtra(MediaPlaybackService.EXTRA_PLAYING, false)
                 runCatching { startService(serviceIntent) }
+                // Refresh PiP transport icon/aspect for the paused state.
+                updatePictureInPictureParams()
             }
             else -> {
                 // While stopped/PiP the Gecko session may transiently
@@ -2054,46 +2069,129 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
     }
 
+    /** PiP auto-enter is only for actually-playing video media. */
+    private fun isPipEligible(): Boolean {
+        if (pipSuppressCount > 0 || isFinishing || isDestroyed) return false
+        if (!::tabManager.isInitialized) return false
+        if (isFullscreen) return true
+        if (!tabManager.isAnyMediaPlaying()) return false
+        if (tabManager.activeMediaVideoSize() != null) return true
+        if (tabManager.activeMediaHasVideo()) return true
+        // Inline web video (e.g. YouTube player) sets media metadata
+        // but only reports ElementMetadata on fullscreen; metadata-
+        // carrying playing media is the common inline-video case.
+        return tabManager.tabs.value.any {
+            it.isMediaPlaying && it.mediaTitle.isNotBlank()
+        }
+    }
+
+    /** Aspect from real video dims when known; 16:9 for inline video. */
+    private fun pipAspectRational(dims: Pair<Int, Int>?): Rational {
+        if (dims == null) return Rational(16, 9)
+        var w = dims.first
+        var h = dims.second
+        if (w <= 0 || h <= 0) return Rational(16, 9)
+        var a = w
+        var b = h
+        while (b != 0) {
+            val t = a % b
+            a = b
+            b = t
+        }
+        val g = a.coerceAtLeast(1)
+        w /= g
+        h /= g
+        val v = w.toDouble() / h.coerceAtLeast(1)
+        return when {
+            v > 2.39 -> Rational(239, 100)
+            v < 0.5 -> Rational(1, 2)
+            else -> Rational(w, h)
+        }
+    }
+
+    /** Suppress PiP auto-enter while an overlay/foreground flow runs. */
+    fun suppressPipAutoEnter() {
+        pipSuppressCount++
+        WebDebugLogger.log(
+            "MEDIA_DEBUG",
+            "pip suppress count=$pipSuppressCount",
+            force = true,
+        )
+        updatePictureInPictureParams()
+    }
+
+    /** Re-push the last eligibility after a suppressing flow ends. */
+    fun restorePipAutoEnter() {
+        if (pipSuppressCount > 0) pipSuppressCount--
+        WebDebugLogger.log(
+            "MEDIA_DEBUG",
+            "pip suppress restored count=$pipSuppressCount",
+            force = true,
+        )
+        updatePictureInPictureParams()
+    }
+
     private fun buildPipParams(): PictureInPictureParams {
         val builder = PictureInPictureParams.Builder()
         val rect = android.graphics.Rect()
         val hasRect = runCatching { binding.geckoView.getGlobalVisibleRect(rect) }
             .getOrDefault(false) && !rect.isEmpty
         if (hasRect) {
+            // Animation anchor only — never the aspect source: on a
+            // portrait phone this rect would force a portrait PiP.
             builder.setSourceRectHint(rect)
-            val ratioValue = rect.width().toDouble() / rect.height().coerceAtLeast(1)
-            builder.setAspectRatio(
-                if (ratioValue in 0.5..2.39) {
-                    Rational(rect.width().coerceAtLeast(1), rect.height().coerceAtLeast(1))
-                } else {
-                    Rational(16, 9)
-                }
-            )
-        } else {
-            builder.setAspectRatio(Rational(16, 9))
         }
-        // Android 12+: seamless auto-enter on Home gesture + resize.
+        val initialized = ::tabManager.isInitialized
+        val dims = if (initialized) tabManager.activeMediaVideoSize() else null
+        val playing = isFullscreen ||
+            (initialized && tabManager.isAnyMediaPlaying())
+        val eligible = isPipEligible()
+        val aspect = pipAspectRational(dims)
+        builder.setAspectRatio(aspect)
+        // Android 12+: seamless auto-enter on Home gesture + resize,
+        // but only when video is actually playing (litube-style
+        // eligibility instead of unconditional auto-enter).
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            builder.setAutoEnterEnabled(true)
+            builder.setAutoEnterEnabled(eligible)
             builder.setSeamlessResizeEnabled(true)
         }
+        // State-correct transport: a static play icon wired to TOGGLE
+        // pauses playback while claiming to play.
+        val iconRes: Int
+        val verb: String
+        val action: String
+        if (playing) {
+            iconRes = android.R.drawable.ic_media_pause
+            verb = "Pause"
+            action = MediaPlaybackService.ACTION_PAUSE
+        } else {
+            iconRes = android.R.drawable.ic_media_play
+            verb = "Play"
+            action = MediaPlaybackService.ACTION_PLAY
+        }
         val toggleIntent = Intent(this, MediaPlaybackService::class.java)
-            .setAction(MediaPlaybackService.ACTION_TOGGLE)
+            .setAction(action)
         val togglePendingIntent = PendingIntent.getService(
             this,
-            0,
+            action.hashCode(),
             toggleIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         builder.setActions(
             listOf(
                 RemoteAction(
-                    Icon.createWithResource(this, android.R.drawable.ic_media_play),
-                    "Play/Pause",
-                    "Play or pause media",
+                    Icon.createWithResource(this, iconRes),
+                    verb,
+                    verb,
                     togglePendingIntent,
                 )
             )
+        )
+        WebDebugLogger.log(
+            "MEDIA_DEBUG",
+            "pip params eligible=$eligible playing=$playing dims=$dims " +
+                "aspect=$aspect suppressed=$pipSuppressCount",
+            force = true,
         )
         return builder.build()
     }
@@ -3021,6 +3119,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
 
         extBinding.btnInstallXpiFile.setOnClickListener {
+            suppressPipAutoEnter()
             pickXpiLauncher.launch(
                 arrayOf(
                     "application/x-xpinstall",

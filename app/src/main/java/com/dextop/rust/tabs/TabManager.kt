@@ -108,6 +108,11 @@ class TabManager(
     // are only selected once their first page starts loading.
     private val pendingPopupTabIds = mutableSetOf<String>()
     private val activeMediaSessions = ConcurrentHashMap<String, MediaSession>()
+    // Real video dimensions per tab, from MediaSession.ElementMetadata
+    // (delivered on fullscreen transitions). Used for the PiP aspect
+    // ratio; entries are pruned against live tabs on read.
+    private val mediaVideoDims = ConcurrentHashMap<String, Pair<Int, Int>>()
+    private val mediaHasVideoTabs = ConcurrentHashMap.newKeySet<String>()
     // Automatic reload retry counter for transient network errors (per tab).
     private val loadRetryAttempts = mutableMapOf<String, Int>()
 
@@ -1342,6 +1347,30 @@ class TabManager(
 
     fun isAnyMediaPlaying(): Boolean = _tabs.value.any { it.isMediaPlaying }
 
+    /**
+     * Real video dimensions (width to height) for the tab that should
+     * drive PiP: prefer a currently-playing tab, else any tab with
+     * known dims. Null when no fullscreen metadata was ever delivered.
+     */
+    fun activeMediaVideoSize(): Pair<Int, Int>? {
+        val liveIds = _tabs.value.map { it.id }.toSet()
+        mediaVideoDims.keys.retainAll(liveIds)
+        val playingTab = _tabs.value.firstOrNull { it.isMediaPlaying }
+        playingTab?.let { mediaVideoDims[it.id]?.let { dims -> return dims } }
+        return _tabs.value.firstNotNullOfOrNull { mediaVideoDims[it.id] }
+    }
+
+    /** True when a playing/known tab reported actual video tracks. */
+    fun activeMediaHasVideo(): Boolean =
+        _tabs.value.any { it.isMediaPlaying && mediaHasVideoTabs.contains(it.id) }
+
+    /** Re-assert setActive(true) on playing tabs (activity-stop path). */
+    fun ensurePlayingTabSessionActive() {
+        _tabs.value.filter { it.isMediaPlaying }.forEach { tab ->
+            runCatching { tab.session.setActive(true) }
+        }
+    }
+
     fun syncDesktopModeForAutoDex(desktopMode: Boolean) {
         val activeTab = activeTab()
         val activeTarget = if (activeTab?.hasManualDesktopOverride == true) activeTab.isDesktopMode else desktopMode
@@ -1654,7 +1683,36 @@ class TabManager(
             override fun onDeactivated(session: GeckoSession, mediaSession: MediaSession) {
                 WebDebugLogger.log("MEDIA_DEBUG", "media deactivated tab=${tabId.take(8)}", force = true)
                 activeMediaSessions.remove(tabId)
+                mediaVideoDims.remove(tabId)
+                mediaHasVideoTabs.remove(tabId)
                 updateTab(tabId) { it.copy(isMediaPlaying = false, mediaTitle = "") }
+            }
+
+            override fun onFullscreen(
+                session: GeckoSession,
+                mediaSession: MediaSession,
+                fullscreen: Boolean,
+                metadata: MediaSession.ElementMetadata
+            ) {
+                // ElementMetadata carries the video element's real size —
+                // the correct PiP aspect source (the whole-view rect is
+                // the portrait phone screen, not the video).
+                val w = metadata.width.toInt()
+                val h = metadata.height.toInt()
+                WebDebugLogger.log(
+                    "MEDIA_DEBUG",
+                    "media fullscreen=$fullscreen tab=${tabId.take(8)} size=${w}x$h " +
+                        "videoTracks=${metadata.videoTrackCount} audioTracks=${metadata.audioTrackCount}",
+                    force = true,
+                )
+                if (metadata.videoTrackCount > 0) {
+                    mediaHasVideoTabs.add(tabId)
+                } else {
+                    mediaHasVideoTabs.remove(tabId)
+                }
+                if (w > 0 && h > 0) {
+                    mediaVideoDims[tabId] = w to h
+                }
             }
 
             override fun onMetadata(
@@ -1681,6 +1739,8 @@ class TabManager(
 
             override fun onStop(session: GeckoSession, mediaSession: MediaSession) {
                 WebDebugLogger.log("MEDIA_DEBUG", "media stop tab=${tabId.take(8)}", force = true)
+                mediaVideoDims.remove(tabId)
+                mediaHasVideoTabs.remove(tabId)
                 updateTab(tabId) { it.copy(isMediaPlaying = false) }
             }
         }

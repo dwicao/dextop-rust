@@ -293,22 +293,28 @@ class MediaPlaybackService : Service() {
             force = true,
         )
         when (change) {
-            AudioManager.AUDIOFOCUS_LOSS,
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                // Let Gecko apply its own transient-loss policy (duck/
+                // pause) via the relayed event; do not force-pause
+                // here. Remember to re-play on regain if we were the
+                // ones playing.
                 if (currentPlaying) {
-                    pausedForFocusLoss =
-                        change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+                    pausedForFocusLoss = true
+                }
+                transport?.notifyAudioFocusChange(
+                    MediaSession.SYSTEM_AUDIO_FOCUS_TRANSIENT_LOSS
+                )
+            }
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                if (currentPlaying) {
+                    pausedForFocusLoss = false
                     transport?.pause()
                     currentPlaying = false
                     updatePlaybackState()
                     refreshNotification()
                 }
                 transport?.notifyAudioFocusChange(
-                    if (change == AudioManager.AUDIOFOCUS_LOSS) {
-                        MediaSession.SYSTEM_AUDIO_FOCUS_PERMANENT_LOSS
-                    } else {
-                        MediaSession.SYSTEM_AUDIO_FOCUS_TRANSIENT_LOSS
-                    }
+                    MediaSession.SYSTEM_AUDIO_FOCUS_PERMANENT_LOSS
                 )
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
