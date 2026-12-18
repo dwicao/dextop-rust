@@ -1,11 +1,11 @@
 {
-  "versionName": "1.9.0",
-  "versionCode": 12,
-  "tag": "v1.9.0",
+  "versionName": "1.9.1",
+  "versionCode": 13,
+  "tag": "v1.9.1",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.9.0/DextopRust-v1.9.0-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.9.0/DextopRust-v1.9.0-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.9.0/DextopRust-v1.9.0-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.9.0 — Gemini feature removed, file upload fixed, internal file picker added. The Gemini Web agent (bridge, settings dialog, gemini_web_* MCP tools, agent content script and its Rust helpers) is deleted entirely; the local MCP server and its browser/workspace tools are unchanged, and workspace tools now run directly through LocalWorkspaceTools (workspace root defaults to /sdcard/Projects). File upload from web pages (e.g. Google Drive) is hardened: prompt mime types are sanitized before launching the picker, launch failures are now logged and toasted instead of silently dismissing the prompt, and the pending file prompt survives helper/activity recreation. New internal in-app file picker: grant a folder once (persisted SAF tree), then pick from its contents ranked by a new pure Rust files.rankEntries (mime filter from the page's accept attribute, search, recency sort, paging), with multi-select when the page allows it, a paste field that resolves pasted content URIs and file paths inside the granted folder (Ctrl+V works in the field), and a one-tap fallback to the system picker. Signed with the standard AOSP testkey.",
-  "publishedAt": "2026-12-17"
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.9.1/DextopRust-v1.9.1-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.9.1/DextopRust-v1.9.1-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.9.1/DextopRust-v1.9.1-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.9.1 — pasted file paths work anywhere in shared storage. The in-app picker's paste field could only resolve paths inside a previously granted SAF folder tree, so absolute paths (e.g. /storage/emulated/0/.../contact_sheet.jpg) always failed without one. v1.9.1 adds an opt-in all-files access grant (MANAGE_EXTERNAL_STORAGE via the system Settings page, one tap from a new picker button; resolution retries automatically when you return with access granted) and Rust-owned direct-path resolution (files.normalizePath / files.statPath / files.importToCache): pasted text is normalized (first line, surrounding quotes, file:// origin), a comma-instead-of-dot typo in the extension is retried as a variant candidate, the file is stat'ed and imported into the app cache, then handed to the page through FileProvider. Failures now say why (file not found / path is a folder / no permission) and are logged under FILEPROMPT. The granted-folder tree walk, content:// passthrough, and system picker fallback are unchanged. Signed with the standard AOSP testkey.",
+  "publishedAt": "2026-12-18"
 }

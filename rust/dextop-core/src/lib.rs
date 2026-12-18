@@ -35,7 +35,7 @@ pub mod url_resolver;
 pub mod url_rewriter;
 pub mod workspace;
 
-pub const CORE_VERSION: &str = "1.9.0";
+pub const CORE_VERSION: &str = "1.9.1";
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -378,6 +378,21 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 })).collect::<Vec<_>>(),
                 "total": total,
             }))
+        }
+        "files.normalizePath" => {
+            let path = arg_opt_str(args, "path").unwrap_or_default();
+            let candidates = files::normalize_pasted_path(&path);
+            Ok(json!({"candidates": candidates}))
+        }
+        "files.statPath" => {
+            let path = arg_opt_str(args, "path").unwrap_or_default();
+            Ok(files::stat_path(&path))
+        }
+        "files.importToCache" => {
+            let path = arg_opt_str(args, "path").unwrap_or_default();
+            let cache_dir = arg_opt_str(args, "cacheDir").unwrap_or_default();
+            let dest = files::import_to_cache(&path, &cache_dir)?;
+            Ok(json!({"path": dest}))
         }
         "store.read" => {
             let name = arg_str(args, "name")?;

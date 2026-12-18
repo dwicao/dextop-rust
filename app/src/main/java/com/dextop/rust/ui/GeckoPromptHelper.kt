@@ -5,7 +5,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Environment
+import android.provider.Settings
 import android.text.InputType
+import android.view.View
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.ArrayAdapter
@@ -18,6 +21,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import com.dextop.rust.adblock.AdblockRuleMatcher
 import com.dextop.rust.RustCore
@@ -29,6 +33,7 @@ import org.mozilla.geckoview.GeckoResult
 import org.json.JSONArray
 import org.json.JSONObject
 import org.mozilla.geckoview.GeckoSession
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Collections
 import java.util.Date
@@ -59,6 +64,11 @@ class GeckoPromptHelper(
     }
 
     private var onTreeChosen: (() -> Unit)? = null
+
+    // Invoked by allFilesSettingsLauncher when the user returns from
+    // the all-files access Settings page with the grant enabled; the
+    // picker captures this closure to retry the pending paste.
+    private var onAllFilesChecked: (() -> Unit)? = null
 
     private data class PickerEntry(
         val name: String,
@@ -128,6 +138,15 @@ class GeckoPromptHelper(
             val cb = onTreeChosen
             onTreeChosen = null
             cb?.invoke()
+        }
+
+    private val allFilesSettingsLauncher: ActivityResultLauncher<Intent> =
+        activity.registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            val granted = hasAllFilesAccess()
+            WebDebugLogger.log("FILEPROMPT", "all-files access granted=$granted")
+            val cb = onAllFilesChecked
+            onAllFilesChecked = null
+            if (granted) cb?.invoke()
         }
 
     fun attachToSession(session: GeckoSession) {
@@ -560,6 +579,106 @@ class GeckoPromptHelper(
         return null
     }
 
+    private fun hasAllFilesAccess(): Boolean =
+        runCatching { Environment.isExternalStorageManager() }.getOrDefault(false)
+
+    private fun launchAllFilesSettings(onChecked: () -> Unit) {
+        onAllFilesChecked = onChecked
+        val byPackage = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
+            .setData(Uri.parse("package:${activity.packageName}"))
+        runCatching { allFilesSettingsLauncher.launch(byPackage) }
+            .recoverCatching {
+                allFilesSettingsLauncher.launch(
+                    Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
+                )
+            }
+            .onFailure { err ->
+                onAllFilesChecked = null
+                WebDebugLogger.log("FILEPROMPT", "all-files settings launch failed: ${err.message}")
+                Toast.makeText(activity, "Could not open all-files access settings", Toast.LENGTH_SHORT).show()
+            }
+    }
+
+    // Extract the filesystem path from pasted text (file:// URI decoded,
+    // one pair of surrounding quotes removed, first non-empty line).
+    // Returns null for content:// URIs (handled by the sync path) and
+    // for text that is not a path at all.
+    private fun extractPastePathText(text: String): String? {
+        var t = text.trim().lines().firstOrNull { it.isNotBlank() }?.trim() ?: return null
+        if (t.length >= 2 &&
+            ((t.first() == '"' && t.last() == '"') || (t.first() == '\'' && t.last() == '\''))
+        ) {
+            t = t.substring(1, t.length - 1).trim()
+        }
+        return when {
+            t.startsWith("content://") -> null
+            t.startsWith("file://") -> runCatching { Uri.parse(t).path }.getOrNull()
+            t.startsWith("/") -> t
+            else -> null
+        }
+    }
+
+    // Direct shared-storage resolution under all-files access: Rust owns
+    // normalization, stat and the cache import. Must run off the main
+    // thread (the import copies the file). Returns the FileProvider URI
+    // for the imported cache copy, or a user-facing error message.
+    private fun resolveDirectPathToUri(rawText: String): Pair<Uri?, String?> {
+        val pathText = extractPastePathText(rawText)
+            ?: return null to "That is not a file path or content URI."
+        if (!RustCore.available) {
+            return null to "Native core unavailable; use the system picker."
+        }
+        val normalized = RustCore.callOrNull(
+            "files.normalizePath",
+            JSONObject().put("path", pathText)
+        )
+        val candidates: List<String> =
+            normalized?.optJSONArray("candidates")?.let { arr ->
+                (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotEmpty() }
+            }.orEmpty().ifEmpty { listOf(pathText) }
+        var sawDirectory = false
+        var sawPermission = false
+        for (candidate in candidates) {
+            val stat = RustCore.callOrNull(
+                "files.statPath",
+                JSONObject().put("path", candidate)
+            ) ?: continue
+            if (!stat.optBoolean("exists")) {
+                if (stat.optString("errorKind") == "permission") sawPermission = true
+                continue
+            }
+            if (!stat.optBoolean("isFile")) {
+                sawDirectory = true
+                continue
+            }
+            val imported = RustCore.callOrNull(
+                "files.importToCache",
+                JSONObject()
+                    .put("path", candidate)
+                    .put("cacheDir", activity.cacheDir.absolutePath)
+            )?.optString("path").orEmpty()
+            if (imported.isEmpty()) continue
+            val uri = runCatching {
+                FileProvider.getUriForFile(
+                    activity,
+                    "${activity.packageName}.fileprovider",
+                    File(imported)
+                )
+            }.getOrNull()
+            if (uri != null) {
+                WebDebugLogger.log("FILEPROMPT", "paste resolved via direct path: $candidate")
+                return uri to null
+            }
+        }
+        val message = when {
+            sawDirectory -> "That path is a folder, not a file: $pathText"
+            sawPermission -> "No permission to read: $pathText"
+            else -> "File not found: $pathText"
+        }
+        WebDebugLogger.log("FILEPROMPT", "paste direct resolution failed: $message")
+        return null to message
+    }
+
     private fun launchSystemPicker(
         prompt: GeckoSession.PromptDelegate.FilePrompt,
         mimeTypes: Array<String>
@@ -646,8 +765,10 @@ class GeckoPromptHelper(
                 labels
             )
             statusView.text = when {
+                grantedTreeUri() == null && !hasAllFilesAccess() ->
+                    "No folder chosen yet. Grant all-files access, tap Browse folder, paste a path, or use System picker."
                 grantedTreeUri() == null ->
-                    "No folder chosen yet. Tap Browse folder, paste a path, or use System picker."
+                    "Paste a file path below, tap Browse folder, or use System picker."
                 ranked.isEmpty() -> "No files match."
                 else -> "${ranked.size} file(s)"
             }
@@ -658,8 +779,13 @@ class GeckoPromptHelper(
         }
         val browseButton = Button(activity).apply { text = "Browse folder…" }
         val pasteButton = Button(activity).apply { text = "Use pasted" }
+        val grantAllFilesButton = Button(activity).apply {
+            text = "Grant all-files access"
+            visibility = if (hasAllFilesAccess()) View.GONE else View.VISIBLE
+        }
         buttonRow.addView(browseButton)
         buttonRow.addView(pasteButton)
+        buttonRow.addView(grantAllFilesButton)
         container.addView(buttonRow)
         var useSelectedButton: Button? = null
         if (multiple) {
@@ -694,22 +820,52 @@ class GeckoPromptHelper(
                 }
         }
 
-        pasteButton.setOnClickListener {
+        fun tryPasteFromBox() {
             if (pasteBox.text.isNullOrBlank()) {
                 val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 val clipText = cm?.primaryClip?.takeIf { it.itemCount > 0 }
                     ?.getItemAt(0)?.coerceToText(activity)?.toString().orEmpty()
                 if (clipText.isNotBlank()) pasteBox.setText(clipText)
             }
-            val uri = resolvePastedToUri(pasteBox.text?.toString().orEmpty())
-            if (uri != null) {
-                completeWith(listOf(uri))
-            } else {
+            val raw = pasteBox.text?.toString().orEmpty()
+            val syncUri = resolvePastedToUri(raw)
+            if (syncUri != null) {
+                WebDebugLogger.log("FILEPROMPT", "paste resolved via content/tree path")
+                completeWith(listOf(syncUri))
+                return
+            }
+            if (!hasAllFilesAccess()) {
+                WebDebugLogger.log("FILEPROMPT", "paste needs all-files access or tree grant")
                 Toast.makeText(
                     activity,
-                    "Could not resolve that path/URI. Grant its folder via Browse folder first.",
+                    "Grant all-files access (button above) or Browse folder so this path can be opened.",
                     Toast.LENGTH_LONG
                 ).show()
+                return
+            }
+            Thread {
+                val (uri, error) = resolveDirectPathToUri(raw)
+                activity.runOnUiThread {
+                    if (uri != null) {
+                        completeWith(listOf(uri))
+                    } else {
+                        Toast.makeText(
+                            activity,
+                            error ?: "Could not resolve that path.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }.start()
+        }
+
+        pasteButton.setOnClickListener { tryPasteFromBox() }
+
+        grantAllFilesButton.setOnClickListener {
+            launchAllFilesSettings {
+                grantAllFilesButton.visibility = View.GONE
+                refresh()
+                tryPasteFromBox()
             }
         }
 

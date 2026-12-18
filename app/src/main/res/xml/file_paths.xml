@@ -12,4 +12,7 @@
     <files-path
         name="torrent_data"
         path="torrents_data/" />
+    <cache-path
+        name="picker_imports"
+        path="picker-imports/" />
 </paths>
