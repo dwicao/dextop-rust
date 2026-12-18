@@ -672,7 +672,7 @@
     <LinearLayout
         android:id="@+id/mobileBottomBar"
         android:layout_width="match_parent"
-        android:layout_height="48dp"
+        android:layout_height="56dp"
         android:background="@color/dextop_surface"
         android:orientation="vertical"
         android:visibility="gone">
@@ -721,10 +721,20 @@
                 android:padding="10dp"
                 android:src="@drawable/ic_home" />
 
+            <!-- Portrait mode: the top omnibox is reparented into this slot. -->
             <FrameLayout
+                android:id="@+id/mobileOmniboxSlot"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
-                android:layout_weight="1">
+                android:layout_weight="1"
+                android:visibility="gone" />
+
+            <FrameLayout
+                android:id="@+id/btnMobileTabsCell"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:contentDescription="Tabs">
 
                 <TextView
                     android:id="@+id/btnMobileTabs"

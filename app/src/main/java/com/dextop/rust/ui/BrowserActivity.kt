@@ -35,6 +35,7 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.ArrayAdapter
 import android.widget.CheckBox
 import android.widget.EditText
+import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.PopupMenu
@@ -179,6 +180,15 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     private var isInCaptionBarMode = false
     private var isInPipMode = false
     private var isImeVisible = false
+
+    // Portrait phones: omnibox lives in the bottom bar and the top
+    // chrome is hidden. The omnibox's original slot is captured on
+    // first reparent so rotating back restores it exactly.
+    private var bottomOmniboxMode = false
+    private var omniboxHomeParent: ViewGroup? = null
+    private var omniboxHomeIndex = -1
+    private var omniboxHomeParams: ViewGroup.LayoutParams? = null
+
     companion object {
         const val EXTRA_SKIP_SESSION_RESTORE = "dextop.extra.SKIP_SESSION_RESTORE"
 
@@ -735,10 +745,36 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
 
         val hideAllChrome = isFullscreen || isInPipMode
-        binding.chromeContainer.visibility = if (hideAllChrome) View.GONE else View.VISIBLE
 
-        val useMobileBottomBar = !hideAllChrome && !dexState.effectiveDesktopLayout && !isImeVisible
+        // Portrait phones get a bottom-anchored omnibox (thumb reach,
+        // reclaimed top space); wide windows and DeX keep top chrome.
+        // Caption-bar mode only occurs in wide windows, so the desktop
+        // layout flag already excludes it; the explicit check is a guard.
+        val useBottomOmnibox = !hideAllChrome && !isInCaptionBarMode &&
+            !dexState.effectiveDesktopLayout &&
+            resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
+        if (useBottomOmnibox != bottomOmniboxMode) {
+            bottomOmniboxMode = useBottomOmnibox
+            moveOmniboxToBottomBar(useBottomOmnibox)
+            WebDebugLogger.log(
+                "CHROME_LAYOUT",
+                "bottomOmnibox=$useBottomOmnibox widthDp=${resources.configuration.screenWidthDp}",
+            )
+        }
+
+        binding.chromeContainer.visibility =
+            if (hideAllChrome || useBottomOmnibox) View.GONE else View.VISIBLE
+
+        // In portrait-bottom mode the bar rides above the keyboard
+        // (it holds the omnibox); elsewhere it hides while typing.
+        val useMobileBottomBar = !hideAllChrome && !dexState.effectiveDesktopLayout &&
+            (useBottomOmnibox || !isImeVisible)
         binding.mobileBottomBar.visibility = if (useMobileBottomBar) View.VISIBLE else View.GONE
+
+        binding.mobileOmniboxSlot.visibility = if (useBottomOmnibox) View.VISIBLE else View.GONE
+        val mobileSecondaryVisibility = if (useBottomOmnibox) View.GONE else View.VISIBLE
+        binding.btnMobileHome.visibility = mobileSecondaryVisibility
+        binding.btnMobileShare.visibility = mobileSecondaryVisibility
 
         // On compact phones, move secondary nav actions to mobileBottomBar so the omnibox stays wide.
         val topSecondaryVisibility = if (!dexState.effectiveDesktopLayout && !hideAllChrome) {
@@ -758,6 +794,40 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 app.repository.showBookmarksBar &&
                 app.repository.bookmarks.value.isNotEmpty()
         binding.bookmarksBarRecycler.visibility = if (showBookmarksBar) View.VISIBLE else View.GONE
+    }
+
+    private fun moveOmniboxToBottomBar(toBottom: Boolean) {
+        val omnibox = binding.omniboxContainer
+        if (omniboxHomeParent == null) {
+            val parent = omnibox.parent as? ViewGroup ?: return
+            omniboxHomeParent = parent
+            omniboxHomeIndex = parent.indexOfChild(omnibox)
+            omniboxHomeParams = omnibox.layoutParams
+        }
+        val hadFocus = omnibox.findFocus() != null
+        val selection = binding.etOmnibox.selectionStart
+        (omnibox.parent as? ViewGroup)?.removeView(omnibox)
+        if (toBottom) {
+            binding.mobileOmniboxSlot.addView(
+                omnibox,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                ),
+            )
+        } else {
+            val parent = omniboxHomeParent ?: return
+            val params = omniboxHomeParams
+                ?: ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                )
+            parent.addView(omnibox, omniboxHomeIndex.coerceIn(0, parent.childCount), params)
+        }
+        if (hadFocus) {
+            binding.etOmnibox.requestFocus()
+            if (selection >= 0) binding.etOmnibox.setSelection(selection)
+        }
     }
 
     /**
@@ -1035,7 +1105,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         binding.btnMobileBack.setOnClickListener { tabManager.activeTab()?.session?.goBack() }
         binding.btnMobileForward.setOnClickListener { tabManager.activeTab()?.session?.goForward() }
         binding.btnMobileHome.setOnClickListener { tabManager.loadInActiveTab(app.repository.homeUrl) }
-        binding.btnMobileTabs.setOnClickListener { showSearchTabsDialog() }
+        binding.btnMobileTabsCell.setOnClickListener { showSearchTabsDialog() }
         binding.btnMobileShare.setOnClickListener { shareCurrentPage() }
         binding.btnMobileMenu.setOnClickListener { showOverflowMenu(it) }
 
@@ -1940,6 +2010,19 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 R.id.action_reopen_tab -> handleShortcut(BrowserShortcut.REOPEN_CLOSED_TAB)
                 R.id.action_search_tabs -> {
                     showSearchTabsDialog()
+                    true
+                }
+                R.id.action_reload -> {
+                    val tab = tabManager.activeTab()
+                    if (tab?.isLoading == true) {
+                        tab.session.stop()
+                    } else {
+                        tabManager.reloadActiveTab(bypassCache = false)
+                    }
+                    true
+                }
+                R.id.action_home -> {
+                    tabManager.loadInActiveTab(app.repository.homeUrl)
                     true
                 }
                 R.id.action_desktop_site -> {
