@@ -1,11 +1,11 @@
 {
-  "versionName": "1.11.1",
-  "versionCode": 19,
-  "tag": "v1.11.1",
+  "versionName": "1.11.2",
+  "versionCode": 20,
+  "tag": "v1.11.2",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.11.1/DextopRust-v1.11.1-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.11.1/DextopRust-v1.11.1-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.11.1/DextopRust-v1.11.1-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.11.1 — background playback fixes, thinner bottom bar, restore viewport fix. (1) Audio focus: the initial focus grant is now relayed to Gecko immediately (previously only later focus changes were), which caused play-from-PiP/notification to auto-pause instantly; the playback service is also no longer stopped while the app is stopped or in PiP, when Gecko may transiently deactivate a session. (2) PiP on Android 12+ now uses system auto-enter only (no manual enter racing it), with seamless resize and an aspect ratio derived from the video surface instead of a fixed 16:9. (3) The post-update heal path re-asserts each restored tab's own mode instead of re-deriving from the global preference, so a mobile tab can no longer come back with a wide desktop viewport after force-close/relaunch. (4) Bottom bar thinned to 40dp with vertical padding around the URL field. MEDIA_DEBUG logging covers focus, service lifecycle, PiP transitions and media-session events for diagnosis. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.11.2/DextopRust-v1.11.2-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.11.2/DextopRust-v1.11.2-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.11.2/DextopRust-v1.11.2-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.11.2 — PiP aspect/transport fixes and background-playback hardening. (1) PiP aspect now comes from the video element real dimensions (GeckoView ElementMetadata on fullscreen; 16:9 for inline video) instead of the whole portrait screen rect, so a landscape YouTube video gets a landscape PiP window. (2) PiP auto-enter is eligibility-gated (playing video only, adopting the litube params pattern) and suppressed while file pickers/system dialogs are in front; audio-only pages no longer pop a black PiP window. (3) The PiP transport button now shows the correct play/pause icon and sends the matching action instead of a blind toggle that paused while claiming to play. (4) Transient audio-focus loss is relayed to Gecko without force-pausing here (resume-on-gain preserved), and the playing tab session is re-asserted active on stop so background audio keeps flowing. MEDIA_DEBUG logs now include pushed PiP params (eligible/aspect/dims), fullscreen element size, and suppress/restore counts for diagnosis. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-18"
 }

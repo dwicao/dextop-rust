@@ -6,7 +6,7 @@ windowing, with **AdShield adblocking enabled by default** — and its core
 logic implemented in **Rust**.
 
 This is the Rust conversion of [Dextop](https://github.com/dwicao/dextop).
-It is a separate app (`com.dextop.rust`, v1.11.1) that installs side-by-side
+It is a separate app (`com.dextop.rust`, v1.11.2) that installs side-by-side
 with the original Kotlin build.
 
 ## Architecture
