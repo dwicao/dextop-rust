@@ -189,6 +189,12 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     private var omniboxHomeIndex = -1
     private var omniboxHomeParams: ViewGroup.LayoutParams? = null
 
+    // Status-bar top inset captured by the insets listener. Applied to
+    // the top chrome normally; in bottom-nav mode that chrome is GONE,
+    // so it pads the root instead — otherwise web content slides under
+    // the status bar.
+    private var chromeTopInsetPx = 0
+
     companion object {
         const val EXTRA_SKIP_SESSION_RESTORE = "dextop.extra.SKIP_SESSION_RESTORE"
 
@@ -539,8 +545,8 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             } else {
                 // Standard phone / pre-API 35 mode: sit cleanly below caption/status bars
                 isInCaptionBarMode = false
-                val topInset = maxOf(captionInsets.top, statusInsets.top, cutoutInsets.top)
-                binding.chromeContainer.setPadding(0, topInset, 0, 0)
+                chromeTopInsetPx = maxOf(captionInsets.top, statusInsets.top, cutoutInsets.top)
+                applyTopInsetPadding()
                 val stripParams = binding.tabStripRow.layoutParams
                 val defaultHeight = dpToPx(38)
                 if (stripParams.height != defaultHeight) {
@@ -779,6 +785,10 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         val mobileSecondaryVisibility = if (useBottomOmnibox) View.GONE else View.VISIBLE
         binding.btnMobileHome.visibility = mobileSecondaryVisibility
         binding.btnMobileShare.visibility = mobileSecondaryVisibility
+        // Reclaim omnibox width in the bottom bar; the toggle stays
+        // reachable via the overflow menu's Desktop Site item.
+        binding.btnDesktopToggle.visibility = if (useBottomOmnibox) View.GONE else View.VISIBLE
+        applyTopInsetPadding()
 
         // On compact phones, move secondary nav actions to mobileBottomBar so the omnibox stays wide.
         val topSecondaryVisibility = if (!dexState.effectiveDesktopLayout && !hideAllChrome) {
@@ -798,6 +808,20 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 app.repository.showBookmarksBar &&
                 app.repository.bookmarks.value.isNotEmpty()
         binding.bookmarksBarRecycler.visibility = if (showBookmarksBar) View.VISIBLE else View.GONE
+    }
+
+    private fun applyTopInsetPadding() {
+        if (isInCaptionBarMode || isFullscreen) {
+            // Caption-bar placement (and fullscreen) own these paddings.
+            binding.chromeContainer.setPadding(0, 0, 0, 0)
+            val root = binding.rootContainer
+            root.setPadding(0, 0, 0, root.paddingBottom)
+            return
+        }
+        val useBottom = bottomOmniboxMode
+        binding.chromeContainer.setPadding(0, if (useBottom) 0 else chromeTopInsetPx, 0, 0)
+        val root = binding.rootContainer
+        root.setPadding(0, if (useBottom) chromeTopInsetPx else 0, 0, root.paddingBottom)
     }
 
     private fun moveOmniboxToBottomBar(toBottom: Boolean) {

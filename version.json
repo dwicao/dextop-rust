@@ -1,11 +1,11 @@
 {
-  "versionName": "1.10.1",
-  "versionCode": 15,
-  "tag": "v1.10.1",
+  "versionName": "1.10.2",
+  "versionCode": 16,
+  "tag": "v1.10.2",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.10.1/DextopRust-v1.10.1-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.10.1/DextopRust-v1.10.1-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.10.1/DextopRust-v1.10.1-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.10.1 — manual Bottom Navigation toggle. v1.10.0's automatic portrait bottom address bar never engaged on phones classified as desktop layout (the default Desktop Mode preference is ALWAYS_DESKTOP, which forces desktop classification on every device). The overflow menu now has a checkable Bottom Navigation item: turn it on and the omnibox moves to the bottom bar with the top tabs hidden — immediately, in any orientation, persisted across restarts — regardless of the detected layout class. Turn it off to return to automatic behavior. Fullscreen/PiP and Samsung DeX caption-bar windows still keep their guards, and page desktop/mobile mode (User-Agent) is unaffected. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.10.2/DextopRust-v1.10.2-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.10.2/DextopRust-v1.10.2-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.10.2/DextopRust-v1.10.2-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.10.2 — fixes two Bottom Navigation defects reported on phones. (1) Web content was clipped at the top under the status bar: the status-bar inset is now applied to the root layout (instead of the hidden top chrome) whenever bottom navigation is active, re-applied on toggle and rotation. (2) The URL field in the bottom bar was squeezed invisible by equal-weight icon cells: the omnibox slot now takes 3x weight (icon cells stay >=48dp tappable) and the desktop-site toggle inside the omnibox hides in bottom mode (still available via the overflow menu). Compact-landscape and DeX layouts are unchanged. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-18"
 }
