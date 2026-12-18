@@ -1692,11 +1692,19 @@ class TabManager(
                 session: GeckoSession,
                 mediaSession: MediaSession,
                 fullscreen: Boolean,
-                metadata: MediaSession.ElementMetadata
+                metadata: MediaSession.ElementMetadata?
             ) {
                 // ElementMetadata carries the video element's real size —
                 // the correct PiP aspect source (the whole-view rect is
                 // the portrait phone screen, not the video).
+                if (metadata == null) {
+                    WebDebugLogger.log(
+                        "MEDIA_DEBUG",
+                        "media fullscreen=$fullscreen tab=${tabId.take(8)} metadata=null",
+                        force = true,
+                    )
+                    return
+                }
                 val w = metadata.width.toInt()
                 val h = metadata.height.toInt()
                 WebDebugLogger.log(
