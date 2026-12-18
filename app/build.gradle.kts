@@ -26,8 +26,8 @@ configure<ApplicationExtension> {
         targetSdk {
             version = release(37)
         }
-        versionCode = 18
-        versionName = "1.11.0"
+        versionCode = 19
+        versionName = "1.11.1"
 
         val geckoVersion = libs.versions.geckoview.get()
         val firefoxVersion = "${geckoVersion.substringBefore('.')}.0"

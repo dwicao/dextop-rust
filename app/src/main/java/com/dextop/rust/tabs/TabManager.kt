@@ -1407,6 +1407,18 @@ class TabManager(
         )
     }
 
+    /**
+     * Re-assert each tab's own desktop/mobile mode after restore (used by
+     * the update heal). Unlike refreshDesktopSettingsForAllTabs this never
+     * re-derives modes from the global preference, so a restored mobile
+     * tab cannot be flipped to a wide desktop viewport by the heal path.
+     */
+    fun reassertRestoredDesktopSettings() {
+        _tabs.value.forEach { tab ->
+            applyDesktopSettings(tab.session, tab.isDesktopMode)
+        }
+    }
+
     fun refreshViewportMode() {
         val widthDp = uiContext.resources.configuration.screenWidthDp
         var desktopTabs = 0
@@ -1630,6 +1642,7 @@ class TabManager(
 
         session.mediaSessionDelegate = object : MediaSession.Delegate {
             override fun onActivated(session: GeckoSession, mediaSession: MediaSession) {
+                WebDebugLogger.log("MEDIA_DEBUG", "media activated tab=${tabId.take(8)}", force = true)
                 activeMediaSessions[tabId] = mediaSession
                 val muted = findTab(tabId)?.isMuted == true
                 if (muted) {
@@ -1639,6 +1652,7 @@ class TabManager(
             }
 
             override fun onDeactivated(session: GeckoSession, mediaSession: MediaSession) {
+                WebDebugLogger.log("MEDIA_DEBUG", "media deactivated tab=${tabId.take(8)}", force = true)
                 activeMediaSessions.remove(tabId)
                 updateTab(tabId) { it.copy(isMediaPlaying = false, mediaTitle = "") }
             }
@@ -1655,15 +1669,18 @@ class TabManager(
             }
 
             override fun onPlay(session: GeckoSession, mediaSession: MediaSession) {
+                WebDebugLogger.log("MEDIA_DEBUG", "media play tab=${tabId.take(8)}", force = true)
                 activeMediaSessions[tabId] = mediaSession
                 updateTab(tabId) { it.copy(isMediaPlaying = true) }
             }
 
             override fun onPause(session: GeckoSession, mediaSession: MediaSession) {
+                WebDebugLogger.log("MEDIA_DEBUG", "media pause tab=${tabId.take(8)}", force = true)
                 updateTab(tabId) { it.copy(isMediaPlaying = false) }
             }
 
             override fun onStop(session: GeckoSession, mediaSession: MediaSession) {
+                WebDebugLogger.log("MEDIA_DEBUG", "media stop tab=${tabId.take(8)}", force = true)
                 updateTab(tabId) { it.copy(isMediaPlaying = false) }
             }
         }

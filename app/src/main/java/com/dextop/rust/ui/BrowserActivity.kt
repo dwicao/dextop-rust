@@ -380,7 +380,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                     "widthDp=${resources.configuration.screenWidthDp} activeTabDesktop=${tabManager.activeTab()?.isDesktopMode}",
                 force = true
             )
-            tabManager.refreshDesktopSettingsForAllTabs()
+            tabManager.reassertRestoredDesktopSettings()
             val healReload = {
                 if (!isFinishing && !isDestroyed) {
                     tabManager.activeTab()?.session?.reload(GeckoSession.LOAD_FLAGS_BYPASS_CACHE)
@@ -421,7 +421,19 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         super.onUserLeaveHint()
         val active = tabManager.activeTab()
         if (!isInPipMode && (isFullscreen || active?.isMediaPlaying == true)) {
-            enterPictureInPictureModeIfSupported(silent = true)
+            val autoEnter = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+            WebDebugLogger.log(
+                "MEDIA_DEBUG",
+                "userLeaveHint -> pip autoEnter=$autoEnter fullscreen=$isFullscreen",
+                force = true,
+            )
+            if (autoEnter) {
+                // System transitions on the Home gesture; a manual
+                // enter here races it (black/failed PiP on some OEMs).
+                updatePictureInPictureParams()
+            } else {
+                enterPictureInPictureModeIfSupported(silent = true)
+            }
         }
     }
 
@@ -440,6 +452,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     }
 
     private fun handlePipChanged(inPip: Boolean) {
+        WebDebugLogger.log("MEDIA_DEBUG", "pip changed=$inPip", force = true)
         isInPipMode = inPip
         if (inPip && binding.findBarContainer.visibility == View.VISIBLE) {
             closeFindBar()
@@ -878,6 +891,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 )
                 serviceIntent.putExtra(MediaPlaybackService.EXTRA_PLAYING, true)
                 runCatching { startForegroundService(serviceIntent) }
+                updatePictureInPictureParams()
             }
             tabManager.hasActiveMediaSession() -> {
                 serviceIntent.action = MediaPlaybackService.ACTION_SYNC
@@ -888,7 +902,27 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 serviceIntent.putExtra(MediaPlaybackService.EXTRA_PLAYING, false)
                 runCatching { startService(serviceIntent) }
             }
-            else -> stopService(serviceIntent)
+            else -> {
+                // While stopped/PiP the Gecko session may transiently
+                // deactivate; killing the service then freezes playback
+                // for good. Only stop from a started, non-PiP state.
+                val foregroundish = lifecycle.currentState
+                    .isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+                if (foregroundish && !isInPipMode) {
+                    WebDebugLogger.log(
+                        "MEDIA_DEBUG",
+                        "sync: stopping service (no active session)",
+                        force = true,
+                    )
+                    stopService(serviceIntent)
+                } else {
+                    WebDebugLogger.log(
+                        "MEDIA_DEBUG",
+                        "sync: keeping service (no session, deferred stop)",
+                        force = true,
+                    )
+                }
+            }
         }
     }
 
@@ -2012,43 +2046,67 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             return
         }
         runCatching {
-            val builder = PictureInPictureParams.Builder()
-                .setAspectRatio(Rational(16, 9))
-            // Android 12+: seamless auto-enter on Home gesture + shrink
-            // animation anchored at the video surface.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                builder.setAutoEnterEnabled(true)
-            }
-            runCatching {
-                val rect = android.graphics.Rect()
-                if (binding.geckoView.getGlobalVisibleRect(rect) && !rect.isEmpty) {
-                    builder.setSourceRectHint(rect)
-                }
-            }
-            val toggleIntent = Intent(this, MediaPlaybackService::class.java)
-                .setAction(MediaPlaybackService.ACTION_TOGGLE)
-            val togglePendingIntent = PendingIntent.getService(
-                this,
-                0,
-                toggleIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-            builder.setActions(
-                listOf(
-                    RemoteAction(
-                        Icon.createWithResource(this, android.R.drawable.ic_media_play),
-                        "Play/Pause",
-                        "Play or pause media",
-                        togglePendingIntent,
-                    )
-                )
-            )
-            enterPictureInPictureMode(builder.build())
+            enterPictureInPictureMode(buildPipParams())
         }.onFailure {
             if (!silent) {
                 Toast.makeText(this, "Unable to enter Picture-in-Picture", Toast.LENGTH_SHORT).show()
             }
         }
+    }
+
+    private fun buildPipParams(): PictureInPictureParams {
+        val builder = PictureInPictureParams.Builder()
+        val rect = android.graphics.Rect()
+        val hasRect = runCatching { binding.geckoView.getGlobalVisibleRect(rect) }
+            .getOrDefault(false) && !rect.isEmpty
+        if (hasRect) {
+            builder.setSourceRectHint(rect)
+            val ratioValue = rect.width().toDouble() / rect.height().coerceAtLeast(1)
+            builder.setAspectRatio(
+                if (ratioValue in 0.5..2.39) {
+                    Rational(rect.width().coerceAtLeast(1), rect.height().coerceAtLeast(1))
+                } else {
+                    Rational(16, 9)
+                }
+            )
+        } else {
+            builder.setAspectRatio(Rational(16, 9))
+        }
+        // Android 12+: seamless auto-enter on Home gesture + resize.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAutoEnterEnabled(true)
+            builder.setSeamlessResizeEnabled(true)
+        }
+        val toggleIntent = Intent(this, MediaPlaybackService::class.java)
+            .setAction(MediaPlaybackService.ACTION_TOGGLE)
+        val togglePendingIntent = PendingIntent.getService(
+            this,
+            0,
+            toggleIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        builder.setActions(
+            listOf(
+                RemoteAction(
+                    Icon.createWithResource(this, android.R.drawable.ic_media_play),
+                    "Play/Pause",
+                    "Play or pause media",
+                    togglePendingIntent,
+                )
+            )
+        )
+        return builder.build()
+    }
+
+    private fun updatePictureInPictureParams() {
+        runCatching { setPictureInPictureParams(buildPipParams()) }
+            .onFailure { err ->
+                WebDebugLogger.log(
+                    "MEDIA_DEBUG",
+                    "setPipParams failed: ${err.message}",
+                    force = true,
+                )
+            }
     }
 
     private fun saveActivePageAsPdf() {

@@ -18,6 +18,7 @@ import androidx.media.app.NotificationCompat.MediaStyle
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.PlaybackStateCompat
+import com.dextop.rust.crash.WebDebugLogger
 import org.mozilla.geckoview.MediaSession
 
 /**
@@ -64,6 +65,7 @@ class MediaPlaybackService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        WebDebugLogger.log("MEDIA_DEBUG", "playback service created", force = true)
         createNotificationChannel()
         audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         val session = MediaSessionCompat(this, "DextopMediaPlayback").apply {
@@ -95,6 +97,11 @@ class MediaPlaybackService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        WebDebugLogger.log(
+            "MEDIA_DEBUG",
+            "service action=${intent?.action} playing=$currentPlaying title=$currentTitle",
+            force = true,
+        )
         when (intent?.action) {
             ACTION_STOP -> {
                 transport?.stop()
@@ -142,6 +149,7 @@ class MediaPlaybackService : Service() {
     }
 
     private fun shutdown() {
+        WebDebugLogger.log("MEDIA_DEBUG", "playback service shutdown", force = true)
         abandonAudioFocus()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -263,7 +271,13 @@ class MediaPlaybackService : Service() {
             .setOnAudioFocusChangeListener { change -> onAudioFocusChange(change) }
             .build()
         focusRequest = request
-        manager.requestAudioFocus(request)
+        val result = manager.requestAudioFocus(request)
+        WebDebugLogger.log("MEDIA_DEBUG", "audio focus request result=$result", force = true)
+        // The focus listener only fires on later changes; Gecko must be
+        // told about the initial grant or it auto-pauses right after play.
+        if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            transport?.notifyAudioFocusChange(MediaSession.SYSTEM_AUDIO_FOCUS_GAIN)
+        }
     }
 
     private fun abandonAudioFocus() {
@@ -273,6 +287,11 @@ class MediaPlaybackService : Service() {
     }
 
     private fun onAudioFocusChange(change: Int) {
+        WebDebugLogger.log(
+            "MEDIA_DEBUG",
+            "audio focus change=$change playing=$currentPlaying",
+            force = true,
+        )
         when (change) {
             AudioManager.AUDIOFOCUS_LOSS,
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
