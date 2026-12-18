@@ -34,6 +34,11 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # Pinned so the SDK cache path is stable and setup-android installs
+    # into the cached tree (runner-default ANDROID_HOME is not reliably
+    # present in the env context before setup-android runs).
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
     steps:
       - name: Checkout
         uses: actions/checkout@v5
