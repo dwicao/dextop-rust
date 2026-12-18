@@ -5,8 +5,6 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import androidx.core.content.ContextCompat
-import androidx.recyclerview.widget.DiffUtil
-import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import com.dextop.rust.R
 import com.dextop.rust.data.OmniboxSuggestion
@@ -15,38 +13,70 @@ import com.dextop.rust.databinding.ItemOmniboxSuggestionBinding
 
 class OmniboxSuggestionAdapter(
     private val onSelect: (OmniboxSuggestion) -> Unit
-) : ListAdapter<OmniboxSuggestion, OmniboxSuggestionAdapter.SuggestionViewHolder>(DIFF_CALLBACK) {
+) : RecyclerView.Adapter<OmniboxSuggestionAdapter.SuggestionViewHolder>() {
 
+    // Plain adapter on purpose: the previous ListAdapter paired an
+    // async AsyncListDiffer with a manual notifyItemChanged() in
+    // submit(), which desynced RecyclerView's position bookkeeping
+    // and crashed layout with "Invalid view holder adapter position".
+    // The suggestion list is a handful of rows, so diffing buys
+    // nothing; a whole-list swap notified while idle cannot desync.
+    private var items: List<OmniboxSuggestion> = emptyList()
     private var selectedIndex: Int = -1
+    private var recyclerView: RecyclerView? = null
+
+    override fun onAttachedToRecyclerView(recyclerView: RecyclerView) {
+        this.recyclerView = recyclerView
+    }
+
+    override fun onDetachedFromRecyclerView(recyclerView: RecyclerView) {
+        if (this.recyclerView === recyclerView) {
+            this.recyclerView = null
+        }
+    }
+
+    /** Run [block] only when the RecyclerView is not mid-layout. */
+    private fun applyWhenIdle(block: () -> Unit) {
+        val rv = recyclerView
+        if (rv == null || !rv.isComputingLayout) {
+            block()
+        } else {
+            rv.post { applyWhenIdle(block) }
+        }
+    }
 
     fun submit(newItems: List<OmniboxSuggestion>) {
-        val oldSelected = selectedIndex
         selectedIndex = -1
-        if (oldSelected in 0 until currentList.size) {
-            notifyItemChanged(oldSelected)
+        val snapshot = newItems.toList()
+        applyWhenIdle {
+            items = snapshot
+            notifyDataSetChanged()
         }
-        submitList(newItems)
     }
 
     fun moveSelection(delta: Int): OmniboxSuggestion? {
-        val items = currentList
-        if (items.isEmpty()) return null
+        val current = items
+        if (current.isEmpty()) return null
         val prev = selectedIndex
         val next = when {
-            prev < 0 -> if (delta >= 0) 0 else items.lastIndex
+            prev < 0 -> if (delta >= 0) 0 else current.lastIndex
             prev == 0 && delta < 0 -> -1
-            else -> (prev + delta).coerceIn(0, items.lastIndex)
+            else -> (prev + delta).coerceIn(0, current.lastIndex)
         }
         selectedIndex = next
         if (prev != next) {
-            if (prev in items.indices) notifyItemChanged(prev)
-            if (next in items.indices) notifyItemChanged(next)
+            applyWhenIdle {
+                if (prev in items.indices) notifyItemChanged(prev)
+                if (next in items.indices) notifyItemChanged(next)
+            }
         }
-        return items.getOrNull(selectedIndex)
+        return current.getOrNull(selectedIndex)
     }
 
     fun currentSelected(): OmniboxSuggestion? =
-        currentList.getOrNull(selectedIndex)
+        items.getOrNull(selectedIndex)
+
+    override fun getItemCount(): Int = items.size
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): SuggestionViewHolder {
         val binding = ItemOmniboxSuggestionBinding.inflate(
@@ -58,7 +88,8 @@ class OmniboxSuggestionAdapter(
     }
 
     override fun onBindViewHolder(holder: SuggestionViewHolder, position: Int) {
-        holder.bind(getItem(position), position == selectedIndex)
+        val item = items.getOrNull(position) ?: return
+        holder.bind(item, position == selectedIndex)
     }
 
     inner class SuggestionViewHolder(private val binding: ItemOmniboxSuggestionBinding) :
@@ -81,7 +112,7 @@ class OmniboxSuggestionAdapter(
             binding.suggestionRowRoot.setOnClickListener {
                 val pos = bindingAdapterPosition
                 if (pos != RecyclerView.NO_POSITION) {
-                    onSelect(getItem(pos))
+                    items.getOrNull(pos)?.let { onSelect(it) }
                 }
             }
         }
@@ -124,13 +155,4 @@ class OmniboxSuggestionAdapter(
         }
     }
 
-    companion object {
-        private val DIFF_CALLBACK = object : DiffUtil.ItemCallback<OmniboxSuggestion>() {
-            override fun areItemsTheSame(oldItem: OmniboxSuggestion, newItem: OmniboxSuggestion): Boolean =
-                oldItem.source == newItem.source && oldItem.url == newItem.url
-
-            override fun areContentsTheSame(oldItem: OmniboxSuggestion, newItem: OmniboxSuggestion): Boolean =
-                oldItem == newItem
-        }
-    }
 }
