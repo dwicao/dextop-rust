@@ -13,7 +13,7 @@ junit = "4.13.2"
 orgJson = "20240303"
 profileinstaller = "1.4.1"
 documentfile = "1.0.1"
-media = "1.7.0"
+media = "1.6.0"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
