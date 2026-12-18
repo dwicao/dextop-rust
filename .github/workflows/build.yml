@@ -34,11 +34,6 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    # Pinned so the SDK cache path is stable and setup-android installs
-    # into the cached tree (runner-default ANDROID_HOME is not reliably
-    # present in the env context before setup-android runs).
-    env:
-      ANDROID_HOME: /usr/local/lib/android/sdk
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -68,17 +63,6 @@ jobs:
           key: ${{ runner.os }}-gradle-buildcache-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/*.toml') }}
           restore-keys: |
             ${{ runner.os }}-gradle-buildcache-
-
-      # SDK + NDK are multi-GB downloads; cache the installed tree (keyed on
-      # this file, which carries the package list). setup-android's sdkmanager
-      # installs become near-no-ops on a warm restore.
-      - name: Cache Android SDK
-        uses: actions/cache@v4
-        with:
-          path: ${{ env.ANDROID_HOME }}
-          key: android-sdk-${{ runner.os }}-${{ hashFiles('.github/workflows/build.yml') }}
-          restore-keys: |
-            android-sdk-${{ runner.os }}-
 
       - name: Set up Android SDK + NDK
         uses: android-actions/setup-android@v3
