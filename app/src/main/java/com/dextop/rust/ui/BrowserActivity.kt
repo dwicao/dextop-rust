@@ -1,6 +1,10 @@
 package com.dextop.rust.ui
 
+import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.graphics.drawable.Icon
+import com.dextop.rust.media.MediaPlaybackService
 import android.app.role.RoleManager
 import android.content.ClipData
 import android.content.ClipDescription
@@ -194,6 +198,11 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     // so it pads the root instead — otherwise web content slides under
     // the status bar.
     private var chromeTopInsetPx = 0
+
+    // Original bottom-bar cell params, captured on first apply so the
+    // tabs/menu cells can shrink to fixed 40dp in bottom-nav mode.
+    private var tabsCellHomeParams: android.widget.LinearLayout.LayoutParams? = null
+    private var menuBtnHomeParams: android.widget.LinearLayout.LayoutParams? = null
 
     companion object {
         const val EXTRA_SKIP_SESSION_RESTORE = "dextop.extra.SKIP_SESSION_RESTORE"
@@ -704,6 +713,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         pendingExtensionReadyCallback = null
         app.mcpBridge.detachHost(this)
         app.extensionManager.detachUiHost(this)
+        MediaPlaybackService.transport = null
         attachedFaviconListener?.let { app.adblockManager.removeFaviconListener(it) }
         attachedOpenTabListener?.let { app.adblockManager.removeOpenTabListener(it) }
         binding.geckoView.releaseSession()
@@ -786,6 +796,9 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         binding.btnMobileHome.visibility = mobileSecondaryVisibility
         binding.btnMobileShare.visibility = mobileSecondaryVisibility
         binding.btnMobileForward.visibility = mobileSecondaryVisibility
+        binding.btnMobileBack.visibility = mobileSecondaryVisibility
+        binding.btnMobileNewTab.visibility = if (useBottomOmnibox) View.VISIBLE else View.GONE
+        applyBottomBarCellWidths(useBottomOmnibox)
         // Reclaim omnibox width in the bottom bar; the toggle stays
         // reachable via the overflow menu's Desktop Site item.
         binding.btnDesktopToggle.visibility = if (useBottomOmnibox) View.GONE else View.VISIBLE
@@ -813,6 +826,72 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     }
 
     // Warm-cache CI timing sample (no behavior change).
+    private fun openNewTabFromUi() {
+        tabManager.openNewTab(
+            initialUrl = app.repository.homeUrl,
+            isPrivate = false,
+            desktopMode = dexState.effectiveDesktopUserAgent,
+        )
+        focusOmnibox()
+    }
+
+    private fun applyBottomBarCellWidths(useBottom: Boolean) {
+        fun swap(
+            view: android.view.View,
+            home: android.widget.LinearLayout.LayoutParams?,
+        ): android.widget.LinearLayout.LayoutParams? {
+            val params = view.layoutParams as? android.widget.LinearLayout.LayoutParams
+                ?: return home
+            if (home == null) {
+                val captured = android.widget.LinearLayout.LayoutParams(params)
+                if (useBottom) {
+                    params.width = dpToPx(40)
+                    params.weight = 0f
+                    view.layoutParams = params
+                }
+                return captured
+            }
+            if (useBottom) {
+                params.width = dpToPx(40)
+                params.weight = 0f
+            } else {
+                params.width = home.width
+                params.weight = home.weight
+            }
+            view.layoutParams = params
+            return home
+        }
+        tabsCellHomeParams = swap(binding.btnMobileTabsCell, tabsCellHomeParams)
+        menuBtnHomeParams = swap(binding.btnMobileMenu, menuBtnHomeParams)
+    }
+
+    private fun syncMediaPlaybackService(tabs: List<com.dextop.rust.tabs.BrowserTab>) {
+        val playingTab = tabs.firstOrNull { it.isMediaPlaying }
+        val serviceIntent = Intent(this, MediaPlaybackService::class.java)
+        when {
+            playingTab != null -> {
+                serviceIntent.action = MediaPlaybackService.ACTION_SYNC
+                serviceIntent.putExtra(
+                    MediaPlaybackService.EXTRA_TITLE,
+                    playingTab.mediaTitle.ifBlank { playingTab.title }
+                        .ifBlank { playingTab.url },
+                )
+                serviceIntent.putExtra(MediaPlaybackService.EXTRA_PLAYING, true)
+                runCatching { startForegroundService(serviceIntent) }
+            }
+            tabManager.hasActiveMediaSession() -> {
+                serviceIntent.action = MediaPlaybackService.ACTION_SYNC
+                serviceIntent.putExtra(
+                    MediaPlaybackService.EXTRA_TITLE,
+                    tabs.firstOrNull { it.mediaTitle.isNotBlank() }?.mediaTitle.orEmpty(),
+                )
+                serviceIntent.putExtra(MediaPlaybackService.EXTRA_PLAYING, false)
+                runCatching { startService(serviceIntent) }
+            }
+            else -> stopService(serviceIntent)
+        }
+    }
+
     private fun applyTopInsetPadding() {
         if (isInCaptionBarMode || isFullscreen) {
             // Caption-bar placement (and fullscreen) own these paddings.
@@ -1099,14 +1178,8 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
         binding.btnSearchTabs.setOnClickListener { showSearchTabsDialog() }
 
-        binding.btnNewTab.setOnClickListener {
-            tabManager.openNewTab(
-                initialUrl = app.repository.homeUrl,
-                isPrivate = false,
-                desktopMode = dexState.effectiveDesktopUserAgent
-            )
-            focusOmnibox()
-        }
+        binding.btnNewTab.setOnClickListener { openNewTabFromUi() }
+        binding.btnMobileNewTab.setOnClickListener { openNewTabFromUi() }
 
         binding.btnNewPrivateTab.setOnClickListener {
             tabManager.openNewTab(
@@ -1273,6 +1346,17 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     }
 
     private fun observeState() {
+        MediaPlaybackService.transport = object : MediaPlaybackService.MediaTransport {
+            override fun play() = tabManager.playActiveMedia()
+            override fun pause() = tabManager.pauseActiveMedia()
+            override fun stop() = tabManager.stopActiveMedia()
+            override fun isPlaying() = tabManager.isAnyMediaPlaying()
+            override fun notifyAudioFocusChange(change: Int) =
+                tabManager.notifyActiveMediaAudioFocus(change)
+        }
+        lifecycleScope.launch {
+            tabManager.tabs.collect { tabs -> syncMediaPlaybackService(tabs) }
+        }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
@@ -1928,10 +2012,38 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             return
         }
         runCatching {
-            val params = PictureInPictureParams.Builder()
+            val builder = PictureInPictureParams.Builder()
                 .setAspectRatio(Rational(16, 9))
-                .build()
-            enterPictureInPictureMode(params)
+            // Android 12+: seamless auto-enter on Home gesture + shrink
+            // animation anchored at the video surface.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                builder.setAutoEnterEnabled(true)
+            }
+            runCatching {
+                val rect = android.graphics.Rect()
+                if (binding.geckoView.getGlobalVisibleRect(rect) && !rect.isEmpty) {
+                    builder.setSourceRectHint(rect)
+                }
+            }
+            val toggleIntent = Intent(this, MediaPlaybackService::class.java)
+                .setAction(MediaPlaybackService.ACTION_TOGGLE)
+            val togglePendingIntent = PendingIntent.getService(
+                this,
+                0,
+                toggleIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            builder.setActions(
+                listOf(
+                    RemoteAction(
+                        Icon.createWithResource(this, android.R.drawable.ic_media_play),
+                        "Play/Pause",
+                        "Play or pause media",
+                        togglePendingIntent,
+                    )
+                )
+            )
+            enterPictureInPictureMode(builder.build())
         }.onFailure {
             if (!silent) {
                 Toast.makeText(this, "Unable to enter Picture-in-Picture", Toast.LENGTH_SHORT).show()

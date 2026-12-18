@@ -1,0 +1,307 @@
+package com.dextop.rust.media
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import androidx.media.app.NotificationCompat.MediaStyle
+import androidx.media.session.MediaSessionCompat
+import android.support.v4.media.MediaMetadataCompat
+import android.support.v4.media.session.PlaybackStateCompat
+import org.mozilla.geckoview.MediaSession
+
+/**
+ * Foreground media-playback service bridging GeckoView's MediaSession
+ * to Android's MediaSessionCompat + media notification. Keeps web
+ * audio playing in the background (Home/lock screen) with working
+ * transport controls. Transport target is injected by BrowserActivity
+ * (the per-window TabManager owner).
+ */
+class MediaPlaybackService : Service() {
+
+    interface MediaTransport {
+        fun play()
+        fun pause()
+        fun stop()
+        fun isPlaying(): Boolean
+        fun notifyAudioFocusChange(change: Int)
+    }
+
+    companion object {
+        const val ACTION_SYNC = "com.dextop.rust.media.SYNC"
+        const val ACTION_PLAY = "com.dextop.rust.media.PLAY"
+        const val ACTION_PAUSE = "com.dextop.rust.media.PAUSE"
+        const val ACTION_TOGGLE = "com.dextop.rust.media.TOGGLE"
+        const val ACTION_STOP = "com.dextop.rust.media.STOP"
+        const val EXTRA_TITLE = "title"
+        const val EXTRA_PLAYING = "playing"
+
+        private const val NOTIFICATION_ID = 4211
+        private const val CHANNEL_ID = "media_playback"
+
+        @Volatile
+        var transport: MediaTransport? = null
+    }
+
+    private var mediaSession: MediaSessionCompat? = null
+    private var audioManager: AudioManager? = null
+    private var focusRequest: AudioFocusRequest? = null
+    @Volatile private var pausedForFocusLoss = false
+    private var currentTitle = ""
+    private var currentPlaying = false
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val session = MediaSessionCompat(this, "DextopMediaPlayback").apply {
+            setCallback(object : MediaSessionCompat.Callback() {
+                override fun onPlay() {
+                    requestAudioFocus()
+                    transport?.play()
+                    currentPlaying = true
+                    pausedForFocusLoss = false
+                    updatePlaybackState()
+                    refreshNotification()
+                }
+
+                override fun onPause() {
+                    transport?.pause()
+                    currentPlaying = false
+                    updatePlaybackState()
+                    refreshNotification()
+                }
+
+                override fun onStop() {
+                    transport?.stop()
+                    shutdown()
+                }
+            })
+            isActive = true
+        }
+        mediaSession = session
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                transport?.stop()
+                shutdown()
+                return START_NOT_STICKY
+            }
+            ACTION_PLAY -> {
+                requestAudioFocus()
+                transport?.play()
+                currentPlaying = true
+                pausedForFocusLoss = false
+            }
+            ACTION_PAUSE -> {
+                transport?.pause()
+                currentPlaying = false
+            }
+            ACTION_TOGGLE -> {
+                if (transport?.isPlaying() == true) {
+                    transport?.pause()
+                    currentPlaying = false
+                } else {
+                    requestAudioFocus()
+                    transport?.play()
+                    currentPlaying = true
+                    pausedForFocusLoss = false
+                }
+            }
+            else -> { // ACTION_SYNC / null
+                intent?.getStringExtra(EXTRA_TITLE)
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { currentTitle = it }
+                currentPlaying = intent?.getBooleanExtra(EXTRA_PLAYING, false) ?: false
+            }
+        }
+        updatePlaybackState()
+        startForegroundWithNotification()
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        mediaSession?.release()
+        mediaSession = null
+        abandonAudioFocus()
+        super.onDestroy()
+    }
+
+    private fun shutdown() {
+        abandonAudioFocus()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun updatePlaybackState() {
+        val state = if (currentPlaying) {
+            PlaybackStateCompat.STATE_PLAYING
+        } else {
+            PlaybackStateCompat.STATE_PAUSED
+        }
+        val speed = if (currentPlaying) 1f else 0f
+        mediaSession?.setPlaybackState(
+            PlaybackStateCompat.Builder()
+                .setActions(
+                    PlaybackStateCompat.ACTION_PLAY or
+                        PlaybackStateCompat.ACTION_PAUSE or
+                        PlaybackStateCompat.ACTION_PLAY_PAUSE or
+                        PlaybackStateCompat.ACTION_STOP
+                )
+                .setState(state, PlaybackStateCompat.PLAYBACK_POSITION_UNKNOWN, speed)
+                .build()
+        )
+        mediaSession?.setMetadata(
+            MediaMetadataCompat.Builder()
+                .putString(MediaMetadataCompat.METADATA_KEY_TITLE, currentTitle)
+                .build()
+        )
+    }
+
+    private fun buildNotification(): Notification {
+        val playPauseAction = if (currentPlaying) {
+            NotificationCompat.Action(
+                android.R.drawable.ic_media_pause,
+                "Pause",
+                mediaPendingIntent(ACTION_PAUSE),
+            )
+        } else {
+            NotificationCompat.Action(
+                android.R.drawable.ic_media_play,
+                "Play",
+                mediaPendingIntent(ACTION_PLAY),
+            )
+        }
+        val stopAction = NotificationCompat.Action(
+            android.R.drawable.ic_menu_close_clear_cancel,
+            "Stop",
+            mediaPendingIntent(ACTION_STOP),
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentTitle(currentTitle.ifBlank { "Media playback" })
+            .setContentText("Dextop Rust")
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setShowWhen(false)
+            .addAction(playPauseAction)
+            .addAction(stopAction)
+            .setStyle(
+                MediaStyle()
+                    .setMediaSession(mediaSession?.sessionToken)
+                    .setShowActionsInCompactView(0, 1)
+            )
+            .setOngoing(currentPlaying)
+            .build()
+    }
+
+    private fun mediaPendingIntent(action: String): PendingIntent {
+        val intent = Intent(this, MediaPlaybackService::class.java).setAction(action)
+        return PendingIntent.getService(
+            this,
+            action.hashCode(),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    private fun startForegroundWithNotification() {
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun refreshNotification() {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        manager?.notify(NOTIFICATION_ID, buildNotification())
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            if (manager?.getNotificationChannel(CHANNEL_ID) == null) {
+                manager?.createNotificationChannel(
+                    NotificationChannel(
+                        CHANNEL_ID,
+                        "Media playback",
+                        NotificationManager.IMPORTANCE_LOW,
+                    )
+                )
+            }
+        }
+    }
+
+    private fun requestAudioFocus() {
+        val manager = audioManager ?: return
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            .setOnAudioFocusChangeListener { change -> onAudioFocusChange(change) }
+            .build()
+        focusRequest = request
+        manager.requestAudioFocus(request)
+    }
+
+    private fun abandonAudioFocus() {
+        val manager = audioManager ?: return
+        focusRequest?.let { manager.abandonAudioFocusRequest(it) }
+        focusRequest = null
+    }
+
+    private fun onAudioFocusChange(change: Int) {
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                if (currentPlaying) {
+                    pausedForFocusLoss =
+                        change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+                    transport?.pause()
+                    currentPlaying = false
+                    updatePlaybackState()
+                    refreshNotification()
+                }
+                transport?.notifyAudioFocusChange(
+                    if (change == AudioManager.AUDIOFOCUS_LOSS) {
+                        MediaSession.SYSTEM_AUDIO_FOCUS_PERMANENT_LOSS
+                    } else {
+                        MediaSession.SYSTEM_AUDIO_FOCUS_TRANSIENT_LOSS
+                    }
+                )
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                transport?.notifyAudioFocusChange(MediaSession.SYSTEM_AUDIO_FOCUS_GAIN)
+                if (pausedForFocusLoss) {
+                    pausedForFocusLoss = false
+                    transport?.play()
+                    currentPlaying = true
+                    updatePlaybackState()
+                    refreshNotification()
+                }
+            }
+        }
+    }
+}

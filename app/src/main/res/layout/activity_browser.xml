@@ -760,6 +760,16 @@
                 android:src="@drawable/ic_share" />
 
             <ImageButton
+                android:id="@+id/btnMobileNewTab"
+                android:layout_width="40dp"
+                android:layout_height="match_parent"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="New tab"
+                android:padding="8dp"
+                android:src="@drawable/ic_add"
+                android:visibility="gone" />
+
+            <ImageButton
                 android:id="@+id/btnMobileMenu"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"

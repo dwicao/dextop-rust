@@ -1312,6 +1312,36 @@ class TabManager(
         return next
     }
 
+    // --- Media transport (bridged to Android MediaSessionCompat) ---
+
+    private fun currentMediaSession(): MediaSession? {
+        val playingTab = _tabs.value.firstOrNull { it.isMediaPlaying }
+        if (playingTab != null) {
+            activeMediaSessions[playingTab.id]?.let { return it }
+        }
+        return activeMediaSessions.values.firstOrNull()
+    }
+
+    fun playActiveMedia() {
+        currentMediaSession()?.play()
+    }
+
+    fun pauseActiveMedia() {
+        currentMediaSession()?.pause()
+    }
+
+    fun stopActiveMedia() {
+        currentMediaSession()?.stop()
+    }
+
+    fun notifyActiveMediaAudioFocus(change: Int) {
+        currentMediaSession()?.notifySystemAudioFocusChange(change)
+    }
+
+    fun hasActiveMediaSession(): Boolean = activeMediaSessions.isNotEmpty()
+
+    fun isAnyMediaPlaying(): Boolean = _tabs.value.any { it.isMediaPlaying }
+
     fun syncDesktopModeForAutoDex(desktopMode: Boolean) {
         val activeTab = activeTab()
         val activeTarget = if (activeTab?.hasManualDesktopOverride == true) activeTab.isDesktopMode else desktopMode
