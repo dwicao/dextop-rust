@@ -101,6 +101,7 @@ dependencies {
     implementation(libs.androidx.recyclerview)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.androidx.profileinstaller)
+    implementation(libs.androidx.documentfile)
     implementation(libs.mozilla.geckoview)
 
     testImplementation(libs.junit)

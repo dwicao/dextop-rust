@@ -65,8 +65,6 @@ class DextopApp : Application() {
     lateinit var mcpServer: DextopMcpServer
         private set
 
-        private set
-
     /** Precomputed in Application so BrowserActivity doesn't re-inspect the environment. */
     lateinit var initialDexState: DexState
         private set
