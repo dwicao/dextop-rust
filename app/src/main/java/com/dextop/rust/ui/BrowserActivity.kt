@@ -812,6 +812,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         binding.bookmarksBarRecycler.visibility = if (showBookmarksBar) View.VISIBLE else View.GONE
     }
 
+    // Warm-cache CI timing sample (no behavior change).
     private fun applyTopInsetPadding() {
         if (isInCaptionBarMode || isFullscreen) {
             // Caption-bar placement (and fullscreen) own these paddings.
