@@ -50,6 +50,9 @@ class DexUiController(
 
     fun toggleDesktopModeFromUi() {
         val enabled = tabManager.toggleDesktopModeForActiveTab() ?: return
+        // Remember the choice across relaunches (applied to restored
+        // and newly opened tabs in TabManager).
+        app.repository.desktopSiteChoice = enabled
         if (enabled &&
             app.repository.desktopModePreference == DesktopModePreference.AUTO_DEX &&
             !effectiveDesktopModeProvider()

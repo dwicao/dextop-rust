@@ -785,9 +785,11 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         val mobileSecondaryVisibility = if (useBottomOmnibox) View.GONE else View.VISIBLE
         binding.btnMobileHome.visibility = mobileSecondaryVisibility
         binding.btnMobileShare.visibility = mobileSecondaryVisibility
+        binding.btnMobileForward.visibility = mobileSecondaryVisibility
         // Reclaim omnibox width in the bottom bar; the toggle stays
         // reachable via the overflow menu's Desktop Site item.
         binding.btnDesktopToggle.visibility = if (useBottomOmnibox) View.GONE else View.VISIBLE
+        binding.btnBookmarkStar.visibility = if (useBottomOmnibox) View.GONE else View.VISIBLE
         applyTopInsetPadding()
 
         // On compact phones, move secondary nav actions to mobileBottomBar so the omnibox stays wide.
@@ -1744,7 +1746,41 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             }.also { omniboxSuggestionsPopup = it }
         }
         val popupWidth = maxOf(anchor.width, dpToPx(320))
-        if (!popup.isShowing) {
+        if (bottomOmniboxMode) {
+            // Omnibox sits at the screen bottom: show suggestions ABOVE
+            // it so they never cover the typed text. Measure first and
+            // cap height so the list scrolls instead of taking over.
+            val content = popup.contentView
+            val maxHeight = (resources.displayMetrics.heightPixels * 0.5f).toInt()
+            content.measure(
+                android.view.View.MeasureSpec.makeMeasureSpec(
+                    popupWidth,
+                    android.view.View.MeasureSpec.AT_MOST,
+                ),
+                android.view.View.MeasureSpec.makeMeasureSpec(
+                    maxHeight,
+                    android.view.View.MeasureSpec.AT_MOST,
+                ),
+            )
+            val popupHeight = minOf(content.measuredHeight, maxHeight)
+            val location = IntArray(2)
+            anchor.getLocationOnScreen(location)
+            val screenWidth = resources.displayMetrics.widthPixels
+            val x = location[0].coerceIn(0, maxOf(0, screenWidth - popupWidth))
+            val y = (location[1] - popupHeight - dpToPx(4)).coerceAtLeast(0)
+            popup.width = popupWidth
+            popup.height = popupHeight
+            if (!popup.isShowing) {
+                popup.showAtLocation(
+                    anchor,
+                    android.view.Gravity.TOP or android.view.Gravity.START,
+                    x,
+                    y,
+                )
+            } else {
+                popup.update(x, y, popupWidth, popupHeight)
+            }
+        } else if (!popup.isShowing) {
             popup.width = popupWidth
             popup.showAsDropDown(anchor, 0, dpToPx(4))
         } else {

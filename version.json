@@ -1,11 +1,11 @@
 {
-  "versionName": "1.10.2",
-  "versionCode": 16,
-  "tag": "v1.10.2",
+  "versionName": "1.10.3",
+  "versionCode": 17,
+  "tag": "v1.10.3",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.10.2/DextopRust-v1.10.2-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.10.2/DextopRust-v1.10.2-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.10.2/DextopRust-v1.10.2-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.10.2 — fixes two Bottom Navigation defects reported on phones. (1) Web content was clipped at the top under the status bar: the status-bar inset is now applied to the root layout (instead of the hidden top chrome) whenever bottom navigation is active, re-applied on toggle and rotation. (2) The URL field in the bottom bar was squeezed invisible by equal-weight icon cells: the omnibox slot now takes 3x weight (icon cells stay >=48dp tappable) and the desktop-site toggle inside the omnibox hides in bottom mode (still available via the overflow menu). Compact-landscape and DeX layouts are unchanged. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.10.3/DextopRust-v1.10.3-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.10.3/DextopRust-v1.10.3-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.10.3/DextopRust-v1.10.3-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.10.3 — roomier bottom navigation, remembered Desktop Site, faster CI. In bottom-navigation mode the forward button and the bookmark star leave the bar (back / URL field / tabs / menu remain, bar thinned to 48dp, URL field wider); URL suggestions now open above the bottom omnibox instead of covering the typed text. The Desktop Site toggle choice is now persisted: relaunching the app restores the last Desktop Site on/off choice on reopened tabs, and new tabs inherit it (until any tab toggles it again). CI caches the Android SDK and the Cargo registry/target dirs and shares one host target dir between `cargo test` and the Gradle host build, cutting redundant Rust compilation; no gates were weakened. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-18"
 }

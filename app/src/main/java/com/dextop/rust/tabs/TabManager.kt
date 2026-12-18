@@ -371,7 +371,10 @@ class TabManager(
             } else {
                 null
             }
-            val effectiveDesktop = when (pref) {
+            // A remembered manual Desktop Site choice (last overflow
+            // toggle) wins over preference/record derivation after relaunch.
+            val storedDesktopChoice = repository.desktopSiteChoice
+            val effectiveDesktop = storedDesktopChoice ?: when (pref) {
                 com.dextop.rust.dex.DesktopModePreference.ALWAYS_DESKTOP -> true
                 com.dextop.rust.dex.DesktopModePreference.MOBILE -> false
                 com.dextop.rust.dex.DesktopModePreference.AUTO_DEX -> record.isDesktopMode
@@ -383,7 +386,8 @@ class TabManager(
                 session = session,
                 isPrivate = false,
                 isDesktopMode = effectiveDesktop,
-                hasManualDesktopOverride = effectiveDesktop && repository.desktopModePreference == com.dextop.rust.dex.DesktopModePreference.AUTO_DEX,
+                hasManualDesktopOverride = storedDesktopChoice != null ||
+                    (effectiveDesktop && repository.desktopModePreference == com.dextop.rust.dex.DesktopModePreference.AUTO_DEX),
                 isPinned = record.isPinned,
                 title = record.title.ifBlank { fallbackTitle },
                 url = record.url,
@@ -447,11 +451,15 @@ class TabManager(
     ): BrowserTab {
         val resolvedUrl = initialUrl?.trim()?.takeIf { it.isNotEmpty() }
             ?.let { UrlResolver.resolveInput(it, repository.searchEngine) }
-        val session = createConfiguredSession(isPrivate = isPrivate, desktopMode = desktopMode)
+        // Remembered manual Desktop Site choice applies to new tabs too.
+        val storedDesktopChoice = repository.desktopSiteChoice
+        val effectiveDesktopMode = storedDesktopChoice ?: desktopMode
+        val session = createConfiguredSession(isPrivate = isPrivate, desktopMode = effectiveDesktopMode)
         val tab = BrowserTab(
             session = session,
             isPrivate = isPrivate,
-            isDesktopMode = desktopMode,
+            isDesktopMode = effectiveDesktopMode,
+            hasManualDesktopOverride = storedDesktopChoice != null,
             url = resolvedUrl.orEmpty(),
             lastActiveAtMs = System.currentTimeMillis()
         )

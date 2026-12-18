@@ -64,6 +64,17 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-gradle-buildcache-
 
+      # SDK + NDK are multi-GB downloads; cache the installed tree (keyed on
+      # this file, which carries the package list). setup-android's sdkmanager
+      # installs become near-no-ops on a warm restore.
+      - name: Cache Android SDK
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.ANDROID_HOME }}
+          key: android-sdk-${{ runner.os }}-${{ hashFiles('.github/workflows/build.yml') }}
+          restore-keys: |
+            android-sdk-${{ runner.os }}-
+
       - name: Set up Android SDK + NDK
         uses: android-actions/setup-android@v3
         with:
@@ -74,8 +85,27 @@ jobs:
         with:
           targets: aarch64-linux-android
 
+      # Cache the Cargo registry plus both Gradle target dirs so the Rust
+      # dependency tree (incl. ring/rustls) is not recompiled from scratch
+      # three times per run (cargo test + host lib + Android lib).
+      - name: Cache Rust build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            build/rust-host
+            build/rust-android
+          key: cargo-${{ runner.os }}-${{ hashFiles('rust/dextop-core/Cargo.lock', '.github/workflows/build.yml') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      # Share Gradle's host target dir so `cargo test` and
+      # buildRustHostForTests compile the host library only once.
       - name: Test Rust core
         working-directory: rust/dextop-core
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/build/rust-host
         run: cargo test
 
       - name: Make gradlew executable

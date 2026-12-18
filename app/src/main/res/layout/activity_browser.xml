@@ -672,7 +672,7 @@
     <LinearLayout
         android:id="@+id/mobileBottomBar"
         android:layout_width="match_parent"
-        android:layout_height="56dp"
+        android:layout_height="48dp"
         android:background="@color/dextop_surface"
         android:orientation="vertical"
         android:visibility="gone">

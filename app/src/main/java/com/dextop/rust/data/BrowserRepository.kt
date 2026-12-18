@@ -32,6 +32,7 @@ class BrowserRepository(
         private const val KEY_LAST_SEEN_VERSION_CODE = "last_seen_version_code"
         private const val KEY_SHOW_BOOKMARKS_BAR = "show_bookmarks_bar"
         private const val KEY_BOTTOM_NAVIGATION_FORCED = "bottom_navigation_forced"
+        private const val KEY_DESKTOP_SITE_CHOICE = "desktop_site_choice"
         private const val KEY_SAVED_TABS = "saved_open_tabs_json"
         private const val KEY_SITE_PERMISSIONS = "site_permissions_json"
         private const val MAX_HISTORY_ITEMS = 300
@@ -162,6 +163,28 @@ class BrowserRepository(
         get() = prefs.getBoolean(KEY_BOTTOM_NAVIGATION_FORCED, false)
         set(value) {
             prefs.edit().putBoolean(KEY_BOTTOM_NAVIGATION_FORCED, value).apply()
+        }
+
+    /**
+     * Last manual Desktop Site choice (overflow/Desktop toggle),
+     * remembered across relaunches and applied to restored and newly
+     * opened tabs. Null when the user never toggled it — derivation
+     * from DesktopModePreference and per-tab records applies unchanged.
+     */
+    var desktopSiteChoice: Boolean?
+        get() = if (prefs.contains(KEY_DESKTOP_SITE_CHOICE)) {
+            prefs.getBoolean(KEY_DESKTOP_SITE_CHOICE, false)
+        } else {
+            null
+        }
+        set(value) {
+            val editor = prefs.edit()
+            if (value == null) {
+                editor.remove(KEY_DESKTOP_SITE_CHOICE)
+            } else {
+                editor.putBoolean(KEY_DESKTOP_SITE_CHOICE, value)
+            }
+            editor.apply()
         }
 
     /**
