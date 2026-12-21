@@ -187,6 +187,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     // While >0 (file picker, SAF dialogs, ...), PiP auto-enter is
     // suppressed; the last eligibility is re-pushed on restore.
     @Volatile private var pipSuppressCount = 0
+    private var exitedPipWithoutResume = false
 
     // Portrait phones: omnibox lives in the bottom bar and the top
     // chrome is hidden. The omnibox's original slot is captured on
@@ -435,6 +436,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         configureCaptionBarAppearance(newConfig)
         refreshDexEnvironment(newConfig)
         ViewCompat.requestApplyInsets(binding.rootContainer)
+        updatePictureInPictureParams()
     }
 
     override fun onUserLeaveHint() {
@@ -472,11 +474,21 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
 
     private fun handlePipChanged(inPip: Boolean) {
         WebDebugLogger.log("MEDIA_DEBUG", "pip changed=$inPip", force = true)
+        val wasInPip = isInPipMode
         isInPipMode = inPip
+        if (wasInPip && !inPip && !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            // User likely tapped the PiP close (X) button; onStop() runs next without onResume().
+            exitedPipWithoutResume = true
+        } else if (inPip) {
+            exitedPipWithoutResume = false
+        }
         if (inPip && binding.findBarContainer.visibility == View.VISIBLE) {
             closeFindBar()
         }
         applyDexChromeLayout()
+        if (!inPip) {
+            updatePictureInPictureParams()
+        }
     }
 
     private var lastTrimMemoryAtMs: Long = 0L
@@ -780,11 +792,20 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         attachedOpenTabListener?.let { app.adblockManager.setOpenTabListener(it) }
         syncZoomBadgeFromRuntime()
         if (::tabManager.isInitialized) {
+            // Returning to foreground means any previous picker/chooser has
+            // finished: clear any leaked PiP suppress count so PiP can never
+            // get permanently stuck off.
+            if (pipSuppressCount > 0) {
+                WebDebugLogger.log("MEDIA_DEBUG", "onResume: clearing leaked pipSuppressCount=$pipSuppressCount", force = true)
+                pipSuppressCount = 0
+            }
+            exitedPipWithoutResume = false
             // After a long background period the active content process may
             // have been frozen/killed and the window system may have dropped
             // our caption-bar exclusion rects (which made tabs in the caption
             // bar uncapturable-as-clicks). Re-assert both on return.
             tabManager.onHostResumed()
+            updatePictureInPictureParams()
             binding.tabStripRow.post { updateCaptionExclusionRects(force = true) }
         }
     }
@@ -804,9 +825,22 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     }
 
     override fun onStop() {
+        val shouldPauseAfterPipDismiss = exitedPipWithoutResume && !isInPipMode
+        exitedPipWithoutResume = false
+        if (shouldPauseAfterPipDismiss && ::tabManager.isInitialized && tabManager.isActiveTabMediaPlaying()) {
+            WebDebugLogger.log(
+                "MEDIA_DEBUG",
+                "onStop: PiP dismissed via X -> pausing active media",
+                force = true,
+            )
+            tabManager.pauseActiveMedia()
+            super.onStop()
+            return
+        }
         // Keep the playing tab's Gecko session active while the
         // foreground playback service carries audio in the background.
-        if (::tabManager.isInitialized && tabManager.isAnyMediaPlaying()) {
+        val keepPlaying = ::tabManager.isInitialized && tabManager.isAnyMediaPlaying()
+        if (keepPlaying) {
             WebDebugLogger.log(
                 "MEDIA_DEBUG",
                 "onStop: re-assert playing tab session active",
@@ -815,6 +849,14 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             tabManager.ensurePlayingTabSessionActive()
         }
         super.onStop()
+        if (keepPlaying) {
+            // GeckoView may deactivate the session inside super.onStop(); re-assert once after.
+            binding.root.post {
+                if (!isDestroyed && ::tabManager.isInitialized && tabManager.isAnyMediaPlaying()) {
+                    tabManager.ensurePlayingTabSessionActive()
+                }
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -1074,7 +1116,12 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                     tabs.firstOrNull { it.mediaTitle.isNotBlank() }?.mediaTitle.orEmpty(),
                 )
                 serviceIntent.putExtra(MediaPlaybackService.EXTRA_PLAYING, false)
-                runCatching { startService(serviceIntent) }
+                // Avoid Android 8+ IllegalStateException from calling startService() in background.
+                if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    runCatching { startService(serviceIntent) }.onFailure { err ->
+                        WebDebugLogger.log("MEDIA_DEBUG", "sync paused startService failed: ${err.message}", force = true)
+                    }
+                }
                 // Refresh PiP transport icon/aspect for the paused state.
                 updatePictureInPictureParams()
             }
@@ -1642,6 +1689,11 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             override fun isPlaying() = tabManager.isAnyMediaPlaying()
             override fun notifyAudioFocusChange(change: Int) =
                 tabManager.notifyActiveMediaAudioFocus(change)
+        }
+        tabManager.onMediaVideoInfoChanged = {
+            runOnUiThread {
+                if (!isDestroyed) updatePictureInPictureParams()
+            }
         }
         lifecycleScope.launch {
             tabManager.tabs.collect { tabs -> syncMediaPlaybackService(tabs) }
@@ -2356,20 +2408,12 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
     }
 
-    /** PiP auto-enter is only for actually-playing video media. */
+    /** PiP auto-enter is only for actually-playing video in the active tab. */
     private fun isPipEligible(): Boolean {
         if (pipSuppressCount > 0 || isFinishing || isDestroyed) return false
         if (!::tabManager.isInitialized) return false
         if (isFullscreen) return true
-        if (!tabManager.isAnyMediaPlaying()) return false
-        if (tabManager.activeMediaVideoSize() != null) return true
-        if (tabManager.activeMediaHasVideo()) return true
-        // Inline web video (e.g. YouTube player) sets media metadata
-        // but only reports ElementMetadata on fullscreen; metadata-
-        // carrying playing media is the common inline-video case.
-        return tabManager.tabs.value.any {
-            it.isMediaPlaying && it.mediaTitle.isNotBlank()
-        }
+        return tabManager.isActiveTabVideoEligibleForPip()
     }
 
     /** Aspect from real video dims when known; 16:9 for inline video. */
@@ -2431,7 +2475,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         val initialized = ::tabManager.isInitialized
         val dims = if (initialized) tabManager.activeMediaVideoSize() else null
         val playing = isFullscreen ||
-            (initialized && tabManager.isAnyMediaPlaying())
+            (initialized && tabManager.isActiveTabMediaPlaying())
         val eligible = isPipEligible()
         val aspect = pipAspectRational(dims)
         builder.setAspectRatio(aspect)
@@ -2587,6 +2631,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             controller.show(WindowInsetsCompat.Type.systemBars())
         }
         ViewCompat.requestApplyInsets(binding.rootContainer)
+        updatePictureInPictureParams()
     }
 
     private fun openNewDexWindow() {
@@ -3537,14 +3582,19 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
 
         extBinding.btnInstallXpiFile.setOnClickListener {
             suppressPipAutoEnter()
-            pickXpiLauncher.launch(
-                arrayOf(
-                    "application/x-xpinstall",
-                    "application/zip",
-                    "application/octet-stream",
-                    "*/*"
+            runCatching {
+                pickXpiLauncher.launch(
+                    arrayOf(
+                        "application/x-xpinstall",
+                        "application/zip",
+                        "application/octet-stream",
+                        "*/*"
+                    )
                 )
-            )
+            }.onFailure { err ->
+                restorePipAutoEnter()
+                Toast.makeText(this, "Unable to open file picker: ${err.message}", Toast.LENGTH_SHORT).show()
+            }
         }
 
         extBinding.btnPopularAddons.setOnClickListener {

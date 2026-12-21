@@ -1,11 +1,11 @@
 {
-  "versionName": "1.14.1",
-  "versionCode": 26,
-  "tag": "v1.14.1",
+  "versionName": "1.14.2",
+  "versionCode": 27,
+  "tag": "v1.14.2",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.1/DextopRust-v1.14.1-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.1/DextopRust-v1.14.1-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.1/DextopRust-v1.14.1-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.14.1 — Mobile phone UI/UX polish. (1) Fixed light/dark status & navigation bar icon contrast (windowLightStatusBar=true in Light Mode, new values-night/themes.xml, dynamic WindowInsetsControllerCompat sync). (2) Comfortable thumb-friendly mobile bottom bar: 56dp height in portrait bottom-omnibox mode (40dp pill omnibox, 44dp controls with tap ripple) and 48dp in compact-nav mode. (3) One-handed mobile gestures: horizontal swipe on the unfocused bottom omnibox switches previous/next tab with haptic feedback; long-press '+' opens a private tab directly; long-press the tab counter badge opens a quick tab menu (New tab, Private tab, Close current, Reopen closed). (4) Bottom-bar layout polish: progress bar anchors flush above the bottom omnibox, Find-in-Page bar moves to thumb reach above the bottom bar with flexible input width, and omnibox suggestions expand full-width above the bar without clipping under the status bar. (5) Upgraded mobile tab switcher (dialog_tab_search): added + New Tab & Private Tab buttons, 40dp pin/close touch targets, responsive height, and no forced soft-keyboard pop when opened from the mobile tab counter badge. (6) Compact New Tab Privacy Shield card buttons for narrow phone screens. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.2/DextopRust-v1.14.2-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.2/DextopRust-v1.14.2-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.2/DextopRust-v1.14.2-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.14.2 — Fixed background media playback and Picture-in-Picture (PiP) on mobile phones. (1) MediaPlaybackService now acquires AudioFocus (and notifies GeckoView SYSTEM_AUDIO_FOCUS_GAIN) when playback starts inside a page via ACTION_SYNC, not only when tapping notification Play. (2) Switching tabs no longer calls session.setActive(false) on background tabs that are actively playing media; onStop() re-asserts active state after super.onStop() so GeckoView cannot silence background playback. (3) Added ACTION_AUDIO_BECOMING_NOISY receiver (auto-pause when headphones/Bluetooth disconnect), notification contentIntent to return to Dextop, crash-safe startForeground(), and avoided startService() IllegalStateException when pausing in background. (4) Fixed PiP auto-enter getting permanently stuck off after leaked pipSuppressCount (auto-reset on onResume() + catch picker launch errors), updated PiP params immediately on fullscreen/ElementMetadata changes, and limited PiP eligibility/playing state to the foreground active tab so background audio never hijacks PiP onto a wrong tab. (5) Dismissing PiP via the X close button cleanly pauses active media instead of leaking audio invisibly. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-21"
 }

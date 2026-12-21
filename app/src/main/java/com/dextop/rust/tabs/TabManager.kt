@@ -109,6 +109,10 @@ class TabManager(
     private val pendingPopupTabIds = mutableSetOf<String>()
     private val activeMediaSessions = ConcurrentHashMap<String, MediaSession>()
     // Real video dimensions per tab, from MediaSession.ElementMetadata
+    private val mediaVideoDims = ConcurrentHashMap<String, Pair<Int, Int>>()
+    private val mediaHasVideoTabs = ConcurrentHashMap.newKeySet<String>()
+    @Volatile
+    var onMediaVideoInfoChanged: (() -> Unit)? = null
     // (delivered on fullscreen transitions). Used for the PiP aspect
     // ratio; entries are pruned against live tabs on read.
     private val mediaVideoDims = ConcurrentHashMap<String, Pair<Int, Int>>()
@@ -234,6 +238,9 @@ class TabManager(
         // when the tab becomes active again).
         for (tab in _tabs.value) {
             if (tab.id == tabId) continue
+            // Keep background tabs that are actively playing media alive so
+            // switching tabs never kills audio/video playback.
+            if (tab.isMediaPlaying || activeMediaSessions.containsKey(tab.id)) continue
             tab.session?.let { session ->
                 if (session.isOpen) {
                     runCatching { session.setActive(false) }
@@ -1507,14 +1514,33 @@ class TabManager(
 
     fun isAnyMediaPlaying(): Boolean = _tabs.value.any { it.isMediaPlaying }
 
+    fun isActiveTabMediaPlaying(): Boolean = activeTab()?.isMediaPlaying == true
+
+    /**
+     * True when the foreground (active) tab is playing video media suitable
+     * for PiP. Avoids entering PiP onto a non-video tab just because a
+     * background tab is playing audio/music.
+     */
+    fun isActiveTabVideoEligibleForPip(): Boolean {
+        val active = activeTab() ?: return false
+        if (!active.isMediaPlaying) return false
+        if (mediaVideoDims.containsKey(active.id)) return true
+        if (mediaHasVideoTabs.contains(active.id)) return true
+        return active.mediaTitle.isNotBlank()
+    }
+
     /**
      * Real video dimensions (width to height) for the tab that should
-     * drive PiP: prefer a currently-playing tab, else any tab with
+     * drive PiP: prefer the active playing tab, else any playing tab with
      * known dims. Null when no fullscreen metadata was ever delivered.
      */
     fun activeMediaVideoSize(): Pair<Int, Int>? {
         val liveIds = _tabs.value.map { it.id }.toSet()
         mediaVideoDims.keys.retainAll(liveIds)
+        val active = activeTab()
+        if (active != null && active.isMediaPlaying) {
+            mediaVideoDims[active.id]?.let { return it }
+        }
         val playingTab = _tabs.value.firstOrNull { it.isMediaPlaying }
         playingTab?.let { mediaVideoDims[it.id]?.let { dims -> return dims } }
         return _tabs.value.firstNotNullOfOrNull { mediaVideoDims[it.id] }
@@ -1524,11 +1550,15 @@ class TabManager(
     fun activeMediaHasVideo(): Boolean =
         _tabs.value.any { it.isMediaPlaying && mediaHasVideoTabs.contains(it.id) }
 
-    /** Re-assert setActive(true) on playing tabs (activity-stop path). */
+    /** Re-assert setActive(true) on playing/active-media tabs (activity-stop path). */
     fun ensurePlayingTabSessionActive() {
-        _tabs.value.filter { it.isMediaPlaying }.forEach { tab ->
-            runCatching { tab.session.setActive(true) }
-        }
+        _tabs.value
+            .filter { it.isMediaPlaying || activeMediaSessions.containsKey(it.id) }
+            .forEach { tab ->
+                if (tab.session.isOpen) {
+                    runCatching { tab.session.setActive(true) }
+                }
+            }
     }
 
     fun syncDesktopModeForAutoDex(desktopMode: Boolean) {
@@ -1848,6 +1878,7 @@ class TabManager(
                 activeMediaSessions.remove(tabId)
                 mediaVideoDims.remove(tabId)
                 mediaHasVideoTabs.remove(tabId)
+                onMediaVideoInfoChanged?.invoke()
                 updateTab(tabId) { it.copy(isMediaPlaying = false, mediaTitle = "") }
             }
 
@@ -1884,6 +1915,7 @@ class TabManager(
                 if (w > 0 && h > 0) {
                     mediaVideoDims[tabId] = w to h
                 }
+                onMediaVideoInfoChanged?.invoke()
             }
 
             override fun onMetadata(
@@ -1912,6 +1944,7 @@ class TabManager(
                 WebDebugLogger.log("MEDIA_DEBUG", "media stop tab=${tabId.take(8)}", force = true)
                 mediaVideoDims.remove(tabId)
                 mediaHasVideoTabs.remove(tabId)
+                onMediaVideoInfoChanged?.invoke()
                 updateTab(tabId) { it.copy(isMediaPlaying = false) }
             }
         }

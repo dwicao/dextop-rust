@@ -5,8 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
@@ -14,11 +16,13 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.media.app.NotificationCompat.MediaStyle
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.PlaybackStateCompat
 import com.dextop.rust.crash.WebDebugLogger
+import com.dextop.rust.ui.BrowserActivity
 import org.mozilla.geckoview.MediaSession
 
 /**
@@ -60,6 +64,21 @@ class MediaPlaybackService : Service() {
     @Volatile private var pausedForFocusLoss = false
     private var currentTitle = ""
     private var currentPlaying = false
+    private var isForegroundStarted = false
+    private var noisyReceiverRegistered = false
+
+    private val becomingNoisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && currentPlaying) {
+                WebDebugLogger.log("MEDIA_DEBUG", "audio becoming noisy -> pausing", force = true)
+                pausedForFocusLoss = false
+                transport?.pause()
+                currentPlaying = false
+                updatePlaybackState()
+                refreshNotification()
+            }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -68,6 +87,15 @@ class MediaPlaybackService : Service() {
         WebDebugLogger.log("MEDIA_DEBUG", "playback service created", force = true)
         createNotificationChannel()
         audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                becomingNoisyReceiver,
+                IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            noisyReceiverRegistered = true
+        }
         val session = MediaSessionCompat(this, "DextopMediaPlayback").apply {
             setCallback(object : MediaSessionCompat.Callback() {
                 override fun onPlay() {
@@ -130,26 +158,47 @@ class MediaPlaybackService : Service() {
                 }
             }
             else -> { // ACTION_SYNC / null
+                val wasPlaying = currentPlaying
                 intent?.getStringExtra(EXTRA_TITLE)
                     ?.takeIf { it.isNotBlank() }
                     ?.let { currentTitle = it }
-                currentPlaying = intent?.getBooleanExtra(EXTRA_PLAYING, false) ?: false
+                val nextPlaying = intent?.getBooleanExtra(EXTRA_PLAYING, false) ?: false
+                currentPlaying = nextPlaying
+                if (nextPlaying && (!wasPlaying || focusRequest == null)) {
+                    // Acquire AudioFocus even when playback started directly
+                    // inside GeckoView so Home/lock-screen/notifications keep
+                    // audio routed cleanly instead of silently dropping focus.
+                    pausedForFocusLoss = false
+                    requestAudioFocus()
+                }
             }
         }
         updatePlaybackState()
-        startForegroundWithNotification()
+        if (currentPlaying || !isForegroundStarted) {
+            startForegroundWithNotification()
+        } else {
+            refreshNotification()
+        }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        if (noisyReceiverRegistered) {
+            runCatching { unregisterReceiver(becomingNoisyReceiver) }
+            noisyReceiverRegistered = false
+        }
         mediaSession?.release()
         mediaSession = null
+        isForegroundStarted = false
         abandonAudioFocus()
         super.onDestroy()
     }
 
     private fun shutdown() {
         WebDebugLogger.log("MEDIA_DEBUG", "playback service shutdown", force = true)
+        currentPlaying = false
+        pausedForFocusLoss = false
+        isForegroundStarted = false
         abandonAudioFocus()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -199,10 +248,19 @@ class MediaPlaybackService : Service() {
             "Stop",
             mediaPendingIntent(ACTION_STOP),
         )
+        val contentIntent = PendingIntent.getActivity(
+            this,
+            NOTIFICATION_ID,
+            Intent(this, BrowserActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentTitle(currentTitle.ifBlank { "Media playback" })
             .setContentText("Dextop Rust")
+            .setContentIntent(contentIntent)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setShowWhen(false)
             .addAction(playPauseAction)
@@ -228,14 +286,19 @@ class MediaPlaybackService : Service() {
 
     private fun startForegroundWithNotification() {
         val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            isForegroundStarted = true
+        }.onFailure { err ->
+            WebDebugLogger.log("MEDIA_DEBUG", "startForeground failed: ${err.message}", force = true)
         }
     }
 
