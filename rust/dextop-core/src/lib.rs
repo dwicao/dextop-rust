@@ -36,7 +36,7 @@ pub mod url_resolver;
 pub mod url_rewriter;
 pub mod workspace;
 
-pub const CORE_VERSION: &str = "1.14.0";
+pub const CORE_VERSION: &str = "1.14.1";
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;

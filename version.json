@@ -1,11 +1,11 @@
 {
-  "versionName": "1.14.0",
-  "versionCode": 25,
-  "tag": "v1.14.0",
+  "versionName": "1.14.1",
+  "versionCode": 26,
+  "tag": "v1.14.1",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.0/DextopRust-v1.14.0-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.0/DextopRust-v1.14.0-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.0/DextopRust-v1.14.0-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.14.0 \u2014 Performance, Samsung DeX UX, per-site view overrides & Rust consolidation. (1) Performance & memory: cached validated generic cosmetic selectors in browser.storage.local keyed by filterRevision (skips re-running CSS.supports across tens of thousands of selectors on extension restart); removed new URL() allocations on the YouTube Shorts onBeforeRequest fast path; switched packaging.jniLibs.useLegacyPackaging to false for 16 KB page-aligned uncompressed native libraries & faster cold start; refreshed baseline-prof.txt with hot runtime methods. (2) Samsung DeX & UX: added per-site Desktop/Mobile override storage (scoped per profile, surfaced in overflow menu & Page Security dialog, enforced inside background.js onBeforeSendHeaders so overridden mobile sites never get desktop UA rewriting); added tab hover tooltip (title + URL) and clickable mute/unmute icon toggle on media-playing/muted tabs; enforced LRU 250 MB cache size cap on upload staging cleanup in GeckoPromptHelper. (3) Rust consolidation & tests: moved AbpFilterEngine.domainCandidates and buildChunkedCosmeticCss into rust/dextop-core::abp_engine with Kotlin fallback; added resolve_effective_desktop_mode_with_site; added unit tests in Rust and Kotlin covering Desktop/Mobile isolation, per-site overrides, upload prompt classification, and ABP cosmetic helpers. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.1/DextopRust-v1.14.1-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.1/DextopRust-v1.14.1-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.1/DextopRust-v1.14.1-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.14.1 — Mobile phone UI/UX polish. (1) Fixed light/dark status & navigation bar icon contrast (windowLightStatusBar=true in Light Mode, new values-night/themes.xml, dynamic WindowInsetsControllerCompat sync). (2) Comfortable thumb-friendly mobile bottom bar: 56dp height in portrait bottom-omnibox mode (40dp pill omnibox, 44dp controls with tap ripple) and 48dp in compact-nav mode. (3) One-handed mobile gestures: horizontal swipe on the unfocused bottom omnibox switches previous/next tab with haptic feedback; long-press '+' opens a private tab directly; long-press the tab counter badge opens a quick tab menu (New tab, Private tab, Close current, Reopen closed). (4) Bottom-bar layout polish: progress bar anchors flush above the bottom omnibox, Find-in-Page bar moves to thumb reach above the bottom bar with flexible input width, and omnibox suggestions expand full-width above the bar without clipping under the status bar. (5) Upgraded mobile tab switcher (dialog_tab_search): added + New Tab & Private Tab buttons, 40dp pin/close touch targets, responsive height, and no forced soft-keyboard pop when opened from the mobile tab counter badge. (6) Compact New Tab Privacy Shield card buttons for narrow phone screens. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-21"
 }

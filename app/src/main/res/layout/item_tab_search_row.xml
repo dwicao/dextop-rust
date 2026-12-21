@@ -5,6 +5,7 @@
     android:layout_height="wrap_content"
     android:background="?attr/selectableItemBackground"
     android:gravity="center_vertical"
+    android:minHeight="52dp"
     android:orientation="horizontal"
     android:paddingStart="8dp"
     android:paddingTop="8dp"
@@ -56,20 +57,20 @@
 
     <ImageButton
         android:id="@+id/btnSearchTabPin"
-        android:layout_width="32dp"
-        android:layout_height="32dp"
+        android:layout_width="40dp"
+        android:layout_height="40dp"
         android:background="?attr/selectableItemBackgroundBorderless"
         android:contentDescription="Pin or unpin tab"
-        android:padding="6dp"
+        android:padding="8dp"
         android:src="@drawable/ic_pin" />
 
     <ImageButton
         android:id="@+id/btnSearchTabClose"
-        android:layout_width="32dp"
-        android:layout_height="32dp"
+        android:layout_width="40dp"
+        android:layout_height="40dp"
         android:background="?attr/selectableItemBackgroundBorderless"
         android:contentDescription="Close tab"
-        android:padding="6dp"
+        android:padding="8dp"
         android:src="@drawable/ic_close" />
 
 </LinearLayout>

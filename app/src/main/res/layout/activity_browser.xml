@@ -451,7 +451,7 @@
             <androidx.constraintlayout.widget.ConstraintLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:padding="20dp">
+                android:padding="16dp">
 
                 <LinearLayout
                     android:id="@+id/blankTabShieldCard"
@@ -460,7 +460,7 @@
                     android:background="@drawable/bg_tab_active"
                     android:elevation="2dp"
                     android:orientation="vertical"
-                    android:padding="20dp"
+                    android:padding="16dp"
                     app:layout_constraintBottom_toBottomOf="parent"
                     app:layout_constraintEnd_toEndOf="parent"
                     app:layout_constraintStart_toStartOf="parent"
@@ -523,7 +523,11 @@
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
-                            android:text="Profiles &amp; Proxy"
+                            android:ellipsize="end"
+                            android:maxLines="1"
+                            android:paddingStart="8dp"
+                            android:paddingEnd="8dp"
+                            android:text="Profiles"
                             android:textSize="12sp" />
 
                         <Button
@@ -531,9 +535,13 @@
                             style="@style/Widget.Material3.Button.OutlinedButton"
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
-                            android:layout_marginStart="8dp"
+                            android:layout_marginStart="6dp"
                             android:layout_weight="1"
-                            android:text="Shield &amp; Filters"
+                            android:ellipsize="end"
+                            android:maxLines="1"
+                            android:paddingStart="8dp"
+                            android:paddingEnd="8dp"
+                            android:text="Shield"
                             android:textSize="12sp" />
 
                         <Button
@@ -541,7 +549,11 @@
                             style="@style/Widget.Material3.Button.OutlinedButton"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:layout_marginStart="8dp"
+                            android:layout_marginStart="6dp"
+                            android:ellipsize="end"
+                            android:maxLines="1"
+                            android:paddingStart="12dp"
+                            android:paddingEnd="12dp"
                             android:text="Stats"
                             android:textSize="12sp" />
                     </LinearLayout>
@@ -679,8 +691,9 @@
     <LinearLayout
         android:id="@+id/mobileBottomBar"
         android:layout_width="match_parent"
-        android:layout_height="40dp"
+        android:layout_height="56dp"
         android:background="@color/dextop_surface"
+        android:elevation="6dp"
         android:orientation="vertical"
         android:visibility="gone">
 
@@ -734,8 +747,8 @@
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="3"
-                android:paddingTop="4dp"
-                android:paddingBottom="4dp"
+                android:paddingTop="8dp"
+                android:paddingBottom="8dp"
                 android:visibility="gone" />
 
             <FrameLayout
@@ -743,7 +756,10 @@
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
-                android:contentDescription="Tabs">
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:clickable="true"
+                android:contentDescription="Tabs"
+                android:focusable="true">
 
                 <TextView
                     android:id="@+id/btnMobileTabs"
@@ -770,11 +786,11 @@
 
             <ImageButton
                 android:id="@+id/btnMobileNewTab"
-                android:layout_width="40dp"
+                android:layout_width="44dp"
                 android:layout_height="match_parent"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:contentDescription="New tab"
-                android:padding="8dp"
+                android:padding="10dp"
                 android:src="@drawable/ic_add"
                 android:visibility="gone" />
 

@@ -547,9 +547,13 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     }
 
     private fun configureCaptionBarAppearance(config: Configuration = resources.configuration) {
+        val isNight =
+            (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !isNight
+            isAppearanceLightNavigationBars = !isNight
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-            val isNight =
-                (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
             val appearance = WindowInsetsController.APPEARANCE_TRANSPARENT_CAPTION_BAR_BACKGROUND or
                 if (!isNight) WindowInsetsController.APPEARANCE_LIGHT_CAPTION_BARS else 0
             val mask = WindowInsetsController.APPEARANCE_TRANSPARENT_CAPTION_BAR_BACKGROUND or
@@ -915,6 +919,64 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         val useMobileBottomBar = !hideAllChrome &&
             (useBottomOmnibox || (!dexState.effectiveDesktopLayout && !isImeVisible))
         binding.mobileBottomBar.visibility = if (useMobileBottomBar) View.VISIBLE else View.GONE
+        val targetBottomBarHeight = dpToPx(if (useBottomOmnibox) 56 else 48)
+        if (binding.mobileBottomBar.layoutParams.height != targetBottomBarHeight) {
+            binding.mobileBottomBar.layoutParams = binding.mobileBottomBar.layoutParams.apply {
+                height = targetBottomBarHeight
+            }
+        }
+
+        // Keep load progress bar flush against whichever edge holds the omnibox.
+        (binding.progressBar.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            val targetGravity = if (useBottomOmnibox) {
+                android.view.Gravity.BOTTOM
+            } else {
+                android.view.Gravity.TOP
+            }
+            if (lp.gravity != targetGravity) {
+                lp.gravity = targetGravity
+                binding.progressBar.layoutParams = lp
+            }
+        }
+
+        // Anchor Find-in-Page bar near the thumb above the bottom omnibox on portrait phones.
+        (binding.findBarContainer.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            val targetGravity = if (useBottomOmnibox) {
+                android.view.Gravity.BOTTOM or android.view.Gravity.CENTER_HORIZONTAL
+            } else {
+                android.view.Gravity.TOP or android.view.Gravity.END
+            }
+            val targetWidth = if (useBottomOmnibox) {
+                FrameLayout.LayoutParams.MATCH_PARENT
+            } else {
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            }
+            if (lp.gravity != targetGravity || lp.width != targetWidth) {
+                lp.gravity = targetGravity
+                lp.width = targetWidth
+                if (useBottomOmnibox) {
+                    lp.marginStart = dpToPx(10)
+                    lp.marginEnd = dpToPx(10)
+                    lp.topMargin = 0
+                    lp.bottomMargin = dpToPx(8)
+                } else {
+                    lp.marginStart = 0
+                    lp.marginEnd = dpToPx(16)
+                    lp.topMargin = dpToPx(10)
+                    lp.bottomMargin = 0
+                }
+                binding.findBarContainer.layoutParams = lp
+            }
+        }
+        (binding.etFindInput.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+            val wantWidth = if (useBottomOmnibox) 0 else dpToPx(180)
+            val wantWeight = if (useBottomOmnibox) 1f else 0f
+            if (lp.width != wantWidth || lp.weight != wantWeight) {
+                lp.width = wantWidth
+                lp.weight = wantWeight
+                binding.etFindInput.layoutParams = lp
+            }
+        }
 
         binding.mobileOmniboxSlot.visibility = if (useBottomOmnibox) View.VISIBLE else View.GONE
         val mobileSecondaryVisibility = if (useBottomOmnibox) View.GONE else View.VISIBLE
@@ -970,14 +1032,14 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             if (home == null) {
                 val captured = android.widget.LinearLayout.LayoutParams(params)
                 if (useBottom) {
-                    params.width = dpToPx(40)
+                    params.width = dpToPx(44)
                     params.weight = 0f
                     view.layoutParams = params
                 }
                 return captured
             }
             if (useBottom) {
-                params.width = dpToPx(40)
+                params.width = dpToPx(44)
                 params.weight = 0f
             } else {
                 params.width = home.width
@@ -1358,6 +1420,17 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
 
         binding.btnNewTab.setOnClickListener { openNewTabFromUi() }
         binding.btnMobileNewTab.setOnClickListener { openNewTabFromUi() }
+        binding.btnMobileNewTab.setOnLongClickListener { v ->
+            v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+            tabManager.openNewTab(
+                initialUrl = app.repository.homeUrl,
+                isPrivate = true,
+                desktopMode = defaultDesktopMode()
+            )
+            Toast.makeText(this, "New private tab", Toast.LENGTH_SHORT).show()
+            focusOmnibox()
+            true
+        }
 
         binding.btnNewPrivateTab.setOnClickListener {
             tabManager.openNewTab(
@@ -1387,7 +1460,45 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         binding.btnMobileBack.setOnClickListener { tabManager.activeTab()?.session?.goBack() }
         binding.btnMobileForward.setOnClickListener { tabManager.activeTab()?.session?.goForward() }
         binding.btnMobileHome.setOnClickListener { tabManager.loadInActiveTab(app.repository.homeUrl) }
-        binding.btnMobileTabsCell.setOnClickListener { showSearchTabsDialog() }
+        binding.btnMobileTabsCell.setOnClickListener {
+            showSearchTabsDialog(autoFocusSearch = false)
+        }
+        binding.btnMobileTabsCell.setOnLongClickListener { anchor ->
+            anchor.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+            val quick = PopupMenu(this, anchor)
+            quick.menu.add(0, 1, 0, "New tab")
+            quick.menu.add(0, 2, 1, "New private tab")
+            quick.menu.add(0, 3, 2, "Close current tab")
+            quick.menu.add(0, 4, 3, "Reopen closed tab")
+            quick.setOnMenuItemClickListener { item ->
+                when (item.itemId) {
+                    1 -> { openNewTabFromUi(); true }
+                    2 -> {
+                        tabManager.openNewTab(
+                            initialUrl = app.repository.homeUrl,
+                            isPrivate = true,
+                            desktopMode = defaultDesktopMode()
+                        )
+                        focusOmnibox()
+                        true
+                    }
+                    3 -> {
+                        tabManager.activeTab()?.id?.let { closeTabWithUndo(it) }
+                        true
+                    }
+                    4 -> {
+                        if (tabManager.reopenLastClosedTab() == null) {
+                            Toast.makeText(this, "No closed tab to reopen", Toast.LENGTH_SHORT).show()
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            }
+            quick.show()
+            true
+        }
+        setupMobileBottomBarSwipeGestures()
         binding.btnMobileShare.setOnClickListener { shareCurrentPage() }
         binding.btnMobileMenu.setOnClickListener { showOverflowMenu(it) }
 
@@ -2010,17 +2121,20 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 elevation = dpToPx(8).toFloat()
             }.also { omniboxSuggestionsPopup = it }
         }
-        val popupWidth = maxOf(anchor.width, dpToPx(320))
+        val screenWidth = resources.displayMetrics.widthPixels
+        val popupWidth = if (bottomOmniboxMode) screenWidth else maxOf(anchor.width, dpToPx(320))
         if (bottomOmniboxMode) {
-            // Omnibox sits at the screen bottom: show suggestions ABOVE
-            // it so they never cover the typed text. Measure first and
-            // cap height so the list scrolls instead of taking over.
+            // Omnibox sits at the screen bottom: show suggestions full-width ABOVE
+            // it so they never cover the typed text or slip under the status bar.
             val content = popup.contentView
-            val maxHeight = (resources.displayMetrics.heightPixels * 0.5f).toInt()
+            val location = IntArray(2)
+            anchor.getLocationOnScreen(location)
+            val spaceAbove = (location[1] - chromeTopInsetPx - dpToPx(8)).coerceAtLeast(dpToPx(120))
+            val maxHeight = minOf((resources.displayMetrics.heightPixels * 0.45f).toInt(), spaceAbove)
             content.measure(
                 android.view.View.MeasureSpec.makeMeasureSpec(
                     popupWidth,
-                    android.view.View.MeasureSpec.AT_MOST,
+                    android.view.View.MeasureSpec.EXACTLY,
                 ),
                 android.view.View.MeasureSpec.makeMeasureSpec(
                     maxHeight,
@@ -2028,11 +2142,8 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 ),
             )
             val popupHeight = minOf(content.measuredHeight, maxHeight)
-            val location = IntArray(2)
-            anchor.getLocationOnScreen(location)
-            val screenWidth = resources.displayMetrics.widthPixels
-            val x = location[0].coerceIn(0, maxOf(0, screenWidth - popupWidth))
-            val y = (location[1] - popupHeight - dpToPx(4)).coerceAtLeast(0)
+            val x = 0
+            val y = (location[1] - popupHeight - dpToPx(6)).coerceAtLeast(chromeTopInsetPx)
             popup.width = popupWidth
             popup.height = popupHeight
             if (!popup.isShowing) {
@@ -2974,7 +3085,52 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         menu.show()
     }
 
-    private fun showSearchTabsDialog() {
+    private fun setupMobileBottomBarSwipeGestures() {
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        val swipeThreshold = maxOf(dpToPx(40), touchSlop * 2)
+        var startX = 0f
+        var startY = 0f
+        var tracking = false
+        val listener = View.OnTouchListener { v, event ->
+            if (!bottomOmniboxMode) return@OnTouchListener false
+            if (v === binding.etOmnibox && binding.etOmnibox.hasFocus()) {
+                return@OnTouchListener false
+            }
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = event.rawX
+                    startY = event.rawY
+                    tracking = true
+                    false
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!tracking) return@OnTouchListener false
+                    tracking = false
+                    val dx = event.rawX - startX
+                    val dy = event.rawY - startY
+                    if (tabManager.tabs.value.size > 1 &&
+                        kotlin.math.abs(dx) >= swipeThreshold &&
+                        kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.4f
+                    ) {
+                        v.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                        if (dx < 0) tabManager.selectNextTab() else tabManager.selectPreviousTab()
+                        true
+                    } else {
+                        false
+                    }
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    tracking = false
+                    false
+                }
+                else -> false
+            }
+        }
+        binding.omniboxContainer.setOnTouchListener(listener)
+        binding.etOmnibox.setOnTouchListener(listener)
+    }
+
+    private fun showSearchTabsDialog(autoFocusSearch: Boolean = true) {
         val searchBinding = DialogTabSearchBinding.inflate(layoutInflater)
         lateinit var dialog: androidx.appcompat.app.AlertDialog
 
@@ -3027,7 +3183,24 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         searchBinding.rvTabSearch.setHasFixedSize(true)
         searchBinding.rvTabSearch.itemAnimator = null
         searchBinding.rvTabSearch.adapter = adapter
+        searchBinding.rvTabSearch.layoutParams = searchBinding.rvTabSearch.layoutParams.apply {
+            height = (resources.displayMetrics.heightPixels * 0.42f).toInt().coerceIn(dpToPx(240), dpToPx(440))
+        }
         renderFilteredTabs(tabManager.tabs.value, tabManager.activeTabId.value)
+
+        searchBinding.btnTabSearchNewTab.setOnClickListener {
+            dialog.dismiss()
+            openNewTabFromUi()
+        }
+        searchBinding.btnTabSearchNewPrivate.setOnClickListener {
+            dialog.dismiss()
+            tabManager.openNewTab(
+                initialUrl = app.repository.homeUrl,
+                isPrivate = true,
+                desktopMode = defaultDesktopMode()
+            )
+            focusOmnibox()
+        }
 
         val observerJob = lifecycleScope.launch {
             combine(tabManager.tabs, tabManager.activeTabId) { tabs, activeId ->
@@ -3047,14 +3220,16 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         })
 
         dialog = MaterialAlertDialogBuilder(this)
-            .setTitle("Search Open Tabs")
+            .setTitle(if (autoFocusSearch) "Search Open Tabs" else "Tabs")
             .setView(searchBinding.root)
             .setPositiveButton("Close", null)
             .setOnDismissListener { observerJob.cancel() }
             .show()
 
-        searchBinding.etTabSearch.requestFocus()
-        showKeyboard(searchBinding.etTabSearch)
+        if (autoFocusSearch) {
+            searchBinding.etTabSearch.requestFocus()
+            showKeyboard(searchBinding.etTabSearch)
+        }
     }
 
     private fun isDefaultBrowser(): Boolean {
