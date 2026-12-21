@@ -217,6 +217,9 @@ class TabManager(
         }
         val nextTab = _tabs.value.firstOrNull { it.id == tabId }
         if (nextTab != null) {
+            // Sync global UA/identity prefs BEFORE opening/restoring a hibernated tab
+            // so its very first HTTP request carries the tab's true Desktop/Mobile UA.
+            syncGlobalDesktopPrefs(nextTab.isDesktopMode)
             ensureSessionOpened(nextTab, restoreContent = true)
             if (nextTab.session.isOpen) {
                 runCatching {
@@ -224,7 +227,6 @@ class TabManager(
                     nextTab.session.setFocused(true)
                 }
             }
-            adblockManager.syncNativeFingerprintPrefs(nextTab.isDesktopMode)
         }
         // Live sessions of non-active tabs are not attached to any
         // GeckoView in this window; mark them inactive so Gecko
@@ -248,6 +250,8 @@ class TabManager(
         val session = tab.session
         var openedNow = false
         if (!session.isOpen) {
+            // Assert UA/viewport BEFORE opening/loading so the first request uses the right mode.
+            applyDesktopSettings(session, tab.isDesktopMode)
             session.open(runtime)
             openedNow = true
             if (restoreContent) {
@@ -376,13 +380,14 @@ class TabManager(
         }
     }
 
-    fun restoreSavedTabs(): Boolean {
+    fun restoreSavedTabs(isDesktopEnv: Boolean = false): Boolean {
         val snapshot = repository.loadOpenTabsSession() ?: return false
         if (snapshot.tabs.isEmpty()) return false
         val pref = repository.desktopModePreference
+        val scopedChoice = repository.desktopSiteChoiceFor(isDesktopEnv)
         WebDebugLogger.log(
             "DESKTOP_MODE",
-            "restoreSavedTabs pref=$pref tabs=${snapshot.tabs.size} widthDp=${uiContext.resources.configuration.screenWidthDp}",
+            "restoreSavedTabs pref=$pref isDesktopEnv=$isDesktopEnv scopedChoice=$scopedChoice tabs=${snapshot.tabs.size} widthDp=${uiContext.resources.configuration.screenWidthDp}",
             force = true
         )
         val rawActiveIdx = snapshot.activeIndex.coerceIn(snapshot.tabs.indices)
@@ -397,14 +402,12 @@ class TabManager(
             } else {
                 null
             }
-            // A remembered manual Desktop Site choice (last overflow
-            // toggle) wins over preference/record derivation after relaunch.
-            val storedDesktopChoice = repository.desktopSiteChoice
-            val effectiveDesktop = storedDesktopChoice ?: when (pref) {
-                com.dextop.rust.dex.DesktopModePreference.ALWAYS_DESKTOP -> true
-                com.dextop.rust.dex.DesktopModePreference.MOBILE -> false
-                com.dextop.rust.dex.DesktopModePreference.AUTO_DEX -> record.isDesktopMode
-            }
+            val effectiveDesktop = resolveEffectiveDesktopMode(
+                preference = pref,
+                isDesktopEnv = isDesktopEnv,
+                scopedChoice = scopedChoice,
+                recordIsDesktop = record.isDesktopMode
+            )
             val isInitiallyActive = index == rawActiveIdx
             val session = createConfiguredSession(isPrivate = false, desktopMode = effectiveDesktop)
             val fallbackTitle = UrlResolver.displayHost(record.url).ifBlank { "Restored Tab" }
@@ -412,8 +415,7 @@ class TabManager(
                 session = session,
                 isPrivate = false,
                 isDesktopMode = effectiveDesktop,
-                hasManualDesktopOverride = storedDesktopChoice != null ||
-                    (effectiveDesktop && repository.desktopModePreference == com.dextop.rust.dex.DesktopModePreference.AUTO_DEX),
+                hasManualDesktopOverride = scopedChoice != null,
                 isPinned = record.isPinned,
                 title = record.title.ifBlank { fallbackTitle },
                 url = record.url,
@@ -424,6 +426,10 @@ class TabManager(
             // Lazy restore: only boot GeckoSession for the foreground tab at cold start;
             // background tabs stay hibernated until the user selects them.
             if (isInitiallyActive) {
+                // Sync global UA/identity prefs BEFORE opening/restoring so the very
+                // first HTTP request after force-close/update carries the right UA!
+                syncGlobalDesktopPrefs(effectiveDesktop)
+                applyDesktopSettings(session, effectiveDesktop)
                 session.open(runtime)
                 if (parsedState != null) {
                     session.restoreState(parsedState)
@@ -434,7 +440,7 @@ class TabManager(
                 applyDesktopSettings(session, effectiveDesktop)
                 WebDebugLogger.log(
                     "DESKTOP_MODE",
-                    "restore active pref=$pref desktop=$effectiveDesktop uaMode=${session.settings.userAgentMode} viewport=${session.settings.viewportMode}",
+                    "restore active pref=$pref isDesktopEnv=$isDesktopEnv desktop=$effectiveDesktop uaMode=${session.settings.userAgentMode} viewport=${session.settings.viewportMode}",
                     force = true
                 )
             }
@@ -443,7 +449,7 @@ class TabManager(
         if (restored.isEmpty()) return false
         val ordered = restored.filter { it.isPinned } + restored.filterNot { it.isPinned }
         val activeRestored = restored[rawActiveIdx]
-        adblockManager.syncNativeFingerprintPrefs(activeRestored.isDesktopMode)
+        syncGlobalDesktopPrefs(activeRestored.isDesktopMode)
         _tabs.value = ordered
         _activeTabId.value = activeRestored.id
         syncActiveTabForExtensions()
@@ -477,15 +483,13 @@ class TabManager(
     ): BrowserTab {
         val resolvedUrl = initialUrl?.trim()?.takeIf { it.isNotEmpty() }
             ?.let { UrlResolver.resolveInput(it, repository.searchEngine) }
-        // Remembered manual Desktop Site choice applies to new tabs too.
-        val storedDesktopChoice = repository.desktopSiteChoice
-        val effectiveDesktopMode = storedDesktopChoice ?: desktopMode
+        val effectiveDesktopMode = desktopMode
         val session = createConfiguredSession(isPrivate = isPrivate, desktopMode = effectiveDesktopMode)
         val tab = BrowserTab(
             session = session,
             isPrivate = isPrivate,
             isDesktopMode = effectiveDesktopMode,
-            hasManualDesktopOverride = storedDesktopChoice != null,
+            hasManualDesktopOverride = false,
             url = resolvedUrl.orEmpty(),
             lastActiveAtMs = System.currentTimeMillis()
         )
@@ -811,6 +815,36 @@ class TabManager(
         return toHibernateIds.size
     }
 
+    /**
+     * Resolves a tab's effective desktop/mobile mode through Rust, keeping
+     * Samsung DeX and phone manual overrides strictly separate.
+     */
+    private fun resolveTabDesktopMode(
+        isDesktopEnv: Boolean,
+        recordIsDesktop: Boolean? = null
+    ): Boolean {
+        val pref = repository.desktopModePreference
+        val scopedChoice = repository.desktopSiteChoiceFor(isDesktopEnv)
+        return resolveEffectiveDesktopMode(pref, isDesktopEnv, scopedChoice, recordIsDesktop)
+    }
+
+    /**
+     * Keeps BOTH AdblockManager's fingerprint prefs AND TabManager's global
+     * Gecko identity prefs (`general.useragent.override`, `platform`, `oscpu`,
+     * `appversion`) strictly synchronized with the active tab's mode.
+     */
+    fun syncGlobalDesktopPrefs(desktopMode: Boolean, onApplied: (() -> Unit)? = null) {
+        val snap = adblockManager.status.value
+        syncNativeIdentityPrefs(
+            desktopMode = desktopMode,
+            stealthModeEnabled = snap.stealthModeEnabled,
+            identityPreset = snap.identityPreset,
+            fingerprintingMode = snap.fingerprintingMode,
+            customUserAgent = snap.customUserAgent
+        )
+        adblockManager.syncNativeFingerprintPrefs(desktopMode, onApplied = onApplied)
+    }
+
     private fun BrowserTab.toHibernateCandidate(): HibernateCandidate = HibernateCandidate(
         id = id,
         isActive = id == _activeTabId.value,
@@ -1043,6 +1077,29 @@ class TabManager(
          * <meta viewport>, while fullscreen ignored it (Gecko's fullscreen exemption),
          * which is why the same page rendered desktop only after maximizing.
          */
+        fun resolveEffectiveDesktopMode(
+            preference: com.dextop.rust.dex.DesktopModePreference,
+            isDesktopEnv: Boolean,
+            scopedChoice: Boolean?,
+            recordIsDesktop: Boolean?
+        ): Boolean {
+            if (RustCore.available) {
+                val args = JSONObject()
+                    .put("preference", preference.name)
+                    .put("isDesktopEnv", isDesktopEnv)
+                if (scopedChoice != null) args.put("scopedChoice", scopedChoice)
+                if (recordIsDesktop != null) args.put("recordIsDesktop", recordIsDesktop)
+                val res = RustCore.callOrNull("tabs.resolveEffectiveDesktopMode", args)
+                if (res != null) return res.optBoolean("desktop")
+            }
+            if (scopedChoice != null) return scopedChoice
+            return when (preference) {
+                com.dextop.rust.dex.DesktopModePreference.ALWAYS_DESKTOP -> true
+                com.dextop.rust.dex.DesktopModePreference.MOBILE -> false
+                com.dextop.rust.dex.DesktopModePreference.AUTO_DEX -> isDesktopEnv
+            }
+        }
+
         fun resolveDesktopViewportMode(desktopMode: Boolean): Int {
             if (!RustCore.available) {
                 return if (desktopMode) GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
@@ -1360,15 +1417,21 @@ class TabManager(
     fun toggleDesktopModeForActiveTab(): Boolean? {
         val tab = activeTab() ?: return null
         val next = !tab.isDesktopMode
-        adblockManager.syncNativeFingerprintPrefs(next)
         applyDesktopSettings(tab.session, next)
         updateTab(tab.id) { it.copy(isDesktopMode = next, hasManualDesktopOverride = true) }
         val currentUrl = tab.url
         val rewritten = if (next) DesktopUrlRewriter.rewriteToDesktopIfNeeded(currentUrl) else currentUrl
-        if (rewritten != currentUrl) {
-            tab.session.loadUri(rewritten)
-        } else {
-            tab.session.reload(GeckoSession.LOAD_FLAGS_BYPASS_CACHE)
+        // Wait for Gecko's global UA/identity prefs to commit/clear BEFORE reloading,
+        // otherwise the reload sends the stale UA (e.g. Desktop UA when switching to Mobile)
+        // and background.js/desktop_spoof.js trap the tab in the wrong mode.
+        syncGlobalDesktopPrefs(next) {
+            if (!tab.session.isOpen) return@syncGlobalDesktopPrefs
+            applyDesktopSettings(tab.session, next)
+            if (rewritten != currentUrl) {
+                tab.session.loadUri(rewritten)
+            } else {
+                tab.session.reload(GeckoSession.LOAD_FLAGS_BYPASS_CACHE)
+            }
         }
         return next
     }
@@ -1430,7 +1493,7 @@ class TabManager(
     fun syncDesktopModeForAutoDex(desktopMode: Boolean) {
         val activeTab = activeTab()
         val activeTarget = if (activeTab?.hasManualDesktopOverride == true) activeTab.isDesktopMode else desktopMode
-        adblockManager.syncNativeFingerprintPrefs(activeTarget)
+        syncGlobalDesktopPrefs(activeTarget)
         // Single mapped assignment: per-tab updateTab calls copied the whole list N times.
         var changed = false
         val mapped = _tabs.value.map { tab ->
@@ -1446,7 +1509,7 @@ class TabManager(
     }
 
     fun applyPreferenceDesktopModeToAllTabs(desktopMode: Boolean) {
-        adblockManager.syncNativeFingerprintPrefs(desktopMode)
+        syncGlobalDesktopPrefs(desktopMode)
         var changed = false
         val mapped = _tabs.value.map { tab ->
             applyDesktopSettings(tab.session, desktopMode)
@@ -1472,7 +1535,7 @@ class TabManager(
             else -> tab.isDesktopMode // AUTO_DEX: keep per-tab mode
         }
         val activeTarget = activeTab()?.let { targetFor(it) } ?: true
-        adblockManager.syncNativeFingerprintPrefs(activeTarget)
+        syncGlobalDesktopPrefs(activeTarget)
         var changed = false
         val mapped = _tabs.value.map { tab ->
             val target = targetFor(tab)

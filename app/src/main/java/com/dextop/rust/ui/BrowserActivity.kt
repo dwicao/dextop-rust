@@ -283,7 +283,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                     tabManager.openNewTab(
                         initialUrl = url,
                         isPrivate = active?.isPrivate ?: false,
-                        desktopMode = active?.isDesktopMode ?: dexState.effectiveDesktopUserAgent,
+                        desktopMode = active?.isDesktopMode ?: defaultDesktopMode(),
                         select = select,
                         openAdjacent = true
                     )
@@ -293,8 +293,14 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         app.adblockManager.setFaviconListener(attachedFaviconListener)
         app.adblockManager.setOpenTabListener(attachedOpenTabListener)
         promptHelper = GeckoPromptHelper(this, app.repository)
-        // DexState is precomputed in DextopApp.onCreate(); avoid a second environment scan.
-        dexState = app.initialDexState
+        // Always inspect THIS Activity's configuration (NOT Application's, which
+        // on Samsung DeX can still report the phone display instead of the monitor!).
+        dexState = DexEnvironment.inspect(
+            context = this,
+            config = resources.configuration,
+            preference = app.repository.desktopModePreference,
+            inDesktopWindow = isInCaptionBarMode
+        )
 
         tabManager = TabManager(
             context = this,
@@ -331,7 +337,8 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             activity = this,
             app = app,
             tabManager = tabManager,
-            effectiveDesktopModeProvider = { dexState.effectiveDesktopUserAgent },
+            effectiveDesktopModeProvider = { defaultDesktopMode() },
+            isDesktopEnvProvider = { isCurrentDesktopEnv() },
             refreshDexEnvironment = { refreshDexEnvironment() }
         )
         updateUiController = UpdateUiController(
@@ -355,39 +362,48 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         handleTorrentIntent(intent)
         val intentUrl = extractUrlFromIntent(intent)
         val skipRestore = !isPrimaryTaskWindow
-        val restored = if (!skipRestore) tabManager.restoreSavedTabs() else false
+        val isDesktopEnvNow = isCurrentDesktopEnv()
+        val restored = if (!skipRestore) tabManager.restoreSavedTabs(isDesktopEnv = isDesktopEnvNow) else false
+        val newTabDesktopMode = TabManager.resolveEffectiveDesktopMode(
+            preference = app.repository.desktopModePreference,
+            isDesktopEnv = isDesktopEnvNow,
+            scopedChoice = app.repository.desktopSiteChoiceFor(isDesktopEnvNow),
+            recordIsDesktop = null
+        )
         if (!restored) {
             tabManager.openNewTab(
                 initialUrl = intentUrl ?: app.repository.homeUrl,
                 isPrivate = false,
-                desktopMode = dexState.effectiveDesktopUserAgent,
+                desktopMode = newTabDesktopMode,
                 select = true
             )
         } else if (intentUrl != null) {
             tabManager.openNewTab(
                 initialUrl = intentUrl,
                 isPrivate = false,
-                desktopMode = dexState.effectiveDesktopUserAgent,
+                desktopMode = newTabDesktopMode,
                 select = true
             )
         }
         if (!skipRestore && restored &&
-            dexState.effectiveDesktopUserAgent &&
             app.repository.consumeVersionChange(BuildConfig.VERSION_CODE)
         ) {
-            // First start after an APK update: restored tabs may have first-loaded before the
-            // AdShield extension re-attached, so re-assert desktop settings and reload the
-            // active tab once the desktop UA/Client-Hints config is live again.
+            // First start after an APK update: restored tabs may have first-loaded before
+            // Gecko's global UA prefs and the AdShield extension were synced, so re-assert
+            // the active tab's true mode and reload once both are live.
+            val activeDesktop = tabManager.activeTab()?.isDesktopMode ?: newTabDesktopMode
             WebDebugLogger.log(
                 "DESKTOP_MODE",
-                "update-heal pref=${app.repository.desktopModePreference} effectiveUa=${dexState.effectiveDesktopUserAgent} " +
-                    "widthDp=${resources.configuration.screenWidthDp} activeTabDesktop=${tabManager.activeTab()?.isDesktopMode}",
+                "update-heal pref=${app.repository.desktopModePreference} isDesktopEnv=$isDesktopEnvNow activeDesktop=$activeDesktop " +
+                    "widthDp=${resources.configuration.screenWidthDp}",
                 force = true
             )
             tabManager.reassertRestoredDesktopSettings()
             val healReload = {
                 if (!isFinishing && !isDestroyed) {
-                    tabManager.activeTab()?.session?.reload(GeckoSession.LOAD_FLAGS_BYPASS_CACHE)
+                    tabManager.syncGlobalDesktopPrefs(activeDesktop) {
+                        tabManager.activeTab()?.session?.reload(GeckoSession.LOAD_FLAGS_BYPASS_CACHE)
+                    }
                 }
             }
             if (app.adblockManager.isExtensionReady) {
@@ -939,7 +955,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         tabManager.openNewTab(
             initialUrl = app.repository.homeUrl,
             isPrivate = false,
-            desktopMode = dexState.effectiveDesktopUserAgent,
+            desktopMode = defaultDesktopMode(),
         )
         focusOmnibox()
     }
@@ -1337,7 +1353,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             tabManager.openNewTab(
                 initialUrl = app.repository.homeUrl,
                 isPrivate = true,
-                desktopMode = dexState.effectiveDesktopUserAgent
+                desktopMode = defaultDesktopMode()
             )
             focusOmnibox()
         }
@@ -3549,7 +3565,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 tabManager.openNewTab(
                     initialUrl = targetUrl,
                     isPrivate = false,
-                    desktopMode = dexState.effectiveDesktopUserAgent,
+                    desktopMode = defaultDesktopMode(),
                     select = true
                 )
             } else {
@@ -3592,7 +3608,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                     tabManager.openNewTab(
                         initialUrl = request.uri,
                         isPrivate = false,
-                        desktopMode = dexState.effectiveDesktopUserAgent,
+                        desktopMode = defaultDesktopMode(),
                         select = true
                     )
                     geckoView.post { popupDialog.dismiss() }
@@ -3679,11 +3695,22 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
 
     override fun captureViewportBitmap(): GeckoResult<Bitmap>? = binding.geckoView.capturePixels()
 
-    override fun defaultDesktopMode(): Boolean = when (app.repository.desktopModePreference) {
-        DesktopModePreference.ALWAYS_DESKTOP -> true
-        DesktopModePreference.MOBILE -> false
-        DesktopModePreference.AUTO_DEX ->
-            tabManager.activeTab()?.isDesktopMode ?: dexState.effectiveDesktopUserAgent
+    private fun isCurrentDesktopEnv(): Boolean =
+        dexState.isSamsungDex ||
+            dexState.isDeskUiMode ||
+            dexState.hasExternalDisplay ||
+            dexState.hasHardwareKeyboardOrMouse ||
+            dexState.isWideViewport ||
+            isInCaptionBarMode
+
+    override fun defaultDesktopMode(): Boolean {
+        val isDesktopEnv = isCurrentDesktopEnv()
+        return TabManager.resolveEffectiveDesktopMode(
+            preference = app.repository.desktopModePreference,
+            isDesktopEnv = isDesktopEnv,
+            scopedChoice = app.repository.desktopSiteChoiceFor(isDesktopEnv),
+            recordIsDesktop = null
+        )
     }
 
     private fun showMcpServerDialog() {

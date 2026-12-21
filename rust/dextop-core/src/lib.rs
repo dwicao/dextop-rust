@@ -36,7 +36,7 @@ pub mod url_resolver;
 pub mod url_rewriter;
 pub mod workspace;
 
-pub const CORE_VERSION: &str = "1.13.0";
+pub const CORE_VERSION: &str = "1.13.1";
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -1414,6 +1414,18 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         "tabs.viewportMode" => Ok(json!({
             "mode": tabs::viewport_mode_name(arg_bool(args, "desktop"))
         })),
+        "tabs.resolveEffectiveDesktopMode" => {
+            let scoped_choice = args.get("scopedChoice").and_then(|v| v.as_bool());
+            let record_is_desktop = args.get("recordIsDesktop").and_then(|v| v.as_bool());
+            Ok(json!({
+                "desktop": tabs::resolve_effective_desktop_mode(
+                    &arg_str(args, "preference").unwrap_or_else(|_| "ALWAYS_DESKTOP".to_string()),
+                    arg_bool(args, "isDesktopEnv"),
+                    scoped_choice,
+                    record_is_desktop,
+                )
+            }))
+        }
         "tabs.buildLoadErrorHtml" => Ok(json!({
             "html": tabs::build_load_error_html(
                 arg_opt_str(args, "uri").as_deref(),

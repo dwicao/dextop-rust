@@ -1,11 +1,11 @@
 {
-  "versionName": "1.13.0",
-  "versionCode": 23,
-  "tag": "v1.13.0",
+  "versionName": "1.13.1",
+  "versionCode": 24,
+  "tag": "v1.13.1",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.13.0/DextopRust-v1.13.0-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.13.0/DextopRust-v1.13.0-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.13.0/DextopRust-v1.13.0-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.13.0 — Adaptive RAM-aware tab lifecycle & app-wide Rust speedups. (1) Fixed overly aggressive background tab killing: moved the trim/cap policy into Rust (dextop-core::tabs::compute_adaptive_caps & decide_trim_action). Never kills tabs on routine TRIM_MEMORY_UI_HIDDEN app/window switches or TRIM_MEMORY_BACKGROUND when RAM is ample. Adds RAM-tiered live caps (28 live on 12-16 GB DeX flagships, 20 on 8 GB, 16 on 6 GB, 10 on <=4 GB), a 30s trim cooldown, and a 5-minute recency grace window on moderate trims while still keeping recent tabs live even during critical pressure (only dropping to 0 below 256 MB available). (2) Rust & JNI speedups: upgraded Rust release profile to fat LTO; added single-crossing adblock.blockedEventsBatch JNI endpoint (eliminates 20-120 JNI calls per 250ms block flush); cached UI-thread JNI inputs for tab-strip sizing. (3) GeckoView & WebExtension speedups: disk cache smart_size disabled (honors 512 MB cap), 4-page bfcache, network predictor, 16 MB decoded image cache; abp_matcher decision cache expanded to 4096 with quarter-batch eviction, reused token Set, and zero-allocation fallback scan; 2048-entry host cache and YouTube URL fast-path in background.js; setHasFixedSize(true) on regular tab strip; session persistence debounce relaxed from 500ms to 1200ms. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.13.1/DextopRust-v1.13.1-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.13.1/DextopRust-v1.13.1-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.13.1/DextopRust-v1.13.1-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.13.1 — Fixes Samsung DeX monitor & portrait phone viewport inconsistencies. (1) Samsung DeX force-close/update fix: BrowserActivity now inspects its own Activity configuration instead of Application's stale phone config; desktop/mobile manual choices are now strictly scoped per environment (phone vs DeX) via Rust (dextop-core::tabs::resolve_effective_desktop_mode) so unchecking Desktop on a phone can never poison a DeX monitor into mobile view. Legacy global desktop_site_choice only applies to phone. (2) Unchecking Desktop on portrait phone fix: DextopApp no longer writes desktop general.useragent.override back into Gecko prefs.js on cold start when mobile is chosen; TabManager.syncGlobalDesktopPrefs() keeps global Gecko identity prefs AND AdblockManager fingerprint prefs locked to the active tab on toggle, restore, tab switch, and pref changes — and waits for Gecko's setGeckoPrefs/clearGeckoUserPref IPC to finish (250ms failsafe) before reloading so the reload sends the true Mobile/Desktop UA. (3) Restored tabs apply UA/viewport prefs BEFORE session.open()/restoreState()/loadUri() and re-assert after restoreState(); AUTO_DEX restored tabs no longer falsely mark hasManualDesktopOverride=true. (4) Update-heal now runs for whichever mode the active tab resolved to (Desktop or Mobile). Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-21"
 }

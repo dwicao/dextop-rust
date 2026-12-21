@@ -330,6 +330,35 @@ pub fn viewport_mode_name(desktop_mode: bool) -> &'static str {
     }
 }
 
+/// Single source of truth for resolving whether a tab should render in Desktop
+/// or Mobile mode, keeping Samsung DeX and phone choices strictly isolated so
+/// unchecking Desktop on a phone can NEVER force a DeX monitor into mobile view
+/// after a force-close or update (and vice-versa).
+pub fn resolve_effective_desktop_mode(
+    preference: &str,
+    is_desktop_env: bool,
+    scoped_choice: Option<bool>,
+    record_is_desktop: Option<bool>,
+) -> bool {
+    if let Some(choice) = scoped_choice {
+        return choice;
+    }
+    match preference {
+        "ALWAYS_DESKTOP" => true,
+        "MOBILE" => false,
+        // AUTO_DEX: always honor the live environment (DeX monitor => desktop,
+        // portrait phone => mobile) rather than a stale saved record from before
+        // docking/undocking or updating.
+        _ => {
+            if is_desktop_env {
+                true
+            } else {
+                record_is_desktop.unwrap_or(false) && is_desktop_env
+            }
+        }
+    }
+}
+
 /// Gecko ContentBlocking policy resolution. GeckoView constant values are
 /// passed in by the Kotlin facade (single source of truth in GeckoView);
 /// the combination logic — including the deliberate exclusion of the
@@ -604,6 +633,23 @@ mod tests {
             order_hibernate_victims_with_grace(&candidates, false, 1_100_000, 300_000),
             vec!["old"]
         );
+    }
+
+    #[test]
+    fn resolve_effective_desktop_mode_isolates_phone_and_dex() {
+        // DeX monitor with no DeX-specific override ALWAYS renders desktop,
+        // even if ALWAYS_DESKTOP or AUTO_DEX and regardless of a stale mobile record.
+        assert!(resolve_effective_desktop_mode("AUTO_DEX", true, None, Some(false)));
+        assert!(resolve_effective_desktop_mode("ALWAYS_DESKTOP", true, None, Some(false)));
+        // Explicit DeX-side override wins on DeX.
+        assert!(!resolve_effective_desktop_mode("AUTO_DEX", true, Some(false), Some(true)));
+        assert!(!resolve_effective_desktop_mode("ALWAYS_DESKTOP", true, Some(false), Some(true)));
+        // Phone with Desktop unchecked stays mobile even when pref is ALWAYS_DESKTOP.
+        assert!(!resolve_effective_desktop_mode("ALWAYS_DESKTOP", false, Some(false), Some(true)));
+        // Phone under AUTO_DEX with stale desktop record snaps back to mobile.
+        assert!(!resolve_effective_desktop_mode("AUTO_DEX", false, None, Some(true)));
+        // Global MOBILE pref with no override stays mobile.
+        assert!(!resolve_effective_desktop_mode("MOBILE", true, None, Some(true)));
     }
 
     // Ported from TabManagementTest.kt pure cases

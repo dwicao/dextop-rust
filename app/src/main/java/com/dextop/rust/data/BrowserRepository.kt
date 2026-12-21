@@ -33,6 +33,8 @@ class BrowserRepository(
         private const val KEY_SHOW_BOOKMARKS_BAR = "show_bookmarks_bar"
         private const val KEY_BOTTOM_NAVIGATION_FORCED = "bottom_navigation_forced"
         private const val KEY_DESKTOP_SITE_CHOICE = "desktop_site_choice"
+        private const val KEY_DESKTOP_SITE_CHOICE_PHONE = "desktop_site_choice_phone"
+        private const val KEY_DESKTOP_SITE_CHOICE_DEX = "desktop_site_choice_dex"
         private const val KEY_SAVED_TABS = "saved_open_tabs_json"
         private const val KEY_SITE_PERMISSIONS = "site_permissions_json"
         private const val MAX_HISTORY_ITEMS = 300
@@ -166,10 +168,9 @@ class BrowserRepository(
         }
 
     /**
-     * Last manual Desktop Site choice (overflow/Desktop toggle),
-     * remembered across relaunches and applied to restored and newly
-     * opened tabs. Null when the user never toggled it — derivation
-     * from DesktopModePreference and per-tab records applies unchanged.
+     * Last manual Desktop Site choice, strictly scoped by environment so
+     * unchecking Desktop on a portrait phone never forces a Samsung DeX
+     * monitor into mobile view after a force-close or APK update.
      */
     var desktopSiteChoice: Boolean?
         get() = if (prefs.contains(KEY_DESKTOP_SITE_CHOICE)) {
@@ -186,6 +187,32 @@ class BrowserRepository(
             }
             editor.apply()
         }
+
+    fun desktopSiteChoiceFor(isDesktopEnv: Boolean): Boolean? {
+        val key = if (isDesktopEnv) KEY_DESKTOP_SITE_CHOICE_DEX else KEY_DESKTOP_SITE_CHOICE_PHONE
+        if (prefs.contains(key)) {
+            return prefs.getBoolean(key, false)
+        }
+        // Only inherit legacy global desktop_site_choice on phone; never let an
+        // old phone toggle poison Samsung DeX into mobile view on launch/update.
+        return if (!isDesktopEnv && prefs.contains(KEY_DESKTOP_SITE_CHOICE)) {
+            prefs.getBoolean(KEY_DESKTOP_SITE_CHOICE, false)
+        } else {
+            null
+        }
+    }
+
+    fun setDesktopSiteChoiceFor(isDesktopEnv: Boolean, value: Boolean?) {
+        val key = if (isDesktopEnv) KEY_DESKTOP_SITE_CHOICE_DEX else KEY_DESKTOP_SITE_CHOICE_PHONE
+        val editor = prefs.edit()
+        if (value == null) {
+            editor.remove(key)
+        } else {
+            editor.putBoolean(key, value)
+        }
+        // Keep commit() here so toggling Desktop/Mobile survives immediate force-close.
+        editor.commit()
+    }
 
     /**
      * Records the running version code and reports whether it changed since the last start.

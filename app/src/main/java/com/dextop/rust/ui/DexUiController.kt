@@ -20,6 +20,7 @@ class DexUiController(
     private val app: DextopApp,
     private val tabManager: TabManager,
     private val effectiveDesktopModeProvider: () -> Boolean,
+    private val isDesktopEnvProvider: () -> Boolean,
     private val refreshDexEnvironment: () -> Unit
 ) {
 
@@ -38,10 +39,19 @@ class DexUiController(
         MaterialAlertDialogBuilder(activity)
             .setTitle("DeX & Viewport Mode")
             .setSingleChoiceItems(options, currentIdx) { dialog, which ->
-                app.repository.desktopModePreference = prefEntries[which]
+                val chosen = prefEntries[which]
+                app.repository.desktopModePreference = chosen
+                // Explicit mode-dialog selection resets per-environment overrides so
+                // the new global preference applies immediately everywhere.
+                app.repository.setDesktopSiteChoiceFor(isDesktopEnv = false, value = null)
+                app.repository.setDesktopSiteChoiceFor(isDesktopEnv = true, value = null)
+                app.repository.desktopSiteChoice = null
                 refreshDexEnvironment()
-                tabManager.applyPreferenceDesktopModeToAllTabs(effectiveDesktopModeProvider())
-                tabManager.activeTab()?.session?.reload(GeckoSession.LOAD_FLAGS_BYPASS_CACHE)
+                val targetDesktop = effectiveDesktopModeProvider()
+                tabManager.applyPreferenceDesktopModeToAllTabs(targetDesktop)
+                tabManager.syncGlobalDesktopPrefs(targetDesktop) {
+                    tabManager.activeTab()?.session?.reload(GeckoSession.LOAD_FLAGS_BYPASS_CACHE)
+                }
                 dialog.dismiss()
             }
             .setNegativeButton("Cancel", null)
@@ -50,16 +60,10 @@ class DexUiController(
 
     fun toggleDesktopModeFromUi() {
         val enabled = tabManager.toggleDesktopModeForActiveTab() ?: return
-        // Remember the choice across relaunches (applied to restored
-        // and newly opened tabs in TabManager).
-        app.repository.desktopSiteChoice = enabled
-        if (enabled &&
-            app.repository.desktopModePreference == DesktopModePreference.AUTO_DEX &&
-            !effectiveDesktopModeProvider()
-        ) {
-            app.repository.desktopModePreference = DesktopModePreference.ALWAYS_DESKTOP
-            refreshDexEnvironment()
-        }
+        // Scope the remembered choice to the current environment (phone vs DeX)
+        // so unchecking Desktop on a portrait phone never forces a Samsung DeX
+        // monitor into mobile view after a force-close or update.
+        app.repository.setDesktopSiteChoiceFor(isDesktopEnvProvider(), enabled)
         Toast.makeText(
             activity,
             if (enabled) "Desktop site enabled" else "Mobile site enabled",

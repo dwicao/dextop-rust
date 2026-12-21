@@ -919,8 +919,15 @@ class AdblockManager(context: Context) {
         }
     }
 
-    fun syncNativeFingerprintPrefs(desktopMode: Boolean = lastDesktopModeForSync) {
-        if (deferNativeSync) return
+    fun syncNativeFingerprintPrefs(
+        desktopMode: Boolean = lastDesktopModeForSync,
+        force: Boolean = false,
+        onApplied: (() -> Unit)? = null
+    ) {
+        if (deferNativeSync) {
+            onApplied?.invoke()
+            return
+        }
         val desktopChanged = lastDesktopModeForSync != desktopMode
         lastDesktopModeForSync = desktopMode
         val snap = _status.value
@@ -973,11 +980,12 @@ class AdblockManager(context: Context) {
             ohttpSpecs +
             LocalProxyBridge.buildProxyGeckoPrefs(snap.activeProxy, localProxyPort)
         val hasRuntime = attachedRuntime != null
-        val specsUnchanged = specs == lastSyncedNativePrefSpecs
-        if (desktopChanged) {
+        val specsUnchanged = !force && specs == lastSyncedNativePrefSpecs
+        if (desktopChanged || force) {
             pushConfigToExtension()
         }
         if (shouldSkipPrefSync(hasRuntime, specsUnchanged)) {
+            onApplied?.invoke()
             return
         }
         val desktopFontsEnabled = config.desktopMode && config.fingerprintingMode != FingerprintingMode.OFF
@@ -991,11 +999,12 @@ class AdblockManager(context: Context) {
         }
         if (!hasRuntime) {
             // Do not call GeckoPreferenceController or cache specs before GeckoRuntime.create().
+            onApplied?.invoke()
             return
         }
 
         val applyRunnable = Runnable {
-            applyNativePrefSpecs(specs)
+            applyNativePrefSpecs(specs, onApplied)
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
             applyRunnable.run()
@@ -1006,13 +1015,29 @@ class AdblockManager(context: Context) {
 
     @androidx.annotation.OptIn(markerClass = [ExperimentalGeckoViewApi::class])
     @OptIn(ExperimentalGeckoViewApi::class)
-    private fun applyNativePrefSpecs(specs: List<GeckoPrefSpec>) {
+    private fun applyNativePrefSpecs(
+        specs: List<GeckoPrefSpec>,
+        onApplied: (() -> Unit)? = null
+    ) {
+        var callbackFired = false
+        val fireOnce = {
+            if (!callbackFired) {
+                callbackFired = true
+                onApplied?.invoke()
+            }
+        }
         runCatching {
             val branch = GeckoPreferenceController.PREF_BRANCH_USER
             val toSet = ArrayList<GeckoPreferenceController.SetGeckoPreference<*>>(specs.size)
+            val pendingFutures = ArrayList<org.mozilla.geckoview.GeckoResult<*>>()
             for (spec in specs) {
                 when (val v = spec.value) {
-                    null -> GeckoPreferenceController.clearGeckoUserPref(spec.name)
+                    null -> {
+                        val cleared = runCatching {
+                            GeckoPreferenceController.clearGeckoUserPref(spec.name)
+                        }.getOrNull()
+                        if (cleared != null) pendingFutures.add(cleared)
+                    }
                     is GeckoPrefValue.Str ->
                         toSet.add(GeckoPreferenceController.SetGeckoPreference.setStringPref(spec.name, v.value, branch))
                     is GeckoPrefValue.Bool ->
@@ -1022,7 +1047,8 @@ class AdblockManager(context: Context) {
                 }
             }
             if (toSet.isNotEmpty()) {
-                GeckoPreferenceController.setGeckoPrefs(toSet).accept(
+                val setFuture = GeckoPreferenceController.setGeckoPrefs(toSet)
+                setFuture.accept(
                     { results ->
                         val failed = results?.filterValues { !it }?.keys.orEmpty()
                         if (failed.isNotEmpty()) {
@@ -1033,8 +1059,32 @@ class AdblockManager(context: Context) {
                         WebDebugLogger.log("OHTTP_DNS", "setGeckoPrefs failed: ${err?.message}")
                     }
                 )
+                pendingFutures.add(setFuture)
             }
             lastSyncedNativePrefSpecs = specs
+            if (onApplied != null) {
+                if (pendingFutures.isEmpty()) {
+                    fireOnce()
+                } else {
+                    // Failsafe so a stalled pref IPC can never prevent a tab reload.
+                    mainLooperHandler.postDelayed({ fireOnce() }, 250L)
+                    val remaining = java.util.concurrent.atomic.AtomicInteger(pendingFutures.size)
+                    val onOneDone: () -> Unit = {
+                        if (remaining.decrementAndGet() <= 0) {
+                            mainLooperHandler.post { fireOnce() }
+                        }
+                    }
+                    for (future in pendingFutures) {
+                        @Suppress("UNCHECKED_CAST")
+                        (future as org.mozilla.geckoview.GeckoResult<Any?>).accept(
+                            { onOneDone() },
+                            { onOneDone() }
+                        )
+                    }
+                }
+            }
+        }.onFailure {
+            fireOnce()
         }
     }
 

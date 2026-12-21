@@ -259,16 +259,31 @@ class DextopApp : Application() {
             mcpBridge.executeTool(toolName, args)
         }
 
+        // Apply initial identity/fingerprint prefs using the environment-scoped
+        // choice (so a phone user who unchecked Desktop never gets a desktop UA
+        // written back into Gecko prefs.js on cold start).
+        val initialIsDesktopEnv = initialDexState.isSamsungDex ||
+            initialDexState.isDeskUiMode ||
+            initialDexState.hasExternalDisplay ||
+            initialDexState.hasHardwareKeyboardOrMouse ||
+            initialDexState.isWideViewport
+        val initialEffectiveDesktop = TabManager.resolveEffectiveDesktopMode(
+            preference = repository.desktopModePreference,
+            isDesktopEnv = initialIsDesktopEnv,
+            scopedChoice = repository.desktopSiteChoiceFor(initialIsDesktopEnv),
+            recordIsDesktop = null
+        )
+        adblockManager.deferNativeSync = false
+        adblockManager.syncNativeFingerprintPrefs(initialEffectiveDesktop)
+        TabManager.syncNativeIdentityPrefs(
+            desktopMode = initialEffectiveDesktop,
+            stealthModeEnabled = status.stealthModeEnabled,
+            identityPreset = status.identityPreset,
+            fingerprintingMode = status.fingerprintingMode,
+            customUserAgent = activeProfile.customUserAgent
+        )
+
         mainHandler.post {
-            adblockManager.deferNativeSync = false
-            adblockManager.syncNativeFingerprintPrefs(initialDexState.effectiveDesktopUserAgent)
-            TabManager.syncNativeIdentityPrefs(
-                desktopMode = initialDexState.effectiveDesktopUserAgent,
-                stealthModeEnabled = status.stealthModeEnabled,
-                identityPreset = status.identityPreset,
-                fingerprintingMode = status.fingerprintingMode,
-                customUserAgent = activeProfile.customUserAgent
-            )
             mcpServer.startIfEnabled()
             DextopMcpService.syncServiceState(this, mcpServer.state.value)
 
