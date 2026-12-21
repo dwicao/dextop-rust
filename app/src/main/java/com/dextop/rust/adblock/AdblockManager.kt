@@ -557,6 +557,13 @@ class AdblockManager(context: Context) {
     var deferNativeSync: Boolean = false
 
     @Volatile
+    var onVideoDimensionsChanged: ((Int, Int) -> Unit)? = null
+
+    fun setPipActive(active: Boolean) {
+        postToExtensionPort(JSONObject().put("type", "pipState").put("active", active))
+    }
+
+    @Volatile
     var siteDesktopMobileHosts: Set<String> = emptySet()
 
     fun updateSiteDesktopMobileHosts(hosts: Set<String>) {
@@ -1319,6 +1326,13 @@ class AdblockManager(context: Context) {
                         .put("data", chunk.data)
                         .put("done", chunk.done)
                 )
+            }
+            "videoDimensions" -> {
+                val w = json.optInt("width", 0)
+                val h = json.optInt("height", 0)
+                if (w > 0 && h > 0) {
+                    onVideoDimensionsChanged?.invoke(w, h)
+                }
             }
             "getSiteCosmetic" -> {
                 val requestId = json.optString("requestId")

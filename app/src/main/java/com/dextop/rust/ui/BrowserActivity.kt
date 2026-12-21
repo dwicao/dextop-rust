@@ -504,7 +504,18 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         if (inPip && binding.findBarContainer.visibility == View.VISIBLE) {
             closeFindBar()
         }
+        // Isolate pure <video> edge-to-edge while PiP is active (and restore full
+        // page UI immediately on exit). Re-assert once after GeckoView resizes.
+        app.adblockManager.setPipActive(inPip)
+        if (inPip) {
+            binding.root.postDelayed({
+                if (isInPipMode && !isDestroyed) {
+                    app.adblockManager.setPipActive(true)
+                }
+            }, 120L)
+        }
         applyDexChromeLayout()
+        ViewCompat.requestApplyInsets(binding.rootContainer)
         if (!inPip) {
             updatePictureInPictureParams()
         }
@@ -595,7 +606,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
 
     private fun setupWindowInsets() {
         ViewCompat.setOnApplyWindowInsetsListener(binding.rootContainer) { view, windowInsets ->
-            if (isFullscreen) {
+            if (isFullscreen || isInPipMode) {
                 isInCaptionBarMode = false
                 binding.rootContainer.setPadding(0, 0, 0, 0)
                 binding.chromeContainer.setPadding(0, 0, 0, 0)
@@ -1725,6 +1736,13 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 if (!isDestroyed) updatePictureInPictureParams()
             }
         }
+        app.adblockManager.onVideoDimensionsChanged = { w, h ->
+            runOnUiThread {
+                if (!isDestroyed && ::tabManager.isInitialized) {
+                    tabManager.updateActiveVideoDimensions(w, h)
+                }
+            }
+        }
         lifecycleScope.launch {
             tabManager.tabs.collect { tabs -> syncMediaPlaybackService(tabs) }
         }
@@ -2429,38 +2447,32 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             }
             return
         }
-        if (!isFullscreen) {
-            // GeckoView shrinks the entire browser window in PiP, so inline video
-            // shows page chrome/logos instead of just the video. Require fullscreen
-            // for crisp video-only PiP (same model as Mozilla Firefox Android).
-            if (!silent) {
-                Toast.makeText(
-                    this,
-                    "Tap fullscreen on the video first for PiP (minimizing keeps audio playing)",
-                    Toast.LENGTH_LONG
-                ).show()
+        // Isolate the active <video> edge-to-edge before shrinking into PiP
+        // so both inline and fullscreen videos render cleanly with no page chrome.
+        app.adblockManager.setPipActive(true)
+        binding.root.postDelayed({
+            if (isFinishing || isDestroyed) return@postDelayed
+            runCatching {
+                enterPictureInPictureMode(buildPipParams())
+            }.onFailure {
+                app.adblockManager.setPipActive(false)
+                if (!silent) {
+                    Toast.makeText(this, "Unable to enter Picture-in-Picture", Toast.LENGTH_SHORT).show()
+                }
             }
-            return
-        }
-        runCatching {
-            enterPictureInPictureMode(buildPipParams())
-        }.onFailure {
-            if (!silent) {
-                Toast.makeText(this, "Unable to enter Picture-in-Picture", Toast.LENGTH_SHORT).show()
-            }
-        }
+        }, 60L)
     }
 
     /**
-     * Auto-PiP only activates for fullscreen playing video (same model as
-     * Firefox for Android / Fenix). Non-fullscreen YouTube stays in background
-     * audio playback via MediaPlaybackService + bg_play_fix.js instead of
-     * shrinking the entire desktop page/logo into a tiny black PiP window.
+     * Auto-PiP activates for any playing video in the foreground tab (inline OR
+     * fullscreen). While PiP is active, cosmetic.js isolates the <video> element
+     * edge-to-edge on #000 so YouTube logos, headers, and desktop UI never show.
      */
     private fun isPipEligible(): Boolean {
         if (pipSuppressCount > 0 || isFinishing || isDestroyed) return false
         if (!::tabManager.isInitialized) return false
-        return isFullscreen && tabManager.isActiveTabMediaPlaying()
+        if (!tabManager.isActiveTabMediaPlaying()) return false
+        return isFullscreen || tabManager.isActiveTabVideoEligibleForPip()
     }
 
     /** Aspect from real video dims when known; 16:9 for inline video. */

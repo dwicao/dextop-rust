@@ -1,11 +1,11 @@
 {
-  "versionName": "1.14.3",
-  "versionCode": 28,
-  "tag": "v1.14.3",
+  "versionName": "1.14.4",
+  "versionCode": 29,
+  "tag": "v1.14.4",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.3/DextopRust-v1.14.3-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.3/DextopRust-v1.14.3-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.3/DextopRust-v1.14.3-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.14.3 — Refactor background playback & mobile PiP (adopted from litube + Firefox for Android). (1) Added Video Background Play Fix content script (bg_play_fix.js) for YouTube/Vimeo/Dailymotion so minimizing, switching tabs, or locking the screen no longer triggers YouTube's visibilitychange auto-pause. (2) Fixed the Play-then-immediately-pause AudioFocus loop: MediaPlaybackService now reuses a single AudioFocusRequest with hasAudioFocus guard and NEVER sends SYSTEM_AUDIO_FOCUS_PERMANENT_LOSS (which permanently poisoned GeckoView's W3C Audio Session interrupt state). (3) Fixed black/YouTube-logo desktop PiP window: auto-PiP now activates ONLY for fullscreen playing video (same model as Firefox for Android), while minimizing inline YouTube keeps clean background audio running. (4) Adopted litube's PiP architecture: BroadcastReceiver RemoteAction for instant Play/Pause on Android 8-16/One UI, API 31+ onUserLeaveHint() leaves transitions to setAutoEnterEnabled() without racing the gesture animation, sourceRectHint only set when fullscreen, and closeStoppedPip() checks pipWasActive + PowerManager.isInteractive so expanding PiP never pauses video while dismissing with X pauses cleanly. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.4/DextopRust-v1.14.4-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.4/DextopRust-v1.14.4-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.4/DextopRust-v1.14.4-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.14.4 — Universal video-only Picture-in-Picture (works inline WITHOUT tapping fullscreen first!). (1) Added video-only PiP CSS isolation in cosmetic.js (all_frames + cross-origin iframe support): entering PiP immediately hides all page chrome, YouTube logos, headers, controls, and overlays and locks the playing <video> edge-to-edge (position:fixed, 100vw x 100vh, object-fit:contain, #000). Exiting PiP instantly restores the full webpage. (2) Live HTML5 <video> dimension reporting from cosmetic.js -> background.js -> AdblockManager -> TabManager so inline YouTube and web videos get exact aspect ratio and auto-PiP eligibility without needing fullscreen first. (3) Zeroed rootContainer/chromeContainer insets while isInPipMode is true (fixes black top/bottom status & nav bar padding inside PiP). (4) Manual Menu -> PiP now isolates the video immediately before entering PiP. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-21"
 }

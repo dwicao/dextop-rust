@@ -847,6 +847,23 @@ function connectNativeBridge() {
             } catch (e) {}
           }
         });
+      } else if (msg.type === "pipState") {
+        const active = Boolean(msg.active);
+        try {
+          browser.tabs
+            .query(active ? { active: true } : {})
+            .then((tabs) => {
+              if (!Array.isArray(tabs)) return;
+              for (const t of tabs) {
+                if (t && typeof t.id === "number") {
+                  browser.tabs
+                    .sendMessage(t.id, { type: "dextopPipState", active })
+                    .catch(() => {});
+                }
+              }
+            })
+            .catch(() => {});
+        } catch (e) {}
       } else if (msg.type === "mcpExec" && msg.requestId) {
         const requestId = String(msg.requestId);
         const targetUrl = String(msg.targetUrl || "");
@@ -1580,6 +1597,21 @@ browser.runtime.onMessage.addListener((message, sender) => {
     const iconUrl = message.iconUrl || "";
     if (pageUrl && iconUrl) {
       notifyFaviconDiscovered(pageUrl, iconUrl, false);
+    }
+    return Promise.resolve({ ok: true });
+  }
+
+  if (message.type === "videoDimensions") {
+    const w = Number(message.width) || 0;
+    const h = Number(message.height) || 0;
+    if (w > 0 && h > 0 && nativePort) {
+      try {
+        nativePort.postMessage({
+          type: "videoDimensions",
+          width: Math.round(w),
+          height: Math.round(h)
+        });
+      } catch (e) {}
     }
     return Promise.resolve({ ok: true });
   }

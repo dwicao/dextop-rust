@@ -552,4 +552,186 @@
       }
     } catch (e) {}
   }
+
+  // --- Universal Video-Only PiP Isolator + Live Video Dimensions -----------
+  // Reports real <video> dimensions to native (even before fullscreen) so
+  // auto-PiP gets the exact aspect ratio for inline YouTube/web videos, and
+  // isolates the active <video> edge-to-edge on #000 while Android PiP is active.
+  const PIP_STYLE_ID = "dextop-pip-video-style";
+  let lastReportedVideoDims = "";
+  let pipModeActive = false;
+
+  function pickBestPipVideo() {
+    const videos = Array.from(document.querySelectorAll("video"));
+    if (videos.length === 0) return null;
+    let best = null;
+    let bestScore = -1;
+    for (const v of videos) {
+      const vw = Number(v.videoWidth) || 0;
+      const vh = Number(v.videoHeight) || 0;
+      if (vw <= 0 || vh <= 0) continue;
+      const rect = v.getBoundingClientRect();
+      const area = Math.max(rect.width * rect.height, 1);
+      const playingBonus = !v.paused && !v.ended ? 1e9 : 0;
+      const readyBonus = v.readyState >= 2 ? 1e6 : 0;
+      const score = playingBonus + readyBonus + area;
+      if (score > bestScore) {
+        bestScore = score;
+        best = v;
+      }
+    }
+    return best;
+  }
+
+  function clearPipIsolation() {
+    try {
+      const style = document.getElementById(PIP_STYLE_ID);
+      if (style) style.remove();
+      document.querySelectorAll("[data-dextop-pip-video]").forEach((el) => {
+        el.removeAttribute("data-dextop-pip-video");
+      });
+      document.querySelectorAll("[data-dextop-pip-ancestor]").forEach((el) => {
+        el.removeAttribute("data-dextop-pip-ancestor");
+      });
+    } catch (e) {}
+  }
+
+  function applyPipIsolationToElement(targetEl) {
+    if (!targetEl) return;
+    clearPipIsolation();
+    try {
+      targetEl.setAttribute("data-dextop-pip-video", "1");
+      let p = targetEl.parentElement;
+      while (p && p !== document.documentElement) {
+        p.setAttribute("data-dextop-pip-ancestor", "1");
+        p = p.parentElement;
+      }
+      const style = document.createElement("style");
+      style.id = PIP_STYLE_ID;
+      style.textContent = [
+        "html, body {",
+        "  background: #000 !important;",
+        "  overflow: hidden !important;",
+        "  margin: 0 !important;",
+        "  padding: 0 !important;",
+        "  width: 100vw !important;",
+        "  height: 100vh !important;",
+        "}",
+        "body * { visibility: hidden !important; }",
+        "[data-dextop-pip-ancestor=\"1\"] {",
+        "  visibility: visible !important;",
+        "  background: transparent !important;",
+        "  transform: none !important;",
+        "  filter: none !important;",
+        "  perspective: none !important;",
+        "  contain: none !important;",
+        "  overflow: visible !important;",
+        "  clip-path: none !important;",
+        "  mask: none !important;",
+        "  content-visibility: visible !important;",
+        "  z-index: 2147483646 !important;",
+        "}",
+        "[data-dextop-pip-video=\"1\"] {",
+        "  visibility: visible !important;",
+        "  position: fixed !important;",
+        "  inset: 0 !important;",
+        "  top: 0 !important;",
+        "  left: 0 !important;",
+        "  right: 0 !important;",
+        "  bottom: 0 !important;",
+        "  width: 100vw !important;",
+        "  height: 100vh !important;",
+        "  max-width: none !important;",
+        "  max-height: none !important;",
+        "  min-width: 0 !important;",
+        "  min-height: 0 !important;",
+        "  margin: 0 !important;",
+        "  padding: 0 !important;",
+        "  border: 0 !important;",
+        "  border-radius: 0 !important;",
+        "  outline: 0 !important;",
+        "  object-fit: contain !important;",
+        "  background: #000 !important;",
+        "  opacity: 1 !important;",
+        "  transform: none !important;",
+        "  z-index: 2147483647 !important;",
+        "}"
+      ].join("\n");
+      (document.head || document.documentElement).appendChild(style);
+    } catch (e) {}
+  }
+
+  function applyPipState(active) {
+    pipModeActive = Boolean(active);
+    if (!pipModeActive) {
+      clearPipIsolation();
+      return;
+    }
+    if (isLiveChatPath()) return;
+    const video = pickBestPipVideo();
+    if (!video) return;
+    applyPipIsolationToElement(video);
+    if (!isTopFrame) {
+      try {
+        window.parent.postMessage({ __dextopPipFrame: true }, "*");
+      } catch (e) {}
+    }
+  }
+
+  function reportVideoDims(v) {
+    if (!v || v.tagName !== "VIDEO") return;
+    const w = Number(v.videoWidth) || 0;
+    const h = Number(v.videoHeight) || 0;
+    if (w <= 0 || h <= 0) return;
+    const sig = `${w}x${h}`;
+    if (sig === lastReportedVideoDims) return;
+    lastReportedVideoDims = sig;
+    try {
+      browser.runtime
+        .sendMessage({ type: "videoDimensions", width: w, height: h })
+        .catch(() => {});
+    } catch (e) {}
+  }
+
+  if (!isLiveChatPath()) {
+    const onVideoEvent = (ev) => {
+      const target = ev && ev.target;
+      if (!target || target.tagName !== "VIDEO") return;
+      if (ev.type === "playing" || !target.paused) {
+        reportVideoDims(target);
+        if (pipModeActive) {
+          applyPipState(true);
+        }
+      }
+    };
+    document.addEventListener("playing", onVideoEvent, true);
+    document.addEventListener("loadedmetadata", onVideoEvent, true);
+    document.addEventListener("resize", onVideoEvent, true);
+
+    window.addEventListener("message", (ev) => {
+      if (!pipModeActive || !ev || !ev.data || ev.data.__dextopPipFrame !== true) return;
+      const iframes = document.querySelectorAll("iframe");
+      for (const frame of iframes) {
+        if (frame.contentWindow === ev.source) {
+          applyPipIsolationToElement(frame);
+          if (!isTopFrame) {
+            try {
+              window.parent.postMessage({ __dextopPipFrame: true }, "*");
+            } catch (e) {}
+          }
+          break;
+        }
+      }
+    });
+
+    try {
+      if (browser.runtime && browser.runtime.onMessage) {
+        browser.runtime.onMessage.addListener((msg) => {
+          if (msg && msg.type === "dextopPipState") {
+            applyPipState(Boolean(msg.active));
+          }
+        });
+      }
+    } catch (e) {}
+  }
 })();

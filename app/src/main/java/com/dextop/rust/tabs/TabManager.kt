@@ -1515,6 +1515,23 @@ class TabManager(
     fun isActiveTabMediaPlaying(): Boolean = activeTab()?.isMediaPlaying == true
 
     /**
+     * Records live HTML5 `<video>` dimensions reported from the content script
+     * so inline videos (before tapping fullscreen) get accurate PiP aspect
+     * ratios and video-only auto-PiP eligibility.
+     */
+    fun updateActiveVideoDimensions(width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        val active = activeTab() ?: return
+        val prev = mediaVideoDims[active.id]
+        val next = width to height
+        if (prev != next || !mediaHasVideoTabs.contains(active.id)) {
+            mediaVideoDims[active.id] = next
+            mediaHasVideoTabs.add(active.id)
+            onMediaVideoInfoChanged?.invoke()
+        }
+    }
+
+    /**
      * True when the foreground (active) tab is playing video media suitable
      * for PiP. Avoids entering PiP onto a non-video tab just because a
      * background tab is playing audio/music.
