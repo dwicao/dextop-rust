@@ -232,9 +232,12 @@ pub fn gecko_perf_prefs() -> Vec<GeckoPerfPref> {
     vec![
         // Larger caches reduce repeated parsing of heavy SPA bundles (Gemini, YouTube).
         GeckoPerfPref::int_pref("browser.cache.disk.capacity", 524_288),
+        GeckoPerfPref::bool_pref("browser.cache.disk.smart_size.enabled", false),
         GeckoPerfPref::int_pref("browser.cache.memory.capacity", 131_072),
         GeckoPerfPref::int_pref("browser.cache.check_doc_frequency", 0),
         GeckoPerfPref::bool_pref("browser.cache.use_new_backend", true),
+        // Keep a compact bfcache for instant Back/Forward navigation.
+        GeckoPerfPref::int_pref("browser.sessionhistory.max_total_viewers", 4),
         // Networking concurrency for complex SPAs & media streams.
         GeckoPerfPref::bool_pref("network.http.http2.enabled", true),
         GeckoPerfPref::bool_pref("network.http.spdy.enabled", true),
@@ -242,6 +245,7 @@ pub fn gecko_perf_prefs() -> Vec<GeckoPerfPref> {
         GeckoPerfPref::int_pref("network.http.max-persistent-connections-per-server", 10),
         GeckoPerfPref::bool_pref("network.dns.disablePrefetch", false),
         GeckoPerfPref::bool_pref("network.prefetch-next", true),
+        GeckoPerfPref::bool_pref("network.predictor.enabled", true),
         // Enable CSS content-visibility so offscreen chat turns skip layout/paint.
         GeckoPerfPref::bool_pref("layout.css.content-visibility.enabled", true),
         // Batch DOM layout notifications slightly while streaming huge responses.
@@ -251,6 +255,7 @@ pub fn gecko_perf_prefs() -> Vec<GeckoPerfPref> {
         GeckoPerfPref::int_pref("dom.min_background_timeout_value", 10_000),
         // Smoother media & image decode buffering.
         GeckoPerfPref::int_pref("media.cache_size", 512_000),
+        GeckoPerfPref::int_pref("image.cache.size", 16_777_216),
         GeckoPerfPref::int_pref("image.mem.decode_bytes_at_a_time", 65_536),
         // Disable background telemetry overhead.
         GeckoPerfPref::bool_pref("toolkit.telemetry.enabled", false),

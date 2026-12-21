@@ -463,25 +463,70 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         applyDexChromeLayout()
     }
 
+    private var lastTrimMemoryAtMs: Long = 0L
+    private var lastPinnedWidthKey: String = ""
+    private var lastPinnedWidthPx: Int = 0
+    private var lastTabWidthKey: String = ""
+    private var lastTabWidthDp: Int = 172
+
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (!::tabManager.isInitialized) return
-        when {
-            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
-                level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> {
-                tabManager.hibernateBackgroundTabs(includeMediaTabs = false)
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+        val memInfo = android.app.ActivityManager.MemoryInfo()
+        val (totalMb, availMb, lowMem) = if (am != null) {
+            am.getMemoryInfo(memInfo)
+            Triple(
+                (memInfo.totalMem / (1024L * 1024L)).coerceAtLeast(1024L),
+                (memInfo.availMem / (1024L * 1024L)).coerceAtLeast(0L),
+                memInfo.lowMemory
+            )
+        } else {
+            Triple(8192L, 4096L, false)
+        }
+        val now = System.currentTimeMillis()
+        val elapsed = if (lastTrimMemoryAtMs > 0L) now - lastTrimMemoryAtMs else Long.MAX_VALUE
+        val decision = if (com.dextop.rust.RustCore.available) {
+            com.dextop.rust.RustCore.callOrNull(
+                "tabs.decideTrimAction",
+                org.json.JSONObject()
+                    .put("level", level)
+                    .put("totalMemMb", totalMb)
+                    .put("availMemMb", availMb)
+                    .put("lowMemory", lowMem)
+                    .put("msSinceLastTrim", elapsed)
+            )
+        } else {
+            null
+        }
+        if (decision != null) {
+            if (decision.optBoolean("clearFaviconCache")) {
                 FaviconLoader.clearMemoryCache()
             }
-            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
-                level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
-                level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> {
-                // Moderate pressure: shed only LRU excess, keep recent tabs live.
-                tabManager.hibernateBackgroundTabs(
+            if (decision.optBoolean("shouldHibernate")) {
+                val keep = decision.optInt("keepMostRecent", TabManager.TRIM_KEEP_LIVE_SESSIONS)
+                val grace = decision.optLong("graceMs", 0L)
+                val slept = tabManager.hibernateBackgroundTabs(
                     includeMediaTabs = false,
-                    keepMostRecent = TabManager.TRIM_KEEP_LIVE_SESSIONS
+                    keepMostRecent = keep,
+                    graceMs = grace
+                )
+                lastTrimMemoryAtMs = now
+                WebDebugLogger.log(
+                    "MEM_TRIM",
+                    "level=$level avail=${availMb}/${totalMb}MB low=$lowMem keep=$keep graceMs=$grace slept=$slept"
                 )
             }
+            return
+        }
+        // Fallback if Rust core is unavailable: never kill on UI_HIDDEN (20).
+        if (lowMem || level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+        ) {
+            tabManager.hibernateBackgroundTabs(includeMediaTabs = false, keepMostRecent = 3)
+            FaviconLoader.clearMemoryCache()
+            lastTrimMemoryAtMs = now
         }
     }
 
@@ -1220,6 +1265,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         tabStripAdapter = createTabStripAdapter()
         configureTabStrip(binding.pinnedTabStripRecycler, pinnedTabStripAdapter)
         configureTabStrip(binding.tabStripRecycler, tabStripAdapter)
+        binding.tabStripRecycler.setHasFixedSize(true)
 
         listOf(
             binding.btnTabScrollLeft,
@@ -2656,16 +2702,24 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 val rowWidth = binding.tabStripRow.width
                 if (rowWidth > 0) {
                     val perTabPx = dpToPx(44)
-                    val targetWidth = if (com.dextop.rust.RustCore.available) {
-                        com.dextop.rust.RustCore.callOrNull(
-                            "dex.computePinnedStripWidthPx",
-                            org.json.JSONObject()
-                                .put("rowWidthPx", rowWidth)
-                                .put("pinnedCount", pinnedCount)
-                                .put("perTabPx", perTabPx)
-                        )?.optInt("widthPx") ?: minOf(pinnedCount * perTabPx, (rowWidth * 0.5f).toInt())
+                    val pinnedKey = "$rowWidth|$pinnedCount|$perTabPx"
+                    val targetWidth = if (pinnedKey == lastPinnedWidthKey && lastPinnedWidthPx > 0) {
+                        lastPinnedWidthPx
                     } else {
-                        minOf(pinnedCount * perTabPx, (rowWidth * 0.5f).toInt())
+                        val computed = if (com.dextop.rust.RustCore.available) {
+                            com.dextop.rust.RustCore.callOrNull(
+                                "dex.computePinnedStripWidthPx",
+                                org.json.JSONObject()
+                                    .put("rowWidthPx", rowWidth)
+                                    .put("pinnedCount", pinnedCount)
+                                    .put("perTabPx", perTabPx)
+                            )?.optInt("widthPx") ?: minOf(pinnedCount * perTabPx, (rowWidth * 0.5f).toInt())
+                        } else {
+                            minOf(pinnedCount * perTabPx, (rowWidth * 0.5f).toInt())
+                        }
+                        lastPinnedWidthKey = pinnedKey
+                        lastPinnedWidthPx = computed
+                        computed
                     }
                     val params = binding.pinnedTabStripRecycler.layoutParams
                     if (params.width != targetWidth) {
@@ -2680,17 +2734,22 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         if (::tabStripAdapter.isInitialized && recycler.width > 0 && resources.displayMetrics.density > 0f) {
             val stripWidthDp = (recycler.width / resources.displayMetrics.density).toInt()
             val regularCount = tabStripAdapter.currentList.size
-            if (regularCount > 0 && com.dextop.rust.RustCore.available) {
-                val widthDp = com.dextop.rust.RustCore.callOrNull(
-                    "dex.computeTabWidthDp",
-                    org.json.JSONObject()
-                        .put("stripWidthDp", stripWidthDp)
-                        .put("regularCount", regularCount)
-                )?.optInt("widthDp")
-                if (widthDp != null && widthDp > 0) {
-                    recycler.post {
-                        if (!isFinishing && !isDestroyed) {
-                            tabStripAdapter.setDynamicTabWidthDp(widthDp)
+            if (regularCount > 0) {
+                val tabWidthKey = "$stripWidthDp|$regularCount"
+                if (tabWidthKey != lastTabWidthKey && com.dextop.rust.RustCore.available) {
+                    val widthDp = com.dextop.rust.RustCore.callOrNull(
+                        "dex.computeTabWidthDp",
+                        org.json.JSONObject()
+                            .put("stripWidthDp", stripWidthDp)
+                            .put("regularCount", regularCount)
+                    )?.optInt("widthDp")
+                    if (widthDp != null && widthDp > 0) {
+                        lastTabWidthKey = tabWidthKey
+                        lastTabWidthDp = widthDp
+                        recycler.post {
+                            if (!isFinishing && !isDestroyed) {
+                                tabStripAdapter.setDynamicTabWidthDp(widthDp)
+                            }
                         }
                     }
                 }

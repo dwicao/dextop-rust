@@ -278,7 +278,7 @@ class TabManager(
     fun schedulePersistOpenTabs() {
         if (!persistSessionEnabled) return
         persistHandler.removeCallbacks(persistRunnable)
-        persistHandler.postDelayed(persistRunnable, 500L)
+        persistHandler.postDelayed(persistRunnable, 1200L)
     }
 
     private fun buildSavedTabRecords(
@@ -787,12 +787,19 @@ class TabManager(
      * Always spares: the active tab, pinned tabs, and still-loading tabs
      * (media-playing tabs too, unless [includeMediaTabs]).
      * [keepMostRecent] spares that many most-recently-active candidates.
+     * [graceMs] spares tabs interacted with within the last `graceMs` ms.
      */
-    fun hibernateBackgroundTabs(includeMediaTabs: Boolean = false, keepMostRecent: Int = 0): Int {
+    fun hibernateBackgroundTabs(
+        includeMediaTabs: Boolean = false,
+        keepMostRecent: Int = 0,
+        graceMs: Long = 0L
+    ): Int {
         val eligible = _tabs.value.filter { tab -> !tab.isHibernated || tab.session.isOpen }
         val victimIds = orderHibernateVictims(
             eligible.map { it.toHibernateCandidate() },
-            includeMedia = includeMediaTabs
+            includeMedia = includeMediaTabs,
+            nowMs = System.currentTimeMillis(),
+            graceMs = graceMs
         )
         val toHibernateIds = if (keepMostRecent > 0) {
             victimIds.dropLast(keepMostRecent.coerceAtMost(victimIds.size))
@@ -813,11 +820,35 @@ class TabManager(
         lastActiveAtMs = lastActiveAtMs
     )
 
+    private val adaptiveMaxLiveSessions: Int by lazy {
+        val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+        val memInfo = android.app.ActivityManager.MemoryInfo()
+        val totalMb = if (am != null) {
+            am.getMemoryInfo(memInfo)
+            (memInfo.totalMem / (1024L * 1024L)).coerceAtLeast(1024L)
+        } else {
+            8192L
+        }
+        if (RustCore.available) {
+            RustCore.callOrNull(
+                "tabs.adaptiveCaps",
+                JSONObject().put("totalMemMb", totalMb)
+            )?.optInt("maxLiveSessions") ?: MAX_LIVE_SESSIONS
+        } else {
+            when {
+                totalMb >= 11_000L -> 28
+                totalMb >= 7_000L -> 20
+                totalMb >= 5_000L -> 16
+                else -> 10
+            }
+        }
+    }
+
     /**
      * Soft cap enforcement: if more than [maxLive] sessions are open, hibernate only the
      * least-recently-active excess (sparing active, pinned, loading, and media tabs).
      */
-    fun enforceLiveSessionCap(maxLive: Int = MAX_LIVE_SESSIONS): Int {
+    fun enforceLiveSessionCap(maxLive: Int = adaptiveMaxLiveSessions): Int {
         val liveTabs = _tabs.value.filter { it.session.isOpen }
         val excess = liveTabs.size - maxLive
         if (excess <= 0) return 0
@@ -916,7 +947,9 @@ class TabManager(
          */
         fun orderHibernateVictims(
             candidates: List<HibernateCandidate>,
-            includeMedia: Boolean
+            includeMedia: Boolean,
+            nowMs: Long = 0L,
+            graceMs: Long = 0L
         ): List<String> {
             if (!RustCore.available) return emptyList()
             val arr = RustCore.callArray(
@@ -935,7 +968,9 @@ class TabManager(
                             )
                         }
                     })
-                    .put("includeMedia", includeMedia),
+                    .put("includeMedia", includeMedia)
+                    .put("nowMs", nowMs)
+                    .put("graceMs", graceMs),
                 "ids"
             )
             return List(arr.length()) { arr.optString(it) }

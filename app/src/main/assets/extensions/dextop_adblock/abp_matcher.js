@@ -44,6 +44,9 @@
   ]);
 
   const TOKEN_RE = /[a-z0-9]{3,}/g;
+  const SHARED_CHECKED_TOKENS = new Set();
+  const EMPTY_MATCH_SET = new Set();
+  const MAX_DECISION_CACHE = 4096;
 
   function mapResourceTypeBit(typeStr) {
     switch (typeStr) {
@@ -399,17 +402,28 @@
     }
 
     scanFallbackAutomaton(lowerUrl) {
-      const matched = new Set();
-      if (!this.fallbackAc) return matched;
+      let matched = null;
+      if (!this.fallbackAc) return null;
       let node = this.fallbackAc;
+      let count = 0;
       for (let i = 0; i < lowerUrl.length; i++) {
         const ch = lowerUrl[i];
         while (node !== this.fallbackAc && !node.next.has(ch)) node = node.fail;
         node = node.next.get(ch) || this.fallbackAc;
-        for (let j = 0; j < node.out.length; j++) matched.add(node.out[j]);
-        if (matched.size >= this.plainFallbackCount) break;
+        const out = node.out;
+        if (out.length > 0) {
+          if (matched === null) matched = new Set();
+          for (let j = 0; j < out.length; j++) {
+            const r = out[j];
+            if (!matched.has(r)) {
+              matched.add(r);
+              count++;
+            }
+          }
+          if (count >= this.plainFallbackCount) break;
+        }
       }
-      return matched;
+      return matched === null ? EMPTY_MATCH_SET : matched;
     }
 
     match(rawUrl, reqHost, originHost, typeStr) {
@@ -419,9 +433,13 @@
       const cached = this.decisionCache.get(key);
       if (cached !== undefined) return cached;
       const result = this.matchUncached(rawUrl, reqHost, originHost, typeStr);
-      if (this.decisionCache.size >= 1024) {
-        const oldest = this.decisionCache.keys().next().value;
-        if (oldest !== undefined) this.decisionCache.delete(oldest);
+      if (this.decisionCache.size >= MAX_DECISION_CACHE) {
+        // Evict oldest quarter in one batch to avoid single-entry thrash on busy pages.
+        let drop = MAX_DECISION_CACHE >> 2;
+        for (const k of this.decisionCache.keys()) {
+          this.decisionCache.delete(k);
+          if (--drop <= 0) break;
+        }
       }
       this.decisionCache.set(key, result);
       return result;
@@ -511,11 +529,11 @@
         if (lowerUrl === null) lowerUrl = rawUrl.toLowerCase();
         TOKEN_RE.lastIndex = 0;
         let m;
-        const checkedTokens = new Set();
+        SHARED_CHECKED_TOKENS.clear();
         while ((m = TOKEN_RE.exec(lowerUrl)) !== null) {
           const tok = m[0];
-          if (checkedTokens.has(tok)) continue;
-          checkedTokens.add(tok);
+          if (SHARED_CHECKED_TOKENS.has(tok)) continue;
+          SHARED_CHECKED_TOKENS.add(tok);
           const bucket = this.tkMap.get(tok);
           if (!bucket) continue;
           for (let i = 0; i < bucket.length; i++) {

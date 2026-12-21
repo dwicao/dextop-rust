@@ -1,11 +1,11 @@
 {
-  "versionName": "1.12.1",
-  "versionCode": 22,
-  "tag": "v1.12.1",
+  "versionName": "1.13.0",
+  "versionCode": 23,
+  "tag": "v1.13.0",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.12.1/DextopRust-v1.12.1-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.12.1/DextopRust-v1.12.1-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.12.1/DextopRust-v1.12.1-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.12.1 — Critical media upload fix for GeckoView 162. Root cause: GeckoView's FilePrompt.confirm() calls IntentUtils.resolveContentUri(), which only queries the legacy _data column; AndroidX FileProvider does not expose _data, so staged FileProvider content:// URIs silently resolved to null and uploads never started on Gemini and other sites. (1) Staged files, direct-path imports, and camera captures now pass file:// URIs (Uri.fromFile) straight to FilePrompt.confirm() — which GeckoSession reads directly via uri.getPath() across all pickers (Photos & Videos, System File Picker, Camera, and Paste Path). (2) Fixed the PiP auto-enter suppress counter leaking +1 on each chooser-to-picker handoff (and double-restore on Cancel). (3) Mapped FilePrompt.Type.FOLDER accurately and added detailed FILEPROMPT staging/confirm debug logging. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.13.0/DextopRust-v1.13.0-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.13.0/DextopRust-v1.13.0-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.13.0/DextopRust-v1.13.0-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.13.0 — Adaptive RAM-aware tab lifecycle & app-wide Rust speedups. (1) Fixed overly aggressive background tab killing: moved the trim/cap policy into Rust (dextop-core::tabs::compute_adaptive_caps & decide_trim_action). Never kills tabs on routine TRIM_MEMORY_UI_HIDDEN app/window switches or TRIM_MEMORY_BACKGROUND when RAM is ample. Adds RAM-tiered live caps (28 live on 12-16 GB DeX flagships, 20 on 8 GB, 16 on 6 GB, 10 on <=4 GB), a 30s trim cooldown, and a 5-minute recency grace window on moderate trims while still keeping recent tabs live even during critical pressure (only dropping to 0 below 256 MB available). (2) Rust & JNI speedups: upgraded Rust release profile to fat LTO; added single-crossing adblock.blockedEventsBatch JNI endpoint (eliminates 20-120 JNI calls per 250ms block flush); cached UI-thread JNI inputs for tab-strip sizing. (3) GeckoView & WebExtension speedups: disk cache smart_size disabled (honors 512 MB cap), 4-page bfcache, network predictor, 16 MB decoded image cache; abp_matcher decision cache expanded to 4096 with quarter-batch eviction, reused token Set, and zero-allocation fallback scan; 2048-entry host cache and YouTube URL fast-path in background.js; setHasFixedSize(true) on regular tab strip; session persistence debounce relaxed from 500ms to 1200ms. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-21"
 }

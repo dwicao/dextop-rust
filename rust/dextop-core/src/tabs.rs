@@ -25,14 +25,177 @@ pub struct HibernateCandidate {
 /// LRU-ordered hibernation victims: excludes active/pinned/loading tabs (and
 /// media-playing tabs unless [include_media]), oldest lastActiveAtMs first.
 pub fn order_hibernate_victims(candidates: &[HibernateCandidate], include_media: bool) -> Vec<String> {
+    order_hibernate_victims_with_grace(candidates, include_media, 0, 0)
+}
+
+/// LRU-ordered hibernation victims with an optional recency grace window:
+/// tabs interacted with within the last `grace_ms` milliseconds are spared
+/// so switching back to a tab you just used never reloads it.
+pub fn order_hibernate_victims_with_grace(
+    candidates: &[HibernateCandidate],
+    include_media: bool,
+    now_ms: i64,
+    grace_ms: i64,
+) -> Vec<String> {
     let mut eligible: Vec<&HibernateCandidate> = candidates
         .iter()
         .filter(|c| {
-            !c.is_active && !c.is_pinned && !c.is_loading && (include_media || !c.is_media_playing)
+            if c.is_active || c.is_pinned || c.is_loading || (!include_media && c.is_media_playing) {
+                return false;
+            }
+            if grace_ms > 0 && now_ms > 0 && c.last_active_at_ms > 0 {
+                if now_ms.saturating_sub(c.last_active_at_ms) < grace_ms {
+                    return false;
+                }
+            }
+            true
         })
         .collect();
     eligible.sort_by_key(|c| c.last_active_at_ms);
     eligible.iter().map(|c| c.id.clone()).collect()
+}
+
+/// RAM-tiered live-tab limits so 8-16 GB Samsung DeX devices keep many tabs
+/// live while low-RAM phones still shed pressure gracefully.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdaptiveMemoryCaps {
+    pub max_live_sessions: i64,
+    pub moderate_keep_recent: i64,
+    pub critical_keep_recent: i64,
+    pub moderate_grace_ms: i64,
+    pub trim_cooldown_ms: i64,
+}
+
+pub fn compute_adaptive_caps(total_mem_mb: i64) -> AdaptiveMemoryCaps {
+    if total_mem_mb >= 11_000 {
+        // 12-16 GB flagships / DeX
+        AdaptiveMemoryCaps {
+            max_live_sessions: 28,
+            moderate_keep_recent: 16,
+            critical_keep_recent: 4,
+            moderate_grace_ms: 5 * 60 * 1000,
+            trim_cooldown_ms: 30_000,
+        }
+    } else if total_mem_mb >= 7_000 {
+        // 8 GB phones / tablets
+        AdaptiveMemoryCaps {
+            max_live_sessions: 20,
+            moderate_keep_recent: 12,
+            critical_keep_recent: 3,
+            moderate_grace_ms: 5 * 60 * 1000,
+            trim_cooldown_ms: 30_000,
+        }
+    } else if total_mem_mb >= 5_000 {
+        // 6 GB devices
+        AdaptiveMemoryCaps {
+            max_live_sessions: 16,
+            moderate_keep_recent: 8,
+            critical_keep_recent: 2,
+            moderate_grace_ms: 3 * 60 * 1000,
+            trim_cooldown_ms: 25_000,
+        }
+    } else {
+        // <= 4 GB devices
+        AdaptiveMemoryCaps {
+            max_live_sessions: 10,
+            moderate_keep_recent: 5,
+            critical_keep_recent: 1,
+            moderate_grace_ms: 2 * 60 * 1000,
+            trim_cooldown_ms: 20_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrimDecision {
+    pub should_hibernate: bool,
+    pub keep_most_recent: i64,
+    pub grace_ms: i64,
+    pub clear_favicon_cache: bool,
+}
+
+/// Decides what (if anything) to hibernate on Android `onTrimMemory(level)`.
+/// Android `ComponentCallbacks2` constants:
+/// - `TRIM_MEMORY_RUNNING_MODERATE` = 5
+/// - `TRIM_MEMORY_RUNNING_LOW`      = 10
+/// - `TRIM_MEMORY_RUNNING_CRITICAL` = 15
+/// - `TRIM_MEMORY_UI_HIDDEN`        = 20  (NOT memory pressure — just app switch!)
+/// - `TRIM_MEMORY_BACKGROUND`       = 40  (routine backgrounding)
+/// - `TRIM_MEMORY_MODERATE`         = 60
+/// - `TRIM_MEMORY_COMPLETE`         = 80
+pub fn decide_trim_action(
+    level: i64,
+    total_mem_mb: i64,
+    avail_mem_mb: i64,
+    low_memory: bool,
+    ms_since_last_trim: i64,
+) -> TrimDecision {
+    let caps = compute_adaptive_caps(total_mem_mb);
+    let noop = TrimDecision {
+        should_hibernate: false,
+        keep_most_recent: caps.max_live_sessions,
+        grace_ms: 0,
+        clear_favicon_cache: false,
+    };
+
+    // Routine app switch / alt-tab / picker open: NEVER kill tabs!
+    if level == 20 && !low_memory {
+        return noop;
+    }
+
+    let avail_ratio = if total_mem_mb > 0 {
+        avail_mem_mb as f64 / total_mem_mb as f64
+    } else {
+        0.5
+    };
+
+    // Real critical pressure (or system lowMemory flag).
+    if low_memory || level == 15 || level >= 80 {
+        // Still keep a handful of recent tabs unless truly close to OOM (< 256 MB).
+        let keep = if avail_mem_mb > 0 && avail_mem_mb < 256 {
+            0
+        } else {
+            caps.critical_keep_recent
+        };
+        return TrimDecision {
+            should_hibernate: true,
+            keep_most_recent: keep,
+            grace_ms: 0,
+            clear_favicon_cache: true,
+        };
+    }
+
+    // Cooldown prevents thrashing on rapid app switches.
+    if ms_since_last_trim >= 0 && ms_since_last_trim < caps.trim_cooldown_ms {
+        return noop;
+    }
+
+    // Moderate pressure: RUNNING_LOW (10) or MODERATE (60) — only trim when
+    // available RAM is genuinely tight (< 25% of total or < 1024 MB).
+    if level == 10 || level == 60 {
+        let tight = (avail_mem_mb > 0 && avail_mem_mb < 1024) || avail_ratio < 0.25;
+        if tight {
+            return TrimDecision {
+                should_hibernate: true,
+                keep_most_recent: caps.moderate_keep_recent,
+                grace_ms: caps.moderate_grace_ms,
+                clear_favicon_cache: false,
+            };
+        }
+        return noop;
+    }
+
+    // Routine TRIM_MEMORY_BACKGROUND (40): only act if RAM is actually scarce (< 20%).
+    if level == 40 && ((avail_mem_mb > 0 && avail_mem_mb < 768) || avail_ratio < 0.20) {
+        return TrimDecision {
+            should_hibernate: true,
+            keep_most_recent: caps.moderate_keep_recent,
+            grace_ms: caps.moderate_grace_ms,
+            clear_favicon_cache: false,
+        };
+    }
+
+    noop
 }
 
 /// Indices closed by a bulk-close: unpinned items left/right of (or other
@@ -404,6 +567,43 @@ mod tests {
             vec!["never-active", "oldest", "middle", "newest"]
         );
         assert!(order_hibernate_victims(&[], true).is_empty());
+    }
+
+    #[test]
+    fn adaptive_trim_never_kills_on_ui_hidden_or_ample_ram() {
+        let flagship = compute_adaptive_caps(12_288);
+        assert_eq!(flagship.max_live_sessions, 28);
+        assert_eq!(flagship.moderate_keep_recent, 16);
+
+        // UI_HIDDEN (20) must NEVER kill tabs.
+        assert!(!decide_trim_action(20, 12_288, 6_000, false, 999_999).should_hibernate);
+        // BACKGROUND (40) with ample RAM must NOT kill tabs.
+        assert!(!decide_trim_action(40, 12_288, 5_000, false, 999_999).should_hibernate);
+        // RUNNING_LOW (10) with tight RAM (< 25%) trims gently with grace period.
+        let mod_trim = decide_trim_action(10, 12_288, 2_000, false, 60_000);
+        assert!(mod_trim.should_hibernate);
+        assert_eq!(mod_trim.keep_most_recent, 16);
+        assert!(mod_trim.grace_ms > 0);
+        // Respects cooldown.
+        assert!(!decide_trim_action(10, 12_288, 2_000, false, 5_000).should_hibernate);
+        // Critical trim keeps a small hot set unless nearly OOM.
+        let crit = decide_trim_action(15, 12_288, 1_000, false, 1_000);
+        assert!(crit.should_hibernate);
+        assert_eq!(crit.keep_most_recent, 4);
+        assert!(crit.clear_favicon_cache);
+        let oom = decide_trim_action(80, 4_096, 180, true, 0);
+        assert!(oom.should_hibernate);
+        assert_eq!(oom.keep_most_recent, 0);
+
+        // Grace window spares recently used tabs.
+        let candidates = vec![
+            cand("recent", 1_000_000, false, false, false, false),
+            cand("old", 100_000, false, false, false, false),
+        ];
+        assert_eq!(
+            order_hibernate_victims_with_grace(&candidates, false, 1_100_000, 300_000),
+            vec!["old"]
+        );
     }
 
     // Ported from TabManagementTest.kt pure cases

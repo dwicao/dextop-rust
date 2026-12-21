@@ -36,7 +36,7 @@ pub mod url_resolver;
 pub mod url_rewriter;
 pub mod workspace;
 
-pub const CORE_VERSION: &str = "1.12.1";
+pub const CORE_VERSION: &str = "1.13.0";
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -669,6 +669,38 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 "deltaTimeMs": ev.delta_time_ms
             }))
         }
+        "adblock.blockedEventsBatch" => {
+            let events = args
+                .get("events")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mut out = Vec::with_capacity(events.len());
+            for item in &events {
+                if item.get("isPrivate").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                let page_host = item.get("pageHost").and_then(|x| x.as_str());
+                let blocked_raw = item
+                    .get("blockedHost")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("tracker");
+                let res_type = item
+                    .get("resourceType")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("other");
+                let ev = adblock::blocked_event(None, page_host, blocked_raw, false, Some(res_type));
+                out.push(json!({
+                    "pageHost": ev.page_host,
+                    "blockedHost": ev.blocked_host,
+                    "deltaBytes": ev.delta_bytes,
+                    "deltaTimeMs": ev.delta_time_ms
+                }));
+            }
+            Ok(json!({"events": out}))
+        }
         "adblock.formatDataSaved" => Ok(json!({
             "result": adblock::format_data_saved(arg_i64(args, "bytes")?)
         })),
@@ -1273,7 +1305,37 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 })
                 .unwrap_or_default();
             Ok(json!({
-                "ids": tabs::order_hibernate_victims(&candidates, arg_bool(args, "includeMedia"))
+                "ids": tabs::order_hibernate_victims_with_grace(
+                    &candidates,
+                    arg_bool(args, "includeMedia"),
+                    arg_i64_default(args, "nowMs", 0),
+                    arg_i64_default(args, "graceMs", 0),
+                )
+            }))
+        }
+        "tabs.adaptiveCaps" => {
+            let caps = tabs::compute_adaptive_caps(arg_i64_default(args, "totalMemMb", 8192));
+            Ok(json!({
+                "maxLiveSessions": caps.max_live_sessions,
+                "moderateKeepRecent": caps.moderate_keep_recent,
+                "criticalKeepRecent": caps.critical_keep_recent,
+                "moderateGraceMs": caps.moderate_grace_ms,
+                "trimCooldownMs": caps.trim_cooldown_ms
+            }))
+        }
+        "tabs.decideTrimAction" => {
+            let decision = tabs::decide_trim_action(
+                arg_i64_default(args, "level", 0),
+                arg_i64_default(args, "totalMemMb", 8192),
+                arg_i64_default(args, "availMemMb", 4096),
+                arg_bool(args, "lowMemory"),
+                arg_i64_default(args, "msSinceLastTrim", i64::MAX),
+            );
+            Ok(json!({
+                "shouldHibernate": decision.should_hibernate,
+                "keepMostRecent": decision.keep_most_recent,
+                "graceMs": decision.grace_ms,
+                "clearFaviconCache": decision.clear_favicon_cache
             }))
         }
         "tabs.bulkCloseIndices" => {

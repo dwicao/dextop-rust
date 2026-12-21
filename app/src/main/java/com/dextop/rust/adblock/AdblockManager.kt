@@ -1120,18 +1120,42 @@ class AdblockManager(context: Context) {
             "blockedBatch" -> {
                 if (json.optBoolean("isPrivate", false)) return
                 val events = json.optJSONArray("events") ?: return
-                for (i in 0 until events.length()) {
-                    val item = events.optJSONObject(i) ?: continue
-                    if (item.optBoolean("isPrivate", false)) continue
-                    val resourceType = item.optString("resourceType").ifBlank { "other" }
-                    val ev = resolveBlockedEvent(
-                        pageUrl = null,
-                        pageHostRaw = item.optString("pageHost"),
-                        blockedHostRaw = item.optString("blockedHost").ifBlank { "tracker" },
-                        normalizeBlocked = false,
-                        resourceType = resourceType
-                    )
-                    recordBlockedHit(ev.pageHost, ev.blockedHost, ev.deltaBytes, ev.deltaTimeMs, isTracker = false, isFingerprinting = false)
+                if (events.length() == 0) return
+                // Single JNI crossing for the entire 250ms batch.
+                val resolved = if (com.dextop.rust.RustCore.available) {
+                    com.dextop.rust.RustCore.callOrNull(
+                        "adblock.blockedEventsBatch",
+                        JSONObject().put("events", events)
+                    )?.optJSONArray("events")
+                } else {
+                    null
+                }
+                if (resolved != null) {
+                    for (i in 0 until resolved.length()) {
+                        val r = resolved.optJSONObject(i) ?: continue
+                        recordBlockedHit(
+                            pageHost = if (r.isNull("pageHost")) "global" else r.optString("pageHost"),
+                            blockedHost = r.optString("blockedHost", "tracker"),
+                            deltaBytes = r.optLong("deltaBytes"),
+                            deltaTimeMs = r.optLong("deltaTimeMs"),
+                            isTracker = false,
+                            isFingerprinting = false
+                        )
+                    }
+                } else {
+                    for (i in 0 until events.length()) {
+                        val item = events.optJSONObject(i) ?: continue
+                        if (item.optBoolean("isPrivate", false)) continue
+                        val resourceType = item.optString("resourceType").ifBlank { "other" }
+                        val ev = resolveBlockedEvent(
+                            pageUrl = null,
+                            pageHostRaw = item.optString("pageHost"),
+                            blockedHostRaw = item.optString("blockedHost").ifBlank { "tracker" },
+                            normalizeBlocked = false,
+                            resourceType = resourceType
+                        )
+                        recordBlockedHit(ev.pageHost, ev.blockedHost, ev.deltaBytes, ev.deltaTimeMs, isTracker = false, isFingerprinting = false)
+                    }
                 }
             }
             "webDebugLog" -> {

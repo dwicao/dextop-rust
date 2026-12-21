@@ -292,7 +292,7 @@ const YT_AD_KEYS = new Set([
 ]);
 
 const HOST_CACHE = new Map();
-const MAX_HOST_CACHE = 512;
+const MAX_HOST_CACHE = 2048;
 
 function extractHost(url) {
   if (!url || typeof url !== "string") return "";
@@ -410,6 +410,7 @@ function isPageAllowlisted(host) {
 }
 
 function isYoutubeApiJsonUrl(url) {
+  if (!url || url.indexOf("youtube") === -1) return false;
   return /^https?:\/\/([^/]+\.)?youtube(-nocookie)?\.com\/(youtubei\/v1\/(player|next|browse|search|reel\/reel_watch_sequence)|get_video_info)/i.test(
     url
   );
