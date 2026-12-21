@@ -297,6 +297,13 @@ object AbpFilterEngine {
 
     internal fun buildChunkedCosmeticCss(selectors: Collection<String>, chunkSize: Int = 150): String {
         if (selectors.isEmpty()) return ""
+        if (RustCore.available) {
+            val args = JSONObject()
+                .put("selectors", JSONArray(selectors.toList()))
+                .put("chunkSize", chunkSize.coerceAtLeast(1))
+            val res = RustCore.callOrNull("abp.buildChunkedCosmeticCss", args)
+            if (res != null) return res.optString("css")
+        }
         val sb = StringBuilder(selectors.size * 24)
         val batch = ArrayList<String>(chunkSize)
         fun flushBatch() {
@@ -316,6 +323,13 @@ object AbpFilterEngine {
     }
 
     internal fun domainCandidates(host: String): List<String> {
+        if (RustCore.available) {
+            val res = RustCore.callOrNull("abp.domainCandidates", JSONObject().put("host", host))
+            val arr = res?.optJSONArray("candidates")
+            if (arr != null) {
+                return List(arr.length()) { i -> arr.optString(i) }
+            }
+        }
         val result = ArrayList<String>(6)
         var candidate = host.lowercase(Locale.ROOT).trimEnd('.')
         while (candidate.isNotEmpty()) {

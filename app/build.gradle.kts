@@ -26,8 +26,8 @@ configure<ApplicationExtension> {
         targetSdk {
             version = release(37)
         }
-        versionCode = 24
-        versionName = "1.13.1"
+        versionCode = 25
+        versionName = "1.14.0"
 
         val geckoVersion = libs.versions.geckoview.get()
         val firefoxVersion = "${geckoVersion.substringBefore('.')}.0"
@@ -82,7 +82,7 @@ configure<ApplicationExtension> {
 
     packaging {
         jniLibs {
-            useLegacyPackaging = true
+            useLegacyPackaging = false
         }
     }
 

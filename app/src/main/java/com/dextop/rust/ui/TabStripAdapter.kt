@@ -17,7 +17,8 @@ import kotlin.math.roundToInt
 class TabStripAdapter(
     private val onSelectTab: (String) -> Unit,
     private val onCloseTab: (String) -> Unit,
-    private val onTabContextMenu: (tabId: String, anchor: View) -> Unit
+    private val onTabContextMenu: (tabId: String, anchor: View) -> Unit,
+    private val onToggleMuteTab: ((String) -> Unit)? = null
 ) : ListAdapter<TabStripAdapter.TabUiItem, TabStripAdapter.TabViewHolder>(DIFF_CALLBACK) {
 
     // --- Drag-to-reorder state -------------------------------------------------
@@ -142,7 +143,8 @@ class TabStripAdapter(
         val isHibernated: Boolean = false,
         val isMediaPlaying: Boolean = false,
         val isMuted: Boolean = false,
-        val hasCrashed: Boolean = false
+        val hasCrashed: Boolean = false,
+        val url: String = ""
     )
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): TabViewHolder {
@@ -191,6 +193,17 @@ class TabStripAdapter(
             binding.tabItemRoot.setOnClickListener {
                 if (isDragging) return@setOnClickListener
                 resolveTabId()?.let(onSelectTab)
+            }
+            binding.ivTabIcon.setOnClickListener {
+                if (isDragging) return@setOnClickListener
+                val pos = bindingAdapterPosition
+                val item = if (pos != RecyclerView.NO_POSITION) itemAt(pos) else null
+                val tabId = item?.id ?: resolveTabId() ?: return@setOnClickListener
+                if (item != null && (item.isMediaPlaying || item.isMuted) && onToggleMuteTab != null) {
+                    onToggleMuteTab.invoke(tabId)
+                } else {
+                    onSelectTab(tabId)
+                }
             }
             binding.btnCloseTab.setOnClickListener {
                 if (isDragging) return@setOnClickListener
@@ -294,12 +307,18 @@ class TabStripAdapter(
 
             binding.ivTabIcon.imageTintList = null
             binding.ivTabIcon.alpha = if (item.isHibernated) 0.5f else 1.0f
+            binding.ivTabIcon.isClickable = (item.isMediaPlaying || item.isMuted) && onToggleMuteTab != null
             if (item.favicon != null) {
                 binding.ivTabIcon.setImageBitmap(item.favicon)
             } else {
                 binding.ivTabIcon.setImageResource(
                     if (item.isPrivate) R.drawable.ic_incognito else R.drawable.ic_globe
                 )
+            }
+            binding.tabItemRoot.tooltipText = when {
+                item.url.isNotBlank() && item.title.isNotBlank() -> "${item.title}\n${item.url}"
+                item.title.isNotBlank() -> item.title
+                else -> item.url.ifBlank { null }
             }
 
             binding.tabItemRoot.setBackgroundResource(
@@ -333,7 +352,11 @@ class TabStripAdapter(
             binding.tabItemRoot.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES)
             binding.tabItemRoot.apply { if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) setScreenReaderFocusable(true) }
 
-            binding.ivTabIcon.contentDescription = "Ikon situs ${item.title.ifBlank { "tab" }}"
+            binding.ivTabIcon.contentDescription = when {
+                item.isMuted && onToggleMuteTab != null -> "Nyalakan suara tab ${item.title.ifBlank { "ini" }}"
+                item.isMediaPlaying && onToggleMuteTab != null -> "Matikan suara tab ${item.title.ifBlank { "ini" }}"
+                else -> "Ikon situs ${item.title.ifBlank { "tab" }}"
+            }
             binding.ivTabIcon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES)
 
             binding.btnCloseTab.contentDescription = if (item.isPinned) {
@@ -365,7 +388,8 @@ class TabStripAdapter(
                     isHibernated = it.isHibernated,
                     isMediaPlaying = it.isMediaPlaying,
                     isMuted = it.isMuted,
-                    hasCrashed = it.hasCrashed
+                    hasCrashed = it.hasCrashed,
+                    url = it.url
                 )
             }
 

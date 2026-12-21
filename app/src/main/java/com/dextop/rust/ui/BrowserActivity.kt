@@ -1227,6 +1227,16 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         onCloseTab = { tabId -> closeTabWithUndo(tabId) },
         onTabContextMenu = { tabId, anchor ->
             showTabContextMenu(tabId, anchor)
+        },
+        onToggleMuteTab = { tabId ->
+            val muted = tabManager.toggleMuteTab(tabId)
+            if (muted != null) {
+                Toast.makeText(
+                    this,
+                    if (muted) "Tab muted" else "Tab unmuted",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
         }
     )
 
@@ -2075,6 +2085,44 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         binding.btnZoomBadge.visibility = if (pct == 100) View.GONE else View.VISIBLE
     }
 
+    private fun showSiteDesktopOverrideDialog(host: String) {
+        val current = app.repository.getSiteDesktopOverride(host)
+        val labels = arrayOf(
+            "Use Default (Phone / DeX)",
+            "Always Desktop for $host",
+            "Always Mobile for $host"
+        )
+        val checkedIdx = when (current) {
+            null -> 0
+            true -> 1
+            false -> 2
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Site View Override")
+            .setSingleChoiceItems(labels, checkedIdx) { dialog, which ->
+                val target: Boolean? = when (which) {
+                    1 -> true
+                    2 -> false
+                    else -> null
+                }
+                val resolved = tabManager.applySiteDesktopOverrideForActiveTab(
+                    overrideDesktop = target,
+                    isDesktopEnv = isCurrentDesktopEnv()
+                )
+                dialog.dismiss()
+                if (resolved != null) {
+                    val msg = when (target) {
+                        true -> "$host locked to Desktop"
+                        false -> "$host locked to Mobile"
+                        null -> "$host reset to Default"
+                    }
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun showPageSecurityDialog() {
         val tab = tabManager.activeTab() ?: return
         val isInternal = tab.url.startsWith("about:", ignoreCase = true) ||
@@ -2093,6 +2141,12 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             else -> "Globally off"
         }
         val rules = app.repository.listSitePermissionsForUrl(tab.url)
+        val siteViewOverride = app.repository.getSiteDesktopOverride(tab.url)
+        val viewModeLine = when (siteViewOverride) {
+            true -> "Desktop (Site Override)"
+            false -> "Mobile (Site Override)"
+            null -> if (tab.isDesktopMode) "Desktop (Default)" else "Mobile (Default)"
+        }
         val details = buildString {
             append(connectionLine)
             append("\n\nHost: ").append(host)
@@ -2100,6 +2154,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 append("\nOrigin: ").append(tab.securityOrigin)
             }
             append("\nPrivate Mode: ").append(if (tab.isPrivate) "Yes (HTTPS-Only enforced)" else "No")
+            append("\nView Mode: ").append(viewModeLine)
             append("\nAdShield: ").append(adShieldLine)
             if (rules.isNotEmpty()) {
                 append("\nSaved Permissions: ").append(
@@ -2447,6 +2502,19 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         popup.menuInflater.inflate(R.menu.menu_browser, popup.menu)
         popup.menu.findItem(R.id.action_desktop_site)?.isChecked =
             tabManager.activeTab()?.isDesktopMode == true
+        val activeUrl = tabManager.activeTab()?.url
+        val activeHost = AdblockRuleMatcher.normalizeHost(activeUrl)
+        val siteOverrideItemId = 9001
+        if (activeHost != null) {
+            val currentOverride = app.repository.getSiteDesktopOverride(activeHost)
+            val overrideLabel = when (currentOverride) {
+                true -> "Site View: Always Desktop ($activeHost)"
+                false -> "Site View: Always Mobile ($activeHost)"
+                null -> "Site View Override ($activeHost)..."
+            }
+            val groupOrder = popup.menu.findItem(R.id.action_desktop_site)?.order ?: 0
+            popup.menu.add(0, siteOverrideItemId, groupOrder + 1, overrideLabel)
+        }
         popup.menu.findItem(R.id.action_toggle_bookmarks_bar)?.isChecked =
             app.repository.showBookmarksBar
         popup.menu.findItem(R.id.action_bottom_navigation)?.isChecked =
@@ -2489,6 +2557,10 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 }
                 R.id.action_desktop_site -> {
                     dexUiController.toggleDesktopModeFromUi()
+                    true
+                }
+                siteOverrideItemId -> {
+                    activeHost?.let { showSiteDesktopOverrideDialog(it) }
                     true
                 }
                 R.id.action_find_in_page -> handleShortcut(BrowserShortcut.FIND_IN_PAGE)

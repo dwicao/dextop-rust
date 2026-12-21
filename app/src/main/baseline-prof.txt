@@ -3,8 +3,13 @@
 # so the cold-start path is AOT-compiled instead of interpreted/JIT'd.
 HSPLcom/dextop/rust/DextopApp;->onCreate()V
 HSPLcom/dextop/rust/ui/BrowserActivity;->onCreate(Landroid/os/Bundle;)V
+HSPLcom/dextop/rust/ui/BrowserActivity;->onResume()V
 HSPLcom/dextop/rust/RustCore;-><clinit>()V
+HSPLcom/dextop/rust/RustCore;->call(Ljava/lang/String;Lorg/json/JSONObject;)Lorg/json/JSONObject;
+HSPLcom/dextop/rust/RustCore;->callOrNull(Ljava/lang/String;Lorg/json/JSONObject;)Lorg/json/JSONObject;
 HSPLcom/dextop/rust/tabs/TabManager;->setActiveTabInternal(Ljava/lang/String;)V
+HSPLcom/dextop/rust/tabs/TabManager;->restoreSavedTabs(Z)Z
+HSPLcom/dextop/rust/ui/TabStripAdapter;->onBindViewHolder(Lcom/dextop/rust/ui/TabStripAdapter$TabViewHolder;I)V
 
 # Application bootstrap / configuration
 Lcom/dextop/rust/DextopApp;

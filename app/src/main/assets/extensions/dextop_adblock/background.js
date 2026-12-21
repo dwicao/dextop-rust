@@ -50,7 +50,8 @@ const state = {
     "music_offtopic"
   ],
   allowlistedHosts: new Set(),
-  customBlockedDomains: new Set()
+  customBlockedDomains: new Set(),
+  siteDesktopMobileHosts: new Set()
 };
 
 let dynamicPrivacyScriptHandle = null;
@@ -173,13 +174,29 @@ const pendingSiteCosmeticRequests = new Map();
 let siteCosmeticReqCounter = 1;
 let activePullState = null;
 
-function applyCompiledFilters(revision, netTsv, cssRawText) {
+function applyCompiledFilters(revision, netTsv, cssRawText, prevalidatedSelectors) {
   filterRevision = revision || "empty";
   if (abpMatcher) {
     abpMatcher.compileFromTsv(netTsv || "", filterRevision);
   }
   if (typeof DextopAbpEngine !== "undefined" && cssRawText) {
-    validGenericSelectors = DextopAbpEngine.filterValidSelectors(cssRawText);
+    if (Array.isArray(prevalidatedSelectors)) {
+      validGenericSelectors = prevalidatedSelectors;
+    } else {
+      validGenericSelectors = DextopAbpEngine.filterValidSelectors(cssRawText);
+      try {
+        if (browser.storage && browser.storage.local && filterRevision !== "empty") {
+          browser.storage.local
+            .set({
+              dextop_abp_valid_css: {
+                revision: filterRevision,
+                selectors: validGenericSelectors
+              }
+            })
+            .catch(() => {});
+        }
+      } catch (e) {}
+    }
     cachedGenericCss = DextopAbpEngine.formatSelectorBatches(validGenericSelectors);
   } else {
     validGenericSelectors = [];
@@ -192,12 +209,19 @@ function applyCompiledFilters(revision, netTsv, cssRawText) {
   try {
     if (browser.storage && browser.storage.local) {
       browser.storage.local
-        .get("dextop_abp_cache")
+        .get(["dextop_abp_cache", "dextop_abp_valid_css"])
         .then((res) => {
           const cached = res && res.dextop_abp_cache;
           if (!cached || typeof cached !== "object") return;
           if (filterRevision !== "empty") return;
-          applyCompiledFilters(cached.revision, cached.netTsv, cached.cssRaw);
+          const validCache = res && res.dextop_abp_valid_css;
+          const prevalidated =
+            validCache &&
+            validCache.revision === cached.revision &&
+            Array.isArray(validCache.selectors)
+              ? validCache.selectors
+              : null;
+          applyCompiledFilters(cached.revision, cached.netTsv, cached.cssRaw, prevalidated);
         })
         .catch(() => {});
     }
@@ -740,6 +764,11 @@ function connectNativeBridge() {
             msg.customBlockedDomains.map((h) => String(h).toLowerCase())
           );
         }
+        if (Array.isArray(msg.siteDesktopMobileHosts)) {
+          state.siteDesktopMobileHosts = new Set(
+            msg.siteDesktopMobileHosts.map((h) => String(h).toLowerCase())
+          );
+        }
       } else if (msg.type === "filterSyncMeta") {
         const rev = String(msg.revision || "empty");
         if (rev === "empty") {
@@ -1111,24 +1140,30 @@ browser.webRequest.onBeforeRequest.addListener(
       /(^|\.)(youtube\.com|youtube-nocookie\.com)$/i.test(reqHost) &&
       !isPageAllowlisted(reqHost)
     ) {
-      try {
-        const parsed = new URL(reqUrl);
-        if (
-          details.type === "main_frame" &&
-          (parsed.pathname === "/shorts" || parsed.pathname.startsWith("/shorts/"))
-        ) {
-          const shortsMatch = parsed.pathname.match(/^\/shorts\/([a-zA-Z0-9_-]{11})(?:[/?#]|$)/);
-          const redirectUrl = shortsMatch
-            ? `https://${reqHost}/watch?v=${shortsMatch[1]}`
-            : `https://${reqHost}/`;
-          notifyBlockedHost(reqHost, "youtube-shorts", "shorts-redirect");
-          return { redirectUrl };
-        }
-        if (/^\/youtubei\/v1\/reel(\/|$)/i.test(parsed.pathname)) {
-          notifyBlockedHost(reqHost, "youtube-shorts-api", "xmlhttprequest");
-          return { cancel: true };
-        }
-      } catch (e) {}
+      const schemeEnd = reqUrl.indexOf("://");
+      const pathStart = schemeEnd >= 0 ? reqUrl.indexOf("/", schemeEnd + 3) : -1;
+      const pathEnd = pathStart >= 0 ? (() => {
+        const q = reqUrl.indexOf("?", pathStart);
+        const h = reqUrl.indexOf("#", pathStart);
+        if (q >= 0 && h >= 0) return q < h ? q : h;
+        return q >= 0 ? q : (h >= 0 ? h : reqUrl.length);
+      })() : -1;
+      const pathname = pathStart >= 0 ? reqUrl.slice(pathStart, pathEnd) : "/";
+      if (
+        details.type === "main_frame" &&
+        (pathname === "/shorts" || pathname.startsWith("/shorts/"))
+      ) {
+        const shortsMatch = pathname.match(/^\/shorts\/([a-zA-Z0-9_-]{11})(?:\/|$)/);
+        const redirectUrl = shortsMatch
+          ? `https://${reqHost}/watch?v=${shortsMatch[1]}`
+          : `https://${reqHost}/`;
+        notifyBlockedHost(reqHost, "youtube-shorts", "shorts-redirect");
+        return { redirectUrl };
+      }
+      if (/^\/youtubei\/v1\/reel(\/|$)/i.test(pathname)) {
+        notifyBlockedHost(reqHost, "youtube-shorts-api", "xmlhttprequest");
+        return { cancel: true };
+      }
     }
 
     if (shouldBlockRequest(details, reqHost)) {
@@ -1264,9 +1299,15 @@ browser.webRequest.onBeforeSendHeaders.addListener(
         Boolean(state.localeOverride) ||
         state.fingerprintingMode === "STRICT");
 
+    const siteForcedMobile =
+      state.siteDesktopMobileHosts &&
+      state.siteDesktopMobileHosts.size > 0 &&
+      (matchesDomainSet(pageHost, state.siteDesktopMobileHosts) ||
+        matchesDomainSet(reqHost, state.siteDesktopMobileHosts));
     const uaHeader = headers.find((h) => h.name && h.name.toLowerCase() === "user-agent");
     const isDesktopRequest =
       !bypassHeaders &&
+      !siteForcedMobile &&
       uaHeader &&
       uaHeader.value &&
       !/Android|Mobile|iPhone|iPad|iPod/i.test(uaHeader.value);

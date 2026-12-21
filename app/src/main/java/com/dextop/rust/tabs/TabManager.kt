@@ -369,6 +369,7 @@ class TabManager(
             runCatching { tab.session.close() }
         }
         activeContextId = newContextId?.takeIf { it.isNotBlank() }
+        adblockManager.updateSiteDesktopMobileHosts(repository.siteDesktopMobileHosts())
         val restored = restoreSavedTabs()
         if (!restored) {
             openNewTab(
@@ -402,11 +403,13 @@ class TabManager(
             } else {
                 null
             }
+            val siteOverride = repository.getSiteDesktopOverride(record.url)
             val effectiveDesktop = resolveEffectiveDesktopMode(
                 preference = pref,
                 isDesktopEnv = isDesktopEnv,
                 scopedChoice = scopedChoice,
-                recordIsDesktop = record.isDesktopMode
+                recordIsDesktop = record.isDesktopMode,
+                siteOverride = siteOverride
             )
             val isInitiallyActive = index == rawActiveIdx
             val session = createConfiguredSession(isPrivate = false, desktopMode = effectiveDesktop)
@@ -415,7 +418,7 @@ class TabManager(
                 session = session,
                 isPrivate = false,
                 isDesktopMode = effectiveDesktop,
-                hasManualDesktopOverride = scopedChoice != null,
+                hasManualDesktopOverride = siteOverride != null || scopedChoice != null,
                 isPinned = record.isPinned,
                 title = record.title.ifBlank { fallbackTitle },
                 url = record.url,
@@ -821,11 +824,13 @@ class TabManager(
      */
     private fun resolveTabDesktopMode(
         isDesktopEnv: Boolean,
-        recordIsDesktop: Boolean? = null
+        recordIsDesktop: Boolean? = null,
+        url: String? = null
     ): Boolean {
         val pref = repository.desktopModePreference
         val scopedChoice = repository.desktopSiteChoiceFor(isDesktopEnv)
-        return resolveEffectiveDesktopMode(pref, isDesktopEnv, scopedChoice, recordIsDesktop)
+        val siteOverride = repository.getSiteDesktopOverride(url)
+        return resolveEffectiveDesktopMode(pref, isDesktopEnv, scopedChoice, recordIsDesktop, siteOverride)
     }
 
     /**
@@ -1081,7 +1086,8 @@ class TabManager(
             preference: com.dextop.rust.dex.DesktopModePreference,
             isDesktopEnv: Boolean,
             scopedChoice: Boolean?,
-            recordIsDesktop: Boolean?
+            recordIsDesktop: Boolean?,
+            siteOverride: Boolean? = null
         ): Boolean {
             if (RustCore.available) {
                 val args = JSONObject()
@@ -1089,9 +1095,11 @@ class TabManager(
                     .put("isDesktopEnv", isDesktopEnv)
                 if (scopedChoice != null) args.put("scopedChoice", scopedChoice)
                 if (recordIsDesktop != null) args.put("recordIsDesktop", recordIsDesktop)
+                if (siteOverride != null) args.put("siteOverride", siteOverride)
                 val res = RustCore.callOrNull("tabs.resolveEffectiveDesktopMode", args)
                 if (res != null) return res.optBoolean("desktop")
             }
+            if (siteOverride != null) return siteOverride
             if (scopedChoice != null) return scopedChoice
             return when (preference) {
                 com.dextop.rust.dex.DesktopModePreference.ALWAYS_DESKTOP -> true
@@ -1436,7 +1444,40 @@ class TabManager(
         return next
     }
 
-    // --- Media transport (bridged to Android MediaSessionCompat) ---
+    /**
+     * Persists a per-domain Desktop/Mobile override (or clears it when null),
+     * pushes the updated mobile-host list to the extension, and reloads the
+     * active tab after Gecko identity prefs commit.
+     */
+    fun applySiteDesktopOverrideForActiveTab(overrideDesktop: Boolean?, isDesktopEnv: Boolean): Boolean? {
+        val tab = activeTab() ?: return null
+        val host = com.dextop.rust.adblock.AdblockRuleMatcher.normalizeHost(tab.url) ?: return null
+        repository.setSiteDesktopOverride(host, overrideDesktop)
+        adblockManager.updateSiteDesktopMobileHosts(repository.siteDesktopMobileHosts())
+        val effective = resolveEffectiveDesktopMode(
+            preference = repository.desktopModePreference,
+            isDesktopEnv = isDesktopEnv,
+            scopedChoice = repository.desktopSiteChoiceFor(isDesktopEnv),
+            recordIsDesktop = null,
+            siteOverride = overrideDesktop
+        )
+        applyDesktopSettings(tab.session, effective)
+        updateTab(tab.id) {
+            it.copy(isDesktopMode = effective, hasManualDesktopOverride = overrideDesktop != null)
+        }
+        val currentUrl = tab.url
+        val rewritten = if (effective) DesktopUrlRewriter.rewriteToDesktopIfNeeded(currentUrl) else currentUrl
+        syncGlobalDesktopPrefs(effective) {
+            if (!tab.session.isOpen) return@syncGlobalDesktopPrefs
+            applyDesktopSettings(tab.session, effective)
+            if (rewritten != currentUrl) {
+                tab.session.loadUri(rewritten)
+            } else {
+                tab.session.reload(GeckoSession.LOAD_FLAGS_BYPASS_CACHE)
+            }
+        }
+        return effective
+    }
 
     private fun currentMediaSession(): MediaSession? {
         val playingTab = _tabs.value.firstOrNull { it.isMediaPlaying }

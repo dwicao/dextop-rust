@@ -786,4 +786,18 @@ mod tests {
         );
         assert_eq!(extract_paste_path_text("content://media/picker/1"), None);
     }
+
+    #[test]
+    fn classify_upload_prompt_maps_folder_and_multiple() {
+        let folder = classify_upload_prompt(&["*/*".to_string()], 0, 2);
+        assert!(!folder.offer_photo_picker);
+        assert!(!folder.offer_camera);
+        assert!(!folder.offer_video_capture);
+        assert!(!folder.is_multiple);
+
+        let multi = classify_upload_prompt(&["image/*".to_string()], 0, 1);
+        assert!(multi.offer_photo_picker);
+        assert!(multi.offer_camera);
+        assert!(multi.is_multiple);
+    }
 }

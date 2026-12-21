@@ -118,6 +118,7 @@ class DextopApp : Application() {
         FaviconLoader.cacheDirProvider = { this@DextopApp.cacheDir }
 
         repository = BrowserRepository(this, activeProfile.id)
+        adblockManager.siteDesktopMobileHosts = repository.siteDesktopMobileHosts()
         downloader = MultiConnectionDownloader(this, repository).apply {
             localProxyProvider = {
                 localProxyBridge.currentProxy() to localProxyBridge.boundPort

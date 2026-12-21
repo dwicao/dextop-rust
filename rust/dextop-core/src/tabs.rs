@@ -340,6 +340,27 @@ pub fn resolve_effective_desktop_mode(
     scoped_choice: Option<bool>,
     record_is_desktop: Option<bool>,
 ) -> bool {
+    resolve_effective_desktop_mode_with_site(
+        preference,
+        is_desktop_env,
+        scoped_choice,
+        record_is_desktop,
+        None,
+    )
+}
+
+/// Same as [resolve_effective_desktop_mode] with an optional per-site override
+/// that takes highest precedence over both environment-scoped and global choices.
+pub fn resolve_effective_desktop_mode_with_site(
+    preference: &str,
+    is_desktop_env: bool,
+    scoped_choice: Option<bool>,
+    record_is_desktop: Option<bool>,
+    site_override: Option<bool>,
+) -> bool {
+    if let Some(site) = site_override {
+        return site;
+    }
     if let Some(choice) = scoped_choice {
         return choice;
     }
@@ -650,6 +671,9 @@ mod tests {
         assert!(!resolve_effective_desktop_mode("AUTO_DEX", false, None, Some(true)));
         // Global MOBILE pref with no override stays mobile.
         assert!(!resolve_effective_desktop_mode("MOBILE", true, None, Some(true)));
+        // Per-site override beats both scoped choice and global preference.
+        assert!(!resolve_effective_desktop_mode_with_site("ALWAYS_DESKTOP", true, Some(true), Some(true), Some(false)));
+        assert!(resolve_effective_desktop_mode_with_site("MOBILE", false, Some(false), Some(false), Some(true)));
     }
 
     // Ported from TabManagementTest.kt pure cases

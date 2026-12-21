@@ -864,17 +864,50 @@ fn extract_tokens(lower_pattern: &str) -> Vec<String> {
     out
 }
 
-/// Joins selectors into cosmetic CSS exactly like the Kotlin
-/// `buildChunkedCosmeticCss` (batches of 150, same rule template).
-fn build_cosmetic_css(selectors: &[String]) -> String {
-    const CHUNK_SIZE: usize = 150;
+/// Expands a normalized hostname into exact + parent + EasyList `.*` TLD wildcard keys.
+pub fn domain_candidates(host: &str) -> Vec<String> {
+    let mut result = Vec::with_capacity(6);
+    let mut candidate = host.trim().to_ascii_lowercase();
+    while candidate.ends_with('.') {
+        candidate.pop();
+    }
+    let mut slice = candidate.as_str();
+    while !slice.is_empty() {
+        result.push(slice.to_string());
+        if let Some(first_dot) = slice.find('.') {
+            if first_dot > 0 {
+                let mut wildcard = String::with_capacity(first_dot + 2);
+                wildcard.push_str(&slice[..first_dot]);
+                wildcard.push_str(".*");
+                result.push(wildcard);
+            }
+            slice = &slice[first_dot + 1..];
+        } else {
+            break;
+        }
+    }
+    result
+}
+
+/// Joins selectors into chunked cosmetic CSS (same rule template used across Rust & Kotlin).
+pub fn build_chunked_cosmetic_css(selectors: &[String], chunk_size: usize) -> String {
     const RULE_SUFFIX: &str = " {\n  display: none !important;\n  visibility: hidden !important;\n  height: 0 !important;\n  min-height: 0 !important;\n  pointer-events: none !important;\n}\n";
-    let mut out = String::new();
-    for batch in selectors.chunks(CHUNK_SIZE) {
+    if selectors.is_empty() {
+        return String::new();
+    }
+    let size = chunk_size.max(1);
+    let mut out = String::with_capacity(selectors.len() * 24);
+    for batch in selectors.chunks(size) {
         out.push_str(&batch.join(",\n"));
         out.push_str(RULE_SUFFIX);
     }
     out
+}
+
+/// Joins selectors into cosmetic CSS exactly like the Kotlin
+/// `buildChunkedCosmeticCss` (batches of 150, same rule template).
+fn build_cosmetic_css(selectors: &[String]) -> String {
+    build_chunked_cosmetic_css(selectors, 150)
 }
 
 fn snapshot_cache_name(revision: &str) -> Option<String> {
@@ -1187,5 +1220,21 @@ mod tests {
         assert_eq!(compiled.plain_fallback_count, 1);
         assert_eq!(compiled.fallback_count, 2);
         assert_eq!(compiled.format_version, SNAPSHOT_FORMAT_VERSION);
+    }
+
+    #[test]
+    fn domain_candidates_and_chunked_css() {
+        let cands = domain_candidates("Sub.Otakudesu.Blog.");
+        assert_eq!(
+            cands,
+            vec!["sub.otakudesu.blog", "sub.*", "otakudesu.blog", "otakudesu.*", "blog"]
+        );
+        assert!(domain_candidates("   ").is_empty());
+
+        let css = build_chunked_cosmetic_css(&[".a".to_string(), ".b".to_string(), ".c".to_string()], 2);
+        assert_eq!(css.matches("display: none !important;").count(), 2);
+        assert!(css.contains(".a,\n.b {"));
+        assert!(css.contains(".c {"));
+        assert_eq!(build_chunked_cosmetic_css(&[], 150), "");
     }
 }

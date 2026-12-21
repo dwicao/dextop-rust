@@ -37,6 +37,7 @@ class BrowserRepository(
         private const val KEY_DESKTOP_SITE_CHOICE_DEX = "desktop_site_choice_dex"
         private const val KEY_SAVED_TABS = "saved_open_tabs_json"
         private const val KEY_SITE_PERMISSIONS = "site_permissions_json"
+        private const val KEY_SITE_DESKTOP_OVERRIDES = "site_desktop_overrides_json"
         private const val MAX_HISTORY_ITEMS = 300
         private const val MAX_DOWNLOAD_ITEMS = 100
         private const val MAX_SAVED_TABS = 40
@@ -110,6 +111,7 @@ class BrowserRepository(
     private fun downloadsKey(profileId: String = activeProfileId) = scopedKey(profileId, KEY_DOWNLOADS)
     private fun savedTabsKey(profileId: String = activeProfileId) = scopedKey(profileId, KEY_SAVED_TABS)
     private fun sitePermissionsKey(profileId: String = activeProfileId) = scopedKey(profileId, KEY_SITE_PERMISSIONS)
+    private fun siteDesktopOverridesKey(profileId: String = activeProfileId) = scopedKey(profileId, KEY_SITE_DESKTOP_OVERRIDES)
 
     private val _bookmarks = MutableStateFlow(loadBookmarks())
     val bookmarks: StateFlow<List<BookmarkItem>> = _bookmarks.asStateFlow()
@@ -623,6 +625,69 @@ class BrowserRepository(
         synchronized(sitePermissionsLock) {
             sitePermissionsCache.clear()
             prefs.edit().remove(targetKey).apply()
+        }
+    }
+
+    // --- Per-site Desktop / Mobile overrides (scoped per profile) ---
+
+    private val siteDesktopOverridesLock = Any()
+
+    fun listSiteDesktopOverrides(profileId: String = activeProfileId): Map<String, Boolean> {
+        synchronized(siteDesktopOverridesLock) {
+            val raw = prefs.getString(siteDesktopOverridesKey(profileId), null) ?: return emptyMap()
+            return runCatching {
+                val obj = JSONObject(raw)
+                val out = LinkedHashMap<String, Boolean>(obj.length())
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    if (k.isNotBlank()) out[k] = obj.optBoolean(k, true)
+                }
+                out
+            }.getOrDefault(emptyMap())
+        }
+    }
+
+    fun siteDesktopMobileHosts(profileId: String = activeProfileId): Set<String> =
+        listSiteDesktopOverrides(profileId)
+            .filterValues { desktop -> !desktop }
+            .keys
+
+    fun getSiteDesktopOverride(rawHostOrUrl: String?, profileId: String = activeProfileId): Boolean? {
+        val host = normalizeHost(rawHostOrUrl) ?: return null
+        val overrides = listSiteDesktopOverrides(profileId)
+        if (overrides.isEmpty()) return null
+        var candidate = host
+        while (candidate.isNotEmpty()) {
+            overrides[candidate]?.let { return it }
+            val dot = candidate.indexOf('.')
+            if (dot < 0) break
+            candidate = candidate.substring(dot + 1)
+        }
+        return null
+    }
+
+    fun setSiteDesktopOverride(
+        rawHostOrUrl: String?,
+        desktopMode: Boolean?,
+        profileId: String = activeProfileId
+    ) {
+        val host = normalizeHost(rawHostOrUrl) ?: return
+        synchronized(siteDesktopOverridesLock) {
+            val next = LinkedHashMap(listSiteDesktopOverrides(profileId))
+            if (desktopMode == null) {
+                next.remove(host)
+            } else {
+                next[host] = desktopMode
+            }
+            val key = siteDesktopOverridesKey(profileId)
+            if (next.isEmpty()) {
+                prefs.edit().remove(key).commit()
+            } else {
+                val obj = JSONObject()
+                next.forEach { (k, v) -> obj.put(k, v) }
+                prefs.edit().putString(key, obj.toString()).commit()
+            }
         }
     }
 

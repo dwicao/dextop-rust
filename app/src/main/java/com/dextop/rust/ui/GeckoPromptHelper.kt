@@ -735,9 +735,26 @@ class GeckoPromptHelper(
 
     private fun cleanupOldImports(dir: File) {
         val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
-        dir.listFiles()?.forEach { f ->
-            if (f.isFile && f.lastModified() < cutoff) {
+        val files = dir.listFiles()?.filter { it.isFile }.orEmpty()
+        val remaining = ArrayList<File>(files.size)
+        var totalBytes = 0L
+        for (f in files) {
+            if (f.lastModified() < cutoff) {
                 runCatching { f.delete() }
+            } else {
+                remaining.add(f)
+                totalBytes += f.length()
+            }
+        }
+        // Enforce LRU total-size cap so repeated large uploads never fill app cache.
+        if (totalBytes > MAX_STAGE_BYTES) {
+            remaining.sortBy { it.lastModified() }
+            for (f in remaining) {
+                if (totalBytes <= MAX_STAGE_BYTES) break
+                val len = f.length()
+                if (runCatching { f.delete() }.getOrDefault(false)) {
+                    totalBytes -= len
+                }
             }
         }
     }

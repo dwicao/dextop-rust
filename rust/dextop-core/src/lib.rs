@@ -36,7 +36,7 @@ pub mod url_resolver;
 pub mod url_rewriter;
 pub mod workspace;
 
-pub const CORE_VERSION: &str = "1.13.1";
+pub const CORE_VERSION: &str = "1.14.0";
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -1285,6 +1285,15 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 None => Ok(json!({"hit": false})),
             }
         }
+        "abp.domainCandidates" => {
+            let host = arg_opt_str(args, "host").unwrap_or_default();
+            Ok(json!({"candidates": abp_engine::domain_candidates(&host)}))
+        }
+        "abp.buildChunkedCosmeticCss" => {
+            let selectors = arg_str_vec(args, "selectors");
+            let chunk_size = arg_i64_default(args, "chunkSize", 150).max(1) as usize;
+            Ok(json!({"css": abp_engine::build_chunked_cosmetic_css(&selectors, chunk_size)}))
+        }
 
         // TabManager pure decisions
         "tabs.orderHibernateVictims" => {
@@ -1417,12 +1426,14 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         "tabs.resolveEffectiveDesktopMode" => {
             let scoped_choice = args.get("scopedChoice").and_then(|v| v.as_bool());
             let record_is_desktop = args.get("recordIsDesktop").and_then(|v| v.as_bool());
+            let site_override = args.get("siteOverride").and_then(|v| v.as_bool());
             Ok(json!({
-                "desktop": tabs::resolve_effective_desktop_mode(
+                "desktop": tabs::resolve_effective_desktop_mode_with_site(
                     &arg_str(args, "preference").unwrap_or_else(|_| "ALWAYS_DESKTOP".to_string()),
                     arg_bool(args, "isDesktopEnv"),
                     scoped_choice,
                     record_is_desktop,
+                    site_override,
                 )
             }))
         }

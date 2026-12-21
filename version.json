@@ -1,11 +1,11 @@
 {
-  "versionName": "1.13.1",
-  "versionCode": 24,
-  "tag": "v1.13.1",
+  "versionName": "1.14.0",
+  "versionCode": 25,
+  "tag": "v1.14.0",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.13.1/DextopRust-v1.13.1-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.13.1/DextopRust-v1.13.1-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.13.1/DextopRust-v1.13.1-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.13.1 — Fixes Samsung DeX monitor & portrait phone viewport inconsistencies. (1) Samsung DeX force-close/update fix: BrowserActivity now inspects its own Activity configuration instead of Application's stale phone config; desktop/mobile manual choices are now strictly scoped per environment (phone vs DeX) via Rust (dextop-core::tabs::resolve_effective_desktop_mode) so unchecking Desktop on a phone can never poison a DeX monitor into mobile view. Legacy global desktop_site_choice only applies to phone. (2) Unchecking Desktop on portrait phone fix: DextopApp no longer writes desktop general.useragent.override back into Gecko prefs.js on cold start when mobile is chosen; TabManager.syncGlobalDesktopPrefs() keeps global Gecko identity prefs AND AdblockManager fingerprint prefs locked to the active tab on toggle, restore, tab switch, and pref changes — and waits for Gecko's setGeckoPrefs/clearGeckoUserPref IPC to finish (250ms failsafe) before reloading so the reload sends the true Mobile/Desktop UA. (3) Restored tabs apply UA/viewport prefs BEFORE session.open()/restoreState()/loadUri() and re-assert after restoreState(); AUTO_DEX restored tabs no longer falsely mark hasManualDesktopOverride=true. (4) Update-heal now runs for whichever mode the active tab resolved to (Desktop or Mobile). Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.0/DextopRust-v1.14.0-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.0/DextopRust-v1.14.0-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.0/DextopRust-v1.14.0-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.14.0 \u2014 Performance, Samsung DeX UX, per-site view overrides & Rust consolidation. (1) Performance & memory: cached validated generic cosmetic selectors in browser.storage.local keyed by filterRevision (skips re-running CSS.supports across tens of thousands of selectors on extension restart); removed new URL() allocations on the YouTube Shorts onBeforeRequest fast path; switched packaging.jniLibs.useLegacyPackaging to false for 16 KB page-aligned uncompressed native libraries & faster cold start; refreshed baseline-prof.txt with hot runtime methods. (2) Samsung DeX & UX: added per-site Desktop/Mobile override storage (scoped per profile, surfaced in overflow menu & Page Security dialog, enforced inside background.js onBeforeSendHeaders so overridden mobile sites never get desktop UA rewriting); added tab hover tooltip (title + URL) and clickable mute/unmute icon toggle on media-playing/muted tabs; enforced LRU 250 MB cache size cap on upload staging cleanup in GeckoPromptHelper. (3) Rust consolidation & tests: moved AbpFilterEngine.domainCandidates and buildChunkedCosmeticCss into rust/dextop-core::abp_engine with Kotlin fallback; added resolve_effective_desktop_mode_with_site; added unit tests in Rust and Kotlin covering Desktop/Mobile isolation, per-site overrides, upload prompt classification, and ABP cosmetic helpers. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-21"
 }

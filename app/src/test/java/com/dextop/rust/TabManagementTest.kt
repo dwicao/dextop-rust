@@ -299,4 +299,41 @@ class TabManagementTest {
         )
         assertFalse(unsafeJs.contains("""href="javascript:"""))
     }
+
+    @Test
+    fun resolveEffectiveDesktopMode_isolatesEnvironmentsAndHonorsSiteOverride() {
+        val prefAuto = com.dextop.rust.dex.DesktopModePreference.AUTO_DEX
+        val prefDesktop = com.dextop.rust.dex.DesktopModePreference.ALWAYS_DESKTOP
+        val prefMobile = com.dextop.rust.dex.DesktopModePreference.MOBILE
+
+        // DeX monitor with no DeX-specific override renders desktop even with stale mobile record.
+        assertTrue(TabManager.resolveEffectiveDesktopMode(prefAuto, isDesktopEnv = true, scopedChoice = null, recordIsDesktop = false))
+        assertTrue(TabManager.resolveEffectiveDesktopMode(prefDesktop, isDesktopEnv = true, scopedChoice = null, recordIsDesktop = false))
+        // Explicit scoped choice overrides global pref in its own environment.
+        assertFalse(TabManager.resolveEffectiveDesktopMode(prefDesktop, isDesktopEnv = false, scopedChoice = false, recordIsDesktop = true))
+        assertFalse(TabManager.resolveEffectiveDesktopMode(prefAuto, isDesktopEnv = true, scopedChoice = false, recordIsDesktop = true))
+        // Phone under AUTO_DEX ignores stale desktop record.
+        assertFalse(TabManager.resolveEffectiveDesktopMode(prefAuto, isDesktopEnv = false, scopedChoice = null, recordIsDesktop = true))
+        // Global MOBILE pref stays mobile without override.
+        assertFalse(TabManager.resolveEffectiveDesktopMode(prefMobile, isDesktopEnv = true, scopedChoice = null, recordIsDesktop = true))
+        // Per-site override takes highest precedence over both scoped and global choices.
+        assertFalse(
+            TabManager.resolveEffectiveDesktopMode(
+                preference = prefDesktop,
+                isDesktopEnv = true,
+                scopedChoice = true,
+                recordIsDesktop = true,
+                siteOverride = false
+            )
+        )
+        assertTrue(
+            TabManager.resolveEffectiveDesktopMode(
+                preference = prefMobile,
+                isDesktopEnv = false,
+                scopedChoice = false,
+                recordIsDesktop = false,
+                siteOverride = true
+            )
+        )
+    }
 }

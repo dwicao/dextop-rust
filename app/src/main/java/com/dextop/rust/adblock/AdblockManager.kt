@@ -556,6 +556,16 @@ class AdblockManager(context: Context) {
     @Volatile
     var deferNativeSync: Boolean = false
 
+    @Volatile
+    var siteDesktopMobileHosts: Set<String> = emptySet()
+
+    fun updateSiteDesktopMobileHosts(hosts: Set<String>) {
+        if (siteDesktopMobileHosts != hosts) {
+            siteDesktopMobileHosts = hosts
+            pushConfigToExtension()
+        }
+    }
+
     // Cached bridge state: avoids reopening the local proxy / OHTTP relay (socket + threads +
     // warm-up request) on every tab switch when nothing relevant actually changed.
     private var lastAppliedProxy: com.dextop.rust.profiles.ProxyConfig? = null
@@ -1955,6 +1965,7 @@ class AdblockManager(context: Context) {
             put("sponsorBlockCategories", JSONArray(DEFAULT_SPONSORBLOCK_CATEGORIES))
             put("allowlistedHosts", JSONArray(snap.allowlistedHosts.toList()))
             put("customBlockedDomains", JSONArray(snap.customBlockedDomains.toList()))
+            put("siteDesktopMobileHosts", JSONArray(siteDesktopMobileHosts.toList()))
         }
         runCatching { port.postMessage(payload) }
     }

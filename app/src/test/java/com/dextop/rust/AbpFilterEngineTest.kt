@@ -168,4 +168,17 @@ class AbpFilterEngineTest {
         assertTrue(od.siteCss.contains(".box_item_ads"))
         assertTrue(od.siteCss.contains(".box_item_ads_popup"))
     }
+
+    @Test
+    fun domainCandidatesAndChunkedCosmeticCss_delegateCleanly() {
+        val candidates = AbpFilterEngine.domainCandidates("Sub.Otakudesu.Blog.")
+        assertEquals(
+            listOf("sub.otakudesu.blog", "sub.*", "otakudesu.blog", "otakudesu.*", "blog"),
+            candidates
+        )
+        val css = AbpFilterEngine.buildChunkedCosmeticCss(listOf(".a", ".b", ".c"), chunkSize = 2)
+        assertTrue(css.contains(".a,\n.b {"))
+        assertTrue(css.contains(".c {"))
+        assertEquals("", AbpFilterEngine.buildChunkedCosmeticCss(emptyList(), chunkSize = 150))
+    }
 }
