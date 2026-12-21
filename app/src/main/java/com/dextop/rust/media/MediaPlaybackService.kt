@@ -60,7 +60,20 @@ class MediaPlaybackService : Service() {
 
     private var mediaSession: MediaSessionCompat? = null
     private var audioManager: AudioManager? = null
-    private var focusRequest: AudioFocusRequest? = null
+    private val focusRequest: AudioFocusRequest by lazy {
+        AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            .setAcceptsDelayedFocusGain(true)
+            .setWillPauseWhenDucked(false)
+            .setOnAudioFocusChangeListener { change -> onAudioFocusChange(change) }
+            .build()
+    }
+    @Volatile private var hasAudioFocus = false
     @Volatile private var pausedForFocusLoss = false
     private var currentTitle = ""
     private var currentPlaying = false
@@ -158,18 +171,16 @@ class MediaPlaybackService : Service() {
                 }
             }
             else -> { // ACTION_SYNC / null
-                val wasPlaying = currentPlaying
                 intent?.getStringExtra(EXTRA_TITLE)
                     ?.takeIf { it.isNotBlank() }
                     ?.let { currentTitle = it }
                 val nextPlaying = intent?.getBooleanExtra(EXTRA_PLAYING, false) ?: false
                 currentPlaying = nextPlaying
-                if (nextPlaying && (!wasPlaying || focusRequest == null)) {
-                    // Acquire AudioFocus even when playback started directly
-                    // inside GeckoView so Home/lock-screen/notifications keep
-                    // audio routed cleanly instead of silently dropping focus.
+                if (nextPlaying) {
                     pausedForFocusLoss = false
-                    requestAudioFocus()
+                    if (!hasAudioFocus) {
+                        requestAudioFocus()
+                    }
                 }
             }
         }
@@ -324,63 +335,57 @@ class MediaPlaybackService : Service() {
 
     private fun requestAudioFocus() {
         val manager = audioManager ?: return
-        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-            )
-            .setOnAudioFocusChangeListener { change -> onAudioFocusChange(change) }
-            .build()
-        focusRequest = request
-        val result = manager.requestAudioFocus(request)
+        if (hasAudioFocus) return
+        val result = manager.requestAudioFocus(focusRequest)
         WebDebugLogger.log("MEDIA_DEBUG", "audio focus request result=$result", force = true)
-        // The focus listener only fires on later changes; Gecko must be
-        // told about the initial grant or it auto-pauses right after play.
         if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            hasAudioFocus = true
+            // Clear any prior W3C Audio Session interrupt without ever sending
+            // PERMANENT_LOSS (which leaves GeckoView stuck auto-pausing).
             transport?.notifyAudioFocusChange(MediaSession.SYSTEM_AUDIO_FOCUS_GAIN)
         }
     }
 
     private fun abandonAudioFocus() {
         val manager = audioManager ?: return
-        focusRequest?.let { manager.abandonAudioFocusRequest(it) }
-        focusRequest = null
+        if (hasAudioFocus) {
+            runCatching { manager.abandonAudioFocusRequest(focusRequest) }
+            hasAudioFocus = false
+        }
     }
 
     private fun onAudioFocusChange(change: Int) {
         WebDebugLogger.log(
             "MEDIA_DEBUG",
-            "audio focus change=$change playing=$currentPlaying",
+            "audio focus change=$change playing=$currentPlaying hasFocus=$hasAudioFocus",
             force = true,
         )
         when (change) {
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                // Let Gecko apply its own transient-loss policy (duck/
-                // pause) via the relayed event; do not force-pause
-                // here. Remember to re-play on regain if we were the
-                // ones playing.
+                hasAudioFocus = false
                 if (currentPlaying) {
                     pausedForFocusLoss = true
-                }
-                transport?.notifyAudioFocusChange(
-                    MediaSession.SYSTEM_AUDIO_FOCUS_TRANSIENT_LOSS
-                )
-            }
-            AudioManager.AUDIOFOCUS_LOSS -> {
-                if (currentPlaying) {
-                    pausedForFocusLoss = false
                     transport?.pause()
                     currentPlaying = false
                     updatePlaybackState()
                     refreshNotification()
                 }
-                transport?.notifyAudioFocusChange(
-                    MediaSession.SYSTEM_AUDIO_FOCUS_PERMANENT_LOSS
-                )
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                // Keep playing while the OS ducks volume briefly.
+            }
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                hasAudioFocus = false
+                pausedForFocusLoss = false
+                if (currentPlaying) {
+                    transport?.pause()
+                    currentPlaying = false
+                    updatePlaybackState()
+                    refreshNotification()
+                }
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
+                hasAudioFocus = true
                 transport?.notifyAudioFocusChange(MediaSession.SYSTEM_AUDIO_FOCUS_GAIN)
                 if (pausedForFocusLoss) {
                     pausedForFocusLoss = false

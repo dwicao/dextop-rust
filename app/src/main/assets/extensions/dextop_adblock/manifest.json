@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Dextop AdShield",
-  "version": "1.0.79",
+  "version": "1.0.80",
   "description": "Built-in Brave-style ad, tracker, Indonesian filter, SponsorBlock, Desktop spoof, YouTube JSON-prune, 13-vector Fingerprint Shield, Multi-Profile Cookie Manager, and cosmetic element blocker for Dextop Browser.",
   "browser_specific_settings": {
     "gecko": {
@@ -64,6 +64,29 @@
       ],
       "js": [
         "yt_scriptlets.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "*://*.youtube.com/*",
+        "*://youtube.com/*",
+        "*://*.youtube-nocookie.com/*",
+        "*://*.vimeo.com/*",
+        "*://vimeo.com/*",
+        "*://*.dailymotion.com/*",
+        "*://dailymotion.com/*"
+      ],
+      "exclude_matches": [
+        "*://*.youtube.com/live_chat*",
+        "*://youtube.com/live_chat*",
+        "*://*.youtube.com/live_chat_replay*",
+        "*://youtube.com/live_chat_replay*"
+      ],
+      "js": [
+        "bg_play_fix.js"
       ],
       "run_at": "document_start",
       "world": "MAIN",

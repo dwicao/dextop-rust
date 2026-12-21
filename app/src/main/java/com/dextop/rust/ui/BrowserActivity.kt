@@ -187,7 +187,24 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     // While >0 (file picker, SAF dialogs, ...), PiP auto-enter is
     // suppressed; the last eligibility is re-pushed on restore.
     @Volatile private var pipSuppressCount = 0
-    private var exitedPipWithoutResume = false
+    // Mirrors litube's PlaybackActivity.pipWasActive so dismissing PiP via X
+    // pauses media while expanding back to fullscreen or turning the screen off keeps playing.
+    private var pipWasActive = false
+    private val pipActionToggle = "com.dextop.rust.pip.TOGGLE"
+    private var pipReceiverRegistered = false
+    private val pipActionsReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !isInPictureInPictureMode) return
+            if (intent.action == pipActionToggle && ::tabManager.isInitialized) {
+                if (tabManager.isActiveTabMediaPlaying()) {
+                    tabManager.pauseActiveMedia()
+                } else {
+                    tabManager.playActiveMedia()
+                }
+                updatePictureInPictureParams()
+            }
+        }
+    }
 
     // Portrait phones: omnibox lives in the bottom bar and the top
     // chrome is hidden. The omnibox's original slot is captured on
@@ -267,6 +284,15 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         setContentView(binding.root)
         configureCaptionBarAppearance()
         setupWindowInsets()
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                pipActionsReceiver,
+                android.content.IntentFilter(pipActionToggle),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            pipReceiverRegistered = true
+        }
 
         app = application as DextopApp
         isPrimaryTaskWindow = !intent.getBooleanExtra(EXTRA_SKIP_SESSION_RESTORE, false)
@@ -441,20 +467,17 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
+        // Adopted from litube: API 31+ uses PictureInPictureParams.setAutoEnterEnabled
+        // directly; calling enterPictureInPictureMode or updating params here races
+        // the OS gesture animation and causes black/frozen frames on One UI / Pixel.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return
         if (!isInPipMode && isPipEligible()) {
-            val autoEnter = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
             WebDebugLogger.log(
                 "MEDIA_DEBUG",
-                "userLeaveHint -> pip autoEnter=$autoEnter fullscreen=$isFullscreen",
+                "userLeaveHint -> legacy pip fullscreen=$isFullscreen",
                 force = true,
             )
-            if (autoEnter) {
-                // System transitions on the Home gesture; a manual
-                // enter here races it (black/failed PiP on some OEMs).
-                updatePictureInPictureParams()
-            } else {
-                enterPictureInPictureModeIfSupported(silent = true)
-            }
+            enterPictureInPictureModeIfSupported(silent = true)
         }
     }
 
@@ -474,13 +497,9 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
 
     private fun handlePipChanged(inPip: Boolean) {
         WebDebugLogger.log("MEDIA_DEBUG", "pip changed=$inPip", force = true)
-        val wasInPip = isInPipMode
         isInPipMode = inPip
-        if (wasInPip && !inPip && !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-            // User likely tapped the PiP close (X) button; onStop() runs next without onResume().
-            exitedPipWithoutResume = true
-        } else if (inPip) {
-            exitedPipWithoutResume = false
+        if (inPip) {
+            pipWasActive = true
         }
         if (inPip && binding.findBarContainer.visibility == View.VISIBLE) {
             closeFindBar()
@@ -799,7 +818,9 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 WebDebugLogger.log("MEDIA_DEBUG", "onResume: clearing leaked pipSuppressCount=$pipSuppressCount", force = true)
                 pipSuppressCount = 0
             }
-            exitedPipWithoutResume = false
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !isInPictureInPictureMode) {
+                pipWasActive = false
+            }
             // After a long background period the active content process may
             // have been frozen/killed and the window system may have dropped
             // our caption-bar exclusion rects (which made tabs in the caption
@@ -825,15 +846,20 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     }
 
     override fun onStop() {
-        val shouldPauseAfterPipDismiss = exitedPipWithoutResume && !isInPipMode
-        exitedPipWithoutResume = false
-        if (shouldPauseAfterPipDismiss && ::tabManager.isInitialized && tabManager.isActiveTabMediaPlaying()) {
-            WebDebugLogger.log(
-                "MEDIA_DEBUG",
-                "onStop: PiP dismissed via X -> pausing active media",
-                force = true,
-            )
-            tabManager.pauseActiveMedia()
+        // Adopted from litube's closeStoppedPip(): only pause when the user
+        // actually dismissed the PiP window (X button) while screen is on.
+        val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+        val dismissedPip = pipWasActive && !isChangingConfigurations && (pm?.isInteractive != false)
+        if (dismissedPip) {
+            pipWasActive = false
+            if (::tabManager.isInitialized && tabManager.isActiveTabMediaPlaying()) {
+                WebDebugLogger.log(
+                    "MEDIA_DEBUG",
+                    "onStop: PiP dismissed via X -> pausing active media",
+                    force = true,
+                )
+                tabManager.pauseActiveMedia()
+            }
             super.onStop()
             return
         }
@@ -873,6 +899,10 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         pendingExtensionReadyCallback = null
         app.mcpBridge.detachHost(this)
         app.extensionManager.detachUiHost(this)
+        if (pipReceiverRegistered) {
+            runCatching { unregisterReceiver(pipActionsReceiver) }
+            pipReceiverRegistered = false
+        }
         MediaPlaybackService.transport = null
         attachedFaviconListener?.let { app.adblockManager.removeFaviconListener(it) }
         attachedOpenTabListener?.let { app.adblockManager.removeOpenTabListener(it) }
@@ -2399,6 +2429,19 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             }
             return
         }
+        if (!isFullscreen) {
+            // GeckoView shrinks the entire browser window in PiP, so inline video
+            // shows page chrome/logos instead of just the video. Require fullscreen
+            // for crisp video-only PiP (same model as Mozilla Firefox Android).
+            if (!silent) {
+                Toast.makeText(
+                    this,
+                    "Tap fullscreen on the video first for PiP (minimizing keeps audio playing)",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            return
+        }
         runCatching {
             enterPictureInPictureMode(buildPipParams())
         }.onFailure {
@@ -2408,12 +2451,16 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
     }
 
-    /** PiP auto-enter is only for actually-playing video in the active tab. */
+    /**
+     * Auto-PiP only activates for fullscreen playing video (same model as
+     * Firefox for Android / Fenix). Non-fullscreen YouTube stays in background
+     * audio playback via MediaPlaybackService + bg_play_fix.js instead of
+     * shrinking the entire desktop page/logo into a tiny black PiP window.
+     */
     private fun isPipEligible(): Boolean {
         if (pipSuppressCount > 0 || isFinishing || isDestroyed) return false
         if (!::tabManager.isInitialized) return false
-        if (isFullscreen) return true
-        return tabManager.isActiveTabVideoEligibleForPip()
+        return isFullscreen && tabManager.isActiveTabMediaPlaying()
     }
 
     /** Aspect from real video dims when known; 16:9 for inline video. */
@@ -2464,47 +2511,33 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
 
     private fun buildPipParams(): PictureInPictureParams {
         val builder = PictureInPictureParams.Builder()
-        val rect = android.graphics.Rect()
-        val hasRect = runCatching { binding.geckoView.getGlobalVisibleRect(rect) }
-            .getOrDefault(false) && !rect.isEmpty
-        if (hasRect) {
-            // Animation anchor only — never the aspect source: on a
-            // portrait phone this rect would force a portrait PiP.
-            builder.setSourceRectHint(rect)
+        if (isFullscreen) {
+            val rect = android.graphics.Rect()
+            val hasRect = runCatching { binding.geckoView.getGlobalVisibleRect(rect) }
+                .getOrDefault(false) && !rect.isEmpty
+            if (hasRect) {
+                builder.setSourceRectHint(rect)
+            }
         }
         val initialized = ::tabManager.isInitialized
         val dims = if (initialized) tabManager.activeMediaVideoSize() else null
-        val playing = isFullscreen ||
-            (initialized && tabManager.isActiveTabMediaPlaying())
+        val playing = initialized && tabManager.isActiveTabMediaPlaying()
         val eligible = isPipEligible()
         val aspect = pipAspectRational(dims)
         builder.setAspectRatio(aspect)
-        // Android 12+: seamless auto-enter on Home gesture + resize,
-        // but only when video is actually playing (litube-style
-        // eligibility instead of unconditional auto-enter).
+        // Android 12+: seamless auto-enter on Home gesture, only for fullscreen video.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setAutoEnterEnabled(eligible)
             builder.setSeamlessResizeEnabled(true)
         }
-        // State-correct transport: a static play icon wired to TOGGLE
-        // pauses playback while claiming to play.
-        val iconRes: Int
-        val verb: String
-        val action: String
-        if (playing) {
-            iconRes = android.R.drawable.ic_media_pause
-            verb = "Pause"
-            action = MediaPlaybackService.ACTION_PAUSE
-        } else {
-            iconRes = android.R.drawable.ic_media_play
-            verb = "Play"
-            action = MediaPlaybackService.ACTION_PLAY
-        }
-        val toggleIntent = Intent(this, MediaPlaybackService::class.java)
-            .setAction(action)
-        val togglePendingIntent = PendingIntent.getService(
+        val iconRes = if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
+        val verb = if (playing) "Pause" else "Play"
+        // Adopted from litube: use an in-process BroadcastReceiver PendingIntent
+        // so PiP Play/Pause responds instantly on Android 8–16 / Samsung One UI.
+        val toggleIntent = Intent(pipActionToggle).setPackage(packageName)
+        val togglePendingIntent = PendingIntent.getBroadcast(
             this,
-            action.hashCode(),
+            pipActionToggle.hashCode(),
             toggleIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -2520,7 +2553,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         )
         WebDebugLogger.log(
             "MEDIA_DEBUG",
-            "pip params eligible=$eligible playing=$playing dims=$dims " +
+            "pip params eligible=$eligible playing=$playing fullscreen=$isFullscreen dims=$dims " +
                 "aspect=$aspect suppressed=$pipSuppressCount",
             force = true,
         )

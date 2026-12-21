@@ -1,11 +1,11 @@
 {
-  "versionName": "1.14.2",
-  "versionCode": 27,
-  "tag": "v1.14.2",
+  "versionName": "1.14.3",
+  "versionCode": 28,
+  "tag": "v1.14.3",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.2/DextopRust-v1.14.2-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.2/DextopRust-v1.14.2-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.2/DextopRust-v1.14.2-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.14.2 — Fixed background media playback and Picture-in-Picture (PiP) on mobile phones. (1) MediaPlaybackService now acquires AudioFocus (and notifies GeckoView SYSTEM_AUDIO_FOCUS_GAIN) when playback starts inside a page via ACTION_SYNC, not only when tapping notification Play. (2) Switching tabs no longer calls session.setActive(false) on background tabs that are actively playing media; onStop() re-asserts active state after super.onStop() so GeckoView cannot silence background playback. (3) Added ACTION_AUDIO_BECOMING_NOISY receiver (auto-pause when headphones/Bluetooth disconnect), notification contentIntent to return to Dextop, crash-safe startForeground(), and avoided startService() IllegalStateException when pausing in background. (4) Fixed PiP auto-enter getting permanently stuck off after leaked pipSuppressCount (auto-reset on onResume() + catch picker launch errors), updated PiP params immediately on fullscreen/ElementMetadata changes, and limited PiP eligibility/playing state to the foreground active tab so background audio never hijacks PiP onto a wrong tab. (5) Dismissing PiP via the X close button cleanly pauses active media instead of leaking audio invisibly. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.3/DextopRust-v1.14.3-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.3/DextopRust-v1.14.3-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.3/DextopRust-v1.14.3-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.14.3 — Refactor background playback & mobile PiP (adopted from litube + Firefox for Android). (1) Added Video Background Play Fix content script (bg_play_fix.js) for YouTube/Vimeo/Dailymotion so minimizing, switching tabs, or locking the screen no longer triggers YouTube's visibilitychange auto-pause. (2) Fixed the Play-then-immediately-pause AudioFocus loop: MediaPlaybackService now reuses a single AudioFocusRequest with hasAudioFocus guard and NEVER sends SYSTEM_AUDIO_FOCUS_PERMANENT_LOSS (which permanently poisoned GeckoView's W3C Audio Session interrupt state). (3) Fixed black/YouTube-logo desktop PiP window: auto-PiP now activates ONLY for fullscreen playing video (same model as Firefox for Android), while minimizing inline YouTube keeps clean background audio running. (4) Adopted litube's PiP architecture: BroadcastReceiver RemoteAction for instant Play/Pause on Android 8-16/One UI, API 31+ onUserLeaveHint() leaves transitions to setAutoEnterEnabled() without racing the gesture animation, sourceRectHint only set when fullscreen, and closeStoppedPip() checks pipWasActive + PowerManager.isInteractive so expanding PiP never pauses video while dismissing with X pauses cleanly. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-21"
 }
