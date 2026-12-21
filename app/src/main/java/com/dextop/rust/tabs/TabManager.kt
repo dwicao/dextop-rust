@@ -109,14 +109,12 @@ class TabManager(
     private val pendingPopupTabIds = mutableSetOf<String>()
     private val activeMediaSessions = ConcurrentHashMap<String, MediaSession>()
     // Real video dimensions per tab, from MediaSession.ElementMetadata
-    private val mediaVideoDims = ConcurrentHashMap<String, Pair<Int, Int>>()
-    private val mediaHasVideoTabs = ConcurrentHashMap.newKeySet<String>()
-    @Volatile
-    var onMediaVideoInfoChanged: (() -> Unit)? = null
     // (delivered on fullscreen transitions). Used for the PiP aspect
     // ratio; entries are pruned against live tabs on read.
     private val mediaVideoDims = ConcurrentHashMap<String, Pair<Int, Int>>()
     private val mediaHasVideoTabs = ConcurrentHashMap.newKeySet<String>()
+    @Volatile
+    var onMediaVideoInfoChanged: (() -> Unit)? = null
     // Automatic reload retry counter for transient network errors (per tab).
     private val loadRetryAttempts = mutableMapOf<String, Int>()
     // Batched native-block counter deltas so heavy tracker bursts don't copy
