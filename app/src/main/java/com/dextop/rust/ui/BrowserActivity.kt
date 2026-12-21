@@ -238,6 +238,35 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
 
         /** Touch hold time after which a horizontal move arms tab drag (mouse/stylus: instant). */
         const val FAST_DRAG_HOLD_MS = 200L
+
+        /**
+         * Max height for the bottom-omnibox suggestions popup: at most 45%
+         * of the screen and at most the space above the anchor (minus the
+         * top inset and the reserved gap), with a small floor so the
+         * popup never collapses to nothing. Pure geometry, unit-tested.
+         */
+        internal fun bottomPopupMaxHeight(
+            anchorTopPx: Int,
+            screenHeightPx: Int,
+            topInsetPx: Int,
+            gapPx: Int,
+            minHeightPx: Int,
+        ): Int {
+            val spaceAbove = (anchorTopPx - topInsetPx - gapPx).coerceAtLeast(minHeightPx)
+            return minOf((screenHeightPx * 0.45f).toInt(), spaceAbove)
+        }
+
+        /**
+         * Y of the bottom-omnibox suggestions popup: its bottom edge sits
+         * [gapPx] above the anchor's top edge, clamped so the popup never
+         * slides under the status-bar inset. Pure geometry, unit-tested.
+         */
+        internal fun bottomPopupY(
+            anchorTopPx: Int,
+            contentHeightPx: Int,
+            gapPx: Int,
+            topInsetPx: Int,
+        ): Int = (anchorTopPx - contentHeightPx - gapPx).coerceAtLeast(topInsetPx)
     }
 
     private var currentZoomFactor = 1.0f
@@ -638,7 +667,16 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             if (imeVisibleNow != isImeVisible) {
                 isImeVisible = imeVisibleNow
                 if (::dexState.isInitialized) {
-                    view.post { applyDexChromeLayout() }
+                    view.post {
+                        applyDexChromeLayout()
+                        // The bar may have just moved (IME shown/hidden):
+                        // re-glue a showing suggestions popup to it. The
+                        // anchor layout listener covers the animated
+                        // frames in between; this covers the settled jump.
+                        if (omniboxSuggestionsPopup?.isShowing == true && binding.etOmnibox.hasFocus()) {
+                            positionOmniboxSuggestionsPopup()
+                        }
+                    }
                 }
             }
 
@@ -2116,6 +2154,33 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
         omniboxSuggestionsAdapter = adapter
 
+        // Keep the popup glued to the omnibox while the keyboard is
+        // animating in/out (window insets move the bottom bar every
+        // frame), on rotation, and on bottom-bar height changes. The
+        // anchor is the same view in both top and bottom slots (it is
+        // reparented, not recreated), so one registration covers both.
+        // Positioning the popup does not re-layout the anchor, so this
+        // cannot recurse.
+        binding.omniboxContainer.addOnLayoutChangeListener(
+            object : View.OnLayoutChangeListener {
+                override fun onLayoutChange(
+                    v: View,
+                    left: Int,
+                    top: Int,
+                    right: Int,
+                    bottom: Int,
+                    oldLeft: Int,
+                    oldTop: Int,
+                    oldRight: Int,
+                    oldBottom: Int,
+                ) {
+                    if (omniboxSuggestionsPopup?.isShowing == true && binding.etOmnibox.hasFocus()) {
+                        positionOmniboxSuggestionsPopup()
+                    }
+                }
+            }
+        )
+
         binding.etOmnibox.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
@@ -2243,6 +2308,24 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 elevation = dpToPx(8).toFloat()
             }.also { omniboxSuggestionsPopup = it }
         }
+        positionOmniboxSuggestionsPopup()
+    }
+
+    /**
+     * (Re)positions the suggestions popup against the omnibox anchor.
+     *
+     * Called on every suggestion refresh AND whenever the anchor moves
+     * (see the layout listener in [setupOmniboxSuggestions]): the first
+     * tap computes suggestions in milliseconds, long before the IME
+     * animation settles, and the window insets keep moving the bottom
+     * bar up while the keyboard slides in. Without repositioning, the
+     * popup stayed at its pre-keyboard coordinates and covered the
+     * omnibox until the next keystroke (e.g. backspace) refreshed it.
+     */
+    private fun positionOmniboxSuggestionsPopup() {
+        val popup = omniboxSuggestionsPopup ?: return
+        val anchor = binding.omniboxContainer
+        if (anchor.width <= 0) return
         val screenWidth = resources.displayMetrics.widthPixels
         val popupWidth = if (bottomOmniboxMode) screenWidth else maxOf(anchor.width, dpToPx(320))
         if (bottomOmniboxMode) {
@@ -2251,8 +2334,13 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             val content = popup.contentView
             val location = IntArray(2)
             anchor.getLocationOnScreen(location)
-            val spaceAbove = (location[1] - chromeTopInsetPx - dpToPx(8)).coerceAtLeast(dpToPx(120))
-            val maxHeight = minOf((resources.displayMetrics.heightPixels * 0.45f).toInt(), spaceAbove)
+            val maxHeight = bottomPopupMaxHeight(
+                anchorTopPx = location[1],
+                screenHeightPx = resources.displayMetrics.heightPixels,
+                topInsetPx = chromeTopInsetPx,
+                gapPx = dpToPx(8),
+                minHeightPx = dpToPx(120),
+            )
             content.measure(
                 android.view.View.MeasureSpec.makeMeasureSpec(
                     popupWidth,
@@ -2265,7 +2353,12 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             )
             val popupHeight = minOf(content.measuredHeight, maxHeight)
             val x = 0
-            val y = (location[1] - popupHeight - dpToPx(6)).coerceAtLeast(chromeTopInsetPx)
+            val y = bottomPopupY(
+                anchorTopPx = location[1],
+                contentHeightPx = popupHeight,
+                gapPx = dpToPx(6),
+                topInsetPx = chromeTopInsetPx,
+            )
             popup.width = popupWidth
             popup.height = popupHeight
             if (!popup.isShowing) {
