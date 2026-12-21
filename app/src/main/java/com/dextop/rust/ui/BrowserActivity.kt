@@ -197,9 +197,17 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !isInPictureInPictureMode) return
             if (intent.action == pipActionToggle && ::tabManager.isInitialized) {
                 if (tabManager.isActiveTabMediaPlaying()) {
+                    app.adblockManager.sendPipCommand("pause")
                     tabManager.pauseActiveMedia()
                 } else {
+                    app.adblockManager.sendPipCommand("play")
                     tabManager.playActiveMedia()
+                    runCatching {
+                        startForegroundService(
+                            Intent(this@BrowserActivity, MediaPlaybackService::class.java)
+                                .setAction(MediaPlaybackService.ACTION_PLAY)
+                        )
+                    }
                 }
                 updatePictureInPictureParams()
             }
@@ -508,9 +516,15 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         // page UI immediately on exit). Re-assert once after GeckoView resizes.
         app.adblockManager.setPipActive(inPip)
         if (inPip) {
+            if (::tabManager.isInitialized) {
+                tabManager.ensurePlayingTabSessionActive()
+            }
             binding.root.postDelayed({
                 if (isInPipMode && !isDestroyed) {
                     app.adblockManager.setPipActive(true)
+                    if (::tabManager.isInitialized) {
+                        tabManager.ensurePlayingTabSessionActive()
+                    }
                 }
             }, 120L)
         }
@@ -860,7 +874,10 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         // Adopted from litube's closeStoppedPip(): only pause when the user
         // actually dismissed the PiP window (X button) while screen is on.
         val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
-        val dismissedPip = pipWasActive && !isChangingConfigurations && (pm?.isInteractive != false)
+        val dismissedPip = pipWasActive &&
+            !isInPictureInPictureMode &&
+            !isChangingConfigurations &&
+            (pm?.isInteractive != false)
         if (dismissedPip) {
             pipWasActive = false
             if (::tabManager.isInitialized && tabManager.isActiveTabMediaPlaying()) {
@@ -869,6 +886,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                     "onStop: PiP dismissed via X -> pausing active media",
                     force = true,
                 )
+                app.adblockManager.sendPipCommand("pause")
                 tabManager.pauseActiveMedia()
             }
             super.onStop()
@@ -915,6 +933,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             pipReceiverRegistered = false
         }
         MediaPlaybackService.transport = null
+        MediaPlaybackService.onExternalPauseRequested = null
         attachedFaviconListener?.let { app.adblockManager.removeFaviconListener(it) }
         attachedOpenTabListener?.let { app.adblockManager.removeOpenTabListener(it) }
         binding.geckoView.releaseSession()
@@ -1730,6 +1749,9 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             override fun isPlaying() = tabManager.isAnyMediaPlaying()
             override fun notifyAudioFocusChange(change: Int) =
                 tabManager.notifyActiveMediaAudioFocus(change)
+        }
+        MediaPlaybackService.onExternalPauseRequested = {
+            app.adblockManager.sendPipCommand("pause")
         }
         tabManager.onMediaVideoInfoChanged = {
             runOnUiThread {

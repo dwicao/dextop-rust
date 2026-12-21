@@ -56,6 +56,9 @@ class MediaPlaybackService : Service() {
 
         @Volatile
         var transport: MediaTransport? = null
+
+        @Volatile
+        var onExternalPauseRequested: (() -> Unit)? = null
     }
 
     private var mediaSession: MediaSessionCompat? = null
@@ -85,6 +88,7 @@ class MediaPlaybackService : Service() {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && currentPlaying) {
                 WebDebugLogger.log("MEDIA_DEBUG", "audio becoming noisy -> pausing", force = true)
                 pausedForFocusLoss = false
+                onExternalPauseRequested?.invoke()
                 transport?.pause()
                 currentPlaying = false
                 updatePlaybackState()
@@ -121,6 +125,7 @@ class MediaPlaybackService : Service() {
                 }
 
                 override fun onPause() {
+                    onExternalPauseRequested?.invoke()
                     transport?.pause()
                     currentPlaying = false
                     updatePlaybackState()
@@ -156,11 +161,13 @@ class MediaPlaybackService : Service() {
                 pausedForFocusLoss = false
             }
             ACTION_PAUSE -> {
+                onExternalPauseRequested?.invoke()
                 transport?.pause()
                 currentPlaying = false
             }
             ACTION_TOGGLE -> {
                 if (transport?.isPlaying() == true) {
+                    onExternalPauseRequested?.invoke()
                     transport?.pause()
                     currentPlaying = false
                 } else {
@@ -365,6 +372,7 @@ class MediaPlaybackService : Service() {
                 hasAudioFocus = false
                 if (currentPlaying) {
                     pausedForFocusLoss = true
+                    onExternalPauseRequested?.invoke()
                     transport?.pause()
                     currentPlaying = false
                     updatePlaybackState()
@@ -378,6 +386,7 @@ class MediaPlaybackService : Service() {
                 hasAudioFocus = false
                 pausedForFocusLoss = false
                 if (currentPlaying) {
+                    onExternalPauseRequested?.invoke()
                     transport?.pause()
                     currentPlaying = false
                     updatePlaybackState()

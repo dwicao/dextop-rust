@@ -663,6 +663,13 @@
 
   function applyPipState(active) {
     pipModeActive = Boolean(active);
+    try {
+      window.dispatchEvent(
+        new CustomEvent("dextop-pip-state", {
+          detail: JSON.stringify({ active: pipModeActive })
+        })
+      );
+    } catch (e) {}
     if (!pipModeActive) {
       clearPipIsolation();
       return;
@@ -724,11 +731,35 @@
       }
     });
 
+    window.addEventListener("dextop-pip-debug", (ev) => {
+      try {
+        const raw = ev && ev.detail;
+        const text = typeof raw === "string" ? raw : JSON.stringify(raw);
+        browser.runtime
+          .sendMessage({
+            type: "webDebugEvent",
+            category: "PIP_PAUSE_BLOCKED",
+            message: String(text || "").slice(0, 600)
+          })
+          .catch(() => {});
+      } catch (e) {}
+    });
+
     try {
       if (browser.runtime && browser.runtime.onMessage) {
         browser.runtime.onMessage.addListener((msg) => {
-          if (msg && msg.type === "dextopPipState") {
+          if (!msg) return;
+          if (msg.type === "dextopPipState") {
             applyPipState(Boolean(msg.active));
+          } else if (msg.type === "dextopPipCommand") {
+            const cmd = String(msg.command || "");
+            try {
+              window.dispatchEvent(
+                new CustomEvent("dextop-pip-command", {
+                  detail: JSON.stringify({ command: cmd })
+                })
+              );
+            } catch (e) {}
           }
         });
       }

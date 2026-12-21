@@ -1,11 +1,11 @@
 {
-  "versionName": "1.14.4",
-  "versionCode": 29,
-  "tag": "v1.14.4",
+  "versionName": "1.14.5",
+  "versionCode": 30,
+  "tag": "v1.14.5",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.4/DextopRust-v1.14.4-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.4/DextopRust-v1.14.4-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.4/DextopRust-v1.14.4-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.14.4 — Universal video-only Picture-in-Picture (works inline WITHOUT tapping fullscreen first!). (1) Added video-only PiP CSS isolation in cosmetic.js (all_frames + cross-origin iframe support): entering PiP immediately hides all page chrome, YouTube logos, headers, controls, and overlays and locks the playing <video> edge-to-edge (position:fixed, 100vw x 100vh, object-fit:contain, #000). Exiting PiP instantly restores the full webpage. (2) Live HTML5 <video> dimension reporting from cosmetic.js -> background.js -> AdblockManager -> TabManager so inline YouTube and web videos get exact aspect ratio and auto-PiP eligibility without needing fullscreen first. (3) Zeroed rootContainer/chromeContainer insets while isInPipMode is true (fixes black top/bottom status & nav bar padding inside PiP). (4) Manual Menu -> PiP now isolates the video immediately before entering PiP. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.5/DextopRust-v1.14.5-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.5/DextopRust-v1.14.5-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.5/DextopRust-v1.14.5-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.14.5 — Fixed instant-pause inside Picture-in-Picture (PiP). (1) bg_play_fix.js now suppresses blur/pagehide/freeze lifecycle events while PiP is active and intercepts rogue HTMLMediaElement.prototype.pause() calls triggered by YouTube/web scripts during PiP transitions (logging blocked callers to PIP_PAUSE_BLOCKED in Web Debug Log). Explicit user pauses from PiP, notification, headset, or AudioFocus still pause immediately via onExternalPauseRequested -> dextop-pip-command. (2) PiP Play/Pause BroadcastReceiver now drives both the HTML5 <video> element directly and GeckoView's MediaSession + AudioFocus so tapping Play inside PiP always resumes reliably. (3) Guarded BrowserActivity.onStop() PiP-dismiss check with !isInPictureInPictureMode and re-asserted ensurePlayingTabSessionActive() on PiP entry. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-21"
 }

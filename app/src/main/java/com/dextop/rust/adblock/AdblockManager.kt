@@ -563,6 +563,10 @@ class AdblockManager(context: Context) {
         postToExtensionPort(JSONObject().put("type", "pipState").put("active", active))
     }
 
+    fun sendPipCommand(command: String) {
+        postToExtensionPort(JSONObject().put("type", "pipCommand").put("command", command))
+    }
+
     @Volatile
     var siteDesktopMobileHosts: Set<String> = emptySet()
 

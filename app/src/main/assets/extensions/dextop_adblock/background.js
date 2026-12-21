@@ -864,6 +864,23 @@ function connectNativeBridge() {
             })
             .catch(() => {});
         } catch (e) {}
+      } else if (msg.type === "pipCommand") {
+        const command = String(msg.command || "");
+        try {
+          browser.tabs
+            .query({ active: true })
+            .then((tabs) => {
+              if (!Array.isArray(tabs)) return;
+              for (const t of tabs) {
+                if (t && typeof t.id === "number") {
+                  browser.tabs
+                    .sendMessage(t.id, { type: "dextopPipCommand", command })
+                    .catch(() => {});
+                }
+              }
+            })
+            .catch(() => {});
+        } catch (e) {}
       } else if (msg.type === "mcpExec" && msg.requestId) {
         const requestId = String(msg.requestId);
         const targetUrl = String(msg.targetUrl || "");
