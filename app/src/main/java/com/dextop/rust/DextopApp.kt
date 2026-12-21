@@ -281,43 +281,71 @@ class DextopApp : Application() {
     private fun tuneGeckoHttpCache() {
         runCatching {
             val branch = org.mozilla.geckoview.GeckoPreferenceController.PREF_BRANCH_USER
-            org.mozilla.geckoview.GeckoPreferenceController.setGeckoPrefs(
-                listOf(
-                    org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setIntPref(
-                        "browser.cache.disk.capacity", 262144, branch
-                    ),
-                    org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setIntPref(
-                        "browser.cache.memory.capacity", 65536, branch
-                    ),
-                    org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
-                        "network.http.http2.enabled", true, branch
-                    ),
-                    org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
-                        "network.http.spdy.enabled", true, branch
-                    ),
-                    org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setIntPref(
-                        "browser.cache.check_doc_frequency", 0, branch
-                    ),
-                    org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
-                        "network.dns.disablePrefetch", false, branch
-                    ),
-                    org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
-                        "network.prefetch-next", true, branch
-                    ),
-                    org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
-                        "browser.cache.use_new_backend", true, branch
-                    ),
-                    org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
-                        "toolkit.telemetry.enabled", false, branch
-                    ),
-                    org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
-                        "datareporting.healthreport.uploadEnabled", false, branch
-                    ),
-                    org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
-                        "experiments.enabled", false, branch
+            val prefsToSet = mutableListOf<org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference<*>>()
+            if (RustCore.available) {
+                val arr = RustCore.callOrNull("perf.geckoPrefs")?.optJSONArray("prefs")
+                if (arr != null && arr.length() > 0) {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val name = obj.optString("name").takeIf { it.isNotBlank() } ?: continue
+                        when (obj.optString("kind")) {
+                            "bool" -> prefsToSet.add(
+                                org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
+                                    name, obj.optBoolean("bool_val"), branch
+                                )
+                            )
+                            "int" -> prefsToSet.add(
+                                org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setIntPref(
+                                    name, obj.optInt("int_val"), branch
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            if (prefsToSet.isEmpty()) {
+                prefsToSet.addAll(
+                    listOf(
+                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setIntPref(
+                            "browser.cache.disk.capacity", 524288, branch
+                        ),
+                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setIntPref(
+                            "browser.cache.memory.capacity", 131072, branch
+                        ),
+                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
+                            "layout.css.content-visibility.enabled", true, branch
+                        ),
+                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
+                            "network.http.http2.enabled", true, branch
+                        ),
+                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
+                            "network.http.spdy.enabled", true, branch
+                        ),
+                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setIntPref(
+                            "browser.cache.check_doc_frequency", 0, branch
+                        ),
+                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
+                            "network.dns.disablePrefetch", false, branch
+                        ),
+                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
+                            "network.prefetch-next", true, branch
+                        ),
+                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
+                            "browser.cache.use_new_backend", true, branch
+                        ),
+                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
+                            "toolkit.telemetry.enabled", false, branch
+                        ),
+                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
+                            "datareporting.healthreport.uploadEnabled", false, branch
+                        ),
+                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
+                            "experiments.enabled", false, branch
+                        )
                     )
                 )
-            )
+            }
+            org.mozilla.geckoview.GeckoPreferenceController.setGeckoPrefs(prefsToSet)
         }
     }
 }

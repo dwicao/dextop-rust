@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.InputType
 import android.view.View
@@ -20,6 +21,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -58,11 +60,27 @@ class GeckoPromptHelper(
         // always complete the prompt the web content is waiting on.
         @Volatile private var pendingFilePrompt: GeckoSession.PromptDelegate.FilePrompt? = null
         @Volatile private var pendingFileResult: GeckoResult<GeckoSession.PromptDelegate.PromptResponse>? = null
+        @Volatile private var pendingCaptureUri: Uri? = null
+        @Volatile private var pendingCaptureFile: File? = null
 
         private const val PREFS_FILE_PICKER = "dextop_file_picker"
         private const val KEY_TREE_URI = "tree_uri"
         private const val MAX_PICKER_ENTRIES = 500
+        private const val MAX_STAGE_BYTES = 250L * 1024L * 1024L
     }
+
+    private data class UploadPromptPlan(
+        val mimeTypes: Array<String>,
+        val androidPickerMimes: Array<String>,
+        val acceptsImage: Boolean,
+        val acceptsVideo: Boolean,
+        val acceptsAny: Boolean,
+        val offerPhotoPicker: Boolean,
+        val offerCamera: Boolean,
+        val offerVideoCapture: Boolean,
+        val preferCamera: Boolean,
+        val isMultiple: Boolean
+    )
 
     private var onTreeChosen: (() -> Unit)? = null
 
@@ -94,35 +112,67 @@ class GeckoPromptHelper(
 
     private val openFileLauncher: ActivityResultLauncher<Array<String>> =
         activity.registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-            restorePip()
             WebDebugLogger.log("FILEPROMPT", "system single result uri=$uri")
-            val prompt = pendingFilePrompt
-            val result = pendingFileResult
-            pendingFilePrompt = null
-            pendingFileResult = null
-            if (prompt != null && result != null) {
-                if (uri != null) {
-                    result.complete(prompt.confirm(activity, uri))
-                } else {
-                    result.complete(prompt.dismiss())
-                }
-            }
+            completePickedUris(if (uri != null) listOf(uri) else emptyList(), tryPersist = true)
         }
 
     private val openMultipleFilesLauncher: ActivityResultLauncher<Array<String>> =
         activity.registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
-            restorePip()
             WebDebugLogger.log("FILEPROMPT", "system multiple result count=${uris.size}")
-            val prompt = pendingFilePrompt
-            val result = pendingFileResult
-            pendingFilePrompt = null
-            pendingFileResult = null
-            if (prompt != null && result != null) {
-                if (uris.isNotEmpty()) {
-                    result.complete(prompt.confirm(activity, uris.toTypedArray()))
-                } else {
-                    result.complete(prompt.dismiss())
-                }
+            completePickedUris(uris, tryPersist = true)
+        }
+
+    private val getContentLauncher: ActivityResultLauncher<String> =
+        activity.registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+            WebDebugLogger.log("FILEPROMPT", "getContent single result uri=$uri")
+            completePickedUris(if (uri != null) listOf(uri) else emptyList(), tryPersist = false)
+        }
+
+    private val getMultipleContentLauncher: ActivityResultLauncher<String> =
+        activity.registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris: List<Uri> ->
+            WebDebugLogger.log("FILEPROMPT", "getContent multiple result count=${uris.size}")
+            completePickedUris(uris, tryPersist = false)
+        }
+
+    private val pickMediaSingleLauncher: ActivityResultLauncher<PickVisualMediaRequest> =
+        activity.registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
+            WebDebugLogger.log("FILEPROMPT", "photo picker single uri=$uri")
+            completePickedUris(if (uri != null) listOf(uri) else emptyList(), tryPersist = false)
+        }
+
+    private val pickMediaMultipleLauncher: ActivityResultLauncher<PickVisualMediaRequest> =
+        activity.registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris: List<Uri> ->
+            WebDebugLogger.log("FILEPROMPT", "photo picker multiple count=${uris.size}")
+            completePickedUris(uris, tryPersist = false)
+        }
+
+    private val takePictureLauncher: ActivityResultLauncher<Uri> =
+        activity.registerForActivityResult(ActivityResultContracts.TakePicture()) { saved: Boolean ->
+            val capUri = pendingCaptureUri
+            val capFile = pendingCaptureFile
+            pendingCaptureUri = null
+            pendingCaptureFile = null
+            WebDebugLogger.log("FILEPROMPT", "camera picture saved=$saved uri=$capUri")
+            if (saved && capUri != null) {
+                completePickedUris(listOf(capUri), tryPersist = false, alreadyStaged = true)
+            } else {
+                runCatching { capFile?.delete() }
+                completePickedUris(emptyList(), tryPersist = false)
+            }
+        }
+
+    private val captureVideoLauncher: ActivityResultLauncher<Uri> =
+        activity.registerForActivityResult(ActivityResultContracts.CaptureVideo()) { saved: Boolean ->
+            val capUri = pendingCaptureUri
+            val capFile = pendingCaptureFile
+            pendingCaptureUri = null
+            pendingCaptureFile = null
+            WebDebugLogger.log("FILEPROMPT", "camera video saved=$saved uri=$capUri")
+            if (saved && capUri != null) {
+                completePickedUris(listOf(capUri), tryPersist = false, alreadyStaged = true)
+            } else {
+                runCatching { capFile?.delete() }
+                completePickedUris(emptyList(), tryPersist = false)
             }
         }
 
@@ -451,15 +501,240 @@ class GeckoPromptHelper(
                 }
                 pendingFilePrompt = prompt
                 pendingFileResult = res
-                val mimeTypes = sanitizeMimeTypes(prompt.mimeTypes)
+                val plan = classifyUploadPrompt(prompt)
                 WebDebugLogger.log(
                     "FILEPROMPT",
-                    "type=${prompt.type} mime=${mimeTypes.joinToString(",")}"
+                    "type=${prompt.type} capture=${prompt.capture} mime=${plan.mimeTypes.joinToString(",")} picker=${plan.androidPickerMimes.joinToString(",")}"
                 )
-                showInternalPicker(prompt, mimeTypes)
+                showUploadChooser(prompt, plan)
                 return res
             }
         }
+
+    private fun classifyUploadPrompt(prompt: GeckoSession.PromptDelegate.FilePrompt): UploadPromptPlan {
+        val rawMimes = prompt.mimeTypes?.toList().orEmpty()
+        val promptTypeCode = if (prompt.type == GeckoSession.PromptDelegate.FilePrompt.Type.MULTIPLE) 1 else 0
+        val captureCode = if (prompt.capture != GeckoSession.PromptDelegate.FilePrompt.Capture.NONE) 1 else 0
+        if (RustCore.available) {
+            val res = RustCore.callOrNull(
+                "files.classifyUploadPrompt",
+                JSONObject()
+                    .put("mimeTypes", JSONArray(rawMimes))
+                    .put("capture", captureCode)
+                    .put("promptType", promptTypeCode)
+            )
+            if (res != null) {
+                val mArr = res.optJSONArray("mime_types")
+                val pArr = res.optJSONArray("android_picker_mimes")
+                val mimes = if (mArr != null && mArr.length() > 0) {
+                    Array(mArr.length()) { mArr.optString(it) }
+                } else {
+                    sanitizeMimeTypes(prompt.mimeTypes)
+                }
+                val pickerMimes = if (pArr != null && pArr.length() > 0) {
+                    Array(pArr.length()) { pArr.optString(it) }
+                } else {
+                    arrayOf("*/*")
+                }
+                return UploadPromptPlan(
+                    mimeTypes = mimes,
+                    androidPickerMimes = pickerMimes,
+                    acceptsImage = res.optBoolean("accepts_image", true),
+                    acceptsVideo = res.optBoolean("accepts_video", true),
+                    acceptsAny = res.optBoolean("accepts_any", false),
+                    offerPhotoPicker = res.optBoolean("offer_photo_picker", false),
+                    offerCamera = res.optBoolean("offer_camera", false),
+                    offerVideoCapture = res.optBoolean("offer_video_capture", false),
+                    preferCamera = res.optBoolean("prefer_camera", false),
+                    isMultiple = res.optBoolean("is_multiple", promptTypeCode == 1)
+                )
+            }
+        }
+        val cleaned = sanitizeMimeTypes(prompt.mimeTypes)
+        val any = cleaned.any { it == "*/*" }
+        val img = any || cleaned.any { it.startsWith("image/") }
+        val vid = any || cleaned.any { it.startsWith("video/") }
+        return UploadPromptPlan(
+            mimeTypes = cleaned,
+            androidPickerMimes = if (cleaned.size > 1) arrayOf("*/*") else cleaned,
+            acceptsImage = img,
+            acceptsVideo = vid,
+            acceptsAny = any,
+            offerPhotoPicker = img || vid,
+            offerCamera = img,
+            offerVideoCapture = vid,
+            preferCamera = captureCode > 0 && (img || vid),
+            isMultiple = promptTypeCode == 1
+        )
+    }
+
+    private fun completePickedUris(
+        uris: List<Uri>,
+        tryPersist: Boolean,
+        alreadyStaged: Boolean = false
+    ) {
+        val prompt = pendingFilePrompt
+        val result = pendingFileResult
+        pendingFilePrompt = null
+        pendingFileResult = null
+        if (prompt == null || result == null) {
+            restorePip()
+            return
+        }
+        if (uris.isEmpty()) {
+            restorePip()
+            runCatching { result.complete(prompt.dismiss()) }
+            return
+        }
+        if (tryPersist) {
+            for (u in uris) {
+                runCatching {
+                    activity.contentResolver.takePersistableUriPermission(
+                        u,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+            }
+        }
+        if (alreadyStaged) {
+            finishConfirmUris(prompt, result, uris)
+            return
+        }
+        // Stage content:// URIs into app-private FileProvider cache off the UI thread
+        // so GeckoView's content process can reliably read cloud/Gallery/Samsung/Telegram
+        // URIs and sites checking file extensions never reject the upload.
+        Thread {
+            val staged = uris.mapNotNull { uri -> stageContentUriIfPossible(uri) ?: uri }
+            activity.runOnUiThread {
+                finishConfirmUris(prompt, result, staged)
+            }
+        }.apply {
+            isDaemon = true
+            name = "DextopUploadStage"
+            start()
+        }
+    }
+
+    private fun finishConfirmUris(
+        prompt: GeckoSession.PromptDelegate.FilePrompt,
+        result: GeckoResult<GeckoSession.PromptDelegate.PromptResponse>,
+        uris: List<Uri>
+    ) {
+        restorePip()
+        if (uris.isEmpty()) {
+            runCatching { result.complete(prompt.dismiss()) }
+            return
+        }
+        val confirmed = runCatching {
+            if (uris.size == 1) {
+                prompt.confirm(activity, uris[0])
+            } else {
+                prompt.confirm(activity, uris.toTypedArray())
+            }
+        }.onFailure { err ->
+            WebDebugLogger.log("FILEPROMPT", "prompt.confirm failed: ${err.message}")
+            Toast.makeText(activity, "Could not attach selected file(s)", Toast.LENGTH_SHORT).show()
+        }.getOrNull()
+        runCatching {
+            result.complete(confirmed ?: prompt.dismiss())
+        }
+    }
+
+    private fun stageContentUriIfPossible(uri: Uri): Uri? {
+        if (uri.scheme != "content") return null
+        if (uri.authority == "${activity.packageName}.fileprovider") return uri
+        val resolver = activity.contentResolver
+        val rawMime = runCatching { resolver.getType(uri) }.getOrNull().orEmpty()
+        var displayName = ""
+        var reportedSize = -1L
+        runCatching {
+            resolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                        displayName = cursor.getString(nameIdx).orEmpty()
+                    }
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        reportedSize = cursor.getLong(sizeIdx)
+                    }
+                }
+            }
+        }
+        if (reportedSize > MAX_STAGE_BYTES) {
+            // Very large video/archive: avoid duplicating hundreds of MB into cache.
+            return null
+        }
+        val safeName = sanitizeUploadFilename(
+            displayName.ifBlank { uri.lastPathSegment.orEmpty() },
+            rawMime
+        )
+        return runCatching {
+            val importDir = File(activity.cacheDir, "picker-imports").apply { mkdirs() }
+            cleanupOldImports(importDir)
+            var dest = File(importDir, safeName)
+            val dot = safeName.lastIndexOf('.')
+            val stem = if (dot > 0) safeName.substring(0, dot) else safeName
+            val ext = if (dot > 0) safeName.substring(dot) else ""
+            var idx = 1
+            while (dest.exists()) {
+                dest = File(importDir, "$stem-$idx$ext")
+                idx++
+            }
+            val input = resolver.openInputStream(uri) ?: return null
+            var total = 0L
+            input.use { src ->
+                dest.outputStream().use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = src.read(buf)
+                        if (read <= 0) break
+                        total += read
+                        if (total > MAX_STAGE_BYTES) {
+                            runCatching { dest.delete() }
+                            return null
+                        }
+                        out.write(buf, 0, read)
+                    }
+                }
+            }
+            if (total == 0L) {
+                runCatching { dest.delete() }
+                return null
+            }
+            FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", dest)
+        }.onFailure { err ->
+            WebDebugLogger.log("FILEPROMPT", "stageContentUri failed for $uri: ${err.message}")
+        }.getOrNull()
+    }
+
+    private fun cleanupOldImports(dir: File) {
+        val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+        dir.listFiles()?.forEach { f ->
+            if (f.isFile && f.lastModified() < cutoff) {
+                runCatching { f.delete() }
+            }
+        }
+    }
+
+    private fun sanitizeUploadFilename(rawName: String, mime: String): String {
+        if (RustCore.available) {
+            val r = RustCore.callOrNull(
+                "files.sanitizeUploadFilename",
+                JSONObject().put("name", rawName).put("mime", mime)
+            )?.optString("name")
+            if (!r.isNullOrBlank()) return r
+        }
+        val clean = rawName.substringAfterLast('/').substringAfterLast('\\')
+            .replace(Regex("[:*?\"<>|\\p{Cntrl}]"), "_").trim().trim('.')
+        return clean.ifBlank { "upload" }
+    }
 
     private fun sanitizeMimeTypes(raw: Array<String>?): Array<String> {
         val cleaned = raw?.map { it.trim().lowercase(Locale.US) }
@@ -604,11 +879,16 @@ class GeckoPromptHelper(
             }
     }
 
-    // Extract the filesystem path from pasted text (file:// URI decoded,
-    // one pair of surrounding quotes removed, first non-empty line).
-    // Returns null for content:// URIs (handled by the sync path) and
-    // for text that is not a path at all.
     private fun extractPastePathText(text: String): String? {
+        if (RustCore.available) {
+            val res = RustCore.callOrNull(
+                "files.extractPastePath",
+                JSONObject().put("text", text)
+            )
+            if (res != null) {
+                return if (res.isNull("path")) null else res.optString("path").takeIf { it.isNotEmpty() }
+            }
+        }
         var t = text.trim().lines().firstOrNull { it.isNotBlank() }?.trim() ?: return null
         if (t.length >= 2 &&
             ((t.first() == '"' && t.last() == '"') || (t.first() == '\'' && t.last() == '\''))
@@ -692,37 +972,145 @@ class GeckoPromptHelper(
         (activity as? BrowserActivity)?.restorePipAutoEnter()
     }
 
-    private fun launchSystemPicker(
-        prompt: GeckoSession.PromptDelegate.FilePrompt,
-        mimeTypes: Array<String>
-    ) {
+    private fun launchPhotoPicker(plan: UploadPromptPlan) {
         suppressPip()
+        val mediaType = when {
+            plan.acceptsImage && plan.acceptsVideo -> ActivityResultContracts.PickVisualMedia.ImageAndVideo
+            plan.acceptsImage -> ActivityResultContracts.PickVisualMedia.ImageOnly
+            plan.acceptsVideo -> ActivityResultContracts.PickVisualMedia.VideoOnly
+            else -> ActivityResultContracts.PickVisualMedia.ImageAndVideo
+        }
+        val req = PickVisualMediaRequest(mediaType)
         runCatching {
-            if (prompt.type == GeckoSession.PromptDelegate.FilePrompt.Type.MULTIPLE) {
-                openMultipleFilesLauncher.launch(mimeTypes)
+            if (plan.isMultiple) {
+                pickMediaMultipleLauncher.launch(req)
             } else {
-                openFileLauncher.launch(mimeTypes)
+                pickMediaSingleLauncher.launch(req)
+            }
+        }.onFailure { err ->
+            WebDebugLogger.log("FILEPROMPT", "photo picker failed, falling back to system picker: ${err.message}")
+            launchSystemPicker(plan)
+        }
+    }
+
+    private fun launchCameraCapture(isVideo: Boolean) {
+        suppressPip()
+        val ext = if (isVideo) "mp4" else "jpg"
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val dir = File(activity.cacheDir, "picker-imports").apply { mkdirs() }
+        val file = File(dir, "capture_$stamp.$ext")
+        val uri = runCatching {
+            FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)
+        }.getOrNull()
+        if (uri == null) {
+            restorePip()
+            Toast.makeText(activity, "Could not prepare camera capture", Toast.LENGTH_SHORT).show()
+            completePickedUris(emptyList(), tryPersist = false)
+            return
+        }
+        pendingCaptureFile = file
+        pendingCaptureUri = uri
+        runCatching {
+            if (isVideo) {
+                captureVideoLauncher.launch(uri)
+            } else {
+                takePictureLauncher.launch(uri)
+            }
+        }.onFailure { err ->
+            pendingCaptureFile = null
+            pendingCaptureUri = null
+            runCatching { file.delete() }
+            restorePip()
+            WebDebugLogger.log("FILEPROMPT", "camera launch failed: ${err.message}")
+            Toast.makeText(activity, "No camera app available", Toast.LENGTH_SHORT).show()
+            completePickedUris(emptyList(), tryPersist = false)
+        }
+    }
+
+    private fun launchSystemPicker(plan: UploadPromptPlan) {
+        suppressPip()
+        val mimes = plan.androidPickerMimes
+        runCatching {
+            if (plan.isMultiple) {
+                openMultipleFilesLauncher.launch(mimes)
+            } else {
+                openFileLauncher.launch(mimes)
+            }
+        }.recoverCatching {
+            // Fallback to ACTION_GET_CONTENT when OpenDocument is blocked/unavailable.
+            val fallbackType = if (mimes.size == 1) mimes[0] else "*/*"
+            if (plan.isMultiple) {
+                getMultipleContentLauncher.launch(fallbackType)
+            } else {
+                getContentLauncher.launch(fallbackType)
             }
         }.onFailure { err ->
             restorePip()
             WebDebugLogger.log("FILEPROMPT", "system launch failed: ${err.message}")
             Toast.makeText(activity, "Could not open file picker", Toast.LENGTH_SHORT).show()
-            val p = pendingFilePrompt
-            val r = pendingFileResult
-            pendingFilePrompt = null
-            pendingFileResult = null
-            if (p != null && r != null) {
-                r.complete(p.dismiss())
+            completePickedUris(emptyList(), tryPersist = false)
+        }
+    }
+
+    private fun showUploadChooser(
+        prompt: GeckoSession.PromptDelegate.FilePrompt,
+        plan: UploadPromptPlan
+    ) {
+        val options = mutableListOf<Pair<String, () -> Unit>>()
+        if (plan.preferCamera && plan.offerCamera) {
+            options.add("Take Photo" to { launchCameraCapture(isVideo = false) })
+        }
+        if (plan.preferCamera && plan.offerVideoCapture) {
+            options.add("Record Video" to { launchCameraCapture(isVideo = true) })
+        }
+        if (plan.offerPhotoPicker) {
+            val label = when {
+                plan.acceptsImage && plan.acceptsVideo -> "Photos & Videos"
+                plan.acceptsImage -> "Photos"
+                else -> "Videos"
             }
+            options.add(label to { launchPhotoPicker(plan) })
+        }
+        options.add("Browse Files (System Picker)" to { launchSystemPicker(plan) })
+        if (!plan.preferCamera && plan.offerCamera) {
+            options.add("Take Photo" to { launchCameraCapture(isVideo = false) })
+        }
+        if (!plan.preferCamera && plan.offerVideoCapture) {
+            options.add("Record Video" to { launchCameraCapture(isVideo = true) })
+        }
+        options.add("Folder / Paste Path" to { showInternalPicker(prompt, plan) })
+
+        var handingOff = false
+        val labels = options.map { it.first }.toTypedArray()
+        suppressPip()
+        val dialog = MaterialAlertDialogBuilder(activity)
+            .setTitle(if (plan.isMultiple) "Upload files" else "Upload file")
+            .setItems(labels) { _, which ->
+                handingOff = true
+                options[which].second.invoke()
+            }
+            .setNegativeButton("Cancel") { _, _ ->
+                completePickedUris(emptyList(), tryPersist = false)
+            }
+            .setOnCancelListener {
+                completePickedUris(emptyList(), tryPersist = false)
+            }
+            .create()
+        dialog.setOnDismissListener {
+            if (!handingOff) restorePip()
+        }
+        runCatching { dialog.show() }.onFailure { err ->
+            WebDebugLogger.log("FILEPROMPT", "chooser show failed: ${err.message}")
+            launchSystemPicker(plan)
         }
     }
 
     private fun showInternalPicker(
         prompt: GeckoSession.PromptDelegate.FilePrompt,
-        mimeTypes: Array<String>
+        plan: UploadPromptPlan
     ) {
-        val multiple =
-            prompt.type == GeckoSession.PromptDelegate.FilePrompt.Type.MULTIPLE
+        val mimeTypes = plan.mimeTypes
+        val multiple = plan.isMultiple
         val container = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -730,7 +1118,9 @@ class GeckoPromptHelper(
             hint = "Search files"
             setSingleLine(true)
         }
-        val statusView = TextView(activity)
+        val statusView = TextView(activity).apply {
+            text = "Loading folder..."
+        }
         val listView = ListView(activity)
         if (multiple) listView.choiceMode = ListView.CHOICE_MODE_MULTIPLE
         val pasteBox = EditText(activity).apply {
@@ -742,24 +1132,21 @@ class GeckoPromptHelper(
         container.addView(listView)
         container.addView(pasteBox)
 
-        var allEntries: List<PickerEntry> = loadTreeEntries()
+        var allEntries: List<PickerEntry> = emptyList()
         var shownUris: List<Uri> = emptyList()
         var dialog: androidx.appcompat.app.AlertDialog? = null
+        var handingOffToSystem = false
 
-        fun completeWith(uris: List<Uri>) {
-            val p = pendingFilePrompt
-            val r = pendingFileResult
-            pendingFilePrompt = null
-            pendingFileResult = null
-            if (p != null && r != null) {
-                if (uris.isNotEmpty()) {
-                    WebDebugLogger.log("FILEPROMPT", "confirm ${uris.size} uri(s)")
-                    r.complete(p.confirm(activity, uris.toTypedArray()))
-                } else {
-                    r.complete(p.dismiss())
-                }
-            }
+        fun completeWith(uris: List<Uri>, stage: Boolean = true) {
+            handingOffToSystem = true
             runCatching { dialog?.dismiss() }
+            if (uris.isEmpty()) {
+                completePickedUris(emptyList(), tryPersist = false)
+            } else if (stage) {
+                completePickedUris(uris, tryPersist = false)
+            } else {
+                completePickedUris(uris, tryPersist = false, alreadyStaged = true)
+            }
         }
 
         fun refresh() {
@@ -824,8 +1211,14 @@ class GeckoPromptHelper(
 
         browseButton.setOnClickListener {
             onTreeChosen = {
-                allEntries = loadTreeEntries()
-                refresh()
+                statusView.text = "Loading folder..."
+                Thread {
+                    val loaded = loadTreeEntries()
+                    activity.runOnUiThread {
+                        allEntries = loaded
+                        refresh()
+                    }
+                }.apply { isDaemon = true; name = "DextopTreeLoad"; start() }
             }
             runCatching { openTreeLauncher.launch(null) }
                 .onFailure { err ->
@@ -843,26 +1236,38 @@ class GeckoPromptHelper(
                 if (clipText.isNotBlank()) pasteBox.setText(clipText)
             }
             val raw = pasteBox.text?.toString().orEmpty()
-            val syncUri = resolvePastedToUri(raw)
-            if (syncUri != null) {
-                WebDebugLogger.log("FILEPROMPT", "paste resolved via content/tree path")
-                completeWith(listOf(syncUri))
-                return
-            }
-            if (!hasAllFilesAccess()) {
-                WebDebugLogger.log("FILEPROMPT", "paste needs all-files access or tree grant")
-                Toast.makeText(
-                    activity,
-                    "Grant all-files access (button above) or Browse folder so this path can be opened.",
-                    Toast.LENGTH_LONG
-                ).show()
-                return
+            if (raw.trim().startsWith("content://")) {
+                val uri = runCatching { Uri.parse(raw.trim()) }.getOrNull()
+                if (uri != null) {
+                    WebDebugLogger.log("FILEPROMPT", "paste resolved via content URI")
+                    completeWith(listOf(uri), stage = true)
+                    return
+                }
             }
             Thread {
+                val treeUri = resolvePastedToUri(raw)
+                if (treeUri != null) {
+                    activity.runOnUiThread {
+                        WebDebugLogger.log("FILEPROMPT", "paste resolved via tree path")
+                        completeWith(listOf(treeUri), stage = true)
+                    }
+                    return@Thread
+                }
+                if (!hasAllFilesAccess()) {
+                    activity.runOnUiThread {
+                        WebDebugLogger.log("FILEPROMPT", "paste needs all-files access or tree grant")
+                        Toast.makeText(
+                            activity,
+                            "Grant all-files access (button above) or Browse folder so this path can be opened.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    return@Thread
+                }
                 val (uri, error) = resolveDirectPathToUri(raw)
                 activity.runOnUiThread {
                     if (uri != null) {
-                        completeWith(listOf(uri))
+                        completeWith(listOf(uri), stage = false)
                     } else {
                         Toast.makeText(
                             activity,
@@ -871,7 +1276,7 @@ class GeckoPromptHelper(
                         ).show()
                     }
                 }
-            }.start()
+            }.apply { isDaemon = true; name = "DextopPasteResolve"; start() }
         }
 
         pasteButton.setOnClickListener { tryPasteFromBox() }
@@ -903,18 +1308,32 @@ class GeckoPromptHelper(
             .setTitle(if (multiple) "Choose files" else "Choose a file")
             .setView(container)
             .setNegativeButton("Cancel") { _, _ -> completeWith(emptyList()) }
-            .setNeutralButton("System picker") { _, _ -> launchSystemPicker(prompt, mimeTypes) }
+            .setNeutralButton("System picker") { _, _ ->
+                handingOffToSystem = true
+                launchSystemPicker(plan)
+            }
             .setOnCancelListener { completeWith(emptyList()) }
             .create()
         dialog = built
-        built.setOnDismissListener { restorePip() }
+        built.setOnDismissListener {
+            if (!handingOffToSystem) restorePip()
+        }
         refresh()
         suppressPip()
         runCatching { built.show() }.onFailure { err ->
             // Dialog never shown: no dismiss event will fire.
             restorePip()
             WebDebugLogger.log("FILEPROMPT", "picker show failed: ${err.message}")
-            launchSystemPicker(prompt, mimeTypes)
+            launchSystemPicker(plan)
+        }
+        if (grantedTreeUri() != null) {
+            Thread {
+                val loaded = loadTreeEntries()
+                activity.runOnUiThread {
+                    allEntries = loaded
+                    refresh()
+                }
+            }.apply { isDaemon = true; name = "DextopTreeLoad"; start() }
         }
     }
 

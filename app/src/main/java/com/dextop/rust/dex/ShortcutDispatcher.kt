@@ -26,6 +26,8 @@ enum class BrowserShortcut {
     TOGGLE_FULLSCREEN,
     SEARCH_TABS,
     NEW_WINDOW,
+    TOGGLE_DESKTOP_MODE,
+    GO_HOME,
     ESCAPE,
     SWITCH_TAB_1,
     SWITCH_TAB_2,

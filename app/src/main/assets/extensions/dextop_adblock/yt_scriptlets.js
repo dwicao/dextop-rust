@@ -1,6 +1,17 @@
 // Executed in MAIN world at document_start on YouTube domains.
 // Implements Brave / uBlock Origin style JSON pruning, property traps, and ad-skip fallback.
 (function () {
+  // Never install ad-pruning, JSON.parse hooks, MutationObservers, or
+  // SponsorBlock intervals inside YouTube live-chat iframes.
+  const initPath = (window.location.pathname || "").toLowerCase();
+  if (
+    initPath === "/live_chat" ||
+    initPath.indexOf("/live_chat/") === 0 ||
+    initPath === "/live_chat_replay" ||
+    initPath.indexOf("/live_chat_replay/") === 0
+  ) {
+    return;
+  }
   if (window.__dextopYtAdShieldInstalled) return;
   window.__dextopYtAdShieldInstalled = true;
 
@@ -564,6 +575,13 @@
       return cachedChatEl;
     };
     const obs = new MutationObserver((records) => {
+      if (document.hidden) return;
+      // Huge mutation bursts on livestreams come from live-chat/comment floods;
+      // defer to the throttled sweep instead of calling contains() hundreds of times.
+      if (records.length > 50) {
+        scheduleAdSweep();
+        return;
+      }
       // Ignore live-chat churn entirely and attribute changes outside the
       // player: neither can introduce an ad-skip button / enforcement popup,
       // and on a busy livestream those mutations arrive constantly.
@@ -589,10 +607,27 @@
     window.addEventListener("yt-page-data-updated", checkSponsorBlockVideoChange);
     window.addEventListener("popstate", checkSponsorBlockVideoChange);
     document.addEventListener("loadedmetadata", renderSponsorBarMarkers, true);
-    // The MutationObserver above already drives ad sweeps on DOM/class changes;
-    // a second 500 ms poll only duplicated its querySelector work.
-    setInterval(sweepSponsorBlockPlayback, 250);
+    // Only poll SponsorBlock in the top frame when actively watching a video.
+    let sbIntervalId = null;
+    const syncSbPolling = () => {
+      const p = window.location.pathname || "";
+      const want =
+        window === window.top &&
+        !document.hidden &&
+        sbState.enabled &&
+        (p === "/watch" || p === "/live" || p.indexOf("/live/") === 0 || p.indexOf("/shorts/") === 0);
+      if (want && sbIntervalId === null) {
+        sbIntervalId = setInterval(sweepSponsorBlockPlayback, 350);
+      } else if (!want && sbIntervalId !== null) {
+        clearInterval(sbIntervalId);
+        sbIntervalId = null;
+      }
+    };
+    window.addEventListener("yt-navigate-finish", syncSbPolling);
+    window.addEventListener("popstate", syncSbPolling);
+    document.addEventListener("visibilitychange", syncSbPolling);
     checkSponsorBlockVideoChange();
+    syncSbPolling();
   };
 
   if (document.documentElement) {

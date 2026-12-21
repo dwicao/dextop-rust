@@ -25,6 +25,22 @@ const state = {
   timezoneOverride: "",
   engineFirefoxVersion: "161.0",
   debugLoggingEnabled: false,
+  ohttpDnsActive: false,
+  perfConfig: {
+    heavyGenericSkipHosts: [
+      "gemini.google.com",
+      "aistudio.google.com",
+      "chatgpt.com",
+      "chat.openai.com",
+      "claude.ai",
+      "perplexity.ai",
+      "chat.deepseek.com",
+      "copilot.microsoft.com"
+    ],
+    geminiCss: "",
+    aiChatCss: "",
+    ytLiveChatCss: ""
+  },
   sponsorBlockCategories: [
     "sponsor",
     "selfpromo",
@@ -275,12 +291,91 @@ const YT_AD_KEYS = new Set([
   "upsellDialogRenderer"
 ]);
 
+const HOST_CACHE = new Map();
+const MAX_HOST_CACHE = 512;
+
 function extractHost(url) {
-  try {
-    return new URL(url).hostname.toLowerCase();
-  } catch (e) {
-    return "";
+  if (!url || typeof url !== "string") return "";
+  const cached = HOST_CACHE.get(url);
+  if (cached !== undefined) return cached;
+  let host = "";
+  const schemeIdx = url.indexOf("://");
+  if (schemeIdx > 0) {
+    let start = schemeIdx + 3;
+    let end = url.length;
+    const slash = url.indexOf("/", start);
+    if (slash !== -1 && slash < end) end = slash;
+    const q = url.indexOf("?", start);
+    if (q !== -1 && q < end) end = q;
+    const hash = url.indexOf("#", start);
+    if (hash !== -1 && hash < end) end = hash;
+    const at = url.lastIndexOf("@", end - 1);
+    if (at >= start) start = at + 1;
+    // Handle IPv6 literals [::1]:8080 cleanly
+    if (url.charCodeAt(start) === 91) {
+      const close = url.indexOf("]", start);
+      host = (close !== -1 && close < end ? url.slice(start, close + 1) : url.slice(start, end)).toLowerCase();
+    } else {
+      const colon = url.indexOf(":", start);
+      if (colon !== -1 && colon < end) end = colon;
+      host = url.slice(start, end).toLowerCase();
+    }
+  } else {
+    try {
+      host = new URL(url).hostname.toLowerCase();
+    } catch (e) {
+      host = "";
+    }
   }
+  if (HOST_CACHE.size >= MAX_HOST_CACHE) {
+    const first = HOST_CACHE.keys().next().value;
+    if (first !== undefined) HOST_CACHE.delete(first);
+  }
+  HOST_CACHE.set(url, host);
+  return host;
+}
+
+function hostMatchesDomain(host, domain) {
+  if (!host || !domain) return false;
+  return host === domain || (host.length > domain.length && host.endsWith("." + domain));
+}
+
+function isLiveChatPath(pathname) {
+  const p = String(pathname || "").toLowerCase();
+  return (
+    p === "/live_chat" ||
+    p.indexOf("/live_chat/") === 0 ||
+    p === "/live_chat_replay" ||
+    p.indexOf("/live_chat_replay/") === 0
+  );
+}
+
+function isWatchOrLivePath(pathname) {
+  const p = String(pathname || "").toLowerCase();
+  return p === "/watch" || p === "/live" || p.indexOf("/live/") === 0;
+}
+
+function resolveHeavyPagePolicy(host, pathname) {
+  const h = String(host || "").toLowerCase();
+  if (hostMatchesDomain(h, "youtube.com") || hostMatchesDomain(h, "youtube-nocookie.com")) {
+    if (isLiveChatPath(pathname)) {
+      return { skipGeneric: true, containmentCss: (state.perfConfig && state.perfConfig.ytLiveChatCss) || "" };
+    }
+    if (isWatchOrLivePath(pathname)) {
+      return { skipGeneric: false, containmentCss: (state.perfConfig && state.perfConfig.ytLiveChatCss) || "" };
+    }
+    return { skipGeneric: false, containmentCss: "" };
+  }
+  if (hostMatchesDomain(h, "gemini.google.com") || hostMatchesDomain(h, "aistudio.google.com")) {
+    return { skipGeneric: true, containmentCss: (state.perfConfig && state.perfConfig.geminiCss) || "" };
+  }
+  const skipHosts = (state.perfConfig && state.perfConfig.heavyGenericSkipHosts) || [];
+  for (let i = 0; i < skipHosts.length; i++) {
+    if (hostMatchesDomain(h, String(skipHosts[i]).toLowerCase())) {
+      return { skipGeneric: true, containmentCss: (state.perfConfig && state.perfConfig.aiChatCss) || "" };
+    }
+  }
+  return { skipGeneric: false, containmentCss: "" };
 }
 
 // Google sign-in endpoints (GIS iframe/client, gapi auth2 loader, OAuth
@@ -320,8 +415,16 @@ function isYoutubeApiJsonUrl(url) {
   );
 }
 
+function isLiveChatPayload(node) {
+  if (!node || typeof node !== "object") return false;
+  if (Object.prototype.hasOwnProperty.call(node, "liveChatContinuation")) return true;
+  const cc = node.continuationContents;
+  return !!(cc && typeof cc === "object" && Object.prototype.hasOwnProperty.call(cc, "liveChatContinuation"));
+}
+
 function pruneYoutubeAdsInObject(node, depth = 0) {
   if (!node || typeof node !== "object" || depth > 24) return 0;
+  if (depth === 0 && isLiveChatPayload(node)) return 0;
   let removed = 0;
 
   if (Array.isArray(node)) {
@@ -347,7 +450,10 @@ function pruneYoutubeAdsInObject(node, depth = 0) {
   }
 
   for (const key of Object.keys(node)) {
-    if (YT_AD_KEYS.has(key)) {
+    if (key === "liveChatContinuation") {
+      // Never recurse into enormous live-chat continuation payloads.
+      continue;
+    } else if (YT_AD_KEYS.has(key)) {
       if (Array.isArray(node[key])) {
         if (node[key].length > 0) removed += node[key].length;
         node[key] = [];
@@ -609,6 +715,12 @@ function connectNativeBridge() {
         if (typeof msg.debugLoggingEnabled === "boolean") {
           state.debugLoggingEnabled = msg.debugLoggingEnabled;
           syncDebugErrorListener();
+        }
+        if (typeof msg.ohttpDnsActive === "boolean") {
+          state.ohttpDnsActive = msg.ohttpDnsActive;
+        }
+        if (msg.perfConfig && typeof msg.perfConfig === "object") {
+          state.perfConfig = msg.perfConfig;
         }
         receivedNativeConfig = true;
         persistCachedPrivacyState();
@@ -894,18 +1006,42 @@ function sendWebDebugLog(category, message, isPrivate = false) {
   } catch (e) {}
 }
 
+const blockedEventQueue = [];
+let blockedFlushTimer = null;
+
+function flushBlockedEventQueue() {
+  blockedFlushTimer = null;
+  if (!nativePort || blockedEventQueue.length === 0) {
+    blockedEventQueue.length = 0;
+    return;
+  }
+  const batch = blockedEventQueue.splice(0, blockedEventQueue.length);
+  try {
+    if (batch.length === 1) {
+      nativePort.postMessage(batch[0]);
+    } else {
+      nativePort.postMessage({
+        type: "blockedBatch",
+        isPrivate: false,
+        events: batch
+      });
+    }
+  } catch (e) {}
+}
+
 function notifyBlockedHost(pageHost, blockedHost, resourceType, isPrivate = false) {
   if (isPrivate || !nativePort) return;
-  try {
-    nativePort.postMessage({
+  if (blockedEventQueue.length < 120) {
+    blockedEventQueue.push({
       type: "blocked",
       isPrivate: false,
       pageHost: pageHost || "",
       blockedHost: blockedHost || "tracker",
       resourceType: resourceType || "other"
     });
-  } catch (e) {
-    // Ignore transient port errors during teardown
+  }
+  if (blockedFlushTimer === null) {
+    blockedFlushTimer = setTimeout(flushBlockedEventQueue, 250);
   }
 }
 
@@ -1110,6 +1246,7 @@ function reduceAcceptLanguageValue(rawHeaderValue) {
 
 browser.webRequest.onBeforeSendHeaders.addListener(
   (details) => {
+    if (!state.enabled && !state.debugLoggingEnabled) return {};
     const headers = details.requestHeaders;
     if (!Array.isArray(headers) || headers.length === 0) return {};
 
@@ -1220,6 +1357,9 @@ let excludedGenericCacheCss = "";
 
 browser.webRequest.onCompleted.addListener(
   (details) => {
+    // Hot-path exit: when neither OHTTP bypass nor debug logging is active,
+    // do zero work on completed requests.
+    if (!state.ohttpDnsActive && !state.debugLoggingEnabled) return;
     if (isDetailsPrivate(details, null)) return;
     const url = details.url || "";
     const status = details.statusCode || 0;
@@ -1280,6 +1420,7 @@ browser.runtime.onMessage.addListener((message, sender) => {
 
   if (message.type === "getCosmeticState") {
     const host = (message.host || extractHost(sender.url || "")).toLowerCase();
+    const pathname = message.pathname || "";
     const tabId = sender && sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : -1;
     const topHost =
       (tabId >= 0 ? tabOriginHosts.get(tabId) : "") ||
@@ -1289,6 +1430,7 @@ browser.runtime.onMessage.addListener((message, sender) => {
     const siteProtected = state.enabled && !allowlisted;
     const active = siteProtected && state.cosmeticEnabled;
     const targetCosmeticHost = host || topHost;
+    const perfPolicy = resolveHeavyPagePolicy(host || topHost, pathname);
     const buildPayload = (siteCss, genericCss) => ({
       active,
       enabled: siteProtected,
@@ -1305,7 +1447,8 @@ browser.runtime.onMessage.addListener((message, sender) => {
       sponsorBlockCategories: state.sponsorBlockCategories,
       debugLoggingEnabled: state.debugLoggingEnabled && !isDetailsPrivate(null, sender),
       siteCss: active ? siteCss : "",
-      genericCss: active ? genericCss : ""
+      genericCss: active && !perfPolicy.skipGeneric ? genericCss : "",
+      containmentCss: perfPolicy.containmentCss || ""
     });
 
     if (!active || !targetCosmeticHost || filterRevision === "empty") {
@@ -1313,6 +1456,9 @@ browser.runtime.onMessage.addListener((message, sender) => {
     }
 
     return fetchSiteCosmeticFromNative(targetCosmeticHost).then((siteRes) => {
+      if (perfPolicy.skipGeneric) {
+        return buildPayload((siteRes && siteRes.siteCss) || "", "");
+      }
       let genericCss = cachedGenericCss;
       if (
         siteRes &&

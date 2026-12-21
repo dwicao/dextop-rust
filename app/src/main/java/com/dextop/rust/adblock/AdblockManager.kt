@@ -1117,6 +1117,23 @@ class AdblockManager(context: Context) {
                 )
                 recordBlockedHit(ev.pageHost, ev.blockedHost, ev.deltaBytes, ev.deltaTimeMs, isTracker = false, isFingerprinting = false)
             }
+            "blockedBatch" -> {
+                if (json.optBoolean("isPrivate", false)) return
+                val events = json.optJSONArray("events") ?: return
+                for (i in 0 until events.length()) {
+                    val item = events.optJSONObject(i) ?: continue
+                    if (item.optBoolean("isPrivate", false)) continue
+                    val resourceType = item.optString("resourceType").ifBlank { "other" }
+                    val ev = resolveBlockedEvent(
+                        pageUrl = null,
+                        pageHostRaw = item.optString("pageHost"),
+                        blockedHostRaw = item.optString("blockedHost").ifBlank { "tracker" },
+                        normalizeBlocked = false,
+                        resourceType = resourceType
+                    )
+                    recordBlockedHit(ev.pageHost, ev.blockedHost, ev.deltaBytes, ev.deltaTimeMs, isTracker = false, isFingerprinting = false)
+                }
+            }
             "webDebugLog" -> {
                 if (json.optBoolean("isPrivate", false)) return
                 val cat = json.optString("category", "JS")
@@ -1855,6 +1872,12 @@ class AdblockManager(context: Context) {
             put("timezoneOverride", snap.timezoneOverride)
             put("engineFirefoxVersion", BuildConfig.FIREFOX_VERSION)
             put("debugLoggingEnabled", WebDebugLogger.isEnabled(appContext))
+            put("ohttpDnsActive", snap.isOhttpDnsActive)
+            if (com.dextop.rust.RustCore.available) {
+                com.dextop.rust.RustCore.callOrNull("perf.extensionConfig")?.let { perfCfg ->
+                    put("perfConfig", perfCfg)
+                }
+            }
             put("sponsorBlockCategories", JSONArray(DEFAULT_SPONSORBLOCK_CATEGORIES))
             put("allowlistedHosts", JSONArray(snap.allowlistedHosts.toList()))
             put("customBlockedDomains", JSONArray(snap.customBlockedDomains.toList()))

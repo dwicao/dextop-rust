@@ -83,9 +83,10 @@ object DexEnvironment {
     }
 
     /**
-     * Bottom-anchored omnibox decision. The manual Bottom Navigation
-     * toggle wins over the automatic portrait+compact rule, but never
-     * over fullscreen/PiP (hideAllChrome) or DeX caption-bar windows.
+     * Bottom-anchored omnibox decision (backed by Rust `dextop-core::dex`).
+     * The manual Bottom Navigation toggle wins over the automatic
+     * portrait+compact rule, but never over fullscreen/PiP (hideAllChrome)
+     * or DeX caption-bar windows.
      */
     internal fun shouldUseBottomOmnibox(
         forced: Boolean,
@@ -94,6 +95,18 @@ object DexEnvironment {
         effectiveDesktopLayout: Boolean,
         isPortrait: Boolean,
     ): Boolean {
+        if (RustCore.available) {
+            val res = RustCore.callOrNull(
+                "dex.shouldUseBottomOmnibox",
+                JSONObject()
+                    .put("forced", forced)
+                    .put("hideAllChrome", hideAllChrome)
+                    .put("isInCaptionBarMode", isInCaptionBarMode)
+                    .put("effectiveDesktopLayout", effectiveDesktopLayout)
+                    .put("isPortrait", isPortrait)
+            )
+            if (res != null) return res.optBoolean("result")
+        }
         if (hideAllChrome || isInCaptionBarMode) return false
         return forced || (!effectiveDesktopLayout && isPortrait)
     }

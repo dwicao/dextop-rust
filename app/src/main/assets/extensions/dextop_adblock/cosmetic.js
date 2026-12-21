@@ -3,6 +3,58 @@
   const ABP_SITE_STYLE_ID = "dextop-adshield-abp-site";
   const ANTI_FOUC_STYLE_ID = "dextop-anti-fouc";
   const SELECTION_STYLE_ID = "dextop-selection-highlight";
+  const PERF_CONTAINMENT_STYLE_ID = "dextop-perf-containment";
+
+  const isTopFrame = (() => {
+    try {
+      return window === window.top;
+    } catch (e) {
+      return false;
+    }
+  })();
+
+  function isLiveChatPath() {
+    const p = (window.location.pathname || "").toLowerCase();
+    return (
+      p === "/live_chat" ||
+      p.indexOf("/live_chat/") === 0 ||
+      p === "/live_chat_replay" ||
+      p.indexOf("/live_chat_replay/") === 0
+    );
+  }
+
+  // Synchronous baseline containment CSS for heavy chat DOMs (updated/replaced
+  // by Rust's perf.extensionConfig once the background answers). Zero JS
+  // observers, keeps 100% of chat history intact and searchable while letting
+  // Gecko skip layout/paint for thousands of offscreen messages.
+  function detectImmediateContainmentCss() {
+    const host = (window.location.hostname || "").toLowerCase();
+    if (/(^|\.)(gemini\.google\.com|aistudio\.google\.com)$/.test(host)) {
+      return (
+        "conversation-container,model-response,user-query,.conversation-container," +
+        "message-content,[data-test-id=\"conversation-turn\"]{" +
+        "content-visibility:auto;contain-intrinsic-size:auto 220px;contain:layout style}" +
+        "infinite-scroller,.chat-history{overflow-anchor:auto}"
+      );
+    }
+    if (/(^|\.)(youtube\.com|youtube-nocookie\.com)$/.test(host) && (isLiveChatPath() || isWatchOrLivePage())) {
+      return (
+        "yt-live-chat-text-message-renderer,yt-live-chat-paid-message-renderer," +
+        "yt-live-chat-paid-sticker-renderer,yt-live-chat-membership-item-renderer," +
+        "yt-live-chat-legacy-paid-message-renderer,yt-live-chat-mode-change-message-renderer," +
+        "yt-live-chat-viewer-engagement-message-renderer{" +
+        "content-visibility:auto;contain-intrinsic-size:auto 48px;contain:layout style paint}" +
+        "yt-live-chat-item-list-renderer #items{contain:layout style}"
+      );
+    }
+    if (/(^|\.)(chatgpt\.com|chat\.openai\.com|claude\.ai|perplexity\.ai|chat\.deepseek\.com|copilot\.microsoft\.com)$/.test(host)) {
+      return (
+        "article,[data-testid^=\"conversation-turn-\"],[data-message-id],[data-test-render-count]{" +
+        "content-visibility:auto;contain-intrinsic-size:auto 180px;contain:layout style}"
+      );
+    }
+    return "";
+  }
 
   // Anti-FOUC: hide the document synchronously at document_start until the
   // cosmetic state (generic + site CSS) has been injected, so the first paint
@@ -61,7 +113,13 @@
         "::selection{background:#0067d6!important;color:#ffffff!important;text-shadow:none!important}" +
           "::-moz-selection{background:#0067d6!important;color:#ffffff!important;text-shadow:none!important}"
       );
-      if (isFreshEntryNavigation() &&
+      const earlyPerfCss = detectImmediateContainmentCss();
+      if (earlyPerfCss) {
+        appendEarlyStyle(PERF_CONTAINMENT_STYLE_ID, earlyPerfCss);
+      }
+      // Never hide subframes (e.g. YouTube live-chat iframe, embeds) with anti-FOUC.
+      if (isTopFrame &&
+          isFreshEntryNavigation() &&
           appendEarlyStyle(ANTI_FOUC_STYLE_ID, "html{visibility:hidden!important}")) {
         antiFoucTimer = setTimeout(revealPage, 2000);
       }
@@ -75,6 +133,32 @@
 
   let shortsBlockerActive = false;
   let shortsScanTimer = null;
+  let shortsObserver = null;
+
+  function syncShortsObserver() {
+    if (!shortsBlockerActive || !isTopFrame || !isYoutubePageHost() || isLiveChatPath()) {
+      if (shortsObserver) {
+        try { shortsObserver.disconnect(); } catch (e) {}
+        shortsObserver = null;
+      }
+      return;
+    }
+    if (isWatchOrLivePage()) {
+      // Never churn a full-document MutationObserver on watch/live pages where
+      // live chat mutates constantly.
+      if (shortsObserver) {
+        try { shortsObserver.disconnect(); } catch (e) {}
+        shortsObserver = null;
+      }
+      return;
+    }
+    if (!shortsObserver && document.documentElement) {
+      try {
+        shortsObserver = new MutationObserver(scheduleYoutubeShortsScan);
+        shortsObserver.observe(document.documentElement, { childList: true, subtree: true });
+      } catch (e) {}
+    }
+  }
 
   function isYoutubePageHost() {
     return /(^|\.)(youtube\.com|youtube-nocookie\.com)$/i.test(window.location.hostname || "");
@@ -316,7 +400,9 @@
     browser.runtime
       .sendMessage({
         type: "getCosmeticState",
-        host: window.location.hostname || ""
+        host: window.location.hostname || "",
+        pathname: window.location.pathname || "",
+        isTopFrame
       })
       .then((res) => {
         debugLoggingEnabled = Boolean(res && res.debugLoggingEnabled);
@@ -326,6 +412,16 @@
           }
         }
         pendingDebugEvents.length = 0;
+        if (res && res.containmentCss) {
+          const existingPerf = document.getElementById(PERF_CONTAINMENT_STYLE_ID);
+          if (existingPerf) {
+            if (existingPerf.textContent !== res.containmentCss) {
+              existingPerf.textContent = res.containmentCss;
+            }
+          } else {
+            injectStyle(PERF_CONTAINMENT_STYLE_ID, res.containmentCss);
+          }
+        }
         if (res && res.active) {
           if (res.genericCss) {
             injectStyle(ABP_GENERIC_STYLE_ID, res.genericCss);
@@ -337,16 +433,16 @@
         // Cosmetic CSS is now in place (or none was needed): reveal in the
         // same task so the first visible paint is already filtered/styled.
         revealPage();
-        if (res && res.blockYoutubeShorts && isYoutubePageHost()) {
+        if (res && res.blockYoutubeShorts && isTopFrame && isYoutubePageHost() && !isLiveChatPath()) {
           shortsBlockerActive = true;
           applyYoutubeShortsProceduralFilters();
-          window.addEventListener("yt-navigate-finish", scheduleYoutubeShortsScan);
-          document.addEventListener("DOMContentLoaded", scheduleYoutubeShortsScan, { once: true });
-          try {
-            const shortsObserver = new MutationObserver(scheduleYoutubeShortsScan);
-            const target = document.documentElement || document;
-            shortsObserver.observe(target, { childList: true, subtree: true });
-          } catch (e) {}
+          const onYtNavigate = () => {
+            syncShortsObserver();
+            scheduleYoutubeShortsScan();
+          };
+          window.addEventListener("yt-navigate-finish", onYtNavigate);
+          document.addEventListener("DOMContentLoaded", onYtNavigate, { once: true });
+          syncShortsObserver();
         }
         const enabled = Boolean(res && res.enabled !== false);
         if (!enabled) return;

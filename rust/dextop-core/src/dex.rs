@@ -12,14 +12,19 @@ pub mod keycode {
     pub const F4: i32 = 134;
     pub const DPAD_LEFT: i32 = 21;
     pub const DPAD_RIGHT: i32 = 22;
+    pub const MOVE_HOME: i32 = 122;
     pub const A: i32 = 29;
     pub const B: i32 = 30;
     pub const D: i32 = 32;
+    pub const E: i32 = 33;
     pub const F: i32 = 34;
     pub const H: i32 = 36;
     pub const J: i32 = 38;
+    pub const K: i32 = 39;
     pub const L: i32 = 40;
+    pub const M: i32 = 41;
     pub const N: i32 = 42;
+    pub const P: i32 = 44;
     pub const R: i32 = 46;
     pub const T: i32 = 48;
     pub const W: i32 = 51;
@@ -64,6 +69,7 @@ pub fn resolve_shortcut(key_code: i32, is_ctrl: bool, is_shift: bool, is_alt: bo
             DPAD_LEFT => Some("BACK"),
             DPAD_RIGHT => Some("FORWARD"),
             D => Some("FOCUS_OMNIBOX"),
+            MOVE_HOME => Some("GO_HOME"),
             _ => None,
         };
     }
@@ -77,11 +83,13 @@ pub fn resolve_shortcut(key_code: i32, is_ctrl: bool, is_shift: bool, is_alt: bo
     match key_code {
         T => Some(if is_shift { "REOPEN_CLOSED_TAB" } else { "NEW_TAB" }),
         N => Some(if is_shift { "NEW_PRIVATE_TAB" } else { "NEW_WINDOW" }),
+        P => if is_shift { Some("NEW_PRIVATE_TAB") } else { None },
+        M => if is_shift { Some("TOGGLE_DESKTOP_MODE") } else { None },
         W | F4 => no_shift("CLOSE_TAB"),
         TAB => Some(if is_shift { "PREV_TAB" } else { "NEXT_TAB" }),
         PAGE_DOWN => no_shift("NEXT_TAB"),
         PAGE_UP => no_shift("PREV_TAB"),
-        L => no_shift("FOCUS_OMNIBOX"),
+        L | K | E => no_shift("FOCUS_OMNIBOX"),
         R => Some(if is_shift { "HARD_RELOAD" } else { "RELOAD" }),
         F => no_shift("FIND_IN_PAGE"),
         D => no_shift("BOOKMARK_PAGE"),
@@ -148,6 +156,126 @@ pub fn compute_dex_state(
     }
 }
 
+/// Bottom-anchored omnibox decision (ported from Kotlin `DexEnvironment.shouldUseBottomOmnibox`).
+pub fn should_use_bottom_omnibox(
+    forced: bool,
+    hide_all_chrome: bool,
+    is_in_caption_bar_mode: bool,
+    effective_desktop_layout: bool,
+    is_portrait: bool,
+) -> bool {
+    if hide_all_chrome || is_in_caption_bar_mode {
+        return false;
+    }
+    forced || (!effective_desktop_layout && is_portrait)
+}
+
+/// Computes left/right horizontal reserves (px) to keep tabs clear of Samsung
+/// DeX / Desktop Windowing caption buttons (Minimize / Maximize / Close).
+pub fn compute_caption_reserves(
+    view_width: i64,
+    cutout_left: i64,
+    cutout_right: i64,
+    rects: &[(i64, i64, i64, i64)], // (left, top, right, bottom)
+    fallback_right_px: i64,
+) -> (i64, i64) {
+    let mut left_reserve = cutout_left.max(0);
+    let mut right_reserve = cutout_right.max(0);
+    if view_width > 0 {
+        for &(left, _top, right, bottom) in rects {
+            let w = right - left;
+            let h = bottom - _top;
+            if w <= 0 || h <= 0 {
+                continue;
+            }
+            // Ignore malformed full-width/central caption rects that would squeeze the tab strip to 0 width.
+            if w >= (view_width as f64 * 0.65) as i64 {
+                continue;
+            }
+            if left <= (view_width as f64 * 0.25) as i64 && right < view_width / 2 {
+                left_reserve = left_reserve.max(right);
+            } else if right >= (view_width as f64 * 0.75) as i64 && left > view_width / 2 {
+                right_reserve = right_reserve.max(view_width - left);
+            }
+        }
+    }
+    if rects.is_empty() || right_reserve == 0 {
+        right_reserve = right_reserve.max(fallback_right_px.max(0));
+    }
+    (left_reserve, right_reserve)
+}
+
+/// Dynamic desktop tab width (dp) so few tabs feel generous while many tabs
+/// compress smoothly before scrolling (Chrome/Firefox-style DeX tab strip).
+pub fn compute_tab_width_dp(strip_width_dp: i64, regular_count: i64) -> i64 {
+    const MIN_DP: i64 = 112;
+    const MAX_DP: i64 = 208;
+    const DEFAULT_DP: i64 = 172;
+    if strip_width_dp <= 0 || regular_count <= 0 {
+        return DEFAULT_DP;
+    }
+    // Account for 4dp horizontal margin per tab.
+    let usable = (strip_width_dp - regular_count * 4).max(0);
+    let ideal = usable / regular_count;
+    ideal.clamp(MIN_DP, MAX_DP)
+}
+
+/// Width cap (px) for the pinned tab strip so huge pinned counts never starve
+/// the regular tab strip on narrow windows.
+pub fn compute_pinned_strip_width_px(row_width_px: i64, pinned_count: i64, per_tab_px: i64) -> i64 {
+    if row_width_px <= 0 || pinned_count <= 0 || per_tab_px <= 0 {
+        return 0;
+    }
+    let content = pinned_count.saturating_mul(per_tab_px);
+    content.min((row_width_px as f64 * 0.5) as i64)
+}
+
+/// Extracts an http/https URL from an Android VIEW intent.
+pub fn extract_http_intent_url(action: Option<&str>, data_string: Option<&str>) -> Option<String> {
+    if action != Some("android.intent.action.VIEW") {
+        return None;
+    }
+    let raw = data_string?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        Some(raw.to_string())
+    } else {
+        None
+    }
+}
+
+/// Single source of truth for the Samsung DeX keyboard shortcuts help dialog.
+pub fn format_shortcuts_help() -> &'static str {
+    "\
+Tabs & Windows
+• Ctrl + T : New tab
+• Ctrl + Shift + N / P : New private tab
+• Ctrl + N : New DeX window
+• Ctrl + W / Ctrl + F4 : Close tab
+• Ctrl + Shift + T : Reopen closed tab
+• Ctrl + Shift + A : Search open tabs
+• Ctrl + Tab / Ctrl + Shift + Tab : Switch tabs
+• Ctrl + 1..9 : Jump to tab
+• Middle-click tab : Close tab
+• Right-click / Long-press tab : Pin & close left/right tabs
+
+Navigation & View
+• Ctrl + L / K / E / Alt + D / F6 : Focus address bar
+• Ctrl + R / F5 : Reload (Shift for hard reload)
+• Alt + Left / Alt + Right : Back / Forward
+• Alt + Home : Home page
+• Ctrl + Shift + M : Toggle Desktop / Mobile site
+• Ctrl + F : Find in page
+• Ctrl + + / Ctrl + - / Ctrl + 0 : Zoom
+• Ctrl + D : Bookmark page
+• Ctrl + Shift + B : Toggle Bookmarks Bar
+• Ctrl + H : History  |  Ctrl + J : Downloads
+• F11 : Fullscreen  |  Esc : Exit / Dismiss"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,5 +325,36 @@ mod tests {
 
         let forced_mobile = compute_dex_state(true, true, true, true, true, 1920, "MOBILE");
         assert!(!forced_mobile.effective_desktop_layout && !forced_mobile.effective_desktop_user_agent);
+    }
+
+    #[test]
+    fn new_dex_shortcuts_and_helpers() {
+        assert_eq!(resolve_shortcut(K, true, false, false), Some("FOCUS_OMNIBOX"));
+        assert_eq!(resolve_shortcut(E, true, false, false), Some("FOCUS_OMNIBOX"));
+        assert_eq!(resolve_shortcut(P, true, true, false), Some("NEW_PRIVATE_TAB"));
+        assert_eq!(resolve_shortcut(M, true, true, false), Some("TOGGLE_DESKTOP_MODE"));
+        assert_eq!(resolve_shortcut(MOVE_HOME, false, false, true), Some("GO_HOME"));
+
+        assert!(should_use_bottom_omnibox(true, false, false, true, false));
+        assert!(!should_use_bottom_omnibox(true, false, true, false, true));
+
+        assert_eq!(compute_tab_width_dp(1200, 2), 208);
+        assert_eq!(compute_tab_width_dp(1200, 10), 116);
+        assert_eq!(compute_tab_width_dp(1200, 20), 112);
+
+        let (l, r) = compute_caption_reserves(1920, 0, 0, &[(1700, 0, 1920, 48)], 136);
+        assert_eq!((l, r), (0, 220));
+        let (l2, r2) = compute_caption_reserves(1920, 0, 0, &[(0, 0, 1920, 48)], 136);
+        assert_eq!((l2, r2), (0, 136));
+
+        assert_eq!(
+            extract_http_intent_url(Some("android.intent.action.VIEW"), Some("https://example.com")),
+            Some("https://example.com".to_string())
+        );
+        assert_eq!(
+            extract_http_intent_url(Some("android.intent.action.VIEW"), Some("magnet:?xt=urn:btih:1")),
+            None
+        );
+        assert!(format_shortcuts_help().contains("Ctrl + Shift + M"));
     }
 }

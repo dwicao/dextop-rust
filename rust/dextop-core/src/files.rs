@@ -60,6 +60,24 @@ pub fn mime_matches(mime: &str, filters: &[String]) -> bool {
     false
 }
 
+/// Effective MIME type for an entry: falls back to filename extension when
+/// Android's ContentResolver returns empty or `application/octet-stream`.
+pub fn effective_entry_mime(name: &str, raw_mime: &str) -> String {
+    let clean = raw_mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if clean.is_empty() || clean == "application/octet-stream" {
+        let guessed = mime_for_extension(name);
+        if guessed != "application/octet-stream" {
+            return guessed.to_string();
+        }
+    }
+    clean
+}
+
 /// Filter by mime + name query, sort, and page. Returns the page and
 /// the total number of entries after filtering (before paging).
 /// `limit == 0` means "to the end".
@@ -73,7 +91,8 @@ pub fn rank_entries(
 ) -> (Vec<FileEntry>, usize) {
     let q = query.trim().to_lowercase();
     entries.retain(|e| {
-        mime_matches(&e.mime, mime_types)
+        let eff_mime = effective_entry_mime(&e.name, &e.mime);
+        mime_matches(&eff_mime, mime_types)
             && (q.is_empty() || e.name.to_lowercase().contains(&q))
     });
     let total = entries.len();
@@ -102,15 +121,17 @@ pub fn rank_entries(
 }
 
 const KNOWN_EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "mp4", "webm", "mov", "mkv", "mp3",
-    "wav", "ogg", "pdf", "txt", "json", "zip", "gz", "doc", "docx", "xls", "xlsx", "ppt",
-    "pptx", "csv", "html", "htm", "md", "apk",
+    "jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "heic", "heif", "avif", "ico",
+    "mp4", "webm", "mov", "mkv", "m4v", "3gp", "avi",
+    "mp3", "wav", "ogg", "m4a", "aac", "flac", "opus",
+    "pdf", "txt", "json", "xml", "zip", "gz", "tar", "rar", "7z",
+    "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "html", "htm", "md", "rtf", "apk",
 ];
 
 /// Mime type guessed from a file-name extension; falls back to
 /// application/octet-stream for unknown or missing extensions.
 pub fn mime_for_extension(name: &str) -> &'static str {
-    let lower = name.to_ascii_lowercase();
+    let lower = name.trim().to_ascii_lowercase();
     let ext = match lower.rfind('.') {
         Some(i) if i + 1 < lower.len() => &lower[i + 1..],
         _ => return "application/octet-stream",
@@ -122,21 +143,35 @@ pub fn mime_for_extension(name: &str) -> &'static str {
         "webp" => "image/webp",
         "bmp" => "image/bmp",
         "svg" => "image/svg+xml",
-        "mp4" => "video/mp4",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "mp4" | "m4v" => "video/mp4",
         "webm" => "video/webm",
         "mov" => "video/quicktime",
         "mkv" => "video/x-matroska",
+        "3gp" => "video/3gpp",
+        "avi" => "video/x-msvideo",
         "mp3" => "audio/mpeg",
         "wav" => "audio/wav",
-        "ogg" => "audio/ogg",
+        "ogg" | "opus" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
         "pdf" => "application/pdf",
-        "txt" => "text/plain",
+        "txt" | "log" => "text/plain",
         "csv" => "text/csv",
         "html" | "htm" => "text/html",
+        "xml" => "application/xml",
         "md" => "text/markdown",
+        "rtf" => "application/rtf",
         "json" => "application/json",
         "zip" => "application/zip",
         "gz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "rar" => "application/vnd.rar",
+        "7z" => "application/x-7z-compressed",
         "doc" => "application/msword",
         "docx" => {
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -149,6 +184,301 @@ pub fn mime_for_extension(name: &str) -> &'static str {
         }
         "apk" => "application/vnd.android.package-archive",
         _ => "application/octet-stream",
+    }
+}
+
+/// Default file extension for a MIME type (used when staging `content://` URIs
+/// whose DisplayName lacks an extension, so sites checking extensions accept them).
+pub fn extension_for_mime(mime: &str) -> &'static str {
+    let clean = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    match clean.as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/png" => "png",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
+        "image/svg+xml" => "svg",
+        "image/heic" => "heic",
+        "image/heif" => "heif",
+        "image/avif" => "avif",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "video/quicktime" => "mov",
+        "video/x-matroska" => "mkv",
+        "video/3gpp" => "3gp",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/ogg" => "ogg",
+        "audio/mp4" | "audio/x-m4a" => "m4a",
+        "audio/aac" => "aac",
+        "audio/flac" => "flac",
+        "application/pdf" => "pdf",
+        "text/plain" => "txt",
+        "text/csv" => "csv",
+        "text/html" => "html",
+        "text/markdown" => "md",
+        "application/json" => "json",
+        "application/zip" => "zip",
+        "application/gzip" => "gz",
+        "application/msword" => "doc",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.ms-excel" => "xls",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "application/vnd.ms-powerpoint" => "ppt",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+        "application/vnd.android.package-archive" => "apk",
+        _ => "",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadPromptPlan {
+    /// Normalized MIME types for internal matching/filtering.
+    pub mime_types: Vec<String>,
+    /// MIME types safe to pass to Android `OpenDocument` / `GetContent`.
+    /// Falls back to `["*/*"]` when unknown extensions or ambiguous mixes
+    /// would otherwise grey out valid files on Android/Samsung My Files.
+    pub android_picker_mimes: Vec<String>,
+    pub accepts_image: bool,
+    pub accepts_video: bool,
+    pub accepts_audio: bool,
+    pub accepts_any: bool,
+    pub offer_photo_picker: bool,
+    pub offer_camera: bool,
+    pub offer_video_capture: bool,
+    pub prefer_camera: bool,
+    pub is_multiple: bool,
+    pub is_folder: bool,
+}
+
+/// Normalizes `<input type="file" accept="...">` tokens coming from GeckoView.
+/// Unlike the old Kotlin `sanitizeMimeTypes` (which silently dropped `.jpg`,
+/// `.pdf`, `.webp`, etc. and broke uploads on many sites), this converts
+/// extension tokens to MIME types, strips `;charset=...` parameters, and keeps
+/// an Android-safe fallback so valid files are never greyed out.
+pub fn normalize_upload_mime_types(raw: &[String]) -> (Vec<String>, bool) {
+    let mut out = Vec::<String>::new();
+    let mut saw_unknown_ext = false;
+    let mut saw_wildcard = false;
+
+    let push_unique = |vec: &mut Vec<String>, val: String| {
+        if !vec.iter().any(|x| x == &val) {
+            vec.push(val);
+        }
+    };
+
+    for entry in raw {
+        // Some sites pass a single comma-separated string.
+        for token in entry.split(',') {
+            let clean = token
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if clean.is_empty() {
+                continue;
+            }
+            if clean == "*/*" || clean == "*" {
+                saw_wildcard = true;
+                push_unique(&mut out, "*/*".to_string());
+                continue;
+            }
+            if clean.starts_with('.') {
+                let guessed = mime_for_extension(&format!("x{clean}"));
+                if guessed == "application/octet-stream" {
+                    saw_unknown_ext = true;
+                } else {
+                    push_unique(&mut out, guessed.to_string());
+                }
+                continue;
+            }
+            if clean.contains('/') {
+                let mut parts = clean.splitn(2, '/');
+                let top = parts.next().unwrap_or("").trim();
+                let sub = parts.next().unwrap_or("").trim();
+                if !top.is_empty() && !sub.is_empty() {
+                    // Normalize non-standard aliases seen on web apps.
+                    let normalized = match (top, sub) {
+                        ("image", "jpg") => "image/jpeg".to_string(),
+                        ("application", "x-pdf") => "application/pdf".to_string(),
+                        ("audio", "mp3") => "audio/mpeg".to_string(),
+                        ("audio", "x-m4a") => "audio/mp4".to_string(),
+                        _ => format!("{top}/{sub}"),
+                    };
+                    push_unique(&mut out, normalized);
+                }
+            } else {
+                // Bare extension token without leading dot (rare).
+                let guessed = mime_for_extension(&format!("x.{clean}"));
+                if guessed != "application/octet-stream" {
+                    push_unique(&mut out, guessed.to_string());
+                } else {
+                    saw_unknown_ext = true;
+                }
+            }
+        }
+    }
+
+    if out.is_empty() || saw_wildcard {
+        return (vec!["*/*".to_string()], true);
+    }
+    // If the site listed an unknown extension alongside known ones (e.g. ".heic,.custom"),
+    // Android's picker must allow */* so the user can actually pick that file.
+    (out, saw_unknown_ext)
+}
+
+/// Computes what picker options to show for a GeckoView `FilePrompt`.
+/// `prompt_type`: 0 = SINGLE, 1 = MULTIPLE, 2 = FOLDER (matching GeckoView).
+/// `capture`: 0 = NONE, >0 = camera/camcorder/mic requested.
+pub fn classify_upload_prompt(raw_mimes: &[String], capture: i32, prompt_type: i32) -> UploadPromptPlan {
+    let (mimes, needs_any_fallback) = normalize_upload_mime_types(raw_mimes);
+    let accepts_any = needs_any_fallback || mimes.iter().any(|m| m == "*/*");
+    let accepts_image = accepts_any || mimes.iter().any(|m| m.starts_with("image/"));
+    let accepts_video = accepts_any || mimes.iter().any(|m| m.starts_with("video/"));
+    let accepts_audio = accepts_any || mimes.iter().any(|m| m.starts_with("audio/"));
+
+    // For Android OpenDocument, specific non-media mixes (e.g. image/svg+xml,
+    // application/json, .md) often grey out real files in Samsung My Files
+    // or Downloads providers whose MIME is octet-stream. Use */* when ambiguous
+    // or when multiple non-wildcard types are mixed.
+    let only_broad_media = mimes.len() == 1
+        && matches!(mimes[0].as_str(), "image/*" | "video/*" | "audio/*");
+    let android_picker_mimes = if accepts_any || !only_broad_media && mimes.len() > 1 {
+        vec!["*/*".to_string()]
+    } else if only_broad_media || mimes.len() == 1 {
+        mimes.clone()
+    } else {
+        vec!["*/*".to_string()]
+    };
+
+    let offer_photo_picker = prompt_type != 2 && (accepts_image || accepts_video);
+    let offer_camera = prompt_type != 2 && accepts_image;
+    let offer_video_capture = prompt_type != 2 && accepts_video;
+    let prefer_camera = capture > 0 && (accepts_image || accepts_video);
+
+    UploadPromptPlan {
+        mime_types: mimes,
+        android_picker_mimes,
+        accepts_image,
+        accepts_video,
+        accepts_audio,
+        accepts_any,
+        offer_photo_picker,
+        offer_camera,
+        offer_video_capture,
+        prefer_camera,
+        is_multiple: prompt_type == 1,
+        is_folder: prompt_type == 2,
+    }
+}
+
+/// Sanitizes an uploaded filename (strips directory segments, control chars,
+/// and appends a matching extension from `mime` when missing).
+pub fn sanitize_upload_filename(raw_name: &str, mime: &str) -> String {
+    let base = raw_name
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut name = cleaned.trim().trim_matches('.').to_string();
+    if name.is_empty() {
+        name = "upload".to_string();
+    }
+    if name.len() > 140 {
+        if let Some(dot) = name.rfind('.') {
+            let ext = &name[dot..];
+            let keep = 140usize.saturating_sub(ext.len()).max(1);
+            let stem: String = name[..dot].chars().take(keep).collect();
+            name = format!("{stem}{ext}");
+        } else {
+            name = name.chars().take(140).collect();
+        }
+    }
+    let has_ext = name
+        .rfind('.')
+        .map(|i| i > 0 && i + 1 < name.len())
+        .unwrap_or(false);
+    if !has_ext {
+        let ext = extension_for_mime(mime);
+        if !ext.is_empty() {
+            name.push('.');
+            name.push_str(ext);
+        }
+    }
+    name
+}
+
+/// Extracts a filesystem path from pasted text (first non-empty line, one pair
+/// of surrounding quotes stripped, `file://` decoded to path). Returns `None`
+/// for `content://` URIs and non-path strings.
+pub fn extract_paste_path_text(raw: &str) -> Option<String> {
+    let mut t = raw
+        .lines()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty())?
+        .to_string();
+    if t.len() >= 2 {
+        let first = t.as_bytes()[0];
+        let last = t.as_bytes()[t.len() - 1];
+        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
+            t = t[1..t.len() - 1].trim().to_string();
+        }
+    }
+    if t.starts_with("content://") {
+        return None;
+    }
+    if let Some(rest) = t.strip_prefix("file://") {
+        let rest = rest.strip_prefix("localhost/").unwrap_or(rest);
+        let decoded = percent_decode_utf8(rest);
+        return if decoded.starts_with('/') {
+            Some(decoded)
+        } else {
+            Some(format!("/{decoded}"))
+        };
+    }
+    if t.starts_with('/') {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -414,5 +744,46 @@ mod tests {
         assert_eq!(missing["errorKind"], "not_found");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upload_mime_normalization_handles_extensions_and_aliases() {
+        let (m, fb) = normalize_upload_mime_types(&[
+            ".jpg".to_string(),
+            ".png".to_string(),
+            "image/jpeg;charset=utf-8".to_string(),
+            "image/jpg".to_string(),
+        ]);
+        assert!(!fb);
+        assert_eq!(m, vec!["image/jpeg", "image/png"]);
+
+        let (m2, fb2) = normalize_upload_mime_types(&[".pdf".to_string(), ".unknownxyz".to_string()]);
+        assert!(fb2);
+        assert_eq!(m2, vec!["application/pdf"]);
+
+        let plan = classify_upload_prompt(&["image/png".to_string(), ".webp".to_string()], 1, 1);
+        assert!(plan.offer_photo_picker);
+        assert!(plan.offer_camera);
+        assert!(plan.prefer_camera);
+        assert!(plan.is_multiple);
+        assert_eq!(plan.android_picker_mimes, vec!["*/*"]);
+
+        let single_img = classify_upload_prompt(&["image/*".to_string()], 0, 0);
+        assert_eq!(single_img.android_picker_mimes, vec!["image/*"]);
+        assert!(single_img.offer_photo_picker);
+        assert!(!single_img.prefer_camera);
+    }
+
+    #[test]
+    fn sanitize_filename_and_extension_fallback() {
+        assert_eq!(sanitize_upload_filename("../evil/photo:1.jpg", "image/jpeg"), "photo_1.jpg");
+        assert_eq!(sanitize_upload_filename("image_123", "image/webp"), "image_123.webp");
+        assert_eq!(sanitize_upload_filename("", "video/mp4"), "upload.mp4");
+        assert_eq!(effective_entry_mime("pic.HEIC", "application/octet-stream"), "image/heic");
+        assert_eq!(
+            extract_paste_path_text("  \"file:///storage/emulated/0/My%20File.png\"\n"),
+            Some("/storage/emulated/0/My File.png".to_string())
+        );
+        assert_eq!(extract_paste_path_text("content://media/picker/1"), None);
     }
 }

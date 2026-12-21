@@ -538,20 +538,44 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
 
                 var leftReserve = cutoutInsets.left
                 var rightReserve = cutoutInsets.right
-                for (rect in captionRects) {
-                    if (rect.isEmpty) continue
-                    // Ignore malformed full-width/central caption rects that would squeeze the tab strip to 0 width
-                    if (rect.width() >= (viewWidth * 0.65f).toInt()) continue
-                    if (rect.left <= (viewWidth * 0.25f).toInt() && rect.right < viewWidth / 2) {
-                        leftReserve = maxOf(leftReserve, rect.right)
-                    } else if (rect.right >= (viewWidth * 0.75f).toInt() && rect.left > viewWidth / 2) {
-                        rightReserve = maxOf(rightReserve, viewWidth - rect.left)
+                val fallbackRight = dpToPx(136)
+                if (com.dextop.rust.RustCore.available) {
+                    val rectsJson = org.json.JSONArray()
+                    for (rect in captionRects) {
+                        rectsJson.put(
+                            org.json.JSONObject()
+                                .put("left", rect.left)
+                                .put("top", rect.top)
+                                .put("right", rect.right)
+                                .put("bottom", rect.bottom)
+                        )
                     }
-                }
-
-                // Fallback margin on right if a DeX skin doesn't report caption button bounding rects
-                if (captionRects.isEmpty() || rightReserve == 0) {
-                    rightReserve = maxOf(rightReserve, dpToPx(136))
+                    val reserves = com.dextop.rust.RustCore.callOrNull(
+                        "dex.computeCaptionReserves",
+                        org.json.JSONObject()
+                            .put("viewWidth", viewWidth)
+                            .put("cutoutLeft", cutoutInsets.left)
+                            .put("cutoutRight", cutoutInsets.right)
+                            .put("rects", rectsJson)
+                            .put("fallbackRightPx", fallbackRight)
+                    )
+                    if (reserves != null) {
+                        leftReserve = reserves.optInt("left", leftReserve)
+                        rightReserve = reserves.optInt("right", rightReserve)
+                    }
+                } else {
+                    for (rect in captionRects) {
+                        if (rect.isEmpty) continue
+                        if (rect.width() >= (viewWidth * 0.65f).toInt()) continue
+                        if (rect.left <= (viewWidth * 0.25f).toInt() && rect.right < viewWidth / 2) {
+                            leftReserve = maxOf(leftReserve, rect.right)
+                        } else if (rect.right >= (viewWidth * 0.75f).toInt() && rect.left > viewWidth / 2) {
+                            rightReserve = maxOf(rightReserve, viewWidth - rect.left)
+                        }
+                    }
+                    if (captionRects.isEmpty() || rightReserve == 0) {
+                        rightReserve = maxOf(rightReserve, fallbackRight)
+                    }
                 }
 
                 val stripParams = binding.tabStripRow.layoutParams
@@ -600,7 +624,10 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
 
     private val captionActionButtons: List<View> by lazy {
         listOf(
+            binding.dexModeBadge,
             binding.btnProfileSwitcher,
+            binding.btnPinnedScrollLeft,
+            binding.btnPinnedScrollRight,
             binding.btnTabScrollLeft,
             binding.btnTabScrollRight,
             binding.btnSearchTabs,
@@ -748,6 +775,17 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     }
 
     private fun extractUrlFromIntent(intent: Intent?): String? {
+        if (com.dextop.rust.RustCore.available) {
+            val res = com.dextop.rust.RustCore.callOrNull(
+                "dex.extractHttpIntentUrl",
+                org.json.JSONObject()
+                    .put("action", intent?.action ?: org.json.JSONObject.NULL)
+                    .put("dataString", intent?.dataString ?: org.json.JSONObject.NULL)
+            )
+            if (res != null) {
+                return if (res.isNull("url")) null else res.optString("url").takeIf { it.isNotEmpty() }
+            }
+        }
         if (intent?.action == Intent.ACTION_VIEW) {
             val raw = intent.dataString?.trim()?.takeIf { it.isNotEmpty() } ?: return null
             if (raw.startsWith("http://", ignoreCase = true) ||
@@ -1212,10 +1250,29 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             layoutManager = LinearLayoutManager(this@BrowserActivity, LinearLayoutManager.HORIZONTAL, false)
             setHasFixedSize(true)
             adapter = bookmarksBarAdapter
+            // Enable desktop mouse-wheel horizontal scrolling on the bookmarks bar.
+            setOnGenericMotionListener { view, event ->
+                if (event.action == MotionEvent.ACTION_SCROLL) {
+                    val hDelta = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                    val vDelta = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                    val delta = if (hDelta != 0f) hDelta else -vDelta
+                    if (delta != 0f) {
+                        view.scrollBy((delta * dpToPx(72)).roundToInt(), 0)
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
         }
     }
 
     private fun setupToolbarControls() {
+        binding.dexModeBadge.setOnClickListener {
+            dexUiController.showDexModeDialog()
+        }
         binding.btnProfileSwitcher.setOnClickListener {
             profileUiController.showProfilesManagerDialog()
         }
@@ -1700,6 +1757,8 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             BrowserShortcut.TOGGLE_FULLSCREEN -> setFullscreen(!isFullscreen)
             BrowserShortcut.SEARCH_TABS -> showSearchTabsDialog()
             BrowserShortcut.NEW_WINDOW -> openNewDexWindow()
+            BrowserShortcut.TOGGLE_DESKTOP_MODE -> dexUiController.toggleDesktopModeFromUi()
+            BrowserShortcut.GO_HOME -> tabManager.loadInActiveTab(app.repository.homeUrl)
             BrowserShortcut.ESCAPE -> {
                 when {
                     binding.findBarContainer.visibility == View.VISIBLE -> closeFindBar()
@@ -2546,10 +2605,14 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     }
 
     private fun showShortcutsHelpDialog() {
-        val shortcutsText = """
+        val shortcutsText = if (com.dextop.rust.RustCore.available) {
+            com.dextop.rust.RustCore.callOrNull("dex.shortcutsHelpText")?.optString("text")
+        } else {
+            null
+        }.takeUnless { it.isNullOrBlank() } ?: """
             Tabs & Windows
             • Ctrl + T : New tab
-            • Ctrl + Shift + N : New private tab
+            • Ctrl + Shift + N / P : New private tab
             • Ctrl + N : New DeX window
             • Ctrl + W / Ctrl + F4 : Close tab
             • Ctrl + Shift + T : Reopen closed tab
@@ -2560,9 +2623,11 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             • Right-click / Long-press tab : Pin & close left/right tabs
 
             Navigation & View
-            • Ctrl + L / Alt + D / F6 : Focus address bar
+            • Ctrl + L / K / E / Alt + D / F6 : Focus address bar
             • Ctrl + R / F5 : Reload (Shift for hard reload)
             • Alt + Left / Alt + Right : Back / Forward
+            • Alt + Home : Home page
+            • Ctrl + Shift + M : Toggle Desktop / Mobile site
             • Ctrl + F : Find in page
             • Ctrl + + / Ctrl + - / Ctrl + 0 : Zoom
             • Ctrl + D : Bookmark page
@@ -2590,9 +2655,18 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             if (pinnedCount > 0) {
                 val rowWidth = binding.tabStripRow.width
                 if (rowWidth > 0) {
-                    // 40dp favicon-only tab + 2dp margins on each side.
-                    val contentWidth = pinnedCount * dpToPx(44)
-                    val targetWidth = minOf(contentWidth, (rowWidth * 0.5f).toInt())
+                    val perTabPx = dpToPx(44)
+                    val targetWidth = if (com.dextop.rust.RustCore.available) {
+                        com.dextop.rust.RustCore.callOrNull(
+                            "dex.computePinnedStripWidthPx",
+                            org.json.JSONObject()
+                                .put("rowWidthPx", rowWidth)
+                                .put("pinnedCount", pinnedCount)
+                                .put("perTabPx", perTabPx)
+                        )?.optInt("widthPx") ?: minOf(pinnedCount * perTabPx, (rowWidth * 0.5f).toInt())
+                    } else {
+                        minOf(pinnedCount * perTabPx, (rowWidth * 0.5f).toInt())
+                    }
                     val params = binding.pinnedTabStripRecycler.layoutParams
                     if (params.width != targetWidth) {
                         params.width = targetWidth
@@ -2603,6 +2677,26 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
 
         val recycler = binding.tabStripRecycler
+        if (::tabStripAdapter.isInitialized && recycler.width > 0 && resources.displayMetrics.density > 0f) {
+            val stripWidthDp = (recycler.width / resources.displayMetrics.density).toInt()
+            val regularCount = tabStripAdapter.currentList.size
+            if (regularCount > 0 && com.dextop.rust.RustCore.available) {
+                val widthDp = com.dextop.rust.RustCore.callOrNull(
+                    "dex.computeTabWidthDp",
+                    org.json.JSONObject()
+                        .put("stripWidthDp", stripWidthDp)
+                        .put("regularCount", regularCount)
+                )?.optInt("widthDp")
+                if (widthDp != null && widthDp > 0) {
+                    recycler.post {
+                        if (!isFinishing && !isDestroyed) {
+                            tabStripAdapter.setDynamicTabWidthDp(widthDp)
+                        }
+                    }
+                }
+            }
+        }
+
         val canLeft = recycler.canScrollHorizontally(-1)
         val canRight = recycler.canScrollHorizontally(1)
         val hasOverflow = canLeft || canRight
@@ -2614,14 +2708,15 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         binding.btnTabScrollLeft.alpha = if (canLeft) 1.0f else 0.35f
         binding.btnTabScrollRight.alpha = if (canRight) 1.0f else 0.35f
 
-        // Pinned strip scroll buttons: shown when pinned content is wider than
-        // the capped strip width (user can swipe or click to reveal overflow).
+        // Pinned strip scroll buttons: only shown when pinned content overflows
+        // the capped strip width (fixes arrows showing with 1-2 pinned tabs).
         if (::pinnedTabStripAdapter.isInitialized && pinnedTabStripAdapter.currentList.isNotEmpty()) {
             val pinnedRecycler = binding.pinnedTabStripRecycler
             val pinnedCanLeft = pinnedRecycler.canScrollHorizontally(-1)
             val pinnedCanRight = pinnedRecycler.canScrollHorizontally(1)
-            binding.btnPinnedScrollLeft.visibility = View.VISIBLE
-            binding.btnPinnedScrollRight.visibility = View.VISIBLE
+            val pinnedOverflow = pinnedCanLeft || pinnedCanRight
+            binding.btnPinnedScrollLeft.visibility = if (pinnedOverflow) View.VISIBLE else View.GONE
+            binding.btnPinnedScrollRight.visibility = if (pinnedOverflow) View.VISIBLE else View.GONE
             binding.btnPinnedScrollLeft.isEnabled = pinnedCanLeft
             binding.btnPinnedScrollRight.isEnabled = pinnedCanRight
             binding.btnPinnedScrollLeft.alpha = if (pinnedCanLeft) 1.0f else 0.35f

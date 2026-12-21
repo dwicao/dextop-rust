@@ -56,6 +56,12 @@
         "*://youtube.com/*",
         "*://*.youtube-nocookie.com/*"
       ],
+      "exclude_matches": [
+        "*://*.youtube.com/live_chat*",
+        "*://youtube.com/live_chat*",
+        "*://*.youtube.com/live_chat_replay*",
+        "*://youtube.com/live_chat_replay*"
+      ],
       "js": [
         "yt_scriptlets.js"
       ],

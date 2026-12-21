@@ -32,13 +32,17 @@
                 android:layout_height="22dp"
                 android:layout_marginEnd="6dp"
                 android:background="@drawable/bg_dex_badge"
+                android:clickable="true"
+                android:focusable="true"
                 android:gravity="center"
                 android:paddingStart="8dp"
                 android:paddingEnd="8dp"
+                android:pointerIcon="hand"
                 android:text="@string/dex_badge_active"
                 android:textColor="@color/dextop_accent"
                 android:textSize="11sp"
-                android:textStyle="bold" />
+                android:textStyle="bold"
+                android:tooltipText="DeX &amp; Viewport Mode" />
 
             <!-- Active Antidetect Profile & Proxy Switcher Pill -->
             <LinearLayout
@@ -53,6 +57,7 @@
                 android:orientation="horizontal"
                 android:paddingStart="7dp"
                 android:paddingEnd="8dp"
+                android:pointerIcon="hand"
                 android:tooltipText="Switch Stealth Profile &amp; Proxy">
 
                 <View
@@ -296,6 +301,7 @@
                     android:gravity="center"
                     android:paddingStart="6dp"
                     android:paddingEnd="6dp"
+                    android:pointerIcon="hand"
                     android:text="100%"
                     android:textColor="@color/dextop_text_secondary"
                     android:textSize="11sp"
@@ -326,6 +332,7 @@
                     android:orientation="horizontal"
                     android:paddingStart="7dp"
                     android:paddingEnd="8dp"
+                    android:pointerIcon="hand"
                     android:tooltipText="@string/adshield">
 
                     <ImageView

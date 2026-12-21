@@ -115,6 +115,27 @@ class TabManager(
     private val mediaHasVideoTabs = ConcurrentHashMap.newKeySet<String>()
     // Automatic reload retry counter for transient network errors (per tab).
     private val loadRetryAttempts = mutableMapOf<String, Int>()
+    // Batched native-block counter deltas so heavy tracker bursts don't copy
+    // the entire _tabs list and trigger RecyclerView DiffUtil per request.
+    private val pendingNativeBlockDeltas = ConcurrentHashMap<String, Int>()
+    private var nativeBlockFlushScheduled = false
+    private val nativeBlockFlushRunnable = Runnable {
+        nativeBlockFlushScheduled = false
+        if (pendingNativeBlockDeltas.isEmpty()) return@Runnable
+        val snapshot = HashMap<String, Int>(pendingNativeBlockDeltas.size)
+        val keys = pendingNativeBlockDeltas.keys.toList()
+        for (k in keys) {
+            val delta = pendingNativeBlockDeltas.remove(k) ?: continue
+            if (delta > 0) snapshot[k] = delta
+        }
+        if (snapshot.isEmpty()) return@Runnable
+        _tabs.update { list ->
+            list.map { tab ->
+                val d = snapshot[tab.id]
+                if (d != null && d > 0) tab.copy(nativeBlockedCount = tab.nativeBlockedCount + d) else tab
+            }
+        }
+    }
 
     private fun isTransientLoadError(error: WebRequestError): Boolean =
         error.code == WebRequestError.ERROR_OFFLINE ||
@@ -1475,6 +1496,9 @@ class TabManager(
 
     fun closeAllSessions() {
         persistHandler.removeCallbacks(persistRunnable)
+        persistHandler.removeCallbacks(nativeBlockFlushRunnable)
+        nativeBlockFlushScheduled = false
+        pendingNativeBlockDeltas.clear()
         tabScope.cancel()
         loadRetryAttempts.clear()
         // TabManager is per-Activity; release its persist thread instead of leaking
@@ -2062,7 +2086,11 @@ class TabManager(
                         )
                     }
                 }
-                updateTab(tabId) { it.copy(nativeBlockedCount = it.nativeBlockedCount + 1) }
+                pendingNativeBlockDeltas.merge(tabId, 1) { old, one -> old + one }
+                if (!nativeBlockFlushScheduled) {
+                    nativeBlockFlushScheduled = true
+                    persistHandler.postDelayed(nativeBlockFlushRunnable, 250L)
+                }
             }
         }
     }

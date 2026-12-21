@@ -33,6 +33,18 @@ class TabStripAdapter(
     var isDragging: Boolean = false
         private set
 
+    private var dynamicTabWidthDp: Int = 172
+
+    fun setDynamicTabWidthDp(widthDp: Int) {
+        val clamped = widthDp.coerceIn(112, 208)
+        if (clamped != dynamicTabWidthDp) {
+            dynamicTabWidthDp = clamped
+            if (itemCount > 0) {
+                notifyItemRangeChanged(0, itemCount)
+            }
+        }
+    }
+
     // Set when a swap actually happened during the current/last drag.
     private var dragHadSwap: Boolean = false
 
@@ -253,7 +265,7 @@ class TabStripAdapter(
             // Pinned tabs are favicon-only (Chrome-style): 40dp wide, no title,
             // no pin/close affordances. The pinned state stays in the a11y
             // label and the context menu.
-            val targetWidth = ((if (item.isPinned) 40 else 172) * density).roundToInt()
+            val targetWidth = ((if (item.isPinned) 40 else dynamicTabWidthDp) * density).roundToInt()
             if (binding.tabItemRoot.layoutParams.width != targetWidth) {
                 binding.tabItemRoot.layoutParams = binding.tabItemRoot.layoutParams.apply {
                     width = targetWidth

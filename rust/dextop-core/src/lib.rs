@@ -17,6 +17,7 @@ pub mod http_io;
 pub mod logging;
 pub mod mcp;
 pub mod mcp_listener;
+pub mod perf;
 pub mod upcall;
 pub mod profile;
 pub mod proxy_listener;
@@ -35,7 +36,7 @@ pub mod url_resolver;
 pub mod url_rewriter;
 pub mod workspace;
 
-pub const CORE_VERSION: &str = "1.11.2";
+pub const CORE_VERSION: &str = "1.12.0";
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -394,6 +395,46 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             let dest = files::import_to_cache(&path, &cache_dir)?;
             Ok(json!({"path": dest}))
         }
+        "files.normalizeUploadMimes" => {
+            let raw = arg_str_vec(args, "mimeTypes");
+            let (mimes, fallback_any) = files::normalize_upload_mime_types(&raw);
+            Ok(json!({"mimeTypes": mimes, "fallbackAny": fallback_any}))
+        }
+        "files.classifyUploadPrompt" => {
+            let raw = arg_str_vec(args, "mimeTypes");
+            let capture = arg_i64_default(args, "capture", 0) as i32;
+            let prompt_type = arg_i64_default(args, "promptType", 0) as i32;
+            let plan = files::classify_upload_prompt(&raw, capture, prompt_type);
+            Ok(serde_json::to_value(plan).unwrap_or_else(|_| json!({})))
+        }
+        "files.sanitizeUploadFilename" => {
+            let name = arg_opt_str(args, "name").unwrap_or_default();
+            let mime = arg_opt_str(args, "mime").unwrap_or_default();
+            Ok(json!({"name": files::sanitize_upload_filename(&name, &mime)}))
+        }
+        "files.extractPastePath" => {
+            let text = arg_opt_str(args, "text").unwrap_or_default();
+            Ok(json!({"path": opt_str_value(files::extract_paste_path_text(&text))}))
+        }
+        "files.extensionForMime" => {
+            let mime = arg_opt_str(args, "mime").unwrap_or_default();
+            Ok(json!({"ext": files::extension_for_mime(&mime)}))
+        }
+        "files.mimeForExtension" => {
+            let name = arg_opt_str(args, "name").unwrap_or_default();
+            Ok(json!({"mime": files::mime_for_extension(&name)}))
+        }
+        "perf.classifyPage" => {
+            let url = arg_opt_str(args, "url").unwrap_or_default();
+            let is_top = arg_bool(args, "isTopFrame");
+            let policy = perf::classify_page(&url, is_top);
+            Ok(serde_json::to_value(policy).unwrap_or_else(|_| json!({})))
+        }
+        "perf.extensionConfig" => Ok(perf::extension_perf_config_json()),
+        "perf.geckoPrefs" => {
+            let prefs = perf::gecko_perf_prefs();
+            Ok(json!({"prefs": prefs}))
+        }
         "store.read" => {
             let name = arg_str(args, "name")?;
             Ok(json!({"json": store::doc_read(&name)?}))
@@ -713,6 +754,62 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 )
                 .map(|s| s.to_string())
             )
+        })),
+        "dex.shouldUseBottomOmnibox" => Ok(json!({
+            "result": dex::should_use_bottom_omnibox(
+                arg_bool(args, "forced"),
+                arg_bool(args, "hideAllChrome"),
+                arg_bool(args, "isInCaptionBarMode"),
+                arg_bool(args, "effectiveDesktopLayout"),
+                arg_bool(args, "isPortrait"),
+            )
+        })),
+        "dex.computeCaptionReserves" => {
+            let raw_rects = args
+                .get("rects")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let rects: Vec<(i64, i64, i64, i64)> = raw_rects
+                .iter()
+                .filter_map(|r| {
+                    let l = r.get("left")?.as_i64()?;
+                    let t = r.get("top")?.as_i64()?;
+                    let ri = r.get("right")?.as_i64()?;
+                    let b = r.get("bottom")?.as_i64()?;
+                    Some((l, t, ri, b))
+                })
+                .collect();
+            let (left, right) = dex::compute_caption_reserves(
+                arg_i64_default(args, "viewWidth", 0),
+                arg_i64_default(args, "cutoutLeft", 0),
+                arg_i64_default(args, "cutoutRight", 0),
+                &rects,
+                arg_i64_default(args, "fallbackRightPx", 0),
+            );
+            Ok(json!({"left": left, "right": right}))
+        }
+        "dex.computeTabWidthDp" => Ok(json!({
+            "widthDp": dex::compute_tab_width_dp(
+                arg_i64_default(args, "stripWidthDp", 0),
+                arg_i64_default(args, "regularCount", 0),
+            )
+        })),
+        "dex.computePinnedStripWidthPx" => Ok(json!({
+            "widthPx": dex::compute_pinned_strip_width_px(
+                arg_i64_default(args, "rowWidthPx", 0),
+                arg_i64_default(args, "pinnedCount", 0),
+                arg_i64_default(args, "perTabPx", 0),
+            )
+        })),
+        "dex.extractHttpIntentUrl" => Ok(json!({
+            "url": opt_str_value(dex::extract_http_intent_url(
+                arg_opt_str(args, "action").as_deref(),
+                arg_opt_str(args, "dataString").as_deref(),
+            ))
+        })),
+        "dex.shortcutsHelpText" => Ok(json!({
+            "text": dex::format_shortcuts_help()
         })),
 
         // MCP protocol
