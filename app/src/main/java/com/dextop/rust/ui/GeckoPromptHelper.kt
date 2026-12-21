@@ -148,13 +148,12 @@ class GeckoPromptHelper(
 
     private val takePictureLauncher: ActivityResultLauncher<Uri> =
         activity.registerForActivityResult(ActivityResultContracts.TakePicture()) { saved: Boolean ->
-            val capUri = pendingCaptureUri
             val capFile = pendingCaptureFile
             pendingCaptureUri = null
             pendingCaptureFile = null
-            WebDebugLogger.log("FILEPROMPT", "camera picture saved=$saved uri=$capUri")
-            if (saved && capUri != null) {
-                completePickedUris(listOf(capUri), tryPersist = false, alreadyStaged = true)
+            WebDebugLogger.log("FILEPROMPT", "camera picture saved=$saved file=${capFile?.name}")
+            if (saved && capFile != null && capFile.exists() && capFile.length() > 0L) {
+                completePickedUris(listOf(Uri.fromFile(capFile)), tryPersist = false, alreadyStaged = true)
             } else {
                 runCatching { capFile?.delete() }
                 completePickedUris(emptyList(), tryPersist = false)
@@ -163,13 +162,12 @@ class GeckoPromptHelper(
 
     private val captureVideoLauncher: ActivityResultLauncher<Uri> =
         activity.registerForActivityResult(ActivityResultContracts.CaptureVideo()) { saved: Boolean ->
-            val capUri = pendingCaptureUri
             val capFile = pendingCaptureFile
             pendingCaptureUri = null
             pendingCaptureFile = null
-            WebDebugLogger.log("FILEPROMPT", "camera video saved=$saved uri=$capUri")
-            if (saved && capUri != null) {
-                completePickedUris(listOf(capUri), tryPersist = false, alreadyStaged = true)
+            WebDebugLogger.log("FILEPROMPT", "camera video saved=$saved file=${capFile?.name}")
+            if (saved && capFile != null && capFile.exists() && capFile.length() > 0L) {
+                completePickedUris(listOf(Uri.fromFile(capFile)), tryPersist = false, alreadyStaged = true)
             } else {
                 runCatching { capFile?.delete() }
                 completePickedUris(emptyList(), tryPersist = false)
@@ -513,7 +511,11 @@ class GeckoPromptHelper(
 
     private fun classifyUploadPrompt(prompt: GeckoSession.PromptDelegate.FilePrompt): UploadPromptPlan {
         val rawMimes = prompt.mimeTypes?.toList().orEmpty()
-        val promptTypeCode = if (prompt.type == GeckoSession.PromptDelegate.FilePrompt.Type.MULTIPLE) 1 else 0
+        val promptTypeCode = when (prompt.type) {
+            GeckoSession.PromptDelegate.FilePrompt.Type.MULTIPLE -> 1
+            GeckoSession.PromptDelegate.FilePrompt.Type.FOLDER -> 2
+            else -> 0
+        }
         val captureCode = if (prompt.capture != GeckoSession.PromptDelegate.FilePrompt.Capture.NONE) 1 else 0
         if (RustCore.available) {
             val res = RustCore.callOrNull(
@@ -625,6 +627,10 @@ class GeckoPromptHelper(
             runCatching { result.complete(prompt.dismiss()) }
             return
         }
+        WebDebugLogger.log(
+            "FILEPROMPT",
+            "confirming ${uris.size} uri(s): ${uris.joinToString(",") { "${it.scheme}:${it.path?.substringAfterLast('/') ?: it.lastPathSegment}" }}"
+        )
         val confirmed = runCatching {
             if (uris.size == 1) {
                 prompt.confirm(activity, uris[0])
@@ -641,8 +647,8 @@ class GeckoPromptHelper(
     }
 
     private fun stageContentUriIfPossible(uri: Uri): Uri? {
+        if (uri.scheme == "file") return uri
         if (uri.scheme != "content") return null
-        if (uri.authority == "${activity.packageName}.fileprovider") return uri
         val resolver = activity.contentResolver
         val rawMime = runCatching { resolver.getType(uri) }.getOrNull().orEmpty()
         var displayName = ""
@@ -669,6 +675,7 @@ class GeckoPromptHelper(
         }
         if (reportedSize > MAX_STAGE_BYTES) {
             // Very large video/archive: avoid duplicating hundreds of MB into cache.
+            WebDebugLogger.log("FILEPROMPT", "skip staging large file bytes=$reportedSize uri=$uri")
             return null
         }
         val safeName = sanitizeUploadFilename(
@@ -687,7 +694,10 @@ class GeckoPromptHelper(
                 dest = File(importDir, "$stem-$idx$ext")
                 idx++
             }
-            val input = resolver.openInputStream(uri) ?: return null
+            val input = resolver.openInputStream(uri) ?: run {
+                WebDebugLogger.log("FILEPROMPT", "openInputStream returned null for $uri")
+                return null
+            }
             var total = 0L
             input.use { src ->
                 dest.outputStream().use { out ->
@@ -706,9 +716,18 @@ class GeckoPromptHelper(
             }
             if (total == 0L) {
                 runCatching { dest.delete() }
+                WebDebugLogger.log("FILEPROMPT", "staged file empty (0 bytes) for $uri")
                 return null
             }
-            FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", dest)
+            // CRITICAL: GeckoView's FilePrompt.confirm() only resolves:
+            //   1) file:// URIs directly via uri.getPath()
+            //   2) content:// URIs with a _data column (which FileProvider lacks!)
+            //   3) com.android.externalstorage.documents tree/doc URIs
+            // Returning Uri.fromFile(dest) avoids silent null resolution in
+            // IntentUtils.resolveContentUri() and works reliably across all
+            // Android pickers (Photo Picker, SAF, Downloads, Gallery, cloud).
+            WebDebugLogger.log("FILEPROMPT", "staged $total bytes -> ${dest.name}")
+            Uri.fromFile(dest)
         }.onFailure { err ->
             WebDebugLogger.log("FILEPROMPT", "stageContentUri failed for $uri: ${err.message}")
         }.getOrNull()
@@ -943,16 +962,12 @@ class GeckoPromptHelper(
                     .put("cacheDir", activity.cacheDir.absolutePath)
             )?.optString("path").orEmpty()
             if (imported.isEmpty()) continue
-            val uri = runCatching {
-                FileProvider.getUriForFile(
-                    activity,
-                    "${activity.packageName}.fileprovider",
-                    File(imported)
-                )
-            }.getOrNull()
-            if (uri != null) {
-                WebDebugLogger.log("FILEPROMPT", "paste resolved via direct path: $candidate")
-                return uri to null
+            val importedFile = File(imported)
+            if (importedFile.exists() && importedFile.isFile) {
+                WebDebugLogger.log("FILEPROMPT", "paste resolved via direct path: $candidate -> ${importedFile.name}")
+                // Use file:// so GeckoView FilePrompt.confirm() gets the path directly
+                // (FileProvider lacks the _data column IntentUtils.resolveContentUri queries).
+                return Uri.fromFile(importedFile) to null
             }
         }
         val message = when {
@@ -972,8 +987,8 @@ class GeckoPromptHelper(
         (activity as? BrowserActivity)?.restorePipAutoEnter()
     }
 
-    private fun launchPhotoPicker(plan: UploadPromptPlan) {
-        suppressPip()
+    private fun launchPhotoPicker(plan: UploadPromptPlan, alreadySuppressed: Boolean = false) {
+        if (!alreadySuppressed) suppressPip()
         val mediaType = when {
             plan.acceptsImage && plan.acceptsVideo -> ActivityResultContracts.PickVisualMedia.ImageAndVideo
             plan.acceptsImage -> ActivityResultContracts.PickVisualMedia.ImageOnly
@@ -989,12 +1004,12 @@ class GeckoPromptHelper(
             }
         }.onFailure { err ->
             WebDebugLogger.log("FILEPROMPT", "photo picker failed, falling back to system picker: ${err.message}")
-            launchSystemPicker(plan)
+            launchSystemPicker(plan, alreadySuppressed = true)
         }
     }
 
-    private fun launchCameraCapture(isVideo: Boolean) {
-        suppressPip()
+    private fun launchCameraCapture(isVideo: Boolean, alreadySuppressed: Boolean = false) {
+        if (!alreadySuppressed) suppressPip()
         val ext = if (isVideo) "mp4" else "jpg"
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val dir = File(activity.cacheDir, "picker-imports").apply { mkdirs() }
@@ -1003,7 +1018,6 @@ class GeckoPromptHelper(
             FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)
         }.getOrNull()
         if (uri == null) {
-            restorePip()
             Toast.makeText(activity, "Could not prepare camera capture", Toast.LENGTH_SHORT).show()
             completePickedUris(emptyList(), tryPersist = false)
             return
@@ -1020,15 +1034,14 @@ class GeckoPromptHelper(
             pendingCaptureFile = null
             pendingCaptureUri = null
             runCatching { file.delete() }
-            restorePip()
             WebDebugLogger.log("FILEPROMPT", "camera launch failed: ${err.message}")
             Toast.makeText(activity, "No camera app available", Toast.LENGTH_SHORT).show()
             completePickedUris(emptyList(), tryPersist = false)
         }
     }
 
-    private fun launchSystemPicker(plan: UploadPromptPlan) {
-        suppressPip()
+    private fun launchSystemPicker(plan: UploadPromptPlan, alreadySuppressed: Boolean = false) {
+        if (!alreadySuppressed) suppressPip()
         val mimes = plan.androidPickerMimes
         runCatching {
             if (plan.isMultiple) {
@@ -1045,7 +1058,6 @@ class GeckoPromptHelper(
                 getContentLauncher.launch(fallbackType)
             }
         }.onFailure { err ->
-            restorePip()
             WebDebugLogger.log("FILEPROMPT", "system launch failed: ${err.message}")
             Toast.makeText(activity, "Could not open file picker", Toast.LENGTH_SHORT).show()
             completePickedUris(emptyList(), tryPersist = false)
@@ -1058,10 +1070,10 @@ class GeckoPromptHelper(
     ) {
         val options = mutableListOf<Pair<String, () -> Unit>>()
         if (plan.preferCamera && plan.offerCamera) {
-            options.add("Take Photo" to { launchCameraCapture(isVideo = false) })
+            options.add("Take Photo" to { launchCameraCapture(isVideo = false, alreadySuppressed = true) })
         }
         if (plan.preferCamera && plan.offerVideoCapture) {
-            options.add("Record Video" to { launchCameraCapture(isVideo = true) })
+            options.add("Record Video" to { launchCameraCapture(isVideo = true, alreadySuppressed = true) })
         }
         if (plan.offerPhotoPicker) {
             val label = when {
@@ -1069,16 +1081,16 @@ class GeckoPromptHelper(
                 plan.acceptsImage -> "Photos"
                 else -> "Videos"
             }
-            options.add(label to { launchPhotoPicker(plan) })
+            options.add(label to { launchPhotoPicker(plan, alreadySuppressed = true) })
         }
-        options.add("Browse Files (System Picker)" to { launchSystemPicker(plan) })
+        options.add("Browse Files (System Picker)" to { launchSystemPicker(plan, alreadySuppressed = true) })
         if (!plan.preferCamera && plan.offerCamera) {
-            options.add("Take Photo" to { launchCameraCapture(isVideo = false) })
+            options.add("Take Photo" to { launchCameraCapture(isVideo = false, alreadySuppressed = true) })
         }
         if (!plan.preferCamera && plan.offerVideoCapture) {
-            options.add("Record Video" to { launchCameraCapture(isVideo = true) })
+            options.add("Record Video" to { launchCameraCapture(isVideo = true, alreadySuppressed = true) })
         }
-        options.add("Folder / Paste Path" to { showInternalPicker(prompt, plan) })
+        options.add("Folder / Paste Path" to { showInternalPicker(prompt, plan, alreadySuppressed = true) })
 
         var handingOff = false
         val labels = options.map { it.first }.toTypedArray()
@@ -1090,9 +1102,11 @@ class GeckoPromptHelper(
                 options[which].second.invoke()
             }
             .setNegativeButton("Cancel") { _, _ ->
+                handingOff = true
                 completePickedUris(emptyList(), tryPersist = false)
             }
             .setOnCancelListener {
+                handingOff = true
                 completePickedUris(emptyList(), tryPersist = false)
             }
             .create()
@@ -1101,13 +1115,14 @@ class GeckoPromptHelper(
         }
         runCatching { dialog.show() }.onFailure { err ->
             WebDebugLogger.log("FILEPROMPT", "chooser show failed: ${err.message}")
-            launchSystemPicker(plan)
+            launchSystemPicker(plan, alreadySuppressed = true)
         }
     }
 
     private fun showInternalPicker(
         prompt: GeckoSession.PromptDelegate.FilePrompt,
-        plan: UploadPromptPlan
+        plan: UploadPromptPlan,
+        alreadySuppressed: Boolean = false
     ) {
         val mimeTypes = plan.mimeTypes
         val multiple = plan.isMultiple
@@ -1310,7 +1325,7 @@ class GeckoPromptHelper(
             .setNegativeButton("Cancel") { _, _ -> completeWith(emptyList()) }
             .setNeutralButton("System picker") { _, _ ->
                 handingOffToSystem = true
-                launchSystemPicker(plan)
+                launchSystemPicker(plan, alreadySuppressed = true)
             }
             .setOnCancelListener { completeWith(emptyList()) }
             .create()
@@ -1319,12 +1334,11 @@ class GeckoPromptHelper(
             if (!handingOffToSystem) restorePip()
         }
         refresh()
-        suppressPip()
+        if (!alreadySuppressed) suppressPip()
         runCatching { built.show() }.onFailure { err ->
             // Dialog never shown: no dismiss event will fire.
-            restorePip()
             WebDebugLogger.log("FILEPROMPT", "picker show failed: ${err.message}")
-            launchSystemPicker(plan)
+            launchSystemPicker(plan, alreadySuppressed = true)
         }
         if (grantedTreeUri() != null) {
             Thread {

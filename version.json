@@ -1,11 +1,11 @@
 {
-  "versionName": "1.12.0",
-  "versionCode": 21,
-  "tag": "v1.12.0",
+  "versionName": "1.12.1",
+  "versionCode": 22,
+  "tag": "v1.12.1",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.12.0/DextopRust-v1.12.0-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.12.0/DextopRust-v1.12.0-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.12.0/DextopRust-v1.12.0-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.12.0 — Heavy-page performance engine, reliable media uploads, Samsung DeX UX polish, and expanded Rust core. (1) New Rust perf module (dextop-core::perf): detects heavy chat SPAs (Gemini AI, AI Studio, ChatGPT, Claude, Perplexity, DeepSeek) and YouTube Live chat iframes, skips massive generic cosmetic CSS there (network adblocking + site-specific rules stay on), and injects CSS content-visibility: auto containment so offscreen chats skip layout/paint without deleting history; centralizes GeckoView cache/performance prefs (512MB disk / 128MB memory cache, content-visibility, background timer throttling, DOM notify batching). (2) WebExtension perf: excluded yt_scriptlets.js from /live_chat* iframes, skipped liveChatContinuation pruning in background.js, fast cached extractHost() parser, anti-FOUC restricted to top frames, Shorts MutationObserver disconnected on watch/live/chat pages, and 250ms IPC batching for blocked-event notifications (plus native block count batching in TabManager). (3) Media uploads fixed: Rust normalizes extension-based accept filters (.jpg/.webp/.heic/.pdf/etc.) with smart */* fallback so valid files are never greyed out; added Android Photo Picker, Camera/Video capture, ACTION_GET_CONTENT fallback, off-UI-thread content:// staging into FileProvider cache with sanitized filenames/extensions, and safe prompt.confirm error handling. (4) Samsung DeX UX: Rust-computed dynamic tab widths, caption reserves, pinned strip cap, and shortcut help; fixed pinned scroll arrows showing without overflow and missing caption-bar exclusion rects; added mouse-wheel scrolling on bookmarks bar, pointerIcon=hand hover cursors, clickable DeX badge, and Ctrl+K/Ctrl+E/Ctrl+Shift+P/Ctrl+Shift+M/Alt+Home shortcuts. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.12.1/DextopRust-v1.12.1-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.12.1/DextopRust-v1.12.1-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.12.1/DextopRust-v1.12.1-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.12.1 — Critical media upload fix for GeckoView 162. Root cause: GeckoView's FilePrompt.confirm() calls IntentUtils.resolveContentUri(), which only queries the legacy _data column; AndroidX FileProvider does not expose _data, so staged FileProvider content:// URIs silently resolved to null and uploads never started on Gemini and other sites. (1) Staged files, direct-path imports, and camera captures now pass file:// URIs (Uri.fromFile) straight to FilePrompt.confirm() — which GeckoSession reads directly via uri.getPath() across all pickers (Photos & Videos, System File Picker, Camera, and Paste Path). (2) Fixed the PiP auto-enter suppress counter leaking +1 on each chooser-to-picker handoff (and double-restore on Cancel). (3) Mapped FilePrompt.Type.FOLDER accurately and added detailed FILEPROMPT staging/confirm debug logging. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-21"
 }
