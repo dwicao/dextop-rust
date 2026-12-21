@@ -100,16 +100,20 @@ pub fn matches_domain_set(host: Option<&str>, domain_set: &HashSet<String>) -> b
     if host.trim().is_empty() || domain_set.is_empty() {
         return false;
     }
-    let mut candidate = host.to_lowercase().trim_end_matches('.').to_string();
+    // One lowercase copy, then walk label suffixes as borrowed slices
+    // instead of allocating a fresh String per label.
+    let lowered = host.to_lowercase();
+    let lowered = lowered.trim_end_matches('.');
+    let mut candidate: &str = lowered;
     loop {
         if candidate.is_empty() {
             return false;
         }
-        if domain_set.contains(&candidate) {
+        if domain_set.contains(candidate) {
             return true;
         }
         match candidate.find('.') {
-            Some(idx) => candidate = candidate[idx + 1..].to_string(),
+            Some(idx) => candidate = &candidate[idx + 1..],
             None => return false,
         }
     }
@@ -135,8 +139,14 @@ pub fn is_youtube_host(host: Option<&str>) -> bool {
     let Some(clean) = normalize_host(host) else {
         return false;
     };
-    let set: HashSet<String> = YOUTUBE_HOSTS.iter().map(|s| s.to_string()).collect();
-    matches_domain_set(Some(&clean), &set)
+    // Direct slice check against the static host list — no HashSet
+    // construction (and its per-host String allocations) per call.
+    YOUTUBE_HOSTS.iter().any(|domain| {
+        clean == *domain
+            || (clean.len() > domain.len()
+                && clean.ends_with(domain)
+                && clean.as_bytes()[clean.len() - domain.len() - 1] == b'.')
+    })
 }
 
 pub fn is_google_sign_in_host(host: Option<&str>) -> bool {

@@ -14,12 +14,8 @@ import org.json.JSONObject
 object AdblockRuleMatcher {
 
     fun normalizeHost(rawInput: String?): String? {
-        if (!RustCore.available) return null
-        return RustCore.callNullableString(
-            "adblock.normalizeHost",
-            JSONObject().put("input", rawInput ?: JSONObject.NULL),
-            "result"
-        )
+        if (!RustCore.available || rawInput == null) return null
+        return RustCore.nativeNormalizeHost(rawInput)
     }
 
     fun matchesDomainSet(host: String?, domainSet: Set<String>): Boolean {
@@ -48,11 +44,8 @@ object AdblockRuleMatcher {
     }
 
     fun isYoutubeHost(host: String?): Boolean {
-        if (!RustCore.available) return false
-        return RustCore.callBool(
-            "adblock.isYoutubeHost",
-            JSONObject().put("host", host ?: JSONObject.NULL)
-        )
+        if (!RustCore.available || host == null) return false
+        return RustCore.nativeIsYoutubeHost(host)
     }
 
     /**
@@ -61,28 +54,18 @@ object AdblockRuleMatcher {
      * such as `accounts.google.com.evil.com` are deliberately excluded.
      */
     fun isGoogleSignInHost(host: String?): Boolean {
-        if (!RustCore.available) return false
-        return RustCore.callBool(
-            "adblock.isGoogleSignInHost",
-            JSONObject().put("host", host ?: JSONObject.NULL)
-        )
+        if (!RustCore.available || host == null) return false
+        return RustCore.nativeIsGoogleSignInHost(host)
     }
 
     fun extractYoutubeShortsVideoId(rawUrl: String?): String? {
-        if (!RustCore.available) return null
-        return RustCore.callNullableString(
-            "adblock.extractYoutubeShortsVideoId",
-            JSONObject().put("url", rawUrl ?: JSONObject.NULL),
-            "result"
-        )
+        if (!RustCore.available || rawUrl == null) return null
+        return RustCore.nativeExtractYoutubeShortsVideoId(rawUrl)
     }
 
     fun isYoutubeShortsFeedUrl(rawUrl: String?): Boolean {
-        if (!RustCore.available) return false
-        return RustCore.callBool(
-            "adblock.isYoutubeShortsFeedUrl",
-            JSONObject().put("url", rawUrl ?: JSONObject.NULL)
-        )
+        if (!RustCore.available || rawUrl == null) return false
+        return RustCore.nativeIsYoutubeShortsFeedUrl(rawUrl)
     }
 
     fun estimateBytesSaved(resourceType: String?): Long {

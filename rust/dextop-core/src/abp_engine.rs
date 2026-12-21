@@ -58,12 +58,15 @@ struct OrderedSet {
 
 impl OrderedSet {
     fn insert(&mut self, value: &str) -> bool {
-        if self.set.insert(value.to_string()) {
-            self.vec.push(value.to_string());
-            true
-        } else {
-            false
+        // Check membership before allocating: duplicates (common in
+        // filter lists) used to pay for two throwaway Strings.
+        if self.set.contains(value) {
+            return false;
         }
+        let owned = value.to_string();
+        self.set.insert(owned.clone());
+        self.vec.push(owned);
+        true
     }
     fn contains(&self, value: &str) -> bool {
         self.set.contains(value)

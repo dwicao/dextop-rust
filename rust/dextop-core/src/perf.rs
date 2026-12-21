@@ -122,7 +122,13 @@ fn split_url_host_path(raw_url: &str) -> (String, String) {
 }
 
 fn host_matches(host: &str, domain: &str) -> bool {
-    host == domain || host.ends_with(&format!(".{domain}"))
+    // Allocation-free suffix check: exact match, or a `.`-separated
+    // subdomain of `domain`. (Previously allocated a `format!`t String
+    // on every call, per candidate host.)
+    host == domain
+        || (host.len() > domain.len()
+            && host.ends_with(domain)
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
 }
 
 pub fn is_youtube_host(host: &str) -> bool {

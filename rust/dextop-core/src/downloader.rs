@@ -14,7 +14,7 @@ use crate::download_planner::{
     RedirectDecision, DEFAULT_MAX_CONNECTIONS, MIN_CHUNK_SIZE_BYTES,
 };
 use crate::http_io::{parse_url, resolve_first, wrap_tls, AnyStream, LineRead, LineReader};
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -143,12 +143,12 @@ pub struct Job {
 // Plain AtomicBool alias kept local to avoid a second import group above.
 type AtomicBool2 = std::sync::atomic::AtomicBool;
 
-static JOBS: Mutex<Option<HashMap<i64, Arc<Job>>>> = Mutex::new(None);
+static JOBS: Mutex<Option<FxHashMap<i64, Arc<Job>>>> = Mutex::new(None);
 
-fn with_jobs<R>(f: impl FnOnce(&mut HashMap<i64, Arc<Job>>) -> R) -> R {
+fn with_jobs<R>(f: impl FnOnce(&mut FxHashMap<i64, Arc<Job>>) -> R) -> R {
     let mut g = JOBS.lock().unwrap();
     if g.is_none() {
-        *g = Some(HashMap::new());
+        *g = Some(FxHashMap::default());
     }
     f(g.as_mut().unwrap())
 }

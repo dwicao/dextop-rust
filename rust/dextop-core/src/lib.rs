@@ -36,7 +36,7 @@ pub mod url_resolver;
 pub mod url_rewriter;
 pub mod workspace;
 
-pub const CORE_VERSION: &str = "1.14.5";
+pub const CORE_VERSION: &str = "1.15.0";
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -168,9 +168,10 @@ fn opt_str_value(v: Option<String>) -> Value {
 
 // --- PiecePicker registry -------------------------------------------------------
 
-fn pickers() -> &'static Mutex<HashMap<i64, Arc<PiecePicker>>> {
-    static PICKERS: OnceLock<Mutex<HashMap<i64, Arc<PiecePicker>>>> = OnceLock::new();
-    PICKERS.get_or_init(|| Mutex::new(HashMap::new()))
+fn pickers() -> &'static Mutex<rustc_hash::FxHashMap<i64, Arc<PiecePicker>>> {
+    static PICKERS: OnceLock<Mutex<rustc_hash::FxHashMap<i64, Arc<PiecePicker>>>> =
+        OnceLock::new();
+    PICKERS.get_or_init(|| Mutex::new(rustc_hash::FxHashMap::default()))
 }
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 
@@ -2858,6 +2859,129 @@ mod jni_bridge {
                 }
             };
             Ok(env.new_string(text)?.into_raw())
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+
+    // --- Typed fast paths (v1.15.0) -------------------------------------
+    // Single-string hot calls that used to pay full JSON round-trips
+    // (JSONObject build/serialize on the Kotlin side plus
+    // serde_json parse/Value tree on this side, per navigation and
+    // per adblock decision). Same pure functions as the JSON
+    // dispatch methods, minus the envelope. The JSON dispatcher
+    // stays for everything else.
+
+    /// `external fun nativeUrlRewriteDesktop(url: String): String`
+    #[allow(deprecated)]
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeUrlRewriteDesktop(
+        mut env: JNIEnv,
+        _this: JObject,
+        url: JString,
+    ) -> jstring {
+        env.with_env(|env| -> Result<jstring, jni::errors::Error> {
+            let text: String = env.get_string(&url)?.into();
+            let out = crate::url_rewriter::rewrite_to_desktop_if_needed(&text);
+            Ok(env.new_string(out)?.into_raw())
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+
+    /// `external fun nativeNormalizeHost(input: String): String?`
+    #[allow(deprecated)]
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeNormalizeHost(
+        mut env: JNIEnv,
+        _this: JObject,
+        input: JString,
+    ) -> jstring {
+        env.with_env(|env| -> Result<jstring, jni::errors::Error> {
+            let text: String = env.get_string(&input)?.into();
+            Ok(match crate::adblock::normalize_host(Some(&text)) {
+                Some(s) => env.new_string(s)?.into_raw(),
+                None => std::ptr::null_mut(),
+            })
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+
+    /// `external fun nativeIsYoutubeHost(host: String): Boolean`
+    #[allow(deprecated)]
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeIsYoutubeHost(
+        mut env: JNIEnv,
+        _this: JObject,
+        host: JString,
+    ) -> jni::sys::jboolean {
+        env.with_env(|env| -> Result<jni::sys::jboolean, jni::errors::Error> {
+            let text: String = env.get_string(&host)?.into();
+            Ok(
+                if crate::adblock::is_youtube_host(Some(&text)) {
+                    jni::sys::JNI_TRUE
+                } else {
+                    jni::sys::JNI_FALSE
+                },
+            )
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+
+    /// `external fun nativeIsGoogleSignInHost(host: String): Boolean`
+    #[allow(deprecated)]
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeIsGoogleSignInHost(
+        mut env: JNIEnv,
+        _this: JObject,
+        host: JString,
+    ) -> jni::sys::jboolean {
+        env.with_env(|env| -> Result<jni::sys::jboolean, jni::errors::Error> {
+            let text: String = env.get_string(&host)?.into();
+            Ok(
+                if crate::adblock::is_google_sign_in_host(Some(&text)) {
+                    jni::sys::JNI_TRUE
+                } else {
+                    jni::sys::JNI_FALSE
+                },
+            )
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+
+    /// `external fun nativeExtractYoutubeShortsVideoId(url: String): String?`
+    #[allow(deprecated)]
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeExtractYoutubeShortsVideoId(
+        mut env: JNIEnv,
+        _this: JObject,
+        url: JString,
+    ) -> jstring {
+        env.with_env(|env| -> Result<jstring, jni::errors::Error> {
+            let text: String = env.get_string(&url)?.into();
+            Ok(match crate::adblock::extract_youtube_shorts_video_id(Some(&text)) {
+                Some(s) => env.new_string(s)?.into_raw(),
+                None => std::ptr::null_mut(),
+            })
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+
+    /// `external fun nativeIsYoutubeShortsFeedUrl(url: String): Boolean`
+    #[allow(deprecated)]
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeIsYoutubeShortsFeedUrl(
+        mut env: JNIEnv,
+        _this: JObject,
+        url: JString,
+    ) -> jni::sys::jboolean {
+        env.with_env(|env| -> Result<jni::sys::jboolean, jni::errors::Error> {
+            let text: String = env.get_string(&url)?.into();
+            Ok(
+                if crate::adblock::is_youtube_shorts_feed_url(Some(&text)) {
+                    jni::sys::JNI_TRUE
+                } else {
+                    jni::sys::JNI_FALSE
+                },
+            )
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
     }

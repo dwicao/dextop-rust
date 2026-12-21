@@ -159,8 +159,15 @@ fn wikimedia_desktop_host(host: &str) -> Option<String> {
 }
 
 pub fn rewrite_to_desktop_if_needed(raw_url: &str) -> String {
-    let lower_prefix = raw_url.to_lowercase();
-    if !lower_prefix.starts_with("http://") && !lower_prefix.starts_with("https://") {
+    // Cheap prefix gate without lowercasing (and allocating a copy of)
+    // the whole URL on every navigation.
+    let is_http = raw_url
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"));
+    let is_https = raw_url
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    if !is_http && !is_https {
         return raw_url.to_string();
     }
     let Some(parsed) = parse_url(raw_url) else {

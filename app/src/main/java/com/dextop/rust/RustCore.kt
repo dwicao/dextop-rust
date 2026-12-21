@@ -41,6 +41,16 @@ object RustCore {
      */
     external fun nativeCallBinary(method: String, argsJson: String, payload: ByteArray?): ByteArray?
 
+    // Typed fast paths (v1.15.0): single-string hot calls that skip the
+    // JSON envelope entirely. Implementations in Rust are the same pure
+    // functions behind the corresponding JSON dispatch methods.
+    external fun nativeUrlRewriteDesktop(url: String): String
+    external fun nativeNormalizeHost(input: String): String?
+    external fun nativeIsYoutubeHost(host: String): Boolean
+    external fun nativeIsGoogleSignInHost(host: String): Boolean
+    external fun nativeExtractYoutubeShortsVideoId(url: String): String?
+    external fun nativeIsYoutubeShortsFeedUrl(url: String): Boolean
+
     /**
      * Registers the Kotlin MCP tool executor object for Rust listener
      * upcalls (`executeToolBlockingJson`). Pass null to clear.

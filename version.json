@@ -1,11 +1,11 @@
 {
-  "versionName": "1.14.5",
-  "versionCode": 30,
-  "tag": "v1.14.5",
+  "versionName": "1.15.0",
+  "versionCode": 31,
+  "tag": "v1.15.0",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.5/DextopRust-v1.14.5-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.5/DextopRust-v1.14.5-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.14.5/DextopRust-v1.14.5-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.14.5 — Fixed instant-pause inside Picture-in-Picture (PiP). (1) bg_play_fix.js now suppresses blur/pagehide/freeze lifecycle events while PiP is active and intercepts rogue HTMLMediaElement.prototype.pause() calls triggered by YouTube/web scripts during PiP transitions (logging blocked callers to PIP_PAUSE_BLOCKED in Web Debug Log). Explicit user pauses from PiP, notification, headset, or AudioFocus still pause immediately via onExternalPauseRequested -> dextop-pip-command. (2) PiP Play/Pause BroadcastReceiver now drives both the HTML5 <video> element directly and GeckoView's MediaSession + AudioFocus so tapping Play inside PiP always resumes reliably. (3) Guarded BrowserActivity.onStop() PiP-dismiss check with !isInPictureInPictureMode and re-asserted ensurePlayingTabSessionActive() on PiP entry. Signed with the standard AOSP testkey.",
-  "publishedAt": "2026-12-21"
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.0/DextopRust-v1.15.0-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.0/DextopRust-v1.15.0-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.0/DextopRust-v1.15.0-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.15.0 — Performance pass on the Rust/JNI core. (1) New typed JNI fast paths for the single-string hot calls (desktop URL rewrite per navigation, host normalization, YouTube/Google-sign-in host checks, Shorts detection) that skip the full JSON round-trip entirely; the JSON dispatcher is unchanged for everything else. (2) Allocation-free hot helpers: domain-set matching now walks borrowed label slices instead of allocating per label, is_youtube_host no longer builds a HashSet per call, heavy-page host matching no longer format!-allocates per candidate, URL rewrite no longer lowercases a copy of the whole URL, and ABP OrderedSet insertion no longer allocates for duplicates. (3) FxHash for the torrent PiecePicker registry and download job registry. (4) Release libdextop_core.so is now stripped for a smaller APK. Signed with the standard AOSP testkey.",
+  "publishedAt": "2026-12-22"
 }

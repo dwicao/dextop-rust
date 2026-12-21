@@ -1,7 +1,6 @@
 package com.dextop.rust.tabs
 
 import com.dextop.rust.RustCore
-import org.json.JSONObject
 
 /**
  * Rewrites known mobile-only hosts and query flags (e.g. m.youtube.com,
@@ -15,10 +14,8 @@ object DesktopUrlRewriter {
 
     fun rewriteToDesktopIfNeeded(rawUrl: String): String {
         if (!RustCore.available) return rawUrl
-        return RustCore.callString(
-            "url.rewriteDesktop",
-            JSONObject().put("url", rawUrl),
-            "url"
-        )
+        // Typed JNI fast path: runs on every navigation, so it must not
+        // pay a JSON round-trip (see RustCore.nativeUrlRewriteDesktop).
+        return RustCore.nativeUrlRewriteDesktop(rawUrl)
     }
 }
