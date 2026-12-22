@@ -34,8 +34,28 @@ const BLOCK_SIZE: usize = 16 * 1024;
 const MAX_REQUEST_LENGTH: usize = 128 * 1024;
 const MAX_MESSAGE_SIZE: usize = 2 * 1024 * 1024;
 const METADATA_PIECE_SIZE: usize = 16 * 1024;
-const MAX_OUTSTANDING_REQUESTS: usize = 8;
+const MAX_OUTSTANDING_REQUESTS: usize = 32;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Disconnect a peer that has sent nothing (not even a keepalive) for
+/// this long; a merely slow peer keeps resetting its own clock.
+const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+/// No piece block arrives within this window while requests are
+/// outstanding: reset the unfulfilled blocks for another try and
+/// count a stall (disconnect once the stall budget is spent).
+const BLOCK_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_STALL_RESETS: usize = 2;
+/// Metadata piece requests get the same treatment, shorter.
+const METADATA_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// fsync of touched files is throttled to this cadence (was: every
+/// piece, every handle). The resume path re-verifies pieces on disk,
+/// so a crash inside the window loses at most the un-synced tail,
+/// never marks corrupt data complete.
+const SYNC_INTERVAL: Duration = Duration::from_secs(5);
+/// Full bitfield rewrite+rename is throttled to this cadence and
+/// always forced on pause/complete/dispose.
+const BITFIELD_PERSIST_INTERVAL: Duration = Duration::from_secs(10);
+const MAX_KNOWN_ENDPOINTS: usize = 512;
+const ENDPOINT_MAX_FAILURES: usize = 20;
 const READ_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(90);
 
@@ -71,6 +91,12 @@ impl SessionState {
             SessionState::Error => "ERROR",
         }
     }
+}
+
+/// True when at least `window` has elapsed since `last` — the shared
+/// gate for throttled fsync and throttled bitfield persistence.
+fn throttle_elapsed(last: &Instant, window: Duration) -> bool {
+    last.elapsed() >= window
 }
 
 // --- rate limiter (port of the Kotlin token scheduler) ---------------------
@@ -118,6 +144,7 @@ pub struct FileStorage {
     torrent_dir: PathBuf,
     metainfo: TorrentMetainfo,
     handles: Mutex<HashMap<usize, std::fs::File>>,
+    last_sync: Mutex<Instant>,
 }
 
 impl FileStorage {
@@ -128,6 +155,7 @@ impl FileStorage {
             torrent_dir,
             metainfo,
             handles: Mutex::new(HashMap::new()),
+            last_sync: Mutex::new(Instant::now()),
         }
     }
 
@@ -190,6 +218,7 @@ impl FileStorage {
             ));
         }
         let mut written: i64 = 0;
+        let mut touched: Vec<usize> = Vec::new();
         for (index, entry) in self.metainfo.files.iter().enumerate() {
             let file_start = entry.offset;
             let file_end = entry.offset + entry.length;
@@ -210,13 +239,29 @@ impl FileStorage {
                 .write_all(&data[src_offset..src_offset + length])
                 .map_err(|e| format!("write failed: {e}"))?;
             written += length as i64;
+            touched.push(index);
         }
         if written != data.len() as i64 {
             return Err(format!("Piece write covered {written} bytes"));
         }
-        let handles = self.handles.lock().unwrap();
-        for h in handles.values() {
-            let _ = h.sync_data();
+        // Throttled sync of only the touched files. Previously every
+        // completed piece fsynced every open handle, which stalled the
+        // receiving peer thread for the duration of each sync.
+        let due = {
+            let mut last = self.last_sync.lock().unwrap();
+            if throttle_elapsed(&last, SYNC_INTERVAL) {
+                *last = Instant::now();
+                true
+            } else {
+                false
+            }
+        };
+        if due {
+            for index in touched {
+                if let Some(h) = self.handle_for(index) {
+                    let _ = h.sync_data();
+                }
+            }
         }
         Ok(())
     }
@@ -413,6 +458,7 @@ pub struct SessionInner {
     completion_events: AtomicU64,
     metadata_ready_events: AtomicU64,
     last_tracker_error: Mutex<String>,
+    last_bitfield_persist: Mutex<Instant>,
 }
 
 static SESSIONS: Mutex<Option<HashMap<String, Arc<SessionInner>>>> = Mutex::new(None);
@@ -530,6 +576,7 @@ pub fn create_session(args: CreateArgs) -> Result<String, String> {
         completion_events: AtomicU64::new(0),
         metadata_ready_events: AtomicU64::new(0),
         last_tracker_error: Mutex::new(String::new()),
+        last_bitfield_persist: Mutex::new(Instant::now()),
     });
     let _ = std::fs::create_dir_all(&session.root_dir);
     let holder = session.clone();
@@ -653,7 +700,18 @@ impl SessionInner {
         }
     }
 
-    fn persist_bitfield(&self) {
+    fn persist_bitfield(&self, force: bool) {
+        // Non-forced persists (per completed piece) are throttled:
+        // rewriting the whole bitfield file + rename for every piece
+        // was O(pieces^2) bytes of IO over a large torrent. Forced
+        // persists (pause/complete/dispose) always go through.
+        {
+            let mut last = self.last_bitfield_persist.lock().unwrap();
+            if !force && !throttle_elapsed(&last, BITFIELD_PERSIST_INTERVAL) {
+                return;
+            }
+            *last = Instant::now();
+        }
         let picker = match self.picker.lock().unwrap().clone() {
             Some(p) => p,
             None => return,
@@ -742,7 +800,7 @@ impl SessionInner {
             && self.files_confirmed.load(Ordering::SeqCst);
         self.bump_generation();
         self.close_all_peers();
-        self.persist_bitfield();
+        self.persist_bitfield(true);
         let meta_present = self.metainfo.lock().unwrap().is_some();
         let new_state = if !meta_present {
             SessionState::Paused
@@ -763,6 +821,7 @@ impl SessionInner {
         self.disposed.store(true, Ordering::SeqCst);
         self.bump_generation();
         self.close_all_peers();
+        self.persist_bitfield(true);
         if let Some(storage) = self.storage.lock().unwrap().clone() {
             storage.close();
         }
@@ -805,11 +864,15 @@ impl SessionInner {
 
     pub fn add_peer_endpoint(self: &Arc<Self>, host: String, port: u16) {
         let key = format!("{host}:{port}");
-        self.known_endpoints
-            .lock()
-            .unwrap()
-            .entry(key.clone())
-            .or_insert_with(|| (host.clone(), port));
+        {
+            let mut known = self.known_endpoints.lock().unwrap();
+            if !known.contains_key(&key) {
+                if known.len() >= MAX_KNOWN_ENDPOINTS {
+                    return;
+                }
+                known.insert(key.clone(), (host.clone(), port));
+            }
+        }
         if !self.is_active_downloading() {
             return;
         }
@@ -880,7 +943,19 @@ impl SessionInner {
             };
             let mut any_success = false;
             let mut min_interval: i64 = i64::MAX;
-            for tracker_url in &trackers {
+            // Rotate the starting tracker per cycle: a dead tracker
+            // listed first otherwise delays every discovery round by
+            // its full timeout stack before peers are even attempted.
+            let rotate_by = if trackers.is_empty() {
+                0
+            } else {
+                (std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as usize)
+                    .unwrap_or(0))
+                    % trackers.len()
+            };
+            for tracker_url in trackers.iter().cycle().skip(rotate_by).take(trackers.len()) {
                 if !self.is_generation_active(gen) {
                     break;
                 }
@@ -946,11 +1021,13 @@ impl SessionInner {
             .name("dextop-torrent-peer".to_string())
             .spawn(move || {
                 let session = me.clone();
+                let mut failures: usize = 0;
                 while session.is_generation_active(gen) {
                     if session.peers.lock().unwrap().len() >= MAX_PEERS {
                         session.sleep_interruptibly(5_000, gen);
                         continue;
                     }
+                    let started_at = Instant::now();
                     let conn = run_peer_connection(&session, gen, &key, &host, port);
                     if let Some(c) = &conn {
                         session.peers.lock().unwrap().remove(&c.key);
@@ -958,7 +1035,25 @@ impl SessionInner {
                     if !session.is_generation_active(gen) {
                         break;
                     }
-                    session.sleep_interruptibly(15_000, gen);
+                    // A connection that lived a while proved the
+                    // endpoint reachable; quick failures accrue toward
+                    // pruning so dead endpoints stop spawning retries.
+                    if started_at.elapsed() >= Duration::from_secs(60) {
+                        failures = 0;
+                    } else {
+                        failures += 1;
+                    }
+                    if failures >= ENDPOINT_MAX_FAILURES {
+                        session.known_endpoints.lock().unwrap().remove(&key);
+                        break;
+                    }
+                    let backoff_ms = (5_000u64 << failures.min(4)).min(60_000);
+                    let jitter_ms = (std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.subsec_millis() as u64)
+                        .unwrap_or(0))
+                        % 1_000;
+                    session.sleep_interruptibly(backoff_ms + jitter_ms, gen);
                 }
                 session.connecting.lock().unwrap().remove(&key);
             });
@@ -1077,8 +1172,8 @@ fn tracker_announce(
             &url,
             &[("User-Agent".to_string(), "DextopTorrent/1.0".to_string())],
             &[],
-            Duration::from_secs(15),
-            Duration::from_secs(15),
+            Duration::from_secs(10),
+            Duration::from_secs(10),
             true,
             0,
         )?;
@@ -1109,7 +1204,7 @@ fn announce_udp(
     let addr = *addrs.first().ok_or("no tracker address")?;
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
     socket
-        .set_read_timeout(Some(Duration::from_secs(15)))
+        .set_read_timeout(Some(Duration::from_secs(6)))
         .map_err(|e| e.to_string())?;
     let transaction_id = (std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1164,6 +1259,13 @@ struct PeerState {
     outstanding_requests: usize,
     metadata_next_piece: i64,
     metadata_in_flight_piece: Option<i64>,
+    /// Peer bitfield as a dense slice for the picker (replaces cloning
+    /// the `HashSet` of have-pieces on every pick).
+    have_bits: Vec<bool>,
+    last_recv_at: Instant,
+    last_block_at: Instant,
+    stall_resets: usize,
+    metadata_requested_at: Option<Instant>,
 }
 
 fn read_exact_from(stream: &mut TcpStream, buf: &mut [u8]) -> Result<(), String> {
@@ -1255,7 +1357,7 @@ fn run_peer_connection(
     }
     let _ = stream.set_read_timeout(Some(READ_POLL_TIMEOUT));
     if failed {
-        finish_peer_disconnect(session, &conn);
+        finish_peer_disconnect(session, &conn, None);
         return Some(conn);
     }
     let supports_extensions = remote.unwrap_or(false);
@@ -1272,29 +1374,51 @@ fn run_peer_connection(
         outstanding_requests: 0,
         metadata_next_piece: 0,
         metadata_in_flight_piece: None,
+        have_bits: Vec::new(),
+        last_recv_at: Instant::now(),
+        last_block_at: Instant::now(),
+        stall_resets: 0,
+        metadata_requested_at: None,
     };
     if supports_extensions {
         conn.send_frame(&extended_handshake_frame());
     }
     conn.send_frame(&frame_peer_message(MSG_INTERESTED, &[]));
     while session.is_generation_active(gen) && !conn.closed.load(Ordering::SeqCst) {
-        drive_requests(session, &conn, &mut st);
+        if drive_requests(session, &conn, &mut st) {
+            break;
+        }
         drive_metadata_request(session, &conn, &mut st);
         match read_message_poll(&mut stream) {
-            Ok(Some((id, payload))) => handle_peer_message(session, &conn, &mut st, id, &payload),
-            Ok(None) => continue,
+            Ok(Some((id, payload))) => {
+                st.last_recv_at = Instant::now();
+                handle_peer_message(session, &conn, &mut st, id, &payload)
+            }
+            Ok(None) => {
+                // Silent peer (not even keepalives): free its slot and
+                // its in-flight piece instead of holding them forever.
+                if st.last_recv_at.elapsed() >= PEER_IDLE_TIMEOUT {
+                    break;
+                }
+                continue;
+            }
             Err(_) => break,
         }
     }
-    finish_peer_disconnect(session, &conn);
+    finish_peer_disconnect(session, &conn, st.current_piece);
     Some(conn)
 }
 
-fn finish_peer_disconnect(session: &SessionInner, conn: &PeerConn) {
+fn finish_peer_disconnect(session: &SessionInner, conn: &PeerConn, current_piece: Option<i64>) {
     conn.close();
     if let Some(picker) = session.picker.lock().unwrap().clone() {
         let have = conn.have.lock().unwrap().clone();
         picker.on_peer_pieces_gone(&have);
+        // The piece this peer was assembling must become pickable as a
+        // fresh piece again, not stay marked in-flight forever.
+        if let Some(piece) = current_piece {
+            picker.release_in_flight(piece);
+        }
     }
 }
 
@@ -1332,6 +1456,9 @@ fn handle_peer_message(
         MSG_HAVE => {
             if payload.len() >= 4 {
                 let piece = be_i32(payload, 0);
+                if piece >= 0 && (piece as usize) < st.have_bits.len() {
+                    st.have_bits[piece as usize] = true;
+                }
                 conn.have.lock().unwrap().insert(piece);
                 if let Some(picker) = session.picker.lock().unwrap().clone() {
                     picker.on_have(piece);
@@ -1339,6 +1466,9 @@ fn handle_peer_message(
             }
         }
         MSG_BITFIELD => {
+            st.have_bits = (0..payload.len() * 8)
+                .map(|i| payload[i / 8] & (0x80u8 >> (i % 8)) != 0)
+                .collect();
             let mut have = conn.have.lock().unwrap();
             have.clear();
             for (byte_index, byte) in payload.iter().enumerate() {
@@ -1366,35 +1496,80 @@ fn handle_peer_message(
     }
 }
 
-fn drive_requests(session: &Arc<SessionInner>, conn: &PeerConn, st: &mut PeerState) {
-    let meta = match session.metainfo.lock().unwrap().clone() {
-        Some(m) => m,
-        None => return,
-    };
-    if st.remote_choking_me {
-        return;
-    }
+/// Returns true when the caller should drop this peer (stall budget spent).
+fn drive_requests(session: &Arc<SessionInner>, conn: &PeerConn, st: &mut PeerState) -> bool {
+    // Keepalive first, unconditionally: while choked or still fetching
+    // metadata we cannot request anything, and staying silent is
+    // exactly what makes the remote end drop a healthy connection.
     if conn.last_sent_at.lock().unwrap().elapsed() >= KEEP_ALIVE_INTERVAL {
         conn.send_frame(&keep_alive_frame());
     }
+    // Request stall: outstanding blocks but nothing arrived for a
+    // whole timeout window. Un-mark them for re-request (from this
+    // peer again first); disconnect only after repeated stalls.
+    if st.outstanding_requests > 0
+        && st.current_piece.is_some()
+        && st.last_block_at.elapsed() >= BLOCK_REQUEST_TIMEOUT
+    {
+        st.stall_resets += 1;
+        if st.stall_resets > MAX_STALL_RESETS {
+            return true;
+        }
+        for i in 0..st.block_requested.len() {
+            if !st.block_received[i] {
+                st.block_requested[i] = false;
+            }
+        }
+        st.outstanding_requests = 0;
+        st.last_block_at = Instant::now();
+    }
+    if st.remote_choking_me {
+        return false;
+    }
     if !session.files_confirmed.load(Ordering::SeqCst) {
-        return;
+        return false;
     }
     if *session.state.lock().unwrap() != SessionState::Downloading {
-        return;
+        return false;
     }
     let picker = match session.picker.lock().unwrap().clone() {
         Some(p) => p,
-        None => return,
+        None => return false,
     };
     while st.outstanding_requests < MAX_OUTSTANDING_REQUESTS {
         if st.current_piece.is_none() {
-            let have = conn.have.lock().unwrap().clone();
-            let piece = match picker.pick_set_acquire(&have) {
-                Some(p) => p,
-                None => return,
+            // Size the dense bitfield once (magnet peers connect before
+            // metainfo exists); it is then maintained by HAVE/BITFIELD
+            // handlers instead of cloning the have-set per pick. The
+            // metainfo is only lock-read briefly here — cloning the
+            // whole TorrentMetainfo (all piece hashes) per loop
+            // iteration was a large hidden per-message cost.
+            let piece_count = match session.metainfo.lock().unwrap().as_ref() {
+                Some(m) => m.piece_count(),
+                None => return false,
             };
-            let piece_size = meta.piece_byte_count(piece).max(0) as usize;
+            if st.have_bits.len() != piece_count {
+                let have = conn.have.lock().unwrap();
+                st.have_bits = (0..piece_count)
+                    .map(|i| have.contains(&(i as i64)))
+                    .collect();
+            }
+            let piece = match picker.pick_bitfield_acquire(&st.have_bits) {
+                Some(p) => p,
+                None => return false,
+            };
+            let piece_size = session
+                .metainfo
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|m| m.piece_byte_count(piece).max(0) as usize)
+                .unwrap_or(0);
+            if piece_size == 0 {
+                picker.release_in_flight(piece);
+                return false;
+            }
+            st.last_block_at = Instant::now();
             st.current_piece = Some(piece);
             st.current_buffer = vec![0u8; piece_size];
             let blocks = (piece_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
@@ -1407,7 +1582,7 @@ fn drive_requests(session: &Arc<SessionInner>, conn: &PeerConn, st: &mut PeerSta
             .find(|&i| !st.block_requested[i] && !st.block_received[i]);
         let block_index = match next_block {
             Some(i) => i,
-            None => return,
+            None => return false,
         };
         st.block_requested[block_index] = true;
         let begin = (block_index * BLOCK_SIZE) as i32;
@@ -1420,9 +1595,10 @@ fn drive_requests(session: &Arc<SessionInner>, conn: &PeerConn, st: &mut PeerSta
             st.outstanding_requests += 1;
         } else {
             st.block_requested[block_index] = false;
-            return;
+            return false;
         }
     }
+    false
 }
 
 fn handle_piece_block(session: &Arc<SessionInner>, conn: &PeerConn, st: &mut PeerState, payload: &[u8]) {
@@ -1437,6 +1613,9 @@ fn handle_piece_block(session: &Arc<SessionInner>, conn: &PeerConn, st: &mut Pee
     if st.outstanding_requests > 0 {
         st.outstanding_requests -= 1;
     }
+    // Any arriving block is progress: it resets the stall clock.
+    st.last_block_at = Instant::now();
+    st.stall_resets = 0;
     if st.current_piece != Some(index) {
         return;
     }
@@ -1504,6 +1683,15 @@ fn drive_metadata_request(session: &Arc<SessionInner>, conn: &PeerConn, st: &mut
         Some(v) => v,
         None => return,
     };
+    if let (Some(in_flight), Some(at)) = (st.metadata_in_flight_piece, st.metadata_requested_at) {
+        if at.elapsed() >= METADATA_REQUEST_TIMEOUT {
+            // Peer never answered: retry this metadata piece (here or
+            // via another peer) instead of waiting on it forever.
+            st.metadata_next_piece = in_flight;
+            st.metadata_in_flight_piece = None;
+            st.metadata_requested_at = None;
+        }
+    }
     if st.metadata_in_flight_piece.is_some() {
         return;
     }
@@ -1520,6 +1708,7 @@ fn drive_metadata_request(session: &Arc<SessionInner>, conn: &PeerConn, st: &mut
     let request = crate::torrent::bencode_encode(&dict);
     if conn.send_frame(&extended_message_frame(ut_id as u8, &request)) {
         st.metadata_in_flight_piece = Some(piece_index);
+        st.metadata_requested_at = Some(Instant::now());
         st.metadata_next_piece += 1;
     }
 }
@@ -1560,10 +1749,12 @@ fn handle_extended_message(session: &SessionInner, st: &mut PeerState, payload: 
     };
     if msg_type == 1 && st.metadata_in_flight_piece == Some(piece_index) {
         st.metadata_in_flight_piece = None;
+        st.metadata_requested_at = None;
         let data = payload[consumed..].to_vec();
         session.handle_metadata_piece(piece_index, data);
     } else if msg_type == 2 && st.metadata_in_flight_piece == Some(piece_index) {
         st.metadata_in_flight_piece = None;
+        st.metadata_requested_at = None;
         if st.metadata_next_piece > piece_index {
             st.metadata_next_piece = piece_index;
         }
@@ -1618,7 +1809,7 @@ impl SessionInner {
             self.downloaded_confirmed
                 .fetch_add(meta.piece_byte_count(piece), Ordering::SeqCst);
         }
-        self.persist_bitfield();
+        self.persist_bitfield(false);
         if was_wanted {
             let peers: Vec<Arc<PeerConn>> =
                 self.peers.lock().unwrap().values().cloned().collect();
@@ -1740,7 +1931,7 @@ impl SessionInner {
             return;
         }
         let storage = storage.unwrap();
-        self.persist_bitfield();
+        self.persist_bitfield(true);
         if self.seed_after_complete.load(Ordering::SeqCst) {
             let mut state = self.state.lock().unwrap();
             if *state != SessionState::Seeding {
@@ -1885,6 +2076,17 @@ mod tests {
         assert!(get_session(&id).is_none());
         let _ = std::fs::remove_dir_all(&root);
         let _ = data;
+    }
+
+    #[test]
+    fn throttle_window_gates_sync_and_persist() {
+        let now = Instant::now();
+        assert!(throttle_elapsed(&now, Duration::ZERO));
+        assert!(!throttle_elapsed(&now, Duration::from_secs(3600)));
+        // The production windows are on the order of seconds: a
+        // just-stamped action is never due again immediately.
+        assert!(!throttle_elapsed(&now, SYNC_INTERVAL));
+        assert!(!throttle_elapsed(&now, BITFIELD_PERSIST_INTERVAL));
     }
 
     #[test]

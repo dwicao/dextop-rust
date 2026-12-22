@@ -1,11 +1,11 @@
 {
-  "versionName": "1.15.1",
-  "versionCode": 32,
-  "tag": "v1.15.1",
+  "versionName": "1.15.2",
+  "versionCode": 33,
+  "tag": "v1.15.2",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.1/DextopRust-v1.15.1-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.1/DextopRust-v1.15.1-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.1/DextopRust-v1.15.1-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.15.1 — Fixed the mobile omnibox suggestions popup covering the URL input on the first tap. The popup was positioned once against the anchor's pre-keyboard coordinates; while the keyboard animates in, the window insets keep moving the bottom bar up, so the settled popup covered the omnibox until the next keystroke (backspace) happened to refresh it. Suggestions are now repositioned every time the omnibox anchor moves (layout change during the IME animation, settled IME show/hide, rotation), keeping the popup glued directly above the URL input in both bottom-omnibox (mobile portrait) and top-omnibox modes. Popup geometry extracted into pure, unit-tested helpers. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.2/DextopRust-v1.15.2-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.2/DextopRust-v1.15.2-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.2/DextopRust-v1.15.2-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.15.2 — Torrent engine stability and speed fixes. (1) No more per-piece fsync storm: only touched files are synced, throttled to a 5s cadence, and the resume bitfield rewrite is debounced to 10s (still forced on pause/complete/exit; resume re-verifies pieces on disk so a crash mid-window cannot mark bad data complete). (2) Peer stalls no longer hang a download forever: keepalives are now sent even while choked or fetching metadata, silent peers are disconnected after an idle timeout, unanswered block/metadata requests time out and are retried, and a disconnecting peer releases its in-flight piece for others to pick up. (3) Deeper request pipeline (32 outstanding blocks per peer) and a picker that no longer clones the peer have-set or the whole metainfo on every loop iteration. (4) Dead tracker endpoints are pruned with exponential backoff instead of retrying forever, tracker announce timeouts are shorter and the tracker order rotates per round. (5) The download foreground service now holds a partial WakeLock + low-latency Wi-Fi lock while a session is active (new WAKE_LOCK / ACCESS_WIFI_STATE permissions), so downloads survive screen-off instead of freezing and losing their swarm. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-22"
 }

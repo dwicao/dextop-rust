@@ -805,6 +805,41 @@ impl PiecePicker {
         }
     }
 
+    /// Pick by slice-bitfield + acquire under ONE lock acquisition.
+    /// (`pick_bitfield` + `acquire_in_flight` as separate calls leaves a
+    /// window where two peers pick the same piece as fresh.)
+    pub fn pick_bitfield_acquire(&self, peer_has: &[bool]) -> Option<i64> {
+        let mut g = self.inner.lock().unwrap();
+        let mut best_fresh: i64 = -1;
+        let mut best_fresh_avail = i64::MAX;
+        let mut best_any: i64 = -1;
+        let mut best_any_avail = i64::MAX;
+        let n = peer_has.len().min(g.piece_count);
+        for i in 0..n {
+            if !peer_has[i] || !g.wanted[i] || g.completed[i] {
+                continue;
+            }
+            let avail = g.availability[i];
+            if avail < best_any_avail {
+                best_any_avail = avail;
+                best_any = i as i64;
+            }
+            if g.in_flight[i] == 0 && avail < best_fresh_avail {
+                best_fresh_avail = avail;
+                best_fresh = i as i64;
+            }
+        }
+        let picked = if best_fresh >= 0 {
+            best_fresh
+        } else if best_any >= 0 {
+            best_any
+        } else {
+            return None;
+        };
+        g.in_flight[picked as usize] += 1;
+        Some(picked)
+    }
+
     pub fn completed_snapshot(&self) -> Vec<bool> {
         self.inner.lock().unwrap().completed.clone()
     }
@@ -1517,6 +1552,21 @@ mod tests {
         assert_eq!(picker.pick_set_acquire(&have), Some(0));
         picker.on_have_batch(&[]);
         assert_eq!(picker.pick_set(&have), Some(2));
+    }
+
+    #[test]
+    fn piece_picker_bitfield_acquire_is_atomic_and_releasable() {
+        let picker = PiecePicker::new(4, vec![true, true, true, true]).unwrap();
+        picker.on_peer_bitfield(&[true, true, true, false]);
+        // Availability: pieces 0..2 = 1, piece 3 = 0; peer has all.
+        let peer_has = [true, true, true, true];
+        assert_eq!(picker.pick_bitfield_acquire(&peer_has), Some(3));
+        // The acquire already counted piece 3 in-flight, so a plain
+        // pick now treats it as taken and moves to the next rarest.
+        assert_eq!(picker.pick_bitfield(&peer_has), Some(0));
+        // Releasing (disconnect path) makes it fresh again.
+        picker.release_in_flight(3);
+        assert_eq!(picker.pick_bitfield(&peer_has), Some(3));
     }
 
     #[test]

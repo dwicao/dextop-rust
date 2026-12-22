@@ -7,10 +7,12 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.dextop.rust.DextopApp
 import com.dextop.rust.R
@@ -42,6 +44,46 @@ class TorrentDownloadService : Service() {
                 runCatching { appCtx.stopService(Intent(appCtx, TorrentDownloadService::class.java)) }
             }
         }
+    }
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    /**
+     * Hold the CPU and Wi-Fi radio awake for the lifetime of the
+     * foreground service. Without these, the device sleeps as soon as
+     * the screen turns off: session threads freeze mid-flight, peers
+     * time us out and disconnect, and the download comes back to a
+     * swarm of dead connections ("unstable" on screen-off downloads).
+     * Released in [onDestroy], i.e. exactly when no session is active.
+     */
+    private fun acquirePowerLocks() {
+        if (wakeLock == null) {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            wakeLock = runCatching {
+                pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "dextop:torrent-download")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }.getOrNull()
+        }
+        if (wifiLock == null) {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            wifiLock = runCatching {
+                wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "dextop:torrent-download")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }.getOrNull()
+        }
+    }
+
+    private fun releasePowerLocks() {
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+        wakeLock = null
+        @Suppress("DEPRECATION")
+        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
+        wifiLock = null
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -91,6 +133,7 @@ class TorrentDownloadService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        acquirePowerLocks()
         handler.removeCallbacks(refreshRunnable)
         handler.postDelayed(refreshRunnable, 3_000L)
         return START_STICKY
@@ -98,6 +141,7 @@ class TorrentDownloadService : Service() {
 
     override fun onDestroy() {
         handler.removeCallbacks(refreshRunnable)
+        releasePowerLocks()
         super.onDestroy()
     }
 
