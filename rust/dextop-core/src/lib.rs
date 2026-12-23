@@ -3043,7 +3043,7 @@ mod jni_bridge {
         _this: JObject,
         desktop: jni::sys::jboolean,
     ) -> jni::sys::jboolean {
-        if crate::tabs::viewport_mode_name(desktop != 0) == "desktop" {
+        if crate::tabs::viewport_mode_name(desktop) == "desktop" {
             jni::sys::JNI_TRUE
         } else {
             jni::sys::JNI_FALSE
