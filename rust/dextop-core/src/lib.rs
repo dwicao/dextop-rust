@@ -2906,6 +2906,14 @@ fn encode_blocked_event(ev: &adblock::BlockedEvent) -> Vec<u8> {
 /// function, packed reply. Empty strings mean "absent" (Kotlin null) —
 /// mapping them to None here preserves the JSON handler's semantics for
 /// both caller patterns (pageUrl-only and pageHost-only).
+fn opt_non_empty(s: &str) -> Option<&str> {
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
 fn resolve_blocked_event_packed(
     page_url: &str,
     page_host: &str,
@@ -2913,19 +2921,12 @@ fn resolve_blocked_event_packed(
     normalize_blocked: bool,
     resource_type: &str,
 ) -> Vec<u8> {
-    let opt = |s: &str| -> Option<&str> {
-        if s.is_empty() {
-            None
-        } else {
-            Some(s)
-        }
-    };
     let ev = adblock::blocked_event(
-        opt(page_url),
-        opt(page_host),
+        opt_non_empty(page_url),
+        opt_non_empty(page_host),
         blocked_host,
         normalize_blocked,
-        opt(resource_type),
+        opt_non_empty(resource_type),
     );
     encode_blocked_event(&ev)
 }
@@ -3478,13 +3479,6 @@ mod tests {
             ("", "", "tracker.example", false, "media"),
             ("not a url at all", "", "", true, "other"),
         ];
-        let opt = |s: &str| -> Option<&str> {
-            if s.is_empty() {
-                None
-            } else {
-                Some(s)
-            }
-        };
         for (page_url, page_host, blocked, normalize, rtype) in cases {
             let packed = resolve_blocked_event_packed(page_url, page_host, blocked, normalize, rtype);
             let mut r = PackReader::new(&packed);
@@ -3500,11 +3494,11 @@ mod tests {
             let ev = dispatch(
                 "adblock.blockedEvent",
                 &json!({
-                    "pageUrl": opt(page_url),
-                    "pageHost": opt(page_host),
+                    "pageUrl": opt_non_empty(page_url),
+                    "pageHost": opt_non_empty(page_host),
                     "blockedHost": blocked,
                     "normalizeBlocked": normalize,
-                    "resourceType": opt(rtype),
+                    "resourceType": opt_non_empty(rtype),
                 }),
             )
             .unwrap();
