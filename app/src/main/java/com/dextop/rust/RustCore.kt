@@ -50,6 +50,10 @@ object RustCore {
     external fun nativeIsGoogleSignInHost(host: String): Boolean
     external fun nativeExtractYoutubeShortsVideoId(url: String): String?
     external fun nativeIsYoutubeShortsFeedUrl(url: String): Boolean
+    external fun nativeFaviconOriginKey(url: String): String?
+    external fun nativeFaviconHostOf(url: String): String?
+    external fun nativeComputeTabWidthDp(stripWidthDp: Int, regularCount: Int): Int
+    external fun nativeViewportIsDesktop(desktop: Boolean): Boolean
 
     /**
      * Registers the Kotlin MCP tool executor object for Rust listener

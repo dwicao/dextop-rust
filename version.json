@@ -1,11 +1,11 @@
 {
-  "versionName": "1.15.2",
-  "versionCode": 33,
-  "tag": "v1.15.2",
+  "versionName": "1.15.3",
+  "versionCode": 34,
+  "tag": "v1.15.3",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.2/DextopRust-v1.15.2-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.2/DextopRust-v1.15.2-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.2/DextopRust-v1.15.2-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.15.2 — Torrent engine stability and speed fixes. (1) No more per-piece fsync storm: only touched files are synced, throttled to a 5s cadence, and the resume bitfield rewrite is debounced to 10s (still forced on pause/complete/exit; resume re-verifies pieces on disk so a crash mid-window cannot mark bad data complete). (2) Peer stalls no longer hang a download forever: keepalives are now sent even while choked or fetching metadata, silent peers are disconnected after an idle timeout, unanswered block/metadata requests time out and are retried, and a disconnecting peer releases its in-flight piece for others to pick up. (3) Deeper request pipeline (32 outstanding blocks per peer) and a picker that no longer clones the peer have-set or the whole metainfo on every loop iteration. (4) Dead tracker endpoints are pruned with exponential backoff instead of retrying forever, tracker announce timeouts are shorter and the tracker order rotates per round. (5) The download foreground service now holds a partial WakeLock + low-latency Wi-Fi lock while a session is active (new WAKE_LOCK / ACCESS_WIFI_STATE permissions), so downloads survive screen-off instead of freezing and losing their swarm. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.3/DextopRust-v1.15.3-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.3/DextopRust-v1.15.3-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.3/DextopRust-v1.15.3-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.15.3 — Second project audit pass, Rust-core efficiency and safety bounds. (1) Torrent metainfo is now shared via Arc instead of cloning the whole struct (including every piece hash) on per-piece and per-upload-request paths. (2) Per-session piece-assembly memory is budgeted (32 MiB across all peers; a single oversized piece may still assemble alone), preventing 50 peers from each holding a multi-MB buffer. (3) SHA-1 digest now comes from the already-linked ring crate (accelerated) instead of the hand-written scalar implementation; known-answer tests unchanged. (4) Public http(s) downloads without session dependencies (no pending Gecko stream, not private, no Cookie/Authorization headers) now run on the Rust download engine even with Gecko attached, with automatic fallback to the Kotlin/Gecko transport on failure; cookie/private/auth downloads are unchanged. (5) Typed JNI batch two: favicon origin/host lookup, viewport mode, and tab-strip width no longer pay JSON round-trips. (6) MCP/proxy/OHTTP listeners use blocking accept with a wakeup-connect on stop instead of sleep-polling. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-22"
 }

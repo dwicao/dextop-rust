@@ -59,9 +59,6 @@ pub fn start(cfg: RelayCfg) -> u16 {
             Err(_) => return 0,
         };
         BOUND_PORT.store(local.port() as usize, Ordering::SeqCst);
-        if listener.set_nonblocking(true).is_err() {
-            return 0;
-        }
         RUNNING.store(true, Ordering::SeqCst);
         let _ = std::thread::Builder::new()
             .name("dextop-ohttp-accept".to_string())
@@ -86,6 +83,10 @@ pub fn start(cfg: RelayCfg) -> u16 {
 
 pub fn stop() {
     RUNNING.store(false, Ordering::SeqCst);
+    let p = port();
+    if p != 0 {
+        let _ = TcpStream::connect(("127.0.0.1", p));
+    }
     if let Ok(mut g) = CONFIG.lock() {
         *g = None;
     }
@@ -95,11 +96,17 @@ fn accept_loop(listener: std::net::TcpListener) {
     while RUNNING.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
+                if !RUNNING.load(Ordering::SeqCst) {
+                    break;
+                }
                 let _ = std::thread::Builder::new()
                     .name("dextop-ohttp-client".to_string())
                     .spawn(move || handle_client(stream));
             }
             Err(_) => {
+                if !RUNNING.load(Ordering::SeqCst) {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(25));
             }
         }

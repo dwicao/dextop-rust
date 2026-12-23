@@ -52,10 +52,6 @@ pub fn start(preferred_port: u16, cfg: McpConfig) -> Result<u16, String> {
         .map_err(|e| format!("bind failed: {e}"))?;
     let local = listener.local_addr().map_err(|e| e.to_string())?;
     BOUND_PORT.store(local.port() as usize, Ordering::SeqCst);
-    if listener.set_nonblocking(true).is_err() {
-        RUNNING.store(false, Ordering::SeqCst);
-        return Err("set_nonblocking failed".to_string());
-    }
     std::thread::Builder::new()
         .name("dextop-mcp-accept".to_string())
         .spawn(move || accept_loop(listener))
@@ -65,6 +61,12 @@ pub fn start(preferred_port: u16, cfg: McpConfig) -> Result<u16, String> {
 
 pub fn stop() {
     RUNNING.store(false, Ordering::SeqCst);
+    // Wake the blocking accept() so the loop observes the flag now
+    // instead of after the next real connection.
+    let p = port();
+    if p != 0 {
+        let _ = TcpStream::connect(("127.0.0.1", p));
+    }
 }
 
 pub fn update(token: Option<String>, require_auth: Option<bool>) {
@@ -84,6 +86,9 @@ fn accept_loop(listener: TcpListener) {
     while RUNNING.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
+                if !RUNNING.load(Ordering::SeqCst) {
+                    break;
+                }
                 if ACTIVE.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
                     ACTIVE.fetch_sub(1, Ordering::SeqCst);
                     let mut s = stream;
@@ -97,10 +102,10 @@ fn accept_loop(listener: TcpListener) {
                         ACTIVE.fetch_sub(1, Ordering::SeqCst);
                     });
             }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
             Err(_) => {
+                if !RUNNING.load(Ordering::SeqCst) {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
         }

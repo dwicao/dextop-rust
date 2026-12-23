@@ -36,7 +36,7 @@ pub mod url_resolver;
 pub mod url_rewriter;
 pub mod workspace;
 
-pub const CORE_VERSION: &str = "1.15.2";
+pub const CORE_VERSION: &str = "1.15.3";
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -2984,6 +2984,70 @@ mod jni_bridge {
             )
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+
+    // --- Typed fast paths, batch 2 (v1.15.3) ---------------------------
+
+    /// `external fun nativeFaviconOriginKey(url: String): String?`
+    #[allow(deprecated)]
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeFaviconOriginKey(
+        mut env: JNIEnv,
+        _this: JObject,
+        url: JString,
+    ) -> jstring {
+        env.with_env(|env| -> Result<jstring, jni::errors::Error> {
+            let text: String = env.get_string(&url)?.into();
+            Ok(match crate::repo::favicon_origin_key(Some(&text)) {
+                Some(s) => env.new_string(s)?.into_raw(),
+                None => std::ptr::null_mut(),
+            })
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+
+    /// `external fun nativeFaviconHostOf(url: String): String?`
+    #[allow(deprecated)]
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeFaviconHostOf(
+        mut env: JNIEnv,
+        _this: JObject,
+        url: JString,
+    ) -> jstring {
+        env.with_env(|env| -> Result<jstring, jni::errors::Error> {
+            let text: String = env.get_string(&url)?.into();
+            Ok(match crate::repo::favicon_host_of(Some(&text)) {
+                Some(s) => env.new_string(s)?.into_raw(),
+                None => std::ptr::null_mut(),
+            })
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+
+    /// `external fun nativeComputeTabWidthDp(stripWidthDp: Int, regularCount: Int): Int`
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeComputeTabWidthDp(
+        _env: JNIEnv,
+        _this: JObject,
+        strip_width_dp: jni::sys::jint,
+        regular_count: jni::sys::jint,
+    ) -> jni::sys::jint {
+        crate::dex::compute_tab_width_dp(strip_width_dp as i64, regular_count as i64)
+            as jni::sys::jint
+    }
+
+    /// `external fun nativeViewportIsDesktop(desktop: Boolean): Boolean`
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeViewportIsDesktop(
+        _env: JNIEnv,
+        _this: JObject,
+        desktop: jni::sys::jboolean,
+    ) -> jni::sys::jboolean {
+        if crate::tabs::viewport_mode_name(desktop != 0) == "desktop" {
+            jni::sys::JNI_TRUE
+        } else {
+            jni::sys::JNI_FALSE
+        }
     }
 
     /// Registers the Kotlin relay connector for Rust relay upcalls:

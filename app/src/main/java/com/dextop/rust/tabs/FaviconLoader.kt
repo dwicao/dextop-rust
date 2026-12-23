@@ -49,21 +49,13 @@ object FaviconLoader {
     var localProxyProvider: (() -> Pair<ProxyConfig, Int>)? = null
 
     fun normalizeOriginKey(rawUrl: String?): String? {
-        if (rawUrl.isNullOrBlank()) return null
-        if (RustCore.available) {
-            val result = RustCore.callOrNull("favicon.originKey", JSONObject().put("url", rawUrl))
-            if (result != null) return if (result.has("result") && !result.isNull("result")) result.optString("result") else null
-        }
-        return null
+        if (rawUrl.isNullOrBlank() || !RustCore.available) return null
+        return RustCore.nativeFaviconOriginKey(rawUrl)
     }
 
     fun hostOf(rawUrl: String?): String? {
-        if (rawUrl.isNullOrBlank()) return null
-        if (RustCore.available) {
-            val result = RustCore.callOrNull("favicon.hostOf", JSONObject().put("url", rawUrl))
-            if (result != null) return if (result.has("result") && !result.isNull("result")) result.optString("result") else null
-        }
-        return null
+        if (rawUrl.isNullOrBlank() || !RustCore.available) return null
+        return RustCore.nativeFaviconHostOf(rawUrl)
     }
 
     fun getCachedForPage(pageUrl: String?, isPrivate: Boolean = false): Bitmap? {

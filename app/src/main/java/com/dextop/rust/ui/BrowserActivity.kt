@@ -3141,13 +3141,11 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             if (regularCount > 0) {
                 val tabWidthKey = "$stripWidthDp|$regularCount"
                 if (tabWidthKey != lastTabWidthKey && com.dextop.rust.RustCore.available) {
-                    val widthDp = com.dextop.rust.RustCore.callOrNull(
-                        "dex.computeTabWidthDp",
-                        org.json.JSONObject()
-                            .put("stripWidthDp", stripWidthDp)
-                            .put("regularCount", regularCount)
-                    )?.optInt("widthDp")
-                    if (widthDp != null && widthDp > 0) {
+                    val widthDp = com.dextop.rust.RustCore.nativeComputeTabWidthDp(
+                        stripWidthDp,
+                        regularCount,
+                    )
+                    if (widthDp > 0) {
                         lastTabWidthKey = tabWidthKey
                         lastTabWidthDp = widthDp
                         recycler.post {

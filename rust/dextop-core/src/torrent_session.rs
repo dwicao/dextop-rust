@@ -56,6 +56,11 @@ const SYNC_INTERVAL: Duration = Duration::from_secs(5);
 const BITFIELD_PERSIST_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_KNOWN_ENDPOINTS: usize = 512;
 const ENDPOINT_MAX_FAILURES: usize = 20;
+/// Total bytes held in per-peer piece assembly buffers. Each peer
+/// allocates a full piece before hash verification, so without a
+/// budget 50 peers × a multi-MB piece length could exhaust memory;
+/// peers simply pick their next piece once the budget frees up.
+const ASSEMBLY_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
 const READ_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(90);
 
@@ -97,6 +102,65 @@ impl SessionState {
 /// gate for throttled fsync and throttled bitfield persistence.
 fn throttle_elapsed(last: &Instant, window: Duration) -> bool {
     last.elapsed() >= window
+}
+
+/// Bounded pool of assembly bytes across all peers of a session.
+struct AssemblyBudget {
+    limit: u64,
+    used: AtomicU64,
+}
+
+impl AssemblyBudget {
+    fn new(limit: u64) -> Self {
+        AssemblyBudget {
+            limit,
+            used: AtomicU64::new(0),
+        }
+    }
+
+    fn try_reserve(&self, n: u64) -> bool {
+        let mut cur = self.used.load(Ordering::SeqCst);
+        loop {
+            // A single piece larger than the whole budget may still
+            // assemble alone; it just cannot run concurrently.
+            if cur + n > self.limit && cur > 0 {
+                return false;
+            }
+            match self.used.compare_exchange_weak(
+                cur,
+                cur + n,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release(&self, n: u64) {
+        if n == 0 {
+            return;
+        }
+        let mut cur = self.used.load(Ordering::SeqCst);
+        loop {
+            let next = cur.saturating_sub(n);
+            match self.used.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn used(&self) -> u64 {
+        self.used.load(Ordering::SeqCst)
+    }
 }
 
 // --- rate limiter (port of the Kotlin token scheduler) ---------------------
@@ -142,13 +206,15 @@ impl RateLimiter {
 
 pub struct FileStorage {
     torrent_dir: PathBuf,
-    metainfo: TorrentMetainfo,
+    // Shared with the session: cloning the whole metainfo (all piece
+    // hashes) per piece/request was pure allocation churn.
+    metainfo: Arc<TorrentMetainfo>,
     handles: Mutex<HashMap<usize, std::fs::File>>,
     last_sync: Mutex<Instant>,
 }
 
 impl FileStorage {
-    pub fn new(root_dir: &Path, metainfo: TorrentMetainfo) -> Self {
+    pub fn new(root_dir: &Path, metainfo: Arc<TorrentMetainfo>) -> Self {
         let torrent_dir = root_dir.join(&metainfo.name);
         let _ = std::fs::create_dir_all(&torrent_dir);
         FileStorage {
@@ -436,7 +502,7 @@ pub struct SessionInner {
 
     pub state: Mutex<SessionState>,
     pub error_message: Mutex<String>,
-    pub metainfo: Mutex<Option<TorrentMetainfo>>,
+    pub metainfo: Mutex<Option<Arc<TorrentMetainfo>>>,
     pub storage: Mutex<Option<Arc<FileStorage>>>,
     pub picker: Mutex<Option<Arc<PiecePicker>>>,
     pub wanted_files: Mutex<HashSet<i64>>,
@@ -459,6 +525,7 @@ pub struct SessionInner {
     metadata_ready_events: AtomicU64,
     last_tracker_error: Mutex<String>,
     last_bitfield_persist: Mutex<Instant>,
+    assembly: AssemblyBudget,
 }
 
 static SESSIONS: Mutex<Option<HashMap<String, Arc<SessionInner>>>> = Mutex::new(None);
@@ -533,7 +600,7 @@ pub fn create_session(args: CreateArgs) -> Result<String, String> {
         None => generate_peer_id(),
     };
     let metainfo = match &args.metainfo_bytes {
-        Some(bytes) => Some(crate::torrent::parse_metainfo(bytes)?),
+        Some(bytes) => Some(Arc::new(crate::torrent::parse_metainfo(bytes)?)),
         None => None,
     };
     let session = Arc::new(SessionInner {
@@ -577,6 +644,7 @@ pub fn create_session(args: CreateArgs) -> Result<String, String> {
         metadata_ready_events: AtomicU64::new(0),
         last_tracker_error: Mutex::new(String::new()),
         last_bitfield_persist: Mutex::new(Instant::now()),
+        assembly: AssemblyBudget::new(ASSEMBLY_BUDGET_BYTES),
     });
     let _ = std::fs::create_dir_all(&session.root_dir);
     let holder = session.clone();
@@ -1266,6 +1334,8 @@ struct PeerState {
     last_block_at: Instant,
     stall_resets: usize,
     metadata_requested_at: Option<Instant>,
+    /// Assembly-budget reservation held for `current_piece` (0 = none).
+    piece_reserved: u64,
 }
 
 fn read_exact_from(stream: &mut TcpStream, buf: &mut [u8]) -> Result<(), String> {
@@ -1357,7 +1427,7 @@ fn run_peer_connection(
     }
     let _ = stream.set_read_timeout(Some(READ_POLL_TIMEOUT));
     if failed {
-        finish_peer_disconnect(session, &conn, None);
+        finish_peer_disconnect(session, &conn, None, 0);
         return Some(conn);
     }
     let supports_extensions = remote.unwrap_or(false);
@@ -1379,6 +1449,7 @@ fn run_peer_connection(
         last_block_at: Instant::now(),
         stall_resets: 0,
         metadata_requested_at: None,
+        piece_reserved: 0,
     };
     if supports_extensions {
         conn.send_frame(&extended_handshake_frame());
@@ -1405,11 +1476,17 @@ fn run_peer_connection(
             Err(_) => break,
         }
     }
-    finish_peer_disconnect(session, &conn, st.current_piece);
+    finish_peer_disconnect(session, &conn, st.current_piece, st.piece_reserved);
     Some(conn)
 }
 
-fn finish_peer_disconnect(session: &SessionInner, conn: &PeerConn, current_piece: Option<i64>) {
+fn finish_peer_disconnect(
+    session: &SessionInner,
+    conn: &PeerConn,
+    current_piece: Option<i64>,
+    piece_reserved: u64,
+) {
+    session.assembly.release(piece_reserved);
     conn.close();
     if let Some(picker) = session.picker.lock().unwrap().clone() {
         let have = conn.have.lock().unwrap().clone();
@@ -1570,6 +1647,11 @@ fn drive_requests(session: &Arc<SessionInner>, conn: &PeerConn, st: &mut PeerSta
                 return false;
             }
             st.last_block_at = Instant::now();
+            if !session.assembly.try_reserve(piece_size as u64) {
+                picker.release_in_flight(piece);
+                return false;
+            }
+            st.piece_reserved = piece_size as u64;
             st.current_piece = Some(piece);
             st.current_buffer = vec![0u8; piece_size];
             let blocks = (piece_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
@@ -1635,6 +1717,8 @@ fn handle_piece_block(session: &Arc<SessionInner>, conn: &PeerConn, st: &mut Pee
         // Reset local assembly before handing off (completion may
         // broadcast HAVE messages re-entering this connection).
         let piece = st.current_piece.take().unwrap();
+        let reserved = std::mem::take(&mut st.piece_reserved);
+        session.assembly.release(reserved);
         let buffer = std::mem::take(&mut st.current_buffer);
         st.block_received.clear();
         st.block_requested.clear();
@@ -1888,6 +1972,7 @@ impl SessionInner {
     }
 
     fn on_metainfo_ready(&self, meta: TorrentMetainfo) {
+        let meta = Arc::new(meta);
         *self.metainfo.lock().unwrap() = Some(meta.clone());
         self.ensure_storage_and_picker();
         if let Some(picker) = self.picker.lock().unwrap().clone() {
@@ -2009,7 +2094,7 @@ mod tests {
     fn storage_round_trip_across_files() {
         let (meta, data) = two_file_meta();
         let root = temp_root("storage");
-        let storage = FileStorage::new(&root, meta);
+        let storage = FileStorage::new(&root, Arc::new(meta));
         storage.ensure_files();
         storage.write_piece(0, &data[0..4]).unwrap();
         // Piece 1 spans the a.bin/b.bin boundary.
@@ -2087,6 +2172,24 @@ mod tests {
         // just-stamped action is never due again immediately.
         assert!(!throttle_elapsed(&now, SYNC_INTERVAL));
         assert!(!throttle_elapsed(&now, BITFIELD_PERSIST_INTERVAL));
+    }
+
+    #[test]
+    fn assembly_budget_bounds_concurrent_pieces() {
+        let budget = AssemblyBudget::new(100);
+        assert!(budget.try_reserve(60));
+        assert!(!budget.try_reserve(60));
+        assert!(budget.try_reserve(40));
+        assert_eq!(budget.used(), 100);
+        budget.release(60);
+        assert!(budget.try_reserve(60));
+        // A single piece larger than the budget may assemble alone.
+        budget.release(100);
+        assert_eq!(budget.used(), 0);
+        assert!(budget.try_reserve(150));
+        assert!(!budget.try_reserve(1));
+        budget.release(150);
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]

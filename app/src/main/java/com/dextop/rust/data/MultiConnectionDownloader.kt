@@ -119,6 +119,8 @@ class MultiConnectionDownloader(
     private class ActiveControl {
         val pauseRequested = AtomicBoolean(false)
         val cancelRequested = AtomicBoolean(false)
+        /** Set when one attempt fell through from the Rust engine to Kotlin. */
+        val rustRouteFailed = AtomicBoolean(false)
         var job: Job? = null
         private val activeStreams = ConcurrentHashMap.newKeySet<Closeable>()
         private val activeResults = ConcurrentHashMap.newKeySet<GeckoResult<*>>()
@@ -392,17 +394,37 @@ class MultiConnectionDownloader(
         val metaFile = metaFileFor(id)
         val pending = pendingStreams.remove(id)
 
-        // Direct-transport downloads (no Gecko runtime attached) run in the
-        // Rust engine; the Gecko session path below is unchanged because it
-        // owns cookies/private-mode fetch semantics.
-        if (pending == null && geckoExecutor == null) {
+        // Routing (v1.15.3): public http(s) downloads with no session
+        // dependency run in the Rust engine even when Gecko is attached
+        // — it owns probe/Range/redirects/proxy + chunk-meta in native
+        // worker threads. Anything that needs Gecko's session (a live
+        // pending stream, private tab, or explicit Cookie/Authorization
+        // headers) stays on the Gecko/Kotlin transport below. A Rust
+        // failure discards the engine-local partial files and falls
+        // through to the Kotlin transport for the same attempt.
+        val needsGeckoSession = initial.isPrivate ||
+            initial.requestHeaders.keys.any {
+                it.equals("cookie", ignoreCase = true) ||
+                    it.equals("authorization", ignoreCase = true)
+            }
+        if (pending == null && !needsGeckoSession && !ctrl.rustRouteFailed.get()) {
             val rustIsHttp = initial.url.startsWith("http://", ignoreCase = true) ||
                 initial.url.startsWith("https://", ignoreCase = true)
             if (!rustIsHttp) {
                 throw IOException("Temporary page download cannot be resumed; start the download from the page again")
             }
-            runRustDownload(id, ctrl, initial, partFile, metaFile)
-            return
+            try {
+                runRustDownload(id, ctrl, initial, partFile, metaFile)
+                return
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                if (ctrl.cancelRequested.get() || ctrl.pauseRequested.get()) throw err
+                ctrl.rustRouteFailed.set(true)
+                CrashLogger.logNonFatal(appContext, "MultiConnectionDownloader", err)
+                runCatching { partFile.delete() }
+                runCatching { metaFile.delete() }
+            }
         }
 
         val probe: ProbeResult

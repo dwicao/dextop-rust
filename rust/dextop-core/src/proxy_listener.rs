@@ -69,6 +69,10 @@ pub fn configure(cfg: ProxyCfg) -> u16 {
 
 pub fn stop() {
     RUNNING.store(false, Ordering::SeqCst);
+    let p = port();
+    if p != 0 {
+        let _ = TcpStream::connect(("127.0.0.1", p));
+    }
 }
 
 fn start() {
@@ -81,9 +85,6 @@ fn start() {
         Err(_) => return,
     };
     BOUND_PORT.store(local.port() as usize, Ordering::SeqCst);
-    if listener.set_nonblocking(true).is_err() {
-        return;
-    }
     RUNNING.store(true, Ordering::SeqCst);
     let _ = std::thread::Builder::new()
         .name("dextop-proxy-accept".to_string())
@@ -94,6 +95,9 @@ fn accept_loop(listener: std::net::TcpListener) {
     while RUNNING.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
+                if !RUNNING.load(Ordering::SeqCst) {
+                    break;
+                }
                 if ACTIVE.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
                     ACTIVE.fetch_sub(1, Ordering::SeqCst);
                     continue;
@@ -106,6 +110,9 @@ fn accept_loop(listener: std::net::TcpListener) {
                     });
             }
             Err(_) => {
+                if !RUNNING.load(Ordering::SeqCst) {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(25));
             }
         }

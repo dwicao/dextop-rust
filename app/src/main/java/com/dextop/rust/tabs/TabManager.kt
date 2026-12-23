@@ -1118,13 +1118,11 @@ class TabManager(
                 return if (desktopMode) GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
                 else GeckoSessionSettings.VIEWPORT_MODE_MOBILE
             }
-            val mode = RustCore.callString(
-                "tabs.viewportMode",
-                JSONObject().put("desktop", desktopMode),
-                "mode"
-            )
-            return if (mode == "desktop") GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
-            else GeckoSessionSettings.VIEWPORT_MODE_MOBILE
+            return if (RustCore.nativeViewportIsDesktop(desktopMode)) {
+                GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
+            } else {
+                GeckoSessionSettings.VIEWPORT_MODE_MOBILE
+            }
         }
 
         /**
