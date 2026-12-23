@@ -36,7 +36,7 @@ pub mod url_resolver;
 pub mod url_rewriter;
 pub mod workspace;
 
-pub const CORE_VERSION: &str = "1.15.3";
+pub const CORE_VERSION: &str = "1.15.4";
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -2822,6 +2822,185 @@ fn metainfo_from_json(v: &Value) -> torrent::TorrentMetainfo {
     }
 }
 
+// --- Packed binary codec for typed JNI fast paths (v1.15.4) ------------------
+//
+// Small fixed-layout payloads (little-endian) crossing as raw byte[]:
+// strings are u32-length-prefixed UTF-8. Kotlin mirrors this exact layout
+// (PackedReader/PackedWriter in RustCore.kt); Rust unit tests pin the bytes
+// so the two sides cannot drift silently.
+
+pub(crate) fn pack_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+pub(crate) fn pack_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+pub(crate) fn pack_i64(out: &mut Vec<u8>, v: i64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+pub(crate) struct PackReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> PackReader<'a> {
+    pub(crate) fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    pub(crate) fn u8(&mut self) -> Option<u8> {
+        let b = *self.buf.get(self.pos)?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    pub(crate) fn u32(&mut self) -> Option<u32> {
+        let end = self.pos.checked_add(4)?;
+        let s = self.buf.get(self.pos..end)?;
+        self.pos = end;
+        Some(u32::from_le_bytes(s.try_into().ok()?))
+    }
+
+    pub(crate) fn i64(&mut self) -> Option<i64> {
+        let end = self.pos.checked_add(8)?;
+        let s = self.buf.get(self.pos..end)?;
+        self.pos = end;
+        Some(i64::from_le_bytes(s.try_into().ok()?))
+    }
+
+    pub(crate) fn str(&mut self) -> Option<String> {
+        let n = self.u32()? as usize;
+        let end = self.pos.checked_add(n)?;
+        let s = self.buf.get(self.pos..end)?;
+        self.pos = end;
+        std::str::from_utf8(s).ok().map(|x| x.to_string())
+    }
+
+    pub(crate) fn done(&self) -> bool {
+        self.pos == self.buf.len()
+    }
+}
+
+/// One blocked-event resolution packed for Kotlin:
+/// [u8 page-host present][str page host?][str blocked host][i64 delta bytes][i64 delta ms].
+fn encode_blocked_event(ev: &adblock::BlockedEvent) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64);
+    match &ev.page_host {
+        Some(h) => {
+            out.push(1);
+            pack_str(&mut out, h);
+        }
+        None => out.push(0),
+    }
+    pack_str(&mut out, &ev.blocked_host);
+    pack_i64(&mut out, ev.delta_bytes);
+    pack_i64(&mut out, ev.delta_time_ms);
+    out
+}
+
+/// Typed-path twin of the `adblock.blockedEvent` JSON dispatch: same pure
+/// function, packed reply. Empty strings mean "absent" (Kotlin null) —
+/// mapping them to None here preserves the JSON handler's semantics for
+/// both caller patterns (pageUrl-only and pageHost-only).
+fn resolve_blocked_event_packed(
+    page_url: &str,
+    page_host: &str,
+    blocked_host: &str,
+    normalize_blocked: bool,
+    resource_type: &str,
+) -> Vec<u8> {
+    let opt = |s: &str| -> Option<&str> {
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    };
+    let ev = adblock::blocked_event(
+        opt(page_url),
+        opt(page_host),
+        blocked_host,
+        normalize_blocked,
+        opt(resource_type),
+    );
+    encode_blocked_event(&ev)
+}
+
+// --- Omnibox suggestion cache (v1.15.4) ---------------------------------------
+// History/bookmarks/open-tabs are pushed once per change as a packed
+// payload; per-keystroke calls then carry only the query string instead
+// of re-serializing up to 300 entries through JSON on every character.
+
+struct SuggestionCache {
+    history: Vec<url_resolver::SuggestionInput>,
+    bookmarks: Vec<url_resolver::SuggestionInput>,
+    open_tabs: Vec<(String, String)>,
+}
+
+static SUGGESTION_CACHE: Mutex<Option<SuggestionCache>> = Mutex::new(None);
+
+fn decode_suggestion_pairs(r: &mut PackReader, count: u32) -> Option<Vec<(String, String)>> {
+    if count > 100_000 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        out.push((r.str()?, r.str()?));
+    }
+    Some(out)
+}
+
+fn set_suggestion_cache_from_packed(payload: &[u8]) -> bool {
+    let mut r = PackReader::new(payload);
+    let Some(hist_n) = r.u32() else { return false };
+    let Some(history_pairs) = decode_suggestion_pairs(&mut r, hist_n) else { return false };
+    let Some(bm_n) = r.u32() else { return false };
+    let Some(bookmark_pairs) = decode_suggestion_pairs(&mut r, bm_n) else { return false };
+    let Some(tab_n) = r.u32() else { return false };
+    let Some(open_tabs) = decode_suggestion_pairs(&mut r, tab_n) else { return false };
+    if !r.done() {
+        return false;
+    }
+    let to_input = |pairs: Vec<(String, String)>| -> Vec<url_resolver::SuggestionInput> {
+        pairs
+            .into_iter()
+            .map(|(title, url)| url_resolver::SuggestionInput { title, url })
+            .collect()
+    };
+    let cache = SuggestionCache {
+        history: to_input(history_pairs),
+        bookmarks: to_input(bookmark_pairs),
+        open_tabs,
+    };
+    *SUGGESTION_CACHE.lock().unwrap() = Some(cache);
+    true
+}
+
+/// Packed reply: [u32 count] then per suggestion [str title][str url][str source].
+fn build_suggestions_cached(query: &str, max_results: usize) -> Option<Vec<u8>> {
+    let guard = SUGGESTION_CACHE.lock().unwrap();
+    let cache = guard.as_ref()?;
+    let suggestions = url_resolver::build_address_suggestions(
+        query,
+        &cache.history,
+        &cache.bookmarks,
+        &cache.open_tabs,
+        max_results,
+    );
+    let mut out = Vec::with_capacity(256);
+    pack_u32(&mut out, suggestions.len() as u32);
+    for s in &suggestions {
+        pack_str(&mut out, &s.title);
+        pack_str(&mut out, &s.url);
+        pack_str(&mut out, s.source);
+    }
+    Some(out)
+}
+
 // --- JNI entry point -----------------------------------------------------------
 
 #[cfg(not(test))]
@@ -3050,6 +3229,127 @@ mod jni_bridge {
         }
     }
 
+    /// Copies `bytes` into a fresh Java byte[]. Pattern mirrors nativeCallBinary.
+    fn byte_array_from(env: &mut JNIEnv, bytes: &[u8]) -> Result<jni::sys::jbyteArray, jni::errors::Error> {
+        let arr = env.new_byte_array(bytes.len())?;
+        if !bytes.is_empty() {
+            // SAFETY: i8 and u8 have identical size/alignment; the slice is
+            // only read by the JNI call.
+            let bytes_i8: &[i8] = unsafe {
+                std::slice::from_raw_parts(bytes.as_ptr() as *const i8, bytes.len())
+            };
+            env.set_byte_array_region(&arr, 0, bytes_i8)?;
+        }
+        Ok(arr.as_raw() as jni::sys::jbyteArray)
+    }
+
+    /// `external fun nativeBlockedEvent(pageUrl: String, pageHost: String, blockedHost: String, normalizeBlocked: Boolean, resourceType: String): ByteArray?`
+    /// Packed reply: [u8 page-host present][str page-host?][str blocked host]
+    /// [i64 delta bytes][i64 delta ms]. Empty string arguments mean absent.
+    #[allow(deprecated)] // jni 0.22: get_string deprecated alias, same as nativeCall
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeBlockedEvent(
+        mut env: JNIEnv,
+        _this: JObject,
+        page_url: JString,
+        page_host: JString,
+        blocked_host: JString,
+        normalize_blocked: jni::sys::jboolean,
+        resource_type: JString,
+    ) -> jni::sys::jbyteArray {
+        env.with_env(|env| -> Result<jni::sys::jbyteArray, jni::errors::Error> {
+            let page_url_text: String = env.get_string(&page_url)?.into();
+            let page_host_text: String = env.get_string(&page_host)?.into();
+            let blocked_host_text: String = env.get_string(&blocked_host)?.into();
+            let resource_type_text: String = env.get_string(&resource_type)?.into();
+            let out = crate::resolve_blocked_event_packed(
+                &page_url_text,
+                &page_host_text,
+                &blocked_host_text,
+                normalize_blocked,
+                &resource_type_text,
+            );
+            byte_array_from(env, &out)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+
+    /// `external fun nativeSetSuggestionCache(payload: ByteArray): Boolean`
+    /// Packed payload: [u32 hist][str title][str url]... [u32 bookmarks]...
+    /// [u32 openTabs][str title][str url]...
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeSetSuggestionCache(
+        mut env: JNIEnv,
+        _this: JObject,
+        payload: jni::objects::JByteArray,
+    ) -> jni::sys::jboolean {
+        env.with_env(|env| -> Result<jni::sys::jboolean, jni::errors::Error> {
+            let mut bytes: Vec<u8> = Vec::new();
+            if !payload.is_null() {
+                let len = env.get_array_length(&payload)? as usize;
+                if len > 0 {
+                    bytes = vec![0u8; len];
+                    // SAFETY: i8 and u8 have identical size/alignment and
+                    // the buffer is fully initialized (zero-filled).
+                    let buf_i8: &mut [i8] = unsafe {
+                        std::slice::from_raw_parts_mut(bytes.as_mut_ptr() as *mut i8, len)
+                    };
+                    env.get_byte_array_region(&payload, 0, buf_i8)?;
+                }
+            }
+            Ok(if crate::set_suggestion_cache_from_packed(&bytes) {
+                jni::sys::JNI_TRUE
+            } else {
+                jni::sys::JNI_FALSE
+            })
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+
+    /// `external fun nativeBuildSuggestions(query: String, maxResults: Int): ByteArray?`
+    /// Packed reply: [u32 count] then per suggestion [str title][str url][str source].
+    /// Null when the suggestion cache has not been populated yet.
+    #[allow(deprecated)]
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeBuildSuggestions(
+        mut env: JNIEnv,
+        _this: JObject,
+        query: JString,
+        max_results: jni::sys::jint,
+    ) -> jni::sys::jbyteArray {
+        env.with_env(|env| -> Result<jni::sys::jbyteArray, jni::errors::Error> {
+            let query_text: String = env.get_string(&query)?.into();
+            match crate::build_suggestions_cached(&query_text, max_results.max(0) as usize) {
+                Some(out) => byte_array_from(env, &out),
+                None => Ok(std::ptr::null_mut()),
+            }
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+
+    /// `external fun nativeTorrentSnapshot(id: String): ByteArray?`
+    /// Packed session snapshot; layout documented on `snapshot_bytes`.
+    /// Null for unknown session ids.
+    #[allow(deprecated)]
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeTorrentSnapshot(
+        mut env: JNIEnv,
+        _this: JObject,
+        id: JString,
+    ) -> jni::sys::jbyteArray {
+        env.with_env(|env| -> Result<jni::sys::jbyteArray, jni::errors::Error> {
+            let id_text: String = env.get_string(&id)?.into();
+            match crate::torrent_session::get_session(&id_text) {
+                Some(session) => {
+                    let out = session.snapshot_bytes();
+                    byte_array_from(env, &out)
+                }
+                None => Ok(std::ptr::null_mut()),
+            }
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+
     /// Registers the Kotlin relay connector for Rust relay upcalls:
     /// `external fun nativeRegisterRelayExecutor(executor: Any?)`
     #[no_mangle]
@@ -3164,6 +3464,111 @@ mod tests {
         }
         assert_eq!(b64_encode(b"foo"), "Zm9v");
         assert_eq!(b64_encode(b"f"), "Zg==");
+    }
+
+    #[test]
+    fn blocked_event_packed_matches_json_dispatch() {
+        // (pageUrl, pageHost, blockedHost, normalize, resourceType) —
+        // empty string means "absent" (Kotlin null), mirroring both
+        // caller patterns: pageUrl-only (native blocks) and
+        // pageHost-only (extension blocks).
+        let cases: [(&str, &str, &str, bool, &str); 4] = [
+            ("https://www.example.com/page", "", "https://ads.tracker.net/pixel.gif", true, "script"),
+            ("", "news.site.com", "tracker.example", false, ""),
+            ("", "", "tracker.example", false, "media"),
+            ("not a url at all", "", "", true, "other"),
+        ];
+        let opt = |s: &str| -> Option<&str> {
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        };
+        for (page_url, page_host, blocked, normalize, rtype) in cases {
+            let packed = resolve_blocked_event_packed(page_url, page_host, blocked, normalize, rtype);
+            let mut r = PackReader::new(&packed);
+            let packed_host = if r.u8().unwrap() != 0 {
+                Some(r.str().unwrap())
+            } else {
+                None
+            };
+            let packed_blocked = r.str().unwrap();
+            let packed_bytes = r.i64().unwrap();
+            let packed_ms = r.i64().unwrap();
+            assert!(r.done(), "packed reply must be fully consumed");
+            let ev = dispatch(
+                "adblock.blockedEvent",
+                &json!({
+                    "pageUrl": opt(page_url),
+                    "pageHost": opt(page_host),
+                    "blockedHost": blocked,
+                    "normalizeBlocked": normalize,
+                    "resourceType": opt(rtype),
+                }),
+            )
+            .unwrap();
+            assert_eq!(packed_host, ev["pageHost"].as_str().map(|s| s.to_string()));
+            assert_eq!(packed_blocked, ev["blockedHost"].as_str().unwrap());
+            assert_eq!(packed_bytes, ev["deltaBytes"].as_i64().unwrap());
+            assert_eq!(packed_ms, ev["deltaTimeMs"].as_i64().unwrap());
+        }
+    }
+
+    #[test]
+    fn suggestion_cache_packed_roundtrip_replace_and_reject() {
+        let input = |title: &str, url: &str| url_resolver::SuggestionInput {
+            title: title.to_string(),
+            url: url.to_string(),
+        };
+        let history = vec![
+            input("GitHub", "https://github.com/"),
+            input("Git Tutorial", "https://git-scm.com/"),
+        ];
+        let bookmarks = vec![input("GitLab", "https://gitlab.com/")];
+
+        let mut payload = Vec::new();
+        pack_u32(&mut payload, history.len() as u32);
+        for e in &history {
+            pack_str(&mut payload, &e.title);
+            pack_str(&mut payload, &e.url);
+        }
+        pack_u32(&mut payload, bookmarks.len() as u32);
+        for e in &bookmarks {
+            pack_str(&mut payload, &e.title);
+            pack_str(&mut payload, &e.url);
+        }
+        pack_u32(&mut payload, 0);
+        assert!(set_suggestion_cache_from_packed(&payload));
+
+        let packed = build_suggestions_cached("git", 8).unwrap();
+        let mut r = PackReader::new(&packed);
+        let count = r.u32().unwrap();
+        let decoded: Vec<(String, String, String)> = (0..count)
+            .map(|_| (r.str().unwrap(), r.str().unwrap(), r.str().unwrap()))
+            .collect();
+        assert!(r.done(), "packed suggestions must be fully consumed");
+        let direct = url_resolver::build_address_suggestions("git", &history, &bookmarks, &[], 8);
+        let direct_triples: Vec<(String, String, String)> = direct
+            .iter()
+            .map(|s| (s.title.clone(), s.url.clone(), s.source.to_string()))
+            .collect();
+        assert_eq!(decoded, direct_triples);
+        assert!(!decoded.is_empty(), "query 'git' must match the seeded inputs");
+
+        // Replacement push (the per-change invalidation path Kotlin takes).
+        let mut empty = Vec::new();
+        for _ in 0..3 {
+            pack_u32(&mut empty, 0);
+        }
+        assert!(set_suggestion_cache_from_packed(&empty));
+        let packed2 = build_suggestions_cached("git", 8).unwrap();
+        let mut r2 = PackReader::new(&packed2);
+        assert_eq!(r2.u32().unwrap(), 0);
+
+        // Corrupt/truncated payloads are rejected, never partially applied.
+        assert!(!set_suggestion_cache_from_packed(&[1, 2, 3]));
+        assert!(!set_suggestion_cache_from_packed(&[]));
     }
 
     #[test]

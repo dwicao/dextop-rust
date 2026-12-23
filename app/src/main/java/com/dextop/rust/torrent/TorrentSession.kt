@@ -1,5 +1,6 @@
 package com.dextop.rust.torrent
 
+import com.dextop.rust.PackedReader
 import com.dextop.rust.RustCore
 import org.json.JSONArray
 import org.json.JSONObject
@@ -232,8 +233,86 @@ class TorrentSession(
         applySnapshotFields(json)
     }
 
+    // Packed snapshot for the 500ms watcher poll; layout mirrors
+    // torrent_session.rs `snapshot_bytes`. Null falls back to JSON below.
+    private data class PackedSnapshot(
+        val state: String,
+        val errorMessage: String,
+        val filesConfirmed: Boolean,
+        val wantedFiles: Set<Int>,
+        val metainfoReady: Boolean,
+        val completionEvents: Long,
+        val metadataReadyEvents: Long,
+        val key: String
+    )
+
+    private fun fetchSnapshotPacked(): PackedSnapshot? {
+        if (disposed) return null
+        val bytes = runCatching { RustCore.nativeTorrentSnapshot(rustId) }.getOrNull() ?: return null
+        return runCatching {
+            val r = PackedReader(bytes)
+            val state = r.readStr()
+            r.readStr() // name (only the cold JSON snapshot() uses it)
+            val errorMessage = r.readStr()
+            r.readLong() // totalSelectedBytes (ditto)
+            val downloaded = r.readLong()
+            val uploaded = r.readLong()
+            val downSpeed = r.readLong()
+            val upSpeed = r.readLong()
+            val peerCount = r.readLong()
+            val completionEvents = r.readLong()
+            val metadataEvents = r.readLong()
+            val flags = r.readU8()
+            val filesConfirmed = (flags and 1) != 0
+            val metainfoReady = (flags and 2) != 0
+            val wantedCount = r.readU32().toInt()
+            val wanted = (0 until wantedCount).map { r.readLong().toInt() }.toSet()
+            val key = listOf(
+                state, downloaded, uploaded, downSpeed, upSpeed,
+                peerCount, metainfoReady, errorMessage
+            ).joinToString("|")
+            PackedSnapshot(
+                state = state,
+                errorMessage = errorMessage,
+                filesConfirmed = filesConfirmed,
+                wantedFiles = wanted,
+                metainfoReady = metainfoReady,
+                completionEvents = completionEvents,
+                metadataReadyEvents = metadataEvents,
+                key = key
+            )
+        }.getOrNull()
+    }
+
+    private fun applySnapshotFields(packed: PackedSnapshot) {
+        runCatching { state = TorrentState.valueOf(packed.state) }
+        errorMessage = packed.errorMessage
+        filesConfirmed = packed.filesConfirmed
+        wantedFiles = packed.wantedFiles
+        if (packed.metainfoReady && metainfo == null) {
+            loadMetainfo()
+        }
+    }
+
     private fun pollRefresh() {
         if (disposed) return
+        val packed = fetchSnapshotPacked()
+        if (packed != null) {
+            applySnapshotFields(packed)
+            while (lastCompletionEvents < packed.completionEvents) {
+                lastCompletionEvents++
+                listener.onCompleted(this)
+            }
+            while (lastMetadataEvents < packed.metadataReadyEvents) {
+                lastMetadataEvents++
+                listener.onMetadataReady(this)
+            }
+            if (packed.key != lastSnapshotKey) {
+                lastSnapshotKey = packed.key
+                listener.onSessionChanged(this)
+            }
+            return
+        }
         val json = fetchSnapshotJson() ?: return
         applySnapshotFields(json)
         val completions = json.optLong("completionEvents", lastCompletionEvents)

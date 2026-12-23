@@ -99,4 +99,31 @@ class UrlResolverTest {
         assertTrue(emptyMatches.isNotEmpty())
         assertTrue(emptyMatches.size <= 4)
     }
+
+    @Test
+    fun buildAddressSuggestions_typedCacheReflectsMutatedHistory() {
+        val withAlpha = listOf(
+            HistoryEntry("Alpha Docs", "https://alpha.example.com/"),
+            HistoryEntry("Beta Blog", "https://beta.example.com/")
+        )
+        val first = UrlResolver.buildAddressSuggestions(
+            rawQuery = "example",
+            history = withAlpha,
+            bookmarks = emptyList()
+        )
+        assertTrue(first.any { it.url == "https://alpha.example.com/" })
+
+        // Same query, mutated history: the Rust-side suggestion cache
+        // must be refreshed on fingerprint change, not serve stale rows.
+        val withoutAlpha = listOf(
+            HistoryEntry("Beta Blog", "https://beta.example.com/")
+        )
+        val second = UrlResolver.buildAddressSuggestions(
+            rawQuery = "example",
+            history = withoutAlpha,
+            bookmarks = emptyList()
+        )
+        assertTrue(second.none { it.url == "https://alpha.example.com/" })
+        assertTrue(second.any { it.url == "https://beta.example.com/" })
+    }
 }

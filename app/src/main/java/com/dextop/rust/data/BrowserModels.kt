@@ -1,5 +1,7 @@
 package com.dextop.rust.data
 
+import com.dextop.rust.PackedReader
+import com.dextop.rust.PackedWriter
 import com.dextop.rust.RustCore
 import org.json.JSONArray
 import org.json.JSONObject
@@ -146,6 +148,79 @@ object UrlResolver {
         )
     }
 
+    // Fingerprint of the last history/bookmarks/open-tabs payload pushed
+    // into the Rust suggestion cache. Lets the per-keystroke path carry
+    // only the query string; a (negligible) hash collision would serve
+    // the previous suggestion set until the next content change.
+    private val suggestionCacheLock = Any()
+    private var suggestionCacheFingerprint: Long = 0L
+
+    private fun suggestionsFingerprint(
+        history: List<HistoryEntry>,
+        bookmarks: List<BookmarkItem>,
+        openTabs: List<Pair<String, String>>
+    ): Long {
+        var h = 1123L
+        h = h * 31 + history.size
+        for (e in history) {
+            h = h * 31 + e.title.hashCode()
+            h = h * 31 + e.url.hashCode()
+        }
+        h = h * 31 + bookmarks.size
+        for (e in bookmarks) {
+            h = h * 31 + e.title.hashCode()
+            h = h * 31 + e.url.hashCode()
+        }
+        h = h * 31 + openTabs.size
+        for ((title, url) in openTabs) {
+            h = h * 31 + title.hashCode()
+            h = h * 31 + url.hashCode()
+        }
+        return h
+    }
+
+    /** Typed fast path: cached inputs in Rust, query-only per keystroke. */
+    private fun buildAddressSuggestionsTyped(
+        rawQuery: String,
+        history: List<HistoryEntry>,
+        bookmarks: List<BookmarkItem>,
+        openTabs: List<Pair<String, String>>,
+        maxResults: Int
+    ): List<OmniboxSuggestion>? {
+        synchronized(suggestionCacheLock) {
+            val fp = suggestionsFingerprint(history, bookmarks, openTabs)
+            if (fp != suggestionCacheFingerprint) {
+                val w = PackedWriter()
+                w.putU32(history.size)
+                for (e in history) {
+                    w.putStr(e.title); w.putStr(e.url)
+                }
+                w.putU32(bookmarks.size)
+                for (e in bookmarks) {
+                    w.putStr(e.title); w.putStr(e.url)
+                }
+                w.putU32(openTabs.size)
+                for ((title, url) in openTabs) {
+                    w.putStr(title); w.putStr(url)
+                }
+                if (!RustCore.nativeSetSuggestionCache(w.toByteArray())) return null
+                suggestionCacheFingerprint = fp
+            }
+        }
+        val bytes = RustCore.nativeBuildSuggestions(rawQuery, maxResults) ?: return null
+        return runCatching {
+            val r = PackedReader(bytes)
+            val count = r.readU32().toInt()
+            List(count) {
+                val title = r.readStr()
+                val url = r.readStr()
+                val source = runCatching { SuggestionSource.valueOf(r.readStr()) }
+                    .getOrDefault(SuggestionSource.HISTORY)
+                OmniboxSuggestion(title = title, url = url, source = source)
+            }
+        }.getOrNull()
+    }
+
     fun buildAddressSuggestions(
         rawQuery: String,
         history: List<HistoryEntry>,
@@ -154,6 +229,9 @@ object UrlResolver {
         maxResults: Int = 8
     ): List<OmniboxSuggestion> {
         if (!RustCore.available) return emptyList()
+        runCatching {
+            buildAddressSuggestionsTyped(rawQuery, history, bookmarks, openTabs, maxResults)
+        }.getOrNull()?.let { return it }
         val toJson = { items: List<Pair<String, String>> ->
             JSONArray().apply { items.forEach { (title, url) -> put(JSONObject().put("title", title).put("url", url)) } }
         }

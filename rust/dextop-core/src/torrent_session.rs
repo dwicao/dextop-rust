@@ -506,6 +506,10 @@ pub struct SessionInner {
     pub storage: Mutex<Option<Arc<FileStorage>>>,
     pub picker: Mutex<Option<Arc<PiecePicker>>>,
     pub wanted_files: Mutex<HashSet<i64>>,
+    /// Cached sum of wanted file lengths. Refreshed whenever the metainfo
+    /// or wanted set changes, so the 500ms snapshot poll never re-iterates
+    /// the file list just to build a status payload.
+    total_selected: AtomicI64,
     pub files_confirmed: AtomicBool,
     pub seed_after_complete: AtomicBool,
 
@@ -576,6 +580,25 @@ fn generate_peer_id() -> Vec<u8> {
     id
 }
 
+/// Flat snapshot of session status shared by the JSON and packed encoders,
+/// so the two representations can never drift apart field-by-field.
+pub struct SnapshotData {
+    pub state: &'static str,
+    pub name: String,
+    pub total_selected: i64,
+    pub downloaded: i64,
+    pub uploaded: i64,
+    pub down_speed: i64,
+    pub up_speed: i64,
+    pub peer_count: i64,
+    pub files_confirmed: bool,
+    pub wanted_files: Vec<i64>,
+    pub error_message: String,
+    pub metainfo_ready: bool,
+    pub completion_events: u64,
+    pub metadata_ready_events: u64,
+}
+
 pub struct CreateArgs {
     pub info_hash_hex: String,
     pub peer_id_hex: Option<String>,
@@ -603,6 +626,13 @@ pub fn create_session(args: CreateArgs) -> Result<String, String> {
         Some(bytes) => Some(Arc::new(crate::torrent::parse_metainfo(bytes)?)),
         None => None,
     };
+    let total_selected = match &metainfo {
+        Some(m) => {
+            let lengths: Vec<i64> = m.files.iter().map(|f| f.length).collect();
+            crate::torrent::total_selected_bytes(&lengths, &args.wanted_files)
+        }
+        None => 0,
+    };
     let session = Arc::new(SessionInner {
         id: args.info_hash_hex.to_lowercase(),
         info_hash,
@@ -617,6 +647,7 @@ pub fn create_session(args: CreateArgs) -> Result<String, String> {
         storage: Mutex::new(None),
         picker: Mutex::new(None),
         wanted_files: Mutex::new(args.wanted_files.iter().copied().collect()),
+        total_selected: AtomicI64::new(total_selected),
         files_confirmed: AtomicBool::new(args.files_confirmed),
         seed_after_complete: AtomicBool::new(args.seed_after_complete),
         generation: AtomicU64::new(0),
@@ -905,6 +936,7 @@ impl SessionInner {
             None => return,
         };
         *self.wanted_files.lock().unwrap() = files;
+        self.refresh_total_selected(&meta);
         self.files_confirmed.store(true, Ordering::SeqCst);
         self.metadata.lock().unwrap().pieces.clear();
         self.ensure_storage_and_picker();
@@ -1127,23 +1159,21 @@ impl SessionInner {
             });
     }
 
-    pub fn snapshot_json(&self) -> serde_json::Value {
+    fn refresh_total_selected(&self, meta: &TorrentMetainfo) {
+        let lengths: Vec<i64> = meta.files.iter().map(|f| f.length).collect();
+        let wanted: Vec<i64> = self.wanted_files.lock().unwrap().iter().copied().collect();
+        let total = crate::torrent::total_selected_bytes(&lengths, &wanted);
+        self.total_selected.store(total, Ordering::SeqCst);
+    }
+
+    fn snapshot_data(&self) -> SnapshotData {
         let meta = self.metainfo.lock().unwrap().clone();
-        let (total_selected, name) = match &meta {
-            Some(m) => {
-                let lengths: Vec<i64> = m.files.iter().map(|f| f.length).collect();
-                let wanted: Vec<i64> = self.wanted_files.lock().unwrap().iter().copied().collect();
-                (
-                    crate::torrent::total_selected_bytes(&lengths, &wanted),
-                    m.name.clone(),
-                )
-            }
-            None => (
-                0,
-                self.magnet_display_name
-                    .clone()
-                    .unwrap_or_else(|| format!("Torrent {}", self.id)),
-            ),
+        let name = match &meta {
+            Some(m) => m.name.clone(),
+            None => self
+                .magnet_display_name
+                .clone()
+                .unwrap_or_else(|| format!("Torrent {}", self.id)),
         };
         let (down_speed, up_speed) = self.update_speeds();
         let peer_count = self.peers.lock().unwrap().len() as i64;
@@ -1154,22 +1184,78 @@ impl SessionInner {
             peer_count,
             &self.last_tracker_error.lock().unwrap(),
         );
+        SnapshotData {
+            state: state.name(),
+            name,
+            total_selected: self.total_selected.load(Ordering::SeqCst),
+            downloaded: self.downloaded_confirmed.load(Ordering::SeqCst),
+            uploaded: self.uploaded_total.load(Ordering::SeqCst),
+            down_speed,
+            up_speed,
+            peer_count,
+            files_confirmed: self.files_confirmed.load(Ordering::SeqCst),
+            wanted_files: self.wanted_files.lock().unwrap().iter().copied().collect(),
+            error_message: error_text,
+            metainfo_ready: meta.is_some(),
+            completion_events: self.completion_events.load(Ordering::SeqCst),
+            metadata_ready_events: self.metadata_ready_events.load(Ordering::SeqCst),
+        }
+    }
+
+    pub fn snapshot_json(&self) -> serde_json::Value {
+        let d = self.snapshot_data();
         serde_json::json!({
-            "state": state.name(),
-            "name": name,
-            "totalSelectedBytes": total_selected,
-            "downloadedBytes": self.downloaded_confirmed.load(Ordering::SeqCst),
-            "uploadedBytes": self.uploaded_total.load(Ordering::SeqCst),
-            "downloadSpeedBytesPerSec": down_speed,
-            "uploadSpeedBytesPerSec": up_speed,
-            "peerCount": peer_count,
-            "filesConfirmed": self.files_confirmed.load(Ordering::SeqCst),
-            "wantedFiles": self.wanted_files.lock().unwrap().iter().copied().collect::<Vec<_>>(),
-            "errorMessage": error_text,
-            "metainfoReady": meta.is_some(),
-            "completionEvents": self.completion_events.load(Ordering::SeqCst),
-            "metadataReadyEvents": self.metadata_ready_events.load(Ordering::SeqCst),
+            "state": d.state,
+            "name": d.name,
+            "totalSelectedBytes": d.total_selected,
+            "downloadedBytes": d.downloaded,
+            "uploadedBytes": d.uploaded,
+            "downloadSpeedBytesPerSec": d.down_speed,
+            "uploadSpeedBytesPerSec": d.up_speed,
+            "peerCount": d.peer_count,
+            "filesConfirmed": d.files_confirmed,
+            "wantedFiles": d.wanted_files,
+            "errorMessage": d.error_message,
+            "metainfoReady": d.metainfo_ready,
+            "completionEvents": d.completion_events,
+            "metadataReadyEvents": d.metadata_ready_events,
         })
+    }
+
+    /// Packed twin of `snapshot_json` for the 500ms watcher poll:
+    /// [str state][str name][str error]
+    /// [i64 totalSelected][i64 downloaded][i64 uploaded][i64 downSpeed]
+    /// [i64 upSpeed][i64 peerCount][i64 completionEvents][i64 metadataEvents]
+    /// [u8 flags: bit0 filesConfirmed, bit1 metainfoReady]
+    /// [u32 wantedCount][i64 wanted...]
+    /// Kotlin mirrors this layout in TorrentSession.fetchSnapshotPacked.
+    pub fn snapshot_bytes(&self) -> Vec<u8> {
+        let d = self.snapshot_data();
+        let mut out = Vec::with_capacity(256);
+        crate::pack_str(&mut out, d.state);
+        crate::pack_str(&mut out, &d.name);
+        crate::pack_str(&mut out, &d.error_message);
+        crate::pack_i64(&mut out, d.total_selected);
+        crate::pack_i64(&mut out, d.downloaded);
+        crate::pack_i64(&mut out, d.uploaded);
+        crate::pack_i64(&mut out, d.down_speed);
+        crate::pack_i64(&mut out, d.up_speed);
+        crate::pack_i64(&mut out, d.peer_count);
+        crate::pack_i64(&mut out, d.completion_events as i64);
+        crate::pack_i64(&mut out, d.metadata_ready_events as i64);
+        let mut flags: u8 = 0;
+        if d.files_confirmed {
+            flags |= 1;
+        }
+        if d.metainfo_ready {
+            flags |= 2;
+        }
+        out.push(flags);
+        crate::pack_u32(&mut out, d.wanted_files.len() as u32);
+        for w in &d.wanted_files {
+            crate::pack_i64(&mut out, *w);
+        }
+        out
     }
 
     fn update_speeds(&self) -> (i64, i64) {
@@ -1974,6 +2060,7 @@ impl SessionInner {
     fn on_metainfo_ready(&self, meta: TorrentMetainfo) {
         let meta = Arc::new(meta);
         *self.metainfo.lock().unwrap() = Some(meta.clone());
+        self.refresh_total_selected(&meta);
         self.ensure_storage_and_picker();
         if let Some(picker) = self.picker.lock().unwrap().clone() {
             let peers: Vec<Arc<PeerConn>> =
@@ -2172,6 +2259,113 @@ mod tests {
         // just-stamped action is never due again immediately.
         assert!(!throttle_elapsed(&now, SYNC_INTERVAL));
         assert!(!throttle_elapsed(&now, BITFIELD_PERSIST_INTERVAL));
+    }
+
+    fn decode_snapshot_bytes(bytes: &[u8]) -> (String, String, String, [i64; 8], u8, Vec<i64>) {
+        let mut r = crate::PackReader::new(bytes);
+        let state = r.str().unwrap();
+        let name = r.str().unwrap();
+        let error = r.str().unwrap();
+        let mut nums = [0i64; 8];
+        for n in &mut nums {
+            *n = r.i64().unwrap();
+        }
+        let flags = r.u8().unwrap();
+        let wanted_count = r.u32().unwrap() as usize;
+        let mut wanted = Vec::with_capacity(wanted_count);
+        for _ in 0..wanted_count {
+            wanted.push(r.i64().unwrap());
+        }
+        assert!(r.done(), "packed snapshot must be fully consumed");
+        (state, name, error, nums, flags, wanted)
+    }
+
+    #[test]
+    fn snapshot_bytes_matches_json_and_tracks_wanted_changes() {
+        let (meta, _data) = two_file_meta();
+        let mut pieces_raw = Vec::new();
+        for h in &meta.piece_hashes {
+            pieces_raw.extend_from_slice(h);
+        }
+        let info_info = BencodeValue::Dict(vec![
+            ("length".to_string(), BencodeValue::Int(12)),
+            (
+                "name".to_string(),
+                BencodeValue::Bytes(meta.files[0].path[0].as_bytes().to_vec()),
+            ),
+            ("piece length".to_string(), BencodeValue::Int(4)),
+            ("pieces".to_string(), BencodeValue::Bytes(pieces_raw)),
+        ]);
+        let built = metainfo_from_info_dict(
+            info_info.as_dict().unwrap().clone(),
+            vec![7u8; 20],
+            None,
+            vec![],
+        )
+        .unwrap();
+        let root = temp_root("snapbytes");
+        let id = create_session(CreateArgs {
+            // Distinct from session_create_snapshot_start_pause_dispose's
+            // id: the session registry is process-global and tests run
+            // in parallel threads.
+            info_hash_hex: "09".repeat(20),
+            peer_id_hex: None,
+            root_dir: root.to_string_lossy().into_owned(),
+            listen_port: LISTEN_PORT,
+            magnet_display_name: None,
+            trackers: Vec::new(),
+            wanted_files: vec![0],
+            files_confirmed: true,
+            seed_after_complete: false,
+            metainfo_bytes: Some(built.encode_metainfo_bytes()),
+        })
+        .unwrap();
+        let session = get_session(&id).unwrap();
+
+        let assert_parity = |session: &SessionInner| {
+            let json = session.snapshot_json();
+            let (state, name, error, nums, flags, wanted) =
+                decode_snapshot_bytes(&session.snapshot_bytes());
+            assert_eq!(state, json["state"].as_str().unwrap());
+            assert_eq!(name, json["name"].as_str().unwrap());
+            assert_eq!(error, json["errorMessage"].as_str().unwrap());
+            assert_eq!(nums[0], json["totalSelectedBytes"].as_i64().unwrap());
+            assert_eq!(nums[1], json["downloadedBytes"].as_i64().unwrap());
+            assert_eq!(nums[2], json["uploadedBytes"].as_i64().unwrap());
+            assert_eq!(nums[3], json["downloadSpeedBytesPerSec"].as_i64().unwrap());
+            assert_eq!(nums[4], json["uploadSpeedBytesPerSec"].as_i64().unwrap());
+            assert_eq!(nums[5], json["peerCount"].as_i64().unwrap());
+            assert_eq!(nums[6], json["completionEvents"].as_i64().unwrap());
+            assert_eq!(nums[7], json["metadataReadyEvents"].as_i64().unwrap());
+            assert_eq!(flags & 1 != 0, json["filesConfirmed"].as_bool().unwrap());
+            assert_eq!(flags & 2 != 0, json["metainfoReady"].as_bool().unwrap());
+            let mut json_wanted: Vec<i64> = json["wantedFiles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_i64().unwrap())
+                .collect();
+            let mut packed_wanted = wanted;
+            json_wanted.sort_unstable();
+            packed_wanted.sort_unstable();
+            assert_eq!(packed_wanted, json_wanted);
+            nums[0]
+        };
+
+        // Single-file metainfo (12 bytes), wanted {0}: cached total = 12.
+        assert_eq!(assert_parity(&session), 12);
+
+        // Wanted change flows through the cache refresh used by
+        // set_wanted_files/on_metainfo_ready; encoders stay in parity.
+        {
+            *session.wanted_files.lock().unwrap() = HashSet::new();
+        }
+        let meta_arc = session.metainfo.lock().unwrap().clone().unwrap();
+        session.refresh_total_selected(&meta_arc);
+        let _ = assert_parity(&session);
+
+        session.dispose();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

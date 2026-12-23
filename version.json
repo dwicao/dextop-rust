@@ -1,11 +1,11 @@
 {
-  "versionName": "1.15.3",
-  "versionCode": 34,
-  "tag": "v1.15.3",
+  "versionName": "1.15.4",
+  "versionCode": 35,
+  "tag": "v1.15.4",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.3/DextopRust-v1.15.3-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.3/DextopRust-v1.15.3-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.3/DextopRust-v1.15.3-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.15.3 — Second project audit pass, Rust-core efficiency and safety bounds. (1) Torrent metainfo is now shared via Arc instead of cloning the whole struct (including every piece hash) on per-piece and per-upload-request paths. (2) Per-session piece-assembly memory is budgeted (32 MiB across all peers; a single oversized piece may still assemble alone), preventing 50 peers from each holding a multi-MB buffer. (3) SHA-1 digest now comes from the already-linked ring crate (accelerated) instead of the hand-written scalar implementation; known-answer tests unchanged. (4) Public http(s) downloads without session dependencies (no pending Gecko stream, not private, no Cookie/Authorization headers) now run on the Rust download engine even with Gecko attached, with automatic fallback to the Kotlin/Gecko transport on failure; cookie/private/auth downloads are unchanged. (5) Typed JNI batch two: favicon origin/host lookup, viewport mode, and tab-strip width no longer pay JSON round-trips. (6) MCP/proxy/OHTTP listeners use blocking accept with a wakeup-connect on stop instead of sleep-polling. Signed with the standard AOSP testkey.",
-  "publishedAt": "2026-12-22"
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.4/DextopRust-v1.15.4-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.4/DextopRust-v1.15.4-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.4/DextopRust-v1.15.4-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.15.4 \u2014 Third audit pass: the remaining hot Kotlin-Rust paths leave the JSON envelope. (1) Blocked-resource events resolve through a typed packed JNI call instead of building and parsing a JSONObject per blocked tracker, with the page host memoized per page load. (2) Omnibox suggestions: history, bookmarks and open tabs are pushed to a Rust-side cache once per change; per-keystroke calls now carry only the query string instead of re-serializing up to 300 entries as JSON. (3) The torrent watcher poll (500 ms) uses a packed binary snapshot, and total selected bytes are cached in the session, recomputed only when wanted files or metainfo change. (4) RustStore async writes coalesce per document, so rapid successive saves serialize only the newest doc. Behavior-preserving: suggestion ranking, blocked-event savings estimates and snapshot fields are unchanged and covered by new parity tests. Signed with the standard AOSP testkey.",
+  "publishedAt": "2026-12-23"
 }

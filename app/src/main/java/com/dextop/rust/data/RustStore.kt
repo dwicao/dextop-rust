@@ -35,6 +35,14 @@ object RustStore {
         Thread(runnable, "rust-store-writer").apply { isDaemon = true }
     }
 
+    // Pending async writes, coalesced per document: rapid successive
+    // writeDoc calls for the same name (history on every navigation)
+    // collapse into one serialization of the newest doc. Guarded by
+    // pendingLock; the writer task re-reads the map at run time.
+    private val pendingLock = Any()
+    private val pendingDocs = HashMap<String, JSONObject>()
+    private val pendingScheduled = HashSet<String>()
+
     fun init(context: Context) {
         if (ready) return
         synchronized(initLock) {
@@ -110,16 +118,45 @@ object RustStore {
     fun writeDoc(name: String, doc: JSONObject, sync: Boolean = false): Boolean {
         docCache[name] = doc
         if (!isReady()) return false
-        val task = writer.submit<Boolean> {
-            runCatching {
-                val result = RustCore.callOrNull(
-                    "store.write",
-                    JSONObject().put("name", name).put("json", doc)
-                )
-                result?.optBoolean("result") ?: false
-            }.getOrDefault(false)
+        if (sync) {
+            // Synchronous commits bypass coalescing (SharedPreferences
+            // commit() semantics); drop any queued async copy of this doc.
+            synchronized(pendingLock) { pendingDocs.remove(name) }
+            val task = writer.submit<Boolean> {
+                runCatching {
+                    val result = RustCore.callOrNull(
+                        "store.write",
+                        JSONObject().put("name", name).put("json", doc)
+                    )
+                    result?.optBoolean("result") ?: false
+                }.getOrDefault(false)
+            }
+            return runCatching { task.get() }.getOrDefault(false)
         }
-        return if (sync) runCatching { task.get() }.getOrDefault(false) else true
+        var schedule = false
+        synchronized(pendingLock) {
+            pendingDocs[name] = doc
+            if (pendingScheduled.add(name)) schedule = true
+        }
+        if (schedule) {
+            writer.submit {
+                while (true) {
+                    val next: JSONObject?
+                    synchronized(pendingLock) {
+                        next = pendingDocs.remove(name)
+                        if (next == null) pendingScheduled.remove(name)
+                    }
+                    if (next == null) break
+                    runCatching {
+                        RustCore.callOrNull(
+                            "store.write",
+                            JSONObject().put("name", name).put("json", next)
+                        )
+                    }
+                }
+            }
+        }
+        return true
     }
 
     // --- text blobs (filter caches, startup props) via the binary channel ---

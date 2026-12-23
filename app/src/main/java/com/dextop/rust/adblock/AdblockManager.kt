@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import com.dextop.rust.BuildConfig
+import com.dextop.rust.PackedReader
 import com.dextop.rust.RustCore
 import com.dextop.rust.data.RustStore
 import com.dextop.rust.crash.CrashLogger
@@ -1366,6 +1367,11 @@ class AdblockManager(context: Context) {
         recordBlockedHit(ev.pageHost, ev.blockedHost, ev.deltaBytes, ev.deltaTimeMs, isTracker = true, isFingerprinting = false)
     }
 
+    // Single-entry memo for resolveBlockedEvent's page-host resolution:
+    // every block on one page load resolves the same page host.
+    private var lastBlockedPageKey: String? = null
+    private var lastBlockedPageHost: String? = null
+
     private data class BlockedEventResolved(
         val pageHost: String,
         val blockedHost: String,
@@ -1382,25 +1388,49 @@ class AdblockManager(context: Context) {
         normalizeBlocked: Boolean,
         resourceType: String?
     ): BlockedEventResolved {
+        // Page-host resolution repeats for every block on the same page:
+        // memoize the last resolution; on a hit the remaining fields are
+        // resolved locally with the same helpers as the fallback below.
+        val memoKey = if (pageHostRaw != null) "H:$pageHostRaw" else "U:${pageUrl.orEmpty()}"
         if (RustCore.available) {
-            val result = runCatching {
-                RustCore.call(
-                    "adblock.blockedEvent",
-                    JSONObject()
-                        .put("pageUrl", pageUrl ?: JSONObject.NULL)
-                        .put("pageHost", pageHostRaw ?: JSONObject.NULL)
-                        .put("blockedHost", blockedHostRaw)
-                        .put("normalizeBlocked", normalizeBlocked)
-                        .put("resourceType", resourceType ?: JSONObject.NULL)
+            val memoHost = if (memoKey == lastBlockedPageKey) lastBlockedPageHost else null
+            if (memoHost != null) {
+                return BlockedEventResolved(
+                    pageHost = memoHost,
+                    blockedHost = if (normalizeBlocked) {
+                        AdblockRuleMatcher.normalizeHost(blockedHostRaw) ?: blockedHostRaw
+                    } else {
+                        blockedHostRaw
+                    },
+                    deltaBytes = AdblockRuleMatcher.estimateBytesSaved(resourceType),
+                    deltaTimeMs = AdblockRuleMatcher.estimateTimeSavedMs(resourceType)
+                )
+            }
+            val packed = runCatching {
+                RustCore.nativeBlockedEvent(
+                    pageUrl = pageUrl.orEmpty(),
+                    pageHost = pageHostRaw.orEmpty(),
+                    blockedHost = blockedHostRaw,
+                    normalizeBlocked = normalizeBlocked,
+                    resourceType = resourceType.orEmpty()
                 )
             }.getOrNull()
-            if (result != null) {
-                return BlockedEventResolved(
-                    pageHost = if (result.isNull("pageHost")) "global" else result.optString("pageHost"),
-                    blockedHost = result.optString("blockedHost", blockedHostRaw),
-                    deltaBytes = result.optLong("deltaBytes"),
-                    deltaTimeMs = result.optLong("deltaTimeMs")
-                )
+            if (packed != null) {
+                val parsed = runCatching {
+                    val r = PackedReader(packed)
+                    val pageHost = if (r.readU8() != 0) r.readStr() else "global"
+                    BlockedEventResolved(
+                        pageHost = pageHost,
+                        blockedHost = r.readStr(),
+                        deltaBytes = r.readLong(),
+                        deltaTimeMs = r.readLong()
+                    )
+                }.getOrNull()
+                if (parsed != null) {
+                    lastBlockedPageKey = memoKey
+                    lastBlockedPageHost = parsed.pageHost
+                    return parsed
+                }
             }
         }
         return BlockedEventResolved(

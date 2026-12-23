@@ -3,8 +3,55 @@ package com.dextop.rust
 import org.json.JSONArray
 import org.json.JSONObject
 
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
 /** Thrown when the Rust core reports an error (`{"error": ...}`). */
 class RustCoreException(message: String) : IllegalStateException(message)
+
+/**
+ * Sequential decoder for the packed little-endian payloads returned by the
+ * typed native fast paths. Strings are u32 byte-length-prefixed UTF-8.
+ * Throws on truncated/corrupt input; callers runCatching to their fallback.
+ */
+class PackedReader(bytes: ByteArray) {
+    private val buf: ByteBuffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+
+    fun readU8(): Int = buf.get().toInt() and 0xFF
+
+    fun readU32(): Long = buf.int.toLong() and 0xFFFF_FFFFL
+
+    fun readLong(): Long = buf.long
+
+    fun readStr(): String {
+        val n = buf.int
+        require(n >= 0 && n <= buf.remaining()) { "bad packed string length $n" }
+        val arr = ByteArray(n)
+        buf.get(arr)
+        return String(arr, Charsets.UTF_8)
+    }
+}
+
+/** Encoder twin of [PackedReader] for packed payloads sent to Rust. */
+class PackedWriter {
+    private val out = ByteArrayOutputStream()
+    private val scratch = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+
+    fun putU32(v: Int) {
+        scratch.clear()
+        scratch.putInt(v)
+        out.write(scratch.array(), 0, 4)
+    }
+
+    fun putStr(s: String) {
+        val b = s.toByteArray(Charsets.UTF_8)
+        putU32(b.size)
+        out.write(b)
+    }
+
+    fun toByteArray(): ByteArray = out.toByteArray()
+}
 
 /**
  * JNI bridge to the Rust core (`libdextop_core.so`, crate `dextop-core`).
@@ -54,6 +101,24 @@ object RustCore {
     external fun nativeFaviconHostOf(url: String): String?
     external fun nativeComputeTabWidthDp(stripWidthDp: Int, regularCount: Int): Int
     external fun nativeViewportIsDesktop(desktop: Boolean): Boolean
+
+    // Packed-binary fast paths (v1.15.4): fixed-layout little-endian
+    // payloads (strings are u32-length-prefixed UTF-8) instead of JSON
+    // envelopes. Layouts are documented per call site and pinned by Rust
+    // unit tests; decoders below mirror them exactly.
+    external fun nativeBlockedEvent(
+        pageUrl: String,
+        pageHost: String,
+        blockedHost: String,
+        normalizeBlocked: Boolean,
+        resourceType: String
+    ): ByteArray?
+
+    external fun nativeSetSuggestionCache(payload: ByteArray): Boolean
+
+    external fun nativeBuildSuggestions(query: String, maxResults: Int): ByteArray?
+
+    external fun nativeTorrentSnapshot(id: String): ByteArray?
 
     /**
      * Registers the Kotlin MCP tool executor object for Rust listener
