@@ -3230,7 +3230,7 @@ mod jni_bridge {
     }
 
     /// Copies `bytes` into a fresh Java byte[]. Pattern mirrors nativeCallBinary.
-    fn byte_array_from(env: &mut JNIEnv, bytes: &[u8]) -> Result<jni::sys::jbyteArray, jni::errors::Error> {
+    fn byte_array_from(env: &mut jni::Env<'_>, bytes: &[u8]) -> Result<jni::sys::jbyteArray, jni::errors::Error> {
         let arr = env.new_byte_array(bytes.len())?;
         if !bytes.is_empty() {
             // SAFETY: i8 and u8 have identical size/alignment; the slice is
