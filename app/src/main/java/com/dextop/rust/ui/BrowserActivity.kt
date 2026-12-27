@@ -788,11 +788,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             binding.btnPinnedScrollLeft,
             binding.btnPinnedScrollRight,
             binding.btnTabScrollLeft,
-            binding.btnTabScrollRight,
-            binding.btnSearchTabs,
-            binding.btnNewTab,
-            binding.btnNewPrivateTab,
-            binding.btnNewWindow
+            binding.btnTabScrollRight
         )
     }
     private var captionExclusionsCleared = false
@@ -1140,7 +1136,6 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
         binding.btnBack.visibility = topSecondaryVisibility
         binding.btnForward.visibility = topSecondaryVisibility
-        binding.btnHome.visibility = topSecondaryVisibility
         binding.btnExtensions.visibility = topSecondaryVisibility
         binding.btnDownloads.visibility = topSecondaryVisibility
 
@@ -1504,11 +1499,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             binding.btnTabScrollLeft,
             binding.btnTabScrollRight,
             binding.btnPinnedScrollLeft,
-            binding.btnPinnedScrollRight,
-            binding.btnSearchTabs,
-            binding.btnNewTab,
-            binding.btnNewPrivateTab,
-            binding.btnNewWindow
+            binding.btnPinnedScrollRight
         ).forEach { btn ->
             btn.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
                 updateCaptionExclusionRects()
@@ -1561,9 +1552,6 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         binding.btnTabScrollRight.setOnClickListener {
             binding.tabStripRecycler.smoothScrollBy(dpToPx(220), 0)
         }
-        binding.btnSearchTabs.setOnClickListener { showSearchTabsDialog() }
-
-        binding.btnNewTab.setOnClickListener { openNewTabFromUi() }
         binding.btnMobileNewTab.setOnClickListener { openNewTabFromUi() }
         binding.btnMobileNewTab.setOnLongClickListener { v ->
             v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
@@ -1577,17 +1565,6 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             true
         }
 
-        binding.btnNewPrivateTab.setOnClickListener {
-            tabManager.openNewTab(
-                initialUrl = app.repository.homeUrl,
-                isPrivate = true,
-                desktopMode = defaultDesktopMode()
-            )
-            focusOmnibox()
-        }
-
-        binding.btnNewWindow.setOnClickListener { openNewDexWindow() }
-
         binding.btnBack.setOnClickListener {
             tabManager.activeTab()?.session?.goBack()
         }
@@ -1598,10 +1575,6 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             val tab = tabManager.activeTab() ?: return@setOnClickListener
             if (tab.isLoading) tab.session.stop() else tabManager.reloadActiveTab(bypassCache = false)
         }
-        binding.btnHome.setOnClickListener {
-            tabManager.loadInActiveTab(app.repository.homeUrl)
-        }
-
         binding.btnMobileBack.setOnClickListener { tabManager.activeTab()?.session?.goBack() }
         binding.btnMobileForward.setOnClickListener { tabManager.activeTab()?.session?.goForward() }
         binding.btnMobileHome.setOnClickListener { tabManager.loadInActiveTab(app.repository.homeUrl) }

@@ -149,59 +149,6 @@
                 android:tooltipText="@string/scroll_tabs_right"
                 android:visibility="gone" />
 
-            <!-- Tombol aksi kanan (search / new / private / new window) selalu
-                 ditempel di ujung kanan bar tab, dengan sedikit jarak untuk
-                 tombol minimize/maximize/close bawaan Samsung DeX di pojok kanan atas. -->
-            <LinearLayout
-                android:layout_width="wrap_content"
-                android:layout_height="match_parent"
-                android:orientation="horizontal"
-                android:layout_marginEnd="8dp">
-
-                <ImageButton
-                    android:id="@+id/btnSearchTabs"
-                    android:layout_width="30dp"
-                    android:layout_height="30dp"
-                    android:layout_marginStart="4dp"
-                    android:background="?attr/selectableItemBackgroundBorderless"
-                    android:contentDescription="@string/search_tabs"
-                    android:padding="5dp"
-                    android:src="@drawable/ic_search"
-                    android:tooltipText="@string/search_tabs" />
-
-                <ImageButton
-                    android:id="@+id/btnNewTab"
-                    android:layout_width="30dp"
-                    android:layout_height="30dp"
-                    android:layout_marginStart="4dp"
-                    android:background="?attr/selectableItemBackgroundBorderless"
-                    android:contentDescription="@string/new_tab"
-                    android:padding="5dp"
-                    android:src="@drawable/ic_add"
-                    android:tooltipText="@string/new_tab" />
-
-                <ImageButton
-                    android:id="@+id/btnNewPrivateTab"
-                    android:layout_width="30dp"
-                    android:layout_height="30dp"
-                    android:layout_marginStart="2dp"
-                    android:background="?attr/selectableItemBackgroundBorderless"
-                    android:contentDescription="@string/new_private_tab"
-                    android:padding="5dp"
-                    android:src="@drawable/ic_incognito"
-                    android:tooltipText="@string/new_private_tab" />
-
-                <ImageButton
-                    android:id="@+id/btnNewWindow"
-                    android:layout_width="30dp"
-                    android:layout_height="30dp"
-                    android:layout_marginStart="2dp"
-                    android:background="?attr/selectableItemBackgroundBorderless"
-                    android:contentDescription="@string/new_window"
-                    android:padding="5dp"
-                    android:src="@drawable/ic_open_in_new"
-                    android:tooltipText="@string/new_window" />
-            </LinearLayout>
         </LinearLayout>
 
         <!-- Main Navigation & Omnibox Toolbar -->
@@ -244,16 +191,6 @@
                 android:padding="6dp"
                 android:src="@drawable/ic_refresh"
                 android:tooltipText="@string/reload" />
-
-            <ImageButton
-                android:id="@+id/btnHome"
-                android:layout_width="34dp"
-                android:layout_height="34dp"
-                android:background="?attr/selectableItemBackgroundBorderless"
-                android:contentDescription="@string/app_name"
-                android:padding="6dp"
-                android:src="@drawable/ic_home"
-                android:tooltipText="Home" />
 
             <!-- Omnibox Container -->
             <LinearLayout

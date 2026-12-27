@@ -1,11 +1,11 @@
 {
-  "versionName": "1.15.4",
-  "versionCode": 35,
-  "tag": "v1.15.4",
+  "versionName": "1.15.5",
+  "versionCode": 36,
+  "tag": "v1.15.5",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.4/DextopRust-v1.15.4-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.4/DextopRust-v1.15.4-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.4/DextopRust-v1.15.4-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.15.4 \u2014 Third audit pass: the remaining hot Kotlin-Rust paths leave the JSON envelope. (1) Blocked-resource events resolve through a typed packed JNI call instead of building and parsing a JSONObject per blocked tracker, with the page host memoized per page load. (2) Omnibox suggestions: history, bookmarks and open tabs are pushed to a Rust-side cache once per change; per-keystroke calls now carry only the query string instead of re-serializing up to 300 entries as JSON. (3) The torrent watcher poll (500 ms) uses a packed binary snapshot, and total selected bytes are cached in the session, recomputed only when wanted files or metainfo change. (4) RustStore async writes coalesce per document, so rapid successive saves serialize only the newest doc. Behavior-preserving: suggestion ranking, blocked-event savings estimates and snapshot fields are unchanged and covered by new parity tests. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.5/DextopRust-v1.15.5-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.5/DextopRust-v1.15.5-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.5/DextopRust-v1.15.5-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.15.5 \u2014 Leaner chrome. Removed the four tab-bar action icons at the right end (search tabs, new tab, new private tab, new DeX window) and the top-bar Home button next to Reload (the one labelled Dextop Rust, shown in desktop layout); the tab strip now extends into the freed space. All actions remain available: keyboard shortcuts and menu/dialog paths are unchanged, and on phones the bottom bar keeps its own new-tab (+) and Home buttons. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-23"
 }
