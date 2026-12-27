@@ -178,7 +178,10 @@ pub fn classify_page(url: &str, is_top_frame: bool) -> PagePerfPolicy {
         return PagePerfPolicy {
             profile: "gemini_ai",
             skip_generic_cosmetic: true,
-            skip_anti_fouc: !is_top_frame,
+            // Heavy SPAs paint immediately; hiding them behind the
+            // cosmetic-state round-trip reads as a hang (cosmetic.js
+            // mirrors this via isHeavyAiChatHost).
+            skip_anti_fouc: true,
             skip_yt_shorts_observer: true,
             containment_css: GEMINI_CONTAINMENT_CSS,
         };
@@ -189,7 +192,7 @@ pub fn classify_page(url: &str, is_top_frame: bool) -> PagePerfPolicy {
             return PagePerfPolicy {
                 profile: "ai_chat",
                 skip_generic_cosmetic: true,
-                skip_anti_fouc: !is_top_frame,
+                skip_anti_fouc: true,
                 skip_yt_shorts_observer: true,
                 containment_css: AI_CHAT_CONTAINMENT_CSS,
             };
@@ -279,7 +282,7 @@ mod tests {
         let p = classify_page("https://gemini.google.com/app/abcdef", true);
         assert_eq!(p.profile, "gemini_ai");
         assert!(p.skip_generic_cosmetic);
-        assert!(!p.skip_anti_fouc);
+        assert!(p.skip_anti_fouc);
         assert!(p.containment_css.contains("content-visibility: auto"));
     }
 

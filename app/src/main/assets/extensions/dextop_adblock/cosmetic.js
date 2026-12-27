@@ -104,6 +104,14 @@
     return true;
   }
 
+  // Heavy AI chat SPAs must paint immediately: hiding them behind the
+  // cosmetic-state round-trip (up to the 2s failsafe) reads as a hang on
+  // every fresh load. Same host set as Rust HEAVY_GENERIC_SKIP_HOSTS.
+  function isHeavyAiChatHost() {
+    const host = (window.location.hostname || "").toLowerCase();
+    return /(^|\.)(gemini\.google\.com|aistudio\.google\.com|chatgpt\.com|chat\.openai\.com|claude\.ai|perplexity\.ai|chat\.deepseek\.com|copilot\.microsoft\.com)$/.test(host);
+  }
+
   function installEarlyStyles() {
     try {
       // Strong, theme-independent text-selection highlight: Gecko's default
@@ -118,7 +126,9 @@
         appendEarlyStyle(PERF_CONTAINMENT_STYLE_ID, earlyPerfCss);
       }
       // Never hide subframes (e.g. YouTube live-chat iframe, embeds) with anti-FOUC.
-      if (isTopFrame &&
+      // Heavy AI chat hosts skip the hide entirely (see isHeavyAiChatHost).
+      if (!isHeavyAiChatHost() &&
+          isTopFrame &&
           isFreshEntryNavigation() &&
           appendEarlyStyle(ANTI_FOUC_STYLE_ID, "html{visibility:hidden!important}")) {
         antiFoucTimer = setTimeout(revealPage, 2000);

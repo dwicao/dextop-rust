@@ -649,6 +649,19 @@ function shouldBlockRequest(details, knownReqHost) {
     return true;
   }
 
+  // First-party RPC namespace of the heavy Google AI apps (batchexecute /
+  // stream endpoints live under /_/). A filter rule matching the app's
+  // own chat transport leaves the page spinning forever, so this
+  // namespace on these exact hosts is never cancelled. Explicit user
+  // domain blocks above still win.
+  if (reqHost === "gemini.google.com" || reqHost === "aistudio.google.com") {
+    const schemeEnd = url.indexOf("://");
+    const pathStart = schemeEnd >= 0 ? url.indexOf("/", schemeEnd + 3) : -1;
+    if (pathStart >= 0 && url.startsWith("/_/", pathStart)) {
+      return false;
+    }
+  }
+
   if (abpMatcher && abpMatcher.ruleCount > 0) {
     const abpRes = abpMatcher.match(url, reqHost, originHost, details.type || "other");
     if (abpRes.action === "allow") {

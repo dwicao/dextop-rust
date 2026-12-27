@@ -1,11 +1,11 @@
 {
-  "versionName": "1.15.5",
-  "versionCode": 36,
-  "tag": "v1.15.5",
+  "versionName": "1.15.6",
+  "versionCode": 37,
+  "tag": "v1.15.6",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.5/DextopRust-v1.15.5-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.5/DextopRust-v1.15.5-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.5/DextopRust-v1.15.5-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.15.5 \u2014 Leaner chrome. Removed the four tab-bar action icons at the right end (search tabs, new tab, new private tab, new DeX window) and the top-bar Home button next to Reload (the one labelled Dextop Rust, shown in desktop layout); the tab strip now extends into the freed space. All actions remain available: keyboard shortcuts and menu/dialog paths are unchanged, and on phones the bottom bar keeps its own new-tab (+) and Home buttons. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.6/DextopRust-v1.15.6-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.6/DextopRust-v1.15.6-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.6/DextopRust-v1.15.6-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.15.6 \u2014 Gemini / heavy AI chat responsiveness. (1) Heavy AI hosts (Gemini, AI Studio, ChatGPT, Claude, Perplexity, DeepSeek, Copilot) no longer sit hidden behind the anti-FOUC cosmetic wait on fresh loads: they paint immediately like ordinary browsers, with cosmetic containment CSS still injected at document_start. (2) The first-party RPC namespace (/_/) of gemini.google.com and aistudio.google.com is never cancelled by filter rules, so a stray rule can no longer leave the chat transport hanging forever; explicit user domain blocks still win. Rust perf policy flags aligned (skip_anti_fouc for gemini_ai/ai_chat). Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-23"
 }
