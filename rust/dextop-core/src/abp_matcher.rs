@@ -1229,7 +1229,7 @@ mod tests {
     fn ac_fallback_matches_more_than_32_plain_rules() {
         let mut s = String::new();
         for i in 0..40 {
-            s.push_str(&format!("*cdn_{i:02}*\n"));
+            s.push_str(&format!("cdn_{i:02}\n"));
         }
         let m = matcher_for(&s);
         assert!(m.fallback_ac.is_some());
