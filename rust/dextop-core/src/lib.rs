@@ -2014,6 +2014,13 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         "ws.capOutput" => Ok(json!({
             "result": workspace::cap_output(&arg_str(args, "raw")?)
         })),
+        "ws.searchFiles" => Ok(json!({
+            "result": workspace::search_files(
+                &arg_str(args, "root")?,
+                &arg_str(args, "dir")?,
+                &arg_str(args, "query")?,
+            )
+        })),
         "ws.isBinaryBytes" => Ok(json!({
             "result": workspace::is_binary_bytes(&base64_arg(args, "bytes")?)
         })),
@@ -2049,6 +2056,104 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         "filterrepo.sha256Short" => Ok(json!({
             "result": workspace::sha256_short(&arg_str(args, "input")?)
         })),
+        "filterrepo.downloadToStore" => {
+            let url = arg_str(args, "url")?;
+            if !adblock::is_valid_https_endpoint(&url) {
+                return Ok(json!({"status": "failed", "error": "Invalid HTTPS URL"}));
+            }
+            let store_key = arg_str(args, "storeKey")?;
+            let etag = arg_opt_str(args, "etag").unwrap_or_default();
+            let max_bytes = arg_i64_default(args, "maxBytes", 12 * 1024 * 1024)
+                .clamp(1024, 16 * 1024 * 1024) as usize;
+            let connect_ms = arg_i64_default(args, "connectTimeoutMs", 12_000).clamp(1_000, 60_000) as u64;
+            let read_ms = arg_i64_default(args, "readTimeoutMs", 25_000).clamp(1_000, 120_000) as u64;
+            let proxy = http_io::ProxySpec::from_json(args.get("proxy"));
+            let mut req_headers = vec![
+                ("User-Agent".to_string(), "DextopBrowser/1.0".to_string()),
+                ("Accept".to_string(), "text/plain,*/*;q=0.8".to_string()),
+            ];
+            if !etag.trim().is_empty() {
+                req_headers.push(("If-None-Match".to_string(), etag.trim().to_string()));
+            }
+            let resp = match http_io::http_request_proxied(
+                "GET",
+                &url,
+                &req_headers,
+                &[],
+                &proxy,
+                std::time::Duration::from_millis(connect_ms),
+                std::time::Duration::from_millis(read_ms),
+                4,
+                true,
+                max_bytes,
+            ) {
+                Ok(r) => r,
+                Err(e) => return Ok(json!({"status": "failed", "error": e})),
+            };
+            if resp.status == 304 {
+                return Ok(json!({"status": "not_modified", "etag": etag}));
+            }
+            if !(200..=299).contains(&resp.status) {
+                return Ok(json!({"status": "failed", "error": format!("HTTP {}", resp.status)}));
+            }
+            let text = match std::str::from_utf8(&resp.body) {
+                Ok(s) => s,
+                Err(_) => return Ok(json!({"status": "failed", "error": "Invalid UTF-8 filter list"})),
+            };
+            if text.trim().is_empty() {
+                return Ok(json!({"status": "failed", "error": "Empty filter list"}));
+            }
+            if workspace::looks_like_html_error_page(text) {
+                return Ok(json!({"status": "failed", "error": "Unexpected HTML response"}));
+            }
+            let resp_etag = resp.header("etag").unwrap_or_default().trim().to_string();
+            let size = resp.body.len() as i64;
+            match store::bytes_write(&store_key, &resp.body) {
+                Ok(true) => Ok(json!({"status": "updated", "etag": resp_etag, "size": size})),
+                _ => Ok(json!({"status": "failed", "error": "Failed to write filter cache"})),
+            }
+        }
+        "http.fetch" => {
+            let url = arg_str(args, "url")?;
+            let method = arg_opt_str(args, "method").unwrap_or_else(|| "GET".to_string());
+            let max_bytes = arg_i64_default(args, "maxBytes", 1024 * 1024)
+                .clamp(1024, 16 * 1024 * 1024) as usize;
+            let connect_ms = arg_i64_default(args, "connectTimeoutMs", 10_000).clamp(1_000, 60_000) as u64;
+            let read_ms = arg_i64_default(args, "readTimeoutMs", 12_000).clamp(1_000, 120_000) as u64;
+            let max_redirects = arg_i64_default(args, "maxRedirects", 4).clamp(0, 8) as usize;
+            let require_https = args.get("requireHttps").and_then(|v| v.as_bool()).unwrap_or(false);
+            let proxy = http_io::ProxySpec::from_json(args.get("proxy"));
+            let req_headers: Vec<(String, String)> = args
+                .get("headers")
+                .and_then(|v| v.as_object())
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            match http_io::http_request_proxied(
+                &method,
+                &url,
+                &req_headers,
+                &[],
+                &proxy,
+                std::time::Duration::from_millis(connect_ms),
+                std::time::Duration::from_millis(read_ms),
+                max_redirects,
+                require_https,
+                max_bytes,
+            ) {
+                Ok(resp) => Ok(json!({
+                    "ok": (200..=299).contains(&resp.status),
+                    "status": resp.status,
+                    "etag": resp.header("etag").unwrap_or_default(),
+                    "contentType": resp.header("content-type").unwrap_or_default(),
+                    "body": String::from_utf8_lossy(&resp.body).into_owned(),
+                })),
+                Err(e) => Ok(json!({"ok": false, "status": 0, "error": e})),
+            }
+        }
         "filterrepo.metaRev" => {
             let parts: Vec<(String, bool, Option<(i64, i64)>, i64)> = args
                 .get("parts")
@@ -2913,6 +3018,103 @@ pub fn dispatch_binary(method: &str, args: &Value, payload: &[u8]) -> Result<Vec
         "ws.isBinaryBytes" => Ok(json!({"result": workspace::is_binary_bytes(payload)})
             .to_string()
             .into_bytes()),
+        "abp.compileFromGzAndHold" => {
+            let store_keys = arg_str_vec(args, "storeKeys");
+            let inline_sources: Vec<(String, String)> = args
+                .get("sources")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|o| {
+                            (
+                                o.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                o.get("rawText").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let revision = arg_str(args, "revision").unwrap_or_default();
+            let mut raw_sources: Vec<(String, &[u8])> = Vec::new();
+            let mut pos = 0usize;
+            let read_u32_le = |buf: &[u8], p: &mut usize| -> Option<usize> {
+                if *p + 4 > buf.len() {
+                    return None;
+                }
+                let v = u32::from_le_bytes([buf[*p], buf[*p + 1], buf[*p + 2], buf[*p + 3]]) as usize;
+                *p += 4;
+                Some(v)
+            };
+            if let Some(count) = read_u32_le(payload, &mut pos) {
+                for _ in 0..count.min(64) {
+                    let Some(id_len) = read_u32_le(payload, &mut pos) else { break };
+                    if pos + id_len > payload.len() {
+                        break;
+                    }
+                    let id = String::from_utf8_lossy(&payload[pos..pos + id_len]).into_owned();
+                    pos += id_len;
+                    let Some(data_len) = read_u32_le(payload, &mut pos) else { break };
+                    if pos + data_len > payload.len() {
+                        break;
+                    }
+                    let slice = &payload[pos..pos + data_len];
+                    pos += data_len;
+                    raw_sources.push((id, slice));
+                }
+            }
+            let meta = abp_engine::compile_from_store_and_gz_and_hold(
+                &store_keys,
+                &raw_sources,
+                &inline_sources,
+                &revision,
+            );
+            drop(inline_sources);
+            trim_allocator_memory(true);
+            Ok(json!({"meta": abp_held_meta_json(&meta)}).to_string().into_bytes())
+        }
+        "http.fetchBytes" => {
+            let url = arg_str(args, "url")?;
+            let method = arg_opt_str(args, "method").unwrap_or_else(|| "GET".to_string());
+            let max_bytes = arg_i64_default(args, "maxBytes", 1024 * 1024)
+                .clamp(1024, 16 * 1024 * 1024) as usize;
+            let connect_ms = arg_i64_default(args, "connectTimeoutMs", 10_000).clamp(1_000, 60_000) as u64;
+            let read_ms = arg_i64_default(args, "readTimeoutMs", 12_000).clamp(1_000, 120_000) as u64;
+            let max_redirects = arg_i64_default(args, "maxRedirects", 4).clamp(0, 8) as usize;
+            let require_https = args.get("requireHttps").and_then(|v| v.as_bool()).unwrap_or(false);
+            let proxy = http_io::ProxySpec::from_json(args.get("proxy"));
+            let req_headers: Vec<(String, String)> = args
+                .get("headers")
+                .and_then(|v| v.as_object())
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let reject_cts = arg_str_vec(args, "rejectContentTypes");
+            let resp = http_io::http_request_proxied(
+                &method,
+                &url,
+                &req_headers,
+                &[],
+                &proxy,
+                std::time::Duration::from_millis(connect_ms),
+                std::time::Duration::from_millis(read_ms),
+                max_redirects,
+                require_https,
+                max_bytes,
+            )?;
+            if !(200..=299).contains(&resp.status) {
+                return Err(format!("HTTP {}", resp.status));
+            }
+            if !reject_cts.is_empty() {
+                let ct = resp.header("content-type").unwrap_or_default().to_ascii_lowercase();
+                if reject_cts.iter().any(|r| ct.contains(&r.to_ascii_lowercase())) {
+                    return Err(format!("rejected content-type: {ct}"));
+                }
+            }
+            Ok(resp.body)
+        }
         "proxy.socks5Domain" => Ok(json!({"result": profile::socks5_domain(payload)})
             .to_string()
             .into_bytes()),
@@ -3571,6 +3773,179 @@ mod jni_bridge {
             env.set_byte_array_region(&arr, 0, bytes_i8)?;
         }
         Ok(arr.as_raw() as jni::sys::jbyteArray)
+    }
+
+    /// `external fun nativeEstimateBytesSaved(resourceType: String): Long`
+    #[allow(deprecated)]
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeEstimateBytesSaved(
+        mut env: JNIEnv,
+        _this: JObject,
+        resource_type: JString,
+    ) -> jni::sys::jlong {
+        env.with_env(|env| -> Result<jni::sys::jlong, jni::errors::Error> {
+            let text: String = env.get_string(&resource_type)?.into();
+            Ok(crate::adblock::estimate_bytes_saved(if text.is_empty() {
+                None
+            } else {
+                Some(&text)
+            }))
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+
+    /// `external fun nativeEstimateTimeSavedMs(resourceType: String): Long`
+    #[allow(deprecated)]
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeEstimateTimeSavedMs(
+        mut env: JNIEnv,
+        _this: JObject,
+        resource_type: JString,
+    ) -> jni::sys::jlong {
+        env.with_env(|env| -> Result<jni::sys::jlong, jni::errors::Error> {
+            let text: String = env.get_string(&resource_type)?.into();
+            Ok(crate::adblock::estimate_time_saved_ms(if text.is_empty() {
+                None
+            } else {
+                Some(&text)
+            }))
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+
+    /// `external fun nativeSetAllowlistedHosts(payload: ByteArray): Boolean`
+    /// Packed payload: [u32 count][str host]...
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeSetAllowlistedHosts(
+        mut env: JNIEnv,
+        _this: JObject,
+        payload: jni::objects::JByteArray,
+    ) -> jni::sys::jboolean {
+        env.with_env(|env| -> Result<jni::sys::jboolean, jni::errors::Error> {
+            let mut bytes: Vec<u8> = Vec::new();
+            if !payload.is_null() {
+                let len = env.get_array_length(&payload)? as usize;
+                if len > 0 {
+                    bytes = vec![0u8; len];
+                    let buf_i8: &mut [i8] = unsafe {
+                        std::slice::from_raw_parts_mut(bytes.as_mut_ptr() as *mut i8, len)
+                    };
+                    env.get_byte_array_region(&payload, 0, buf_i8)?;
+                }
+            }
+            let mut hosts: Vec<String> = Vec::new();
+            let mut pos = 0usize;
+            if bytes.len() >= 4 {
+                let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+                pos = 4;
+                for _ in 0..count.min(10_000) {
+                    if pos + 4 > bytes.len() {
+                        break;
+                    }
+                    let slen = u32::from_le_bytes([
+                        bytes[pos],
+                        bytes[pos + 1],
+                        bytes[pos + 2],
+                        bytes[pos + 3],
+                    ]) as usize;
+                    pos += 4;
+                    if pos + slen > bytes.len() {
+                        break;
+                    }
+                    if let Ok(s) = std::str::from_utf8(&bytes[pos..pos + slen]) {
+                        hosts.push(s.to_string());
+                    }
+                    pos += slen;
+                }
+            }
+            crate::adblock::set_allowlisted_hosts(hosts);
+            Ok(jni::sys::JNI_TRUE)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+
+    /// `external fun nativeIsSiteProtected(url: String, globalEnabled: Boolean): Boolean`
+    #[allow(deprecated)]
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeIsSiteProtected(
+        mut env: JNIEnv,
+        _this: JObject,
+        url: JString,
+        global_enabled: jni::sys::jboolean,
+    ) -> jni::sys::jboolean {
+        env.with_env(|env| -> Result<jni::sys::jboolean, jni::errors::Error> {
+            let text: String = env.get_string(&url)?.into();
+            Ok(
+                if crate::adblock::is_site_protected_cached(
+                    if text.is_empty() { None } else { Some(&text) },
+                    global_enabled,
+                ) {
+                    jni::sys::JNI_TRUE
+                } else {
+                    jni::sys::JNI_FALSE
+                },
+            )
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+
+    /// `external fun nativeShouldAutoSyncTab(hasManualOverride: Boolean, tabDesktopMode: Boolean, targetDesktopMode: Boolean): Boolean`
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeShouldAutoSyncTab(
+        mut env: JNIEnv,
+        _this: JObject,
+        has_manual_override: jni::sys::jboolean,
+        tab_desktop_mode: jni::sys::jboolean,
+        target_desktop_mode: jni::sys::jboolean,
+    ) -> jni::sys::jboolean {
+        env.with_env(|_env| -> Result<jni::sys::jboolean, jni::errors::Error> {
+            Ok(
+                if crate::tabs::should_auto_sync_tab(
+                    has_manual_override,
+                    tab_desktop_mode,
+                    target_desktop_mode,
+                ) {
+                    jni::sys::JNI_TRUE
+                } else {
+                    jni::sys::JNI_FALSE
+                },
+            )
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+
+    /// `external fun nativeResolveEffectiveDesktopMode(preference: String, isDesktopEnv: Boolean, hasScoped: Boolean, scopedChoice: Boolean, hasRecord: Boolean, recordIsDesktop: Boolean, hasSite: Boolean, siteOverride: Boolean): Boolean`
+    #[allow(deprecated)]
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeResolveEffectiveDesktopMode(
+        mut env: JNIEnv,
+        _this: JObject,
+        preference: JString,
+        is_desktop_env: jni::sys::jboolean,
+        has_scoped: jni::sys::jboolean,
+        scoped_choice: jni::sys::jboolean,
+        has_record: jni::sys::jboolean,
+        record_is_desktop: jni::sys::jboolean,
+        has_site: jni::sys::jboolean,
+        site_override: jni::sys::jboolean,
+    ) -> jni::sys::jboolean {
+        env.with_env(|env| -> Result<jni::sys::jboolean, jni::errors::Error> {
+            let pref_text: String = env.get_string(&preference)?.into();
+            Ok(
+                if crate::tabs::resolve_effective_desktop_mode_with_site(
+                    &pref_text,
+                    is_desktop_env,
+                    if has_scoped { Some(scoped_choice) } else { None },
+                    if has_record { Some(record_is_desktop) } else { None },
+                    if has_site { Some(site_override) } else { None },
+                ) {
+                    jni::sys::JNI_TRUE
+                } else {
+                    jni::sys::JNI_FALSE
+                },
+            )
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
     }
 
     /// `external fun nativeAbpMatch(url: String, reqHost: String, originHost: String, reqType: String): Int`

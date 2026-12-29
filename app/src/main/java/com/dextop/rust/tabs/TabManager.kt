@@ -1094,12 +1094,10 @@ class TabManager(
             targetDesktopMode: Boolean
         ): Boolean {
             if (!RustCore.available) return false
-            return RustCore.callBool(
-                "tabs.shouldAutoSync",
-                JSONObject()
-                    .put("hasManualOverride", hasManualOverride)
-                    .put("tabDesktopMode", tabDesktopMode)
-                    .put("targetDesktopMode", targetDesktopMode)
+            return RustCore.nativeShouldAutoSyncTab(
+                hasManualOverride = hasManualOverride,
+                tabDesktopMode = tabDesktopMode,
+                targetDesktopMode = targetDesktopMode
             )
         }
 
@@ -1120,14 +1118,16 @@ class TabManager(
             siteOverride: Boolean? = null
         ): Boolean {
             if (RustCore.available) {
-                val args = JSONObject()
-                    .put("preference", preference.name)
-                    .put("isDesktopEnv", isDesktopEnv)
-                if (scopedChoice != null) args.put("scopedChoice", scopedChoice)
-                if (recordIsDesktop != null) args.put("recordIsDesktop", recordIsDesktop)
-                if (siteOverride != null) args.put("siteOverride", siteOverride)
-                val res = RustCore.callOrNull("tabs.resolveEffectiveDesktopMode", args)
-                if (res != null) return res.optBoolean("desktop")
+                return RustCore.nativeResolveEffectiveDesktopMode(
+                    preference = preference.name,
+                    isDesktopEnv = isDesktopEnv,
+                    hasScoped = scopedChoice != null,
+                    scopedChoice = scopedChoice ?: false,
+                    hasRecord = recordIsDesktop != null,
+                    recordIsDesktop = recordIsDesktop ?: false,
+                    hasSite = siteOverride != null,
+                    siteOverride = siteOverride ?: false
+                )
             }
             if (siteOverride != null) return siteOverride
             if (scopedChoice != null) return scopedChoice

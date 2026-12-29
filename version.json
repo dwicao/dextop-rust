@@ -1,11 +1,11 @@
 {
-  "versionName": "1.17.0",
-  "versionCode": 39,
-  "tag": "v1.17.0",
+  "versionName": "1.18.0",
+  "versionCode": 40,
+  "tag": "v1.18.0",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.17.0/DextopRust-v1.17.0-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.17.0/DextopRust-v1.17.0-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.17.0/DextopRust-v1.17.0-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.17.0 — Moved abp_matcher.js fully into Rust. (1) Deleted abp_matcher.js (~639 lines) and removed dextop_abp_cache / dextop_abp_valid_css from WebExtension storage.local (with one-time cleanup). (2) Added compact arena-backed Rust NetMatcher (abp_matcher.rs) using sorted host/option/token tables, zero-dep ABP wildcard matcher, byte-level Aho-Corasick fallback, and lazy regex-lite cache; dropped compiled_network_tsv from HeldSnapshot. (3) Wired typed JNI RustCore.nativeAbpMatch + GeckoView MessageDelegate.onMessage (abpMatch, getGenericCss, setRejectedGeneric) with sync fast paths, 1,024-entry L1 decision cache, and fail-open async fallback in background.js. (4) Persisted only rejected generic CSS selectors (abpcssrej_<rev>) in Rust store and served filtered generic CSS directly from Rust. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.18.0/DextopRust-v1.18.0-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.18.0/DextopRust-v1.18.0-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.18.0/DextopRust-v1.18.0-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.18.0 — Waves 1–3 Rust performance & memory migration. (1) Wave 1: zero-JSON typed JNI for AdblockRuleMatcher (nativeEstimateBytesSaved, nativeEstimateTimeSavedMs, Rust-cached allowlist nativeIsSiteProtected) and TabManager (nativeShouldAutoSyncTab, nativeResolveEffectiveDesktopMode); Rust ws.searchFiles grep; JS YouTube InnerTube ad-key pre-gate skipping JSON.parse on clean payloads. (2) Wave 2: pure-Rust flate2 filter-list decompression via abp.compileFromGzAndHold; native filterrepo.downloadToStore streaming directly to store; split bookmarks/history/downloads/tabs out of double-escaped dextop_browser_data into dedicated coalesced Rust store docs with automatic one-time migration. (3) Wave 3: unified ProxyChecker, TrackerClient, UpdateChecker, GeckoEngineUpdater, and FaviconLoader HTTP fetches onto Rust's rustls-backed http_io.rs (Direct, HTTP, HTTPS, SOCKS5, SOCKS4a proxy support). Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-30"
 }

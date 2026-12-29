@@ -15,6 +15,7 @@ serde_json = "1"
 postcard = { version = "1", features = ["alloc"] }
 rustc-hash = "2"
 regex-lite = "0.1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 mimalloc = "0.1"
 libmimalloc-sys = { version = "0.1", features = ["extended"] }
 jni = "0.22"

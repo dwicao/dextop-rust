@@ -28,6 +28,114 @@ pub fn is_binary_bytes(bytes: &[u8]) -> bool {
     bytes.iter().take(512).any(|&b| b == 0)
 }
 
+pub fn search_files(root_dir: &str, target_dir: &str, query: &str) -> String {
+    use std::io::{BufRead, BufReader, Read};
+    use std::path::Path;
+
+    let q_trim = query.trim();
+    if q_trim.is_empty() {
+        return "Missing required argument: query".to_string();
+    }
+    let root = Path::new(root_dir);
+    let start = Path::new(target_dir);
+    if !start.exists() {
+        return format!("Path not found: {target_dir}");
+    }
+    let q_lower = q_trim.to_lowercase();
+    let q_bytes = q_lower.as_bytes();
+    let q_ascii = q_lower.is_ascii();
+    let mut matches: Vec<String> = Vec::new();
+    let mut files_scanned: usize = 0;
+
+    fn contains_ci(line: &str, q_lower: &str, q_bytes: &[u8], q_ascii: bool) -> bool {
+        if q_ascii {
+            let lb = line.as_bytes();
+            if lb.len() < q_bytes.len() {
+                return false;
+            }
+            lb.windows(q_bytes.len())
+                .any(|w| w.eq_ignore_ascii_case(q_bytes))
+        } else {
+            line.to_lowercase().contains(q_lower)
+        }
+    }
+
+    fn scan(
+        root: &Path,
+        target: &Path,
+        q_lower: &str,
+        q_bytes: &[u8],
+        q_ascii: bool,
+        matches: &mut Vec<String>,
+        files_scanned: &mut usize,
+    ) {
+        if matches.len() >= 80 || *files_scanned >= 400 {
+            return;
+        }
+        let meta = match std::fs::metadata(target) {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+        if meta.is_dir() {
+            let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if matches!(name, ".git" | "node_modules" | "build" | ".gradle" | ".dart_tool") {
+                return;
+            }
+            if let Ok(entries) = std::fs::read_dir(target) {
+                for entry in entries.flatten() {
+                    scan(root, &entry.path(), q_lower, q_bytes, q_ascii, matches, files_scanned);
+                    if matches.len() >= 80 || *files_scanned >= 400 {
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+        if !meta.is_file() || meta.len() > 512_000 {
+            return;
+        }
+        let mut f = match std::fs::File::open(target) {
+            Ok(f) => f,
+            Err(_) => return,
+        };
+        let mut head = [0u8; 512];
+        let n = f.read(&mut head).unwrap_or(0);
+        if is_binary_bytes(&head[..n]) {
+            return;
+        }
+        *files_scanned += 1;
+        // Re-open or seek to 0 for buffered line scan.
+        let _ = std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(0));
+        let rel = target
+            .strip_prefix(root)
+            .ok()
+            .and_then(|p| p.to_str())
+            .unwrap_or_else(|| target.to_str().unwrap_or(""));
+        let reader = BufReader::new(f);
+        for (idx, line_res) in reader.lines().enumerate() {
+            let line = match line_res {
+                Ok(l) => l,
+                Err(_) => break,
+            };
+            if contains_ci(&line, q_lower, q_bytes, q_ascii) {
+                let trimmed = line.trim();
+                let preview: String = trimmed.chars().take(160).collect();
+                matches.push(format!("{rel}:{}: {preview}", idx + 1));
+                if matches.len() >= 80 {
+                    return;
+                }
+            }
+        }
+    }
+
+    scan(root, start, &q_lower, q_bytes, q_ascii, &mut matches, &mut files_scanned);
+    if matches.is_empty() {
+        cap_output(&format!("No matches for '{q_trim}' in {files_scanned} files."))
+    } else {
+        cap_output(&matches.join("\n"))
+    }
+}
+
 /// Kotlin `String.lines().size` semantics.
 pub fn kotlin_line_count(s: &str) -> usize {
     if s.is_empty() {

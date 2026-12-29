@@ -259,6 +259,16 @@ class FilterListRepository(
         return bundledAssetExists.computeIfAbsent(id) { probeBundledAsset(it) }
     }
 
+    private fun readBundledAssetBytes(id: String): ByteArray? {
+        if (!id.matches(SAFE_LIST_ID_REGEX)) return null
+        runCatching {
+            appContext.assets.open("adblock_lists/$id.txt").use { it.readBytes() }
+        }.getOrNull()?.let { return it }
+        return runCatching {
+            appContext.assets.open("adblock_lists/$id.txt.gz").use { it.readBytes() }
+        }.getOrNull()
+    }
+
     private fun readBundledAssetText(id: String): String? {
         if (!id.matches(SAFE_LIST_ID_REGEX)) return null
         runCatching {
@@ -544,16 +554,16 @@ class FilterListRepository(
                 } else {
                     val storeKeys = JSONArray()
                     val inlineSources = JSONArray()
+                    val rawEntries = ArrayList<Pair<String, ByteArray>>()
                     for (item in items) {
                         if (!item.enabled) continue
                         val stat = cacheStat(item.id)
                         if (stat != null && stat.first > 0L) {
                             storeKeys.put(cacheStoreName(item.id))
-                        } else {
-                            val text = bundledTexts[item.id]
-                                ?: if (item.isBuiltin) readBundledAssetText(item.id) else null
-                            if (!text.isNullOrBlank()) {
-                                inlineSources.put(JSONObject().put("id", item.id).put("rawText", text))
+                        } else if (item.isBuiltin) {
+                            val raw = readBundledAssetBytes(item.id)
+                            if (raw != null && raw.isNotEmpty()) {
+                                rawEntries.add(item.id to raw)
                             }
                         }
                     }
@@ -572,12 +582,22 @@ class FilterListRepository(
                         )
                     }
                     bundledTexts.clear()
-                    RustCore.callOrNull(
-                        "abp.compileAndHold",
+                    val packed = com.dextop.rust.PackedWriter().apply {
+                        putU32(rawEntries.size)
+                        for ((id, bytes) in rawEntries) {
+                            putStr(id)
+                            putU32(bytes.size)
+                            putRawBytes(bytes)
+                        }
+                    }.toByteArray()
+                    rawEntries.clear()
+                    RustCore.callBinaryJson(
+                        "abp.compileFromGzAndHold",
                         JSONObject()
                             .put("storeKeys", storeKeys)
                             .put("sources", inlineSources)
-                            .put("revision", rev)
+                            .put("revision", rev),
+                        packed
                     )?.optJSONObject("meta")
                 }
                 if (metaObj != null) {
@@ -699,6 +719,7 @@ class FilterListRepository(
                 scope.async {
                     val prevMeta = meta[item.id]
                     val outcome = downloadFilterList(
+                        itemId = item.id,
                         url = item.url,
                         etag = if (item.downloaded && !force) prevMeta?.etag.orEmpty() else ""
                     )
@@ -708,6 +729,14 @@ class FilterListRepository(
 
             for ((item, outcome) in results) {
                 when (outcome) {
+                    is DownloadOutcome.UpdatedInStore -> {
+                        meta[item.id] = ListCacheMeta(
+                            lastUpdatedMs = now,
+                            etag = outcome.etag,
+                            lastError = null
+                        )
+                        anyChanged = true
+                    }
                     is DownloadOutcome.Updated -> {
                         RustStore.writeText(cacheStoreName(item.id), outcome.text)
                         meta[item.id] = ListCacheMeta(
@@ -751,14 +780,45 @@ class FilterListRepository(
     }
 
     private sealed class DownloadOutcome {
+        data class UpdatedInStore(val etag: String) : DownloadOutcome()
         data class Updated(val text: String, val etag: String) : DownloadOutcome()
         data object NotModified : DownloadOutcome()
         data class Failed(val reason: String) : DownloadOutcome()
     }
 
-    private fun downloadFilterList(url: String, etag: String): DownloadOutcome {
+    private fun downloadFilterList(itemId: String, url: String, etag: String): DownloadOutcome {
         if (!AdblockManager.isValidHttpsEndpoint(url)) {
             return DownloadOutcome.Failed("Invalid HTTPS URL")
+        }
+        if (RustCore.available) {
+            val proxyPair = localProxyProvider?.invoke()
+            val activeProxy = proxyPair?.first
+            val args = JSONObject()
+                .put("url", url)
+                .put("storeKey", cacheStoreName(itemId))
+                .put("etag", etag)
+                .put("maxBytes", MAX_FILTER_BYTES)
+                .put("connectTimeoutMs", CONNECT_TIMEOUT_MS)
+                .put("readTimeoutMs", READ_TIMEOUT_MS)
+            if (activeProxy?.isEnabled == true) {
+                args.put(
+                    "proxy",
+                    JSONObject()
+                        .put("type", activeProxy.type.name)
+                        .put("host", activeProxy.host)
+                        .put("port", activeProxy.port)
+                        .put("username", activeProxy.username)
+                        .put("password", activeProxy.password)
+                )
+            }
+            val res = RustCore.callOrNull("filterrepo.downloadToStore", args)
+            if (res != null) {
+                return when (res.optString("status")) {
+                    "updated" -> DownloadOutcome.UpdatedInStore(res.optString("etag"))
+                    "not_modified" -> DownloadOutcome.NotModified
+                    else -> DownloadOutcome.Failed(res.optString("error", "Download failed"))
+                }
+            }
         }
         var currentUrl = url
         var hops = 0

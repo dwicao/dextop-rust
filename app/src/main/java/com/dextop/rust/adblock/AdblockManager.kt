@@ -663,6 +663,7 @@ class AdblockManager(context: Context) {
             ohttpBypassDomains = profileOhttpBypass,
             customBlockedDomains = profileCustomRules
         )
+        AdblockRuleMatcher.syncAllowlistedHosts(profileAllowlist)
         persistStartupEnv(profile.timezoneOverride, profile.localeOverride, profile.screenPreset.name)
         lastSyncedNativePrefSpecs = null
         lastAppliedProxy = null
@@ -856,7 +857,7 @@ class AdblockManager(context: Context) {
             allowlistedHosts = prefs.getStringSet(KEY_ALLOWLIST, emptySet())?.toSet() ?: emptySet(),
             ohttpBypassDomains = prefs.getStringSet(KEY_OHTTP_BYPASS, emptySet())?.toSet() ?: emptySet(),
             customBlockedDomains = prefs.getStringSet(KEY_CUSTOM_RULES, emptySet())?.toSet() ?: emptySet()
-        )
+        ).also { AdblockRuleMatcher.syncAllowlistedHosts(it.allowlistedHosts) }
     }
 
     fun applyRuntimePrivacySettings(runtime: GeckoRuntime) {
@@ -1922,7 +1923,9 @@ class AdblockManager(context: Context) {
             false
         }
         prefs.edit().putStringSet(scopedPrefKey(activeProfileId, KEY_ALLOWLIST), current).apply()
-        _status.value = _status.value.copy(allowlistedHosts = current.toSet())
+        val updatedSet = current.toSet()
+        AdblockRuleMatcher.syncAllowlistedHosts(updatedSet)
+        _status.value = _status.value.copy(allowlistedHosts = updatedSet)
         pushConfigToExtension()
         return nowProtected
     }

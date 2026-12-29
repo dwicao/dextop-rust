@@ -572,6 +572,37 @@ function pruneYoutubeAdsInObject(node, depth = 0) {
 
 const MAX_YT_JSON_FILTER_BYTES = 4 * 1024 * 1024;
 
+const YT_AD_KEY_MARKERS = [
+  '"adPlacements"',
+  '"playerAds"',
+  '"adSlots"',
+  '"adBreakHeartbeatParams"',
+  '"adBreakParams"',
+  '"adInfoRenderer"',
+  '"adSlotRenderer"',
+  '"inFeedAdLayoutRenderer"',
+  '"promotedSparklesWebRenderer"',
+  '"promotedSparklesTextSearchRenderer"',
+  '"promotedVideoRenderer"',
+  '"displayAdRenderer"',
+  '"compactPromotedVideoRenderer"',
+  '"bannerPromoRenderer"',
+  '"statementBannerRenderer"',
+  '"brandVideoSingletonRenderer"',
+  '"companionAdRenderer"',
+  '"actionCompanionAdRenderer"',
+  '"enforcementMessageViewModel"',
+  '"upsellDialogRenderer"',
+  '"playbackTracking"'
+];
+
+function hasAnyYtAdKeyMarker(text) {
+  for (let i = 0; i < YT_AD_KEY_MARKERS.length; i++) {
+    if (text.indexOf(YT_AD_KEY_MARKERS[i]) !== -1) return true;
+  }
+  return false;
+}
+
 function attachYoutubeJsonFilter(details) {
   if (typeof browser.webRequest.filterResponseData !== "function") return;
   try {
@@ -611,6 +642,10 @@ function attachYoutubeJsonFilter(details) {
         }
         chunks.length = 0;
         const text = decoder.decode(merged);
+        if (!hasAnyYtAdKeyMarker(text)) {
+          filter.write(merged);
+          return;
+        }
         const parsed = JSON.parse(text);
         const removed = pruneYoutubeAdsInObject(parsed);
         if (removed > 0) {

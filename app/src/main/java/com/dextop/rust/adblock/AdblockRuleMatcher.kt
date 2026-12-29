@@ -28,19 +28,31 @@ object AdblockRuleMatcher {
         )
     }
 
+    @Volatile
+    private var syncedAllowlistRef: Set<String>? = null
+
+    fun syncAllowlistedHosts(allowlistedHosts: Set<String>) {
+        if (!RustCore.available) return
+        val w = com.dextop.rust.PackedWriter()
+        w.putU32(allowlistedHosts.size)
+        for (h in allowlistedHosts) {
+            w.putStr(h)
+        }
+        if (RustCore.nativeSetAllowlistedHosts(w.toByteArray())) {
+            syncedAllowlistRef = allowlistedHosts
+        }
+    }
+
     fun isSiteProtected(
         url: String?,
         globalEnabled: Boolean,
         allowlistedHosts: Set<String>
     ): Boolean {
         if (!RustCore.available) return globalEnabled
-        return RustCore.callBool(
-            "adblock.isSiteProtected",
-            JSONObject()
-                .put("url", url ?: JSONObject.NULL)
-                .put("globalEnabled", globalEnabled)
-                .put("allowlisted", JSONArray(allowlistedHosts.toList()))
-        )
+        if (syncedAllowlistRef !== allowlistedHosts) {
+            syncAllowlistedHosts(allowlistedHosts)
+        }
+        return RustCore.nativeIsSiteProtected(url.orEmpty(), globalEnabled)
     }
 
     fun isYoutubeHost(host: String?): Boolean {
@@ -70,18 +82,12 @@ object AdblockRuleMatcher {
 
     fun estimateBytesSaved(resourceType: String?): Long {
         if (!RustCore.available) return 20_000L
-        return RustCore.callLong(
-            "adblock.estimateBytesSaved",
-            JSONObject().put("resourceType", resourceType ?: JSONObject.NULL)
-        )
+        return RustCore.nativeEstimateBytesSaved(resourceType.orEmpty())
     }
 
     fun estimateTimeSavedMs(resourceType: String?): Long {
         if (!RustCore.available) return 45L
-        return RustCore.callLong(
-            "adblock.estimateTimeSavedMs",
-            JSONObject().put("resourceType", resourceType ?: JSONObject.NULL)
-        )
+        return RustCore.nativeEstimateTimeSavedMs(resourceType.orEmpty())
     }
 
     fun formatDataSaved(bytes: Long): String {

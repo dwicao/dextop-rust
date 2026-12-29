@@ -203,6 +203,39 @@ object FaviconLoader {
             return null
         }
 
+        if (RustCore.available) {
+            val proxyPair = localProxyProvider?.invoke()
+            val activeProxy = proxyPair?.first
+            val args = JSONObject()
+                .put("url", rawUrl)
+                .put("connectTimeoutMs", TIMEOUT_MS)
+                .put("readTimeoutMs", TIMEOUT_MS)
+                .put("maxRedirects", 4)
+                .put("maxBytes", MAX_ICON_BYTES)
+                .put("rejectContentTypes", JSONArray().put("svg").put("html"))
+                .put(
+                    "headers",
+                    JSONObject().put(
+                        "User-Agent",
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:${com.dextop.rust.BuildConfig.FIREFOX_VERSION}) Gecko/20100101 Firefox/${com.dextop.rust.BuildConfig.FIREFOX_VERSION}"
+                    )
+                )
+            if (activeProxy?.isEnabled == true) {
+                if (activeProxy.host.isBlank() || activeProxy.port !in 1..65535) return null
+                args.put(
+                    "proxy",
+                    JSONObject()
+                        .put("type", activeProxy.type.name)
+                        .put("host", activeProxy.host)
+                        .put("port", activeProxy.port)
+                        .put("username", activeProxy.username)
+                        .put("password", activeProxy.password)
+                )
+            }
+            val bytes = RustCore.callBinaryOrNull("http.fetchBytes", args) ?: return null
+            return decodeIconBytes(bytes)
+        }
+
         var conn: HttpURLConnection? = null
         return try {
             val proxyPair = localProxyProvider?.invoke()

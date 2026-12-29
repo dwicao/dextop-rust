@@ -113,6 +113,12 @@ class BrowserRepository(
     private fun sitePermissionsKey(profileId: String = activeProfileId) = scopedKey(profileId, KEY_SITE_PERMISSIONS)
     private fun siteDesktopOverridesKey(profileId: String = activeProfileId) = scopedKey(profileId, KEY_SITE_DESKTOP_OVERRIDES)
 
+    private fun repoDocName(kind: String, profileId: String = activeProfileId): String {
+        val safe = profileId.ifBlank { com.dextop.rust.profiles.BrowserProfile.DEFAULT_PROFILE_ID }
+            .replace(Regex("[^a-zA-Z0-9_]"), "_")
+        return "repo_${kind}_${safe}.json"
+    }
+
     private val _bookmarks = MutableStateFlow(loadBookmarks())
     val bookmarks: StateFlow<List<BookmarkItem>> = _bookmarks.asStateFlow()
 
@@ -286,6 +292,10 @@ class BrowserRepository(
             .remove(sitePermissionsKey(profileId))
             .remove(siteDesktopOverridesKey(profileId))
             .apply()
+        RustStore.delete(repoDocName("bookmarks", profileId))
+        RustStore.delete(repoDocName("history", profileId))
+        RustStore.delete(repoDocName("downloads", profileId))
+        RustStore.delete(repoDocName("tabs", profileId))
         synchronized(siteDesktopOverridesLock) {
             if (siteDesktopOverridesCacheProfile == profileId) {
                 siteDesktopOverridesCache.clear()
@@ -370,7 +380,7 @@ class BrowserRepository(
     }
 
     private fun saveBookmarks(items: List<BookmarkItem>) {
-        val targetKey = bookmarksKey()
+        val docName = repoDocName("bookmarks")
         _bookmarks.value = items
         persistExecutor.execute {
             val arr = JSONArray()
@@ -382,14 +392,23 @@ class BrowserRepository(
                     put("createdAt", item.createdAt)
                 })
             }
-            prefs.edit().putString(targetKey, arr.toString()).apply()
+            if (!RustStore.writeDoc(docName, JSONObject().put("items", arr))) {
+                prefs.edit().putString(bookmarksKey(), arr.toString()).apply()
+            }
         }
     }
 
     private fun loadBookmarks(profileId: String = activeProfileId): List<BookmarkItem> {
-        val raw = prefs.getString(bookmarksKey(profileId), null) ?: return emptyList()
+        val docName = repoDocName("bookmarks", profileId)
+        val arr = RustStore.readDoc(docName)?.optJSONArray("items") ?: run {
+            val raw = prefs.getString(bookmarksKey(profileId), null) ?: return emptyList()
+            val parsed = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+            if (RustStore.writeDoc(docName, JSONObject().put("items", parsed))) {
+                prefs.edit().remove(bookmarksKey(profileId)).apply()
+            }
+            parsed
+        }
         return runCatching {
-            val arr = JSONArray(raw)
             buildList {
                 for (i in 0 until arr.length()) {
                     val obj = arr.getJSONObject(i)
@@ -424,7 +443,7 @@ class BrowserRepository(
     }
 
     private fun saveHistory(items: List<HistoryEntry>) {
-        val targetKey = historyKey()
+        val docName = repoDocName("history")
         _history.value = items
         persistExecutor.execute {
             val arr = JSONArray()
@@ -435,14 +454,23 @@ class BrowserRepository(
                     put("visitedAt", item.visitedAt)
                 })
             }
-            prefs.edit().putString(targetKey, arr.toString()).apply()
+            if (!RustStore.writeDoc(docName, JSONObject().put("items", arr))) {
+                prefs.edit().putString(historyKey(), arr.toString()).apply()
+            }
         }
     }
 
     private fun loadHistory(profileId: String = activeProfileId): List<HistoryEntry> {
-        val raw = prefs.getString(historyKey(profileId), null) ?: return emptyList()
+        val docName = repoDocName("history", profileId)
+        val arr = RustStore.readDoc(docName)?.optJSONArray("items") ?: run {
+            val raw = prefs.getString(historyKey(profileId), null) ?: return emptyList()
+            val parsed = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+            if (RustStore.writeDoc(docName, JSONObject().put("items", parsed))) {
+                prefs.edit().remove(historyKey(profileId)).apply()
+            }
+            parsed
+        }
         return runCatching {
-            val arr = JSONArray(raw)
             buildList {
                 for (i in 0 until arr.length()) {
                     val obj = arr.getJSONObject(i)
@@ -488,7 +516,7 @@ class BrowserRepository(
     @Volatile
     private var lastSavedTabsPayload: String? = null
 
-    private fun serializeOpenTabsSnapshot(snapshot: SavedSessionSnapshot): String {
+    private fun serializeOpenTabsSnapshotObject(snapshot: SavedSessionSnapshot): JSONObject {
         val trimmed = snapshot.tabs.take(MAX_SAVED_TABS)
         val arr = JSONArray()
         trimmed.forEach { tab ->
@@ -503,36 +531,48 @@ class BrowserRepository(
                 }
             })
         }
-        val root = JSONObject().apply {
+        return JSONObject().apply {
             put("activeIndex", snapshot.activeIndex.coerceIn(0, (trimmed.size - 1).coerceAtLeast(0)))
             put("tabs", arr)
         }
-        return root.toString()
     }
 
     fun saveOpenTabsSession(snapshot: SavedSessionSnapshot) {
-        val targetKey = savedTabsKey()
+        val docName = repoDocName("tabs")
         persistExecutor.execute {
-            val json = serializeOpenTabsSnapshot(snapshot)
-            val cacheKey = "$targetKey|$json"
+            val root = serializeOpenTabsSnapshotObject(snapshot)
+            val json = root.toString()
+            val cacheKey = "$docName|$json"
             if (cacheKey != lastSavedTabsPayload) {
                 lastSavedTabsPayload = cacheKey
-                prefs.edit().putString(targetKey, json).apply()
+                if (!RustStore.writeDoc(docName, root)) {
+                    prefs.edit().putString(savedTabsKey(), json).apply()
+                }
             }
         }
     }
 
     fun saveOpenTabsSessionSync(snapshot: SavedSessionSnapshot) {
-        val targetKey = savedTabsKey()
-        val json = serializeOpenTabsSnapshot(snapshot)
-        lastSavedTabsPayload = "$targetKey|$json"
-        prefs.edit().putString(targetKey, json).commit()
+        val docName = repoDocName("tabs")
+        val root = serializeOpenTabsSnapshotObject(snapshot)
+        val json = root.toString()
+        lastSavedTabsPayload = "$docName|$json"
+        if (!RustStore.writeDoc(docName, root, sync = true)) {
+            prefs.edit().putString(savedTabsKey(), json).commit()
+        }
     }
 
     fun loadOpenTabsSession(profileId: String = activeProfileId): SavedSessionSnapshot? {
-        val raw = prefs.getString(savedTabsKey(profileId), null) ?: return null
+        val docName = repoDocName("tabs", profileId)
+        val root = RustStore.readDoc(docName) ?: run {
+            val raw = prefs.getString(savedTabsKey(profileId), null) ?: return null
+            val parsed = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+            if (RustStore.writeDoc(docName, parsed)) {
+                prefs.edit().remove(savedTabsKey(profileId)).apply()
+            }
+            parsed
+        }
         return runCatching {
-            val root = JSONObject(raw)
             val arr = root.optJSONArray("tabs") ?: return null
             val tabs = buildList {
                 for (i in 0 until arr.length()) {
@@ -560,7 +600,7 @@ class BrowserRepository(
     }
 
     private fun saveDownloadsLocked(items: List<DownloadRecord>) {
-        val targetKey = downloadsKey()
+        val docName = repoDocName("downloads")
         _downloads.value = items
         val publicOnly = items.filterNot { it.isPrivate }
         val arr = JSONArray()
@@ -585,7 +625,9 @@ class BrowserRepository(
                 }
             })
         }
-        prefs.edit().putString(targetKey, arr.toString()).apply()
+        if (!RustStore.writeDoc(docName, JSONObject().put("items", arr))) {
+            prefs.edit().putString(downloadsKey(), arr.toString()).apply()
+        }
     }
 
     data class SitePermissionRule(
@@ -786,9 +828,16 @@ class BrowserRepository(
     }
 
     private fun loadDownloads(profileId: String = activeProfileId): List<DownloadRecord> {
-        val raw = prefs.getString(downloadsKey(profileId), null) ?: return emptyList()
+        val docName = repoDocName("downloads", profileId)
+        val arr = RustStore.readDoc(docName)?.optJSONArray("items") ?: run {
+            val raw = prefs.getString(downloadsKey(profileId), null) ?: return emptyList()
+            val parsed = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+            if (RustStore.writeDoc(docName, JSONObject().put("items", parsed))) {
+                prefs.edit().remove(downloadsKey(profileId)).apply()
+            }
+            parsed
+        }
         return runCatching {
-            val arr = JSONArray(raw)
             buildList {
                 for (i in 0 until arr.length()) {
                     val obj = arr.getJSONObject(i)

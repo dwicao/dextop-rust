@@ -1497,19 +1497,46 @@ pub fn held_meta() -> Option<HeldMeta> {
     HELD_SNAPSHOT.read().ok()?.as_ref().map(HeldSnapshot::meta)
 }
 
-/// Compiles filter sources directly from `store` keys (plus optional inline
-/// sources) so Kotlin never has to JSON-escape 4 MB of raw filter lists across JNI.
-pub fn compile_from_store_and_hold(
+/// Compiles filter sources directly from `store` keys, raw/gzipped asset
+/// byte blobs (decompressed natively with `flate2`), and optional inline
+/// sources so Kotlin never inflates multi-MB filter lists into UTF-16 Strings
+/// or JSON-escapes them across JNI.
+pub fn compile_from_store_and_gz_and_hold(
     store_keys: &[String],
+    raw_sources: &[(String, &[u8])],
     inline_sources: &[(String, String)],
     revision: &str,
 ) -> HeldMeta {
-    let mut sources: Vec<(String, String)> = Vec::with_capacity(store_keys.len() + inline_sources.len());
+    use std::io::Read as _;
+    const MAX_LIST_BYTES: u64 = 16 * 1024 * 1024;
+    let mut sources: Vec<(String, String)> =
+        Vec::with_capacity(store_keys.len() + raw_sources.len() + inline_sources.len());
     for key in store_keys {
         if let Ok(Some(text)) = crate::store::text_read(key) {
             if !text.trim().is_empty() {
                 sources.push((key.clone(), text));
             }
+        }
+    }
+    for (id, bytes) in raw_sources {
+        if bytes.is_empty() {
+            continue;
+        }
+        let text = if bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B {
+            let decoder = flate2::read::GzDecoder::new(*bytes);
+            let mut out = String::new();
+            match decoder.take(MAX_LIST_BYTES).read_to_string(&mut out) {
+                Ok(_) => out,
+                Err(_) => continue,
+            }
+        } else {
+            match std::str::from_utf8(bytes) {
+                Ok(s) => s.to_string(),
+                Err(_) => continue,
+            }
+        };
+        if !text.trim().is_empty() {
+            sources.push((id.clone(), text));
         }
     }
     for (id, text) in inline_sources {
@@ -1521,6 +1548,16 @@ pub fn compile_from_store_and_hold(
     drop(sources);
     save_snapshot_cache(revision, &compiled);
     hold_snapshot(revision, compiled)
+}
+
+/// Compiles filter sources directly from `store` keys (plus optional inline
+/// sources) so Kotlin never has to JSON-escape 4 MB of raw filter lists across JNI.
+pub fn compile_from_store_and_hold(
+    store_keys: &[String],
+    inline_sources: &[(String, String)],
+    revision: &str,
+) -> HeldMeta {
+    compile_from_store_and_gz_and_hold(store_keys, &[], inline_sources, revision)
 }
 
 /// Collapse runs of `*` into one (ABP `*` already matches any sequence,

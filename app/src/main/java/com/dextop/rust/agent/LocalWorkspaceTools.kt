@@ -261,6 +261,18 @@ class LocalWorkspaceTools(
         val dir = resolveSafePath(rootDir, args.optString("path", ""))
         if (!dir.exists()) return McpCallResponse(false, "Path not found: ${dir.path}")
 
+        if (RustCore.available) {
+            val out = RustCore.callString(
+                "ws.searchFiles",
+                JSONObject()
+                    .put("root", rootDir.path)
+                    .put("dir", dir.path)
+                    .put("query", query),
+                "result"
+            )
+            return McpCallResponse(true, out)
+        }
+
         val matches = mutableListOf<String>()
         var filesScanned = 0
 

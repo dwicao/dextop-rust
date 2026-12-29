@@ -238,6 +238,27 @@ object UpdateChecker {
     }
 
     private fun fetchText(rawUrl: String): String? {
+        if (RustCore.available) {
+            val res = RustCore.callOrNull(
+                "http.fetch",
+                JSONObject()
+                    .put("url", rawUrl)
+                    .put("connectTimeoutMs", 10_000)
+                    .put("readTimeoutMs", 10_000)
+                    .put("maxRedirects", 4)
+                    .put("maxBytes", 1024 * 1024)
+                    .put(
+                        "headers",
+                        JSONObject()
+                            .put("Accept", "application/vnd.github+json,application/json,text/plain,*/*")
+                            .put("Cache-Control", "no-cache")
+                            .put("User-Agent", "DextopRust-Updater/${BuildConfig.VERSION_NAME}")
+                    )
+            )
+            if (res != null) {
+                return if (res.optBoolean("ok", false)) res.optString("body") else null
+            }
+        }
         return runCatching {
             val conn = (URL(rawUrl).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = true

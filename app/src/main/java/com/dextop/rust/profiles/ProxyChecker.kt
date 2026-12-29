@@ -169,6 +169,41 @@ object ProxyChecker {
     }
 
     private fun fetchGeoEndpoint(proxy: ProxyConfig, host: String, path: String): String {
+        if (RustCore.available) {
+            val args = JSONObject()
+                .put("url", "https://$host$path")
+                .put("connectTimeoutMs", CHECK_TIMEOUT_MS)
+                .put("readTimeoutMs", CHECK_TIMEOUT_MS)
+                .put("maxRedirects", 2)
+                .put("requireHttps", true)
+                .put("maxBytes", MAX_RESPONSE_BYTES)
+                .put(
+                    "headers",
+                    JSONObject()
+                        .put("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:161.0) Gecko/20100101 Firefox/161.0")
+                        .put("Accept", "application/json")
+                )
+            if (proxy.isEnabled) {
+                args.put(
+                    "proxy",
+                    JSONObject()
+                        .put("type", proxy.type.name)
+                        .put("host", proxy.host)
+                        .put("port", proxy.port)
+                        .put("username", proxy.username)
+                        .put("password", proxy.password)
+                )
+            }
+            val res = RustCore.callOrNull("http.fetch", args)
+            if (res != null) {
+                if (!res.optBoolean("ok", false)) {
+                    val status = res.optInt("status", 0)
+                    val err = res.optString("error").ifBlank { "Geo endpoint returned HTTP $status" }
+                    throw IOException(err)
+                }
+                return res.optString("body").trim()
+            }
+        }
         val rawSocket = LocalProxyBridge.openProxiedSocket(
             targetHost = host,
             targetPort = 443,

@@ -50,6 +50,10 @@ class PackedWriter {
         out.write(b)
     }
 
+    fun putRawBytes(bytes: ByteArray) {
+        out.write(bytes)
+    }
+
     fun toByteArray(): ByteArray = out.toByteArray()
 }
 
@@ -130,6 +134,27 @@ object RustCore {
         originHost: String,
         reqType: String
     ): Int
+
+    // Wave 1 typed fast paths (zero JSON envelope for hot UI / adblock calls)
+    external fun nativeEstimateBytesSaved(resourceType: String): Long
+    external fun nativeEstimateTimeSavedMs(resourceType: String): Long
+    external fun nativeSetAllowlistedHosts(payload: ByteArray): Boolean
+    external fun nativeIsSiteProtected(url: String, globalEnabled: Boolean): Boolean
+    external fun nativeShouldAutoSyncTab(
+        hasManualOverride: Boolean,
+        tabDesktopMode: Boolean,
+        targetDesktopMode: Boolean
+    ): Boolean
+    external fun nativeResolveEffectiveDesktopMode(
+        preference: String,
+        isDesktopEnv: Boolean,
+        hasScoped: Boolean,
+        scopedChoice: Boolean,
+        hasRecord: Boolean,
+        recordIsDesktop: Boolean,
+        hasSite: Boolean,
+        siteOverride: Boolean
+    ): Boolean
 
     /**
      * Registers the Kotlin MCP tool executor object for Rust listener

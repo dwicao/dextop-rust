@@ -74,38 +74,49 @@ object TrackerClient {
             RustCore.callBinaryJson("torrent.trackerHttpQuery", args)?.optString("query")
                 ?: throw IllegalArgumentException("trackerHttpQuery failed")
         }.getOrElse { throw IllegalArgumentException(it.message) }
-        val connection = (URL(trackerUrl + query).openConnection() as HttpURLConnection).apply {
-            connectTimeout = timeoutMs
-            readTimeout = timeoutMs
-            requestMethod = "GET"
-            setRequestProperty("User-Agent", "DextopTorrent/1.0")
-        }
-        try {
-            val body = connection.inputStream.use { input ->
-                val out = java.io.ByteArrayOutputStream()
-                val buf = ByteArray(8 * 1024)
-                val maxBytes = 1024 * 1024
-                while (true) {
-                    val remaining = maxBytes - out.size()
-                    if (remaining <= 0) break
-                    val n = input.read(buf, 0, minOf(buf.size, remaining))
-                    if (n <= 0) break
-                    out.write(buf, 0, n)
-                }
-                out.toByteArray()
+        val body = RustCore.callBinaryOrNull(
+            "http.fetchBytes",
+            JSONObject()
+                .put("url", trackerUrl + query)
+                .put("connectTimeoutMs", timeoutMs)
+                .put("readTimeoutMs", timeoutMs)
+                .put("maxRedirects", 4)
+                .put("maxBytes", 1024 * 1024)
+                .put("headers", JSONObject().put("User-Agent", "DextopTorrent/1.0"))
+        ) ?: run {
+            val connection = (URL(trackerUrl + query).openConnection() as HttpURLConnection).apply {
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                requestMethod = "GET"
+                setRequestProperty("User-Agent", "DextopTorrent/1.0")
             }
-            val result = runCatching {
-                RustCore.callBinaryJson("torrent.trackerParseHttpResponse", JSONObject(), body)
-                    ?: throw IllegalStateException("trackerParseHttpResponse failed")
-            }.getOrElse { throw IllegalStateException(it.message) }
-            return AnnounceResult(
-                peers = result.peersToAddresses(),
-                intervalSec = result.optInt("intervalSec"),
-                warning = if (result.isNull("warning")) null else result.optString("warning")
-            )
-        } finally {
-            connection.disconnect()
+            try {
+                connection.inputStream.use { input ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(8 * 1024)
+                    val maxBytes = 1024 * 1024
+                    while (true) {
+                        val remaining = maxBytes - out.size()
+                        if (remaining <= 0) break
+                        val n = input.read(buf, 0, minOf(buf.size, remaining))
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
+                }
+            } finally {
+                connection.disconnect()
+            }
         }
+        val result = runCatching {
+            RustCore.callBinaryJson("torrent.trackerParseHttpResponse", JSONObject(), body)
+                ?: throw IllegalStateException("trackerParseHttpResponse failed")
+        }.getOrElse { throw IllegalStateException(it.message) }
+        return AnnounceResult(
+            peers = result.peersToAddresses(),
+            intervalSec = result.optInt("intervalSec"),
+            warning = if (result.isNull("warning")) null else result.optString("warning")
+        )
     }
 
     fun announceUdp(

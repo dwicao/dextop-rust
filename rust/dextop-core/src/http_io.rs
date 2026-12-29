@@ -688,3 +688,582 @@ fn read_response_body(
     }
     Ok(out)
 }
+
+// --- Unified proxied HTTP/HTTPS client (Wave 2/3) --------------------------
+
+#[derive(Clone, Debug)]
+pub enum ProxyKind {
+    Direct,
+    Http,
+    Https,
+    Socks5,
+    Socks4a,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProxySpec {
+    pub kind: ProxyKind,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+}
+
+impl ProxySpec {
+    pub fn direct() -> Self {
+        Self {
+            kind: ProxyKind::Direct,
+            host: String::new(),
+            port: 0,
+            username: String::new(),
+            password: String::new(),
+        }
+    }
+
+    pub fn from_json(v: Option<&serde_json::Value>) -> Self {
+        let Some(obj) = v.and_then(|x| x.as_object()) else {
+            return Self::direct();
+        };
+        let host = obj
+            .get("host")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let port = obj.get("port").and_then(|x| x.as_i64()).unwrap_or(0);
+        let kind_str = obj
+            .get("type")
+            .and_then(|x| x.as_str())
+            .unwrap_or("DIRECT")
+            .to_ascii_uppercase();
+        let kind = match kind_str.as_str() {
+            "HTTP" => ProxyKind::Http,
+            "HTTPS" => ProxyKind::Https,
+            "SOCKS5" => ProxyKind::Socks5,
+            "SOCKS4A" => ProxyKind::Socks4a,
+            _ => ProxyKind::Direct,
+        };
+        if matches!(kind, ProxyKind::Direct) || host.is_empty() || !(1..=65535).contains(&port) {
+            return Self::direct();
+        }
+        Self {
+            kind,
+            host,
+            port: port as u16,
+            username: obj
+                .get("username")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            password: obj
+                .get("password")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+        }
+    }
+}
+
+enum ClientIo {
+    Tcp(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+    DoubleTls(
+        Box<
+            rustls::StreamOwned<
+                rustls::ClientConnection,
+                rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+            >,
+        >,
+    ),
+}
+
+impl Read for ClientIo {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            ClientIo::Tcp(s) => s.read(buf),
+            ClientIo::Tls(s) => s.read(buf),
+            ClientIo::DoubleTls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for ClientIo {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            ClientIo::Tcp(s) => s.write(buf),
+            ClientIo::Tls(s) => s.write(buf),
+            ClientIo::DoubleTls(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            ClientIo::Tcp(s) => s.flush(),
+            ClientIo::Tls(s) => s.flush(),
+            ClientIo::DoubleTls(s) => s.flush(),
+        }
+    }
+}
+
+fn make_server_name(host: &str) -> Result<rustls::pki_types::ServerName<'static>, String> {
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => Ok(rustls::pki_types::ServerName::IpAddress(
+            rustls::pki_types::IpAddr::V4(rustls::pki_types::Ipv4Addr::from(v4.octets())),
+        )),
+        Ok(std::net::IpAddr::V6(v6)) => Ok(rustls::pki_types::ServerName::IpAddress(
+            rustls::pki_types::IpAddr::V6(rustls::pki_types::Ipv6Addr::from(v6.segments())),
+        )),
+        Err(_) => rustls::pki_types::ServerName::try_from(host.to_string())
+            .map_err(|e| format!("bad server name {host}: {e}")),
+    }
+}
+
+fn make_tls_conn(host: &str) -> Result<rustls::ClientConnection, String> {
+    let sn = make_server_name(host)?;
+    let mut conn = rustls::client::ClientConnection::new(tls_config().clone(), sn)
+        .map_err(|e| format!("tls client conn: {e}"))?;
+    conn.set_buffer_limit(Some(64 * 1024));
+    Ok(conn)
+}
+
+fn b64_basic_auth(username: &str, password: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let raw = format!("{username}:{password}");
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(6 + ((bytes.len() + 2) / 3) * 4);
+    out.push_str("Basic ");
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i] as u32;
+        let b1 = if i + 1 < bytes.len() { bytes[i + 1] as u32 } else { 0 };
+        let b2 = if i + 2 < bytes.len() { bytes[i + 2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if i + 1 < bytes.len() { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if i + 2 < bytes.len() { TABLE[(n & 63) as usize] as char } else { '=' });
+        i += 3;
+    }
+    out
+}
+
+fn socks5_handshake<S: Read + Write>(
+    stream: &mut S,
+    target_host: &str,
+    target_port: u16,
+    username: &str,
+    password: &str,
+) -> Result<(), String> {
+    let has_auth = !username.is_empty() || !password.is_empty();
+    stream
+        .write_all(&crate::profile::socks5_greeting_bytes(has_auth))
+        .map_err(|e| format!("socks5 greeting: {e}"))?;
+    let mut greeting = [0u8; 2];
+    stream
+        .read_exact(&mut greeting)
+        .map_err(|e| format!("socks5 reply: {e}"))?;
+    if greeting[0] != 0x05 {
+        return Err("invalid socks5 version".to_string());
+    }
+    if greeting[1] == 0x02 {
+        if !has_auth {
+            return Err("socks5 proxy requires auth".to_string());
+        }
+        let auth = crate::profile::socks5_auth_bytes(username, password)
+            .ok_or_else(|| "socks5 credentials too long".to_string())?;
+        stream
+            .write_all(&auth)
+            .map_err(|e| format!("socks5 auth write: {e}"))?;
+        let mut auth_resp = [0u8; 2];
+        stream
+            .read_exact(&mut auth_resp)
+            .map_err(|e| format!("socks5 auth read: {e}"))?;
+        if auth_resp[1] != 0x00 {
+            return Err("socks5 auth rejected".to_string());
+        }
+    } else if greeting[1] != 0x00 {
+        return Err("socks5 method unsupported".to_string());
+    }
+    let req = crate::profile::socks5_connect_request(target_host, target_port as i64)
+        .ok_or_else(|| "socks5 target host too long".to_string())?;
+    stream
+        .write_all(&req)
+        .map_err(|e| format!("socks5 connect write: {e}"))?;
+    let mut head = [0u8; 4];
+    stream
+        .read_exact(&mut head)
+        .map_err(|e| format!("socks5 connect head: {e}"))?;
+    if head[0] != 0x05 {
+        return Err("invalid socks5 connect reply".to_string());
+    }
+    let addr_len = match head[3] {
+        0x01 => 4usize,
+        0x03 => {
+            let mut b = [0u8; 1];
+            stream
+                .read_exact(&mut b)
+                .map_err(|e| format!("socks5 domain len: {e}"))?;
+            b[0] as usize
+        }
+        0x04 => 16usize,
+        _ => return Err("invalid socks5 atyp".to_string()),
+    };
+    let mut rest = [0u8; 257];
+    stream
+        .read_exact(&mut rest[..addr_len + 2])
+        .map_err(|e| format!("socks5 bind read: {e}"))?;
+    if head[1] != 0x00 {
+        return Err(format!("socks5 connect failed ({})", head[1]));
+    }
+    Ok(())
+}
+
+fn socks4a_handshake<S: Read + Write>(
+    stream: &mut S,
+    target_host: &str,
+    target_port: u16,
+    username: &str,
+) -> Result<(), String> {
+    let req = crate::profile::socks4a_request(target_host, target_port as i64, username);
+    stream
+        .write_all(&req)
+        .map_err(|e| format!("socks4a write: {e}"))?;
+    let mut resp = [0u8; 8];
+    stream
+        .read_exact(&mut resp)
+        .map_err(|e| format!("socks4a read: {e}"))?;
+    if resp[1] != 0x5A {
+        return Err(format!("socks4a rejected ({})", resp[1]));
+    }
+    Ok(())
+}
+
+fn http_connect_handshake<S: Read + Write>(
+    stream: &mut S,
+    target_host: &str,
+    target_port: u16,
+    username: &str,
+    password: &str,
+) -> Result<(), String> {
+    let auth = if !username.is_empty() || !password.is_empty() {
+        Some(b64_basic_auth(username, password))
+    } else {
+        None
+    };
+    let req = crate::profile::http_connect_request(target_host, target_port as i64, auth.as_deref());
+    stream
+        .write_all(&req)
+        .map_err(|e| format!("proxy connect write: {e}"))?;
+    let _ = stream.flush();
+    let mut reader = LineReader::new(&mut *stream, 16 * 1024);
+    let status_line = match reader.read_line() {
+        LineRead::Line(l) => l,
+        _ => return Err("empty proxy CONNECT response".to_string()),
+    };
+    let (code, _) = parse_status_line(&status_line)?;
+    loop {
+        match reader.read_line() {
+            LineRead::Line(l) if l.is_empty() => break,
+            LineRead::Line(_) => continue,
+            _ => return Err("truncated proxy CONNECT headers".to_string()),
+        }
+    }
+    if code != 200 {
+        return Err(format!("proxy CONNECT HTTP {code}"));
+    }
+    Ok(())
+}
+
+fn open_client_io(
+    target_host: &str,
+    target_port: u16,
+    target_tls: bool,
+    proxy: &ProxySpec,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<ClientIo, String> {
+    match proxy.kind {
+        ProxyKind::Direct => {
+            let tcp = resolve_first(target_host, target_port, connect_timeout)?;
+            let _ = tcp.set_read_timeout(Some(read_timeout));
+            let _ = tcp.set_write_timeout(Some(read_timeout));
+            if target_tls {
+                let conn = make_tls_conn(target_host)?;
+                Ok(ClientIo::Tls(Box::new(rustls::StreamOwned::new(conn, tcp))))
+            } else {
+                Ok(ClientIo::Tcp(tcp))
+            }
+        }
+        ProxyKind::Socks5 => {
+            let mut tcp = resolve_first(&proxy.host, proxy.port, connect_timeout)?;
+            let _ = tcp.set_read_timeout(Some(read_timeout));
+            let _ = tcp.set_write_timeout(Some(read_timeout));
+            socks5_handshake(&mut tcp, target_host, target_port, &proxy.username, &proxy.password)?;
+            if target_tls {
+                let conn = make_tls_conn(target_host)?;
+                Ok(ClientIo::Tls(Box::new(rustls::StreamOwned::new(conn, tcp))))
+            } else {
+                Ok(ClientIo::Tcp(tcp))
+            }
+        }
+        ProxyKind::Socks4a => {
+            let mut tcp = resolve_first(&proxy.host, proxy.port, connect_timeout)?;
+            let _ = tcp.set_read_timeout(Some(read_timeout));
+            let _ = tcp.set_write_timeout(Some(read_timeout));
+            socks4a_handshake(&mut tcp, target_host, target_port, &proxy.username)?;
+            if target_tls {
+                let conn = make_tls_conn(target_host)?;
+                Ok(ClientIo::Tls(Box::new(rustls::StreamOwned::new(conn, tcp))))
+            } else {
+                Ok(ClientIo::Tcp(tcp))
+            }
+        }
+        ProxyKind::Http => {
+            let mut tcp = resolve_first(&proxy.host, proxy.port, connect_timeout)?;
+            let _ = tcp.set_read_timeout(Some(read_timeout));
+            let _ = tcp.set_write_timeout(Some(read_timeout));
+            http_connect_handshake(&mut tcp, target_host, target_port, &proxy.username, &proxy.password)?;
+            if target_tls {
+                let conn = make_tls_conn(target_host)?;
+                Ok(ClientIo::Tls(Box::new(rustls::StreamOwned::new(conn, tcp))))
+            } else {
+                Ok(ClientIo::Tcp(tcp))
+            }
+        }
+        ProxyKind::Https => {
+            let tcp = resolve_first(&proxy.host, proxy.port, connect_timeout)?;
+            let _ = tcp.set_read_timeout(Some(read_timeout));
+            let _ = tcp.set_write_timeout(Some(read_timeout));
+            let proxy_conn = make_tls_conn(&proxy.host)?;
+            let mut tls = rustls::StreamOwned::new(proxy_conn, tcp);
+            http_connect_handshake(&mut tls, target_host, target_port, &proxy.username, &proxy.password)?;
+            if target_tls {
+                let target_conn = make_tls_conn(target_host)?;
+                Ok(ClientIo::DoubleTls(Box::new(rustls::StreamOwned::new(
+                    target_conn,
+                    tls,
+                ))))
+            } else {
+                Ok(ClientIo::Tls(Box::new(tls)))
+            }
+        }
+    }
+}
+
+fn read_response_body_io(
+    reader: &mut LineReader<&mut ClientIo>,
+    headers: &[(String, String)],
+    max_body: usize,
+) -> Result<Vec<u8>, String> {
+    let cap = if max_body == 0 { 8 * 1024 * 1024 } else { max_body };
+    let chunked = header_value(headers, "transfer-encoding")
+        .map(|v| v.to_ascii_lowercase().contains("chunked"))
+        .unwrap_or(false);
+    let mut scratch = [0u8; 8 * 1024];
+    if chunked {
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let size_line = match reader.read_line() {
+                LineRead::Line(l) => l,
+                _ => return Err("truncated chunk header".to_string()),
+            };
+            let hex = size_line.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(hex, 16).map_err(|_| "bad chunk size")?;
+            if size == 0 {
+                loop {
+                    match reader.read_line() {
+                        LineRead::Line(l) if !l.is_empty() => continue,
+                        _ => break,
+                    }
+                }
+                break;
+            }
+            if size > cap.saturating_sub(out.len()) {
+                return Err("response body exceeds limit".to_string());
+            }
+            let mut remaining = size;
+            while remaining > 0 {
+                let to_read = remaining.min(scratch.len());
+                let n = reader.read_exact_into(&mut scratch[..to_read]);
+                if n == 0 {
+                    return Err("truncated chunk body".to_string());
+                }
+                out.extend_from_slice(&scratch[..n]);
+                remaining -= n;
+            }
+            let _ = reader.read_line();
+        }
+        return Ok(out);
+    }
+    if let Some(len_str) = header_value(headers, "content-length") {
+        let len: usize = len_str.trim().parse().unwrap_or(0);
+        if len > cap {
+            return Err("response body exceeds limit".to_string());
+        }
+        let mut out: Vec<u8> = Vec::with_capacity(len.min(16 * 1024));
+        let mut remaining = len;
+        while remaining > 0 {
+            let to_read = remaining.min(scratch.len());
+            let n = reader.read_exact_into(&mut scratch[..to_read]);
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&scratch[..n]);
+            remaining -= n;
+        }
+        return Ok(out);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let n = reader.read_exact_into(&mut scratch);
+        if n == 0 {
+            break;
+        }
+        if n > cap.saturating_sub(out.len()) {
+            return Err("response body exceeds limit".to_string());
+        }
+        out.extend_from_slice(&scratch[..n]);
+    }
+    Ok(out)
+}
+
+pub fn http_request_proxied(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    proxy: &ProxySpec,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    max_redirects: usize,
+    require_https: bool,
+    max_body: usize,
+) -> Result<HttpResponseData, String> {
+    let mut current_url = url.to_string();
+    let mut current_method = method.to_string();
+    let mut has_body = !body.is_empty();
+    for _hop in 0..=max_redirects {
+        let parsed = parse_url(&current_url)?;
+        if require_https && !parsed.https {
+            return Err("non-HTTPS URL rejected".to_string());
+        }
+        let mut stream = open_client_io(
+            &parsed.host,
+            parsed.port,
+            parsed.https,
+            proxy,
+            connect_timeout,
+            read_timeout,
+        )?;
+        let current_body: &[u8] = if has_body { body } else { &[] };
+        let host_header = if parsed.port == default_port(parsed.https) {
+            parsed.host.clone()
+        } else {
+            format!("{}:{}", parsed.host, parsed.port)
+        };
+        let mut head = format!(
+            "{current_method} {} HTTP/1.1\r\nHost: {host_header}\r\n",
+            parsed.path_query
+        );
+        for (k, v) in headers {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !current_body.is_empty() || matches!(current_method.as_str(), "POST" | "PUT") {
+            head.push_str(&format!("Content-Length: {}\r\n", current_body.len()));
+        }
+        head.push_str("Connection: close\r\n\r\n");
+        stream
+            .write_all(head.as_bytes())
+            .map_err(|e| format!("write request: {e}"))?;
+        if !current_body.is_empty() {
+            stream
+                .write_all(current_body)
+                .map_err(|e| format!("write body: {e}"))?;
+        }
+        let _ = stream.flush();
+
+        let mut reader = LineReader::new(&mut stream, 16 * 1024);
+        let status_line = match reader.read_line() {
+            LineRead::Line(l) => l,
+            _ => return Err("empty response".to_string()),
+        };
+        let (status, reason) = parse_status_line(&status_line)?;
+        let mut resp_headers: Vec<(String, String)> = Vec::new();
+        loop {
+            match reader.read_line() {
+                LineRead::Line(l) => {
+                    if l.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = l.split_once(':') {
+                        resp_headers.push((k.trim().to_string(), v.trim().to_string()));
+                    }
+                    if resp_headers.len() > 100 {
+                        return Err("too many response headers".to_string());
+                    }
+                }
+                _ => return Err("truncated response headers".to_string()),
+            }
+        }
+
+        if max_redirects > 0 && matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(location) = header_value(&resp_headers, "location").map(|s| s.to_string()) {
+                current_url = resolve_redirect(&current_url, &location, &parsed)?;
+                if matches!(status, 301 | 302 | 303) {
+                    current_method = "GET".to_string();
+                    has_body = false;
+                }
+                continue;
+            }
+        }
+
+        let resp_body = if current_method == "HEAD" || status == 304 {
+            Vec::new()
+        } else {
+            read_response_body_io(&mut reader, &resp_headers, max_body)?
+        };
+        return Ok(HttpResponseData {
+            status,
+            reason,
+            headers: resp_headers,
+            body: resp_body,
+        });
+    }
+    Err("too many redirects".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_request_proxied_direct_loopback() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nETag: \"abc\"\r\n\r\nhello",
+                );
+            }
+        });
+        let resp = http_request_proxied(
+            "GET",
+            &format!("http://127.0.0.1:{port}/test"),
+            &[("Accept".to_string(), "text/plain".to_string())],
+            &[],
+            &ProxySpec::direct(),
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+            0,
+            false,
+            1024,
+        )
+        .unwrap();
+        let _ = srv.join();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.header("etag").as_deref(), Some("\"abc\""));
+        assert_eq!(resp.body, b"hello");
+    }
+}

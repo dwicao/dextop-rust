@@ -7,8 +7,41 @@
 //! and cheap) — behavior is identical, minus the cache.
 
 use std::collections::HashSet;
+use std::sync::{OnceLock, RwLock};
 
 use crate::url_rewriter::parse_url;
+
+static CACHED_ALLOWLIST: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
+
+fn allowlist_lock() -> &'static RwLock<HashSet<String>> {
+    CACHED_ALLOWLIST.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+pub fn set_allowlisted_hosts(hosts: Vec<String>) {
+    let mut set = HashSet::with_capacity(hosts.len());
+    for h in hosts {
+        let lower = h.trim().trim_end_matches('.').to_lowercase();
+        if !lower.is_empty() {
+            set.insert(lower);
+        }
+    }
+    if let Ok(mut g) = allowlist_lock().write() {
+        *g = set;
+    }
+}
+
+pub fn is_site_protected_cached(url: Option<&str>, global_enabled: bool) -> bool {
+    if !global_enabled {
+        return false;
+    }
+    let Some(host) = normalize_host(url) else {
+        return true;
+    };
+    let Ok(g) = allowlist_lock().read() else {
+        return true;
+    };
+    !matches_domain_set(Some(&host), &g)
+}
 
 pub fn normalize_host(raw_input: Option<&str>) -> Option<String> {
     let raw_input = raw_input?;
