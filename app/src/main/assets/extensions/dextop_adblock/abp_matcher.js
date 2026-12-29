@@ -46,7 +46,8 @@
   const TOKEN_RE = /[a-z0-9]{3,}/g;
   const SHARED_CHECKED_TOKENS = new Set();
   const EMPTY_MATCH_SET = new Set();
-  const MAX_DECISION_CACHE = 4096;
+  const MAX_DECISION_CACHE = 1024;
+  const MAX_CACHE_URL_LEN = 384;
 
   function mapResourceTypeBit(typeStr) {
     switch (typeStr) {
@@ -428,6 +429,13 @@
 
     match(rawUrl, reqHost, originHost, typeStr) {
       if (this.ruleCount === 0 || !reqHost) return { action: "none" };
+      // Skip caching very long URLs (signed URLs, data: URIs) to prevent heap bloat.
+      const cacheable =
+        rawUrl.length <= MAX_CACHE_URL_LEN &&
+        (rawUrl.startsWith("http://") || rawUrl.startsWith("https://"));
+      if (!cacheable) {
+        return this.matchUncached(rawUrl, reqHost, originHost, typeStr);
+      }
       const key =
         typeStr + "\u0001" + (originHost || "") + "\u0001" + reqHost + "\u0001" + rawUrl;
       const cached = this.decisionCache.get(key);

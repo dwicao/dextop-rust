@@ -9,9 +9,13 @@
 //! or buggy caller can never escape the store directory.
 
 use serde_json::{json, Value};
+use std::io::BufWriter;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+
+/// Safety cap for whole-file reads into memory (prevents corrupt/huge files from spiking RSS).
+pub const DEFAULT_MAX_READ_BYTES: u64 = 32 * 1024 * 1024;
 
 static ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -56,6 +60,7 @@ fn atomic_write(path: &PathBuf, bytes: &[u8]) -> bool {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp{seq}"));
     if std::fs::write(&tmp, bytes).is_err() {
+        let _ = std::fs::remove_file(&tmp);
         return false;
     }
     if std::fs::rename(&tmp, path).is_err() {
@@ -65,18 +70,40 @@ fn atomic_write(path: &PathBuf, bytes: &[u8]) -> bool {
     true
 }
 
+fn read_capped(path: &PathBuf, max_bytes: u64) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
 pub fn doc_write(name: &str, value: &Value) -> Result<bool, String> {
     let path = resolve(name)?;
-    let text = value.to_string();
-    Ok(atomic_write(&path, text.as_bytes()))
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp{seq}"));
+    let write_res = std::fs::File::create(&tmp).and_then(|file| {
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer(&mut writer, value)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        use std::io::Write;
+        writer.flush()
+    });
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return Ok(false);
+    }
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 pub fn doc_read(name: &str) -> Result<Option<Value>, String> {
     let path = resolve(name)?;
-    match std::fs::read(&path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
-        Err(_) => Ok(None),
-    }
+    Ok(read_capped(&path, DEFAULT_MAX_READ_BYTES)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok()))
 }
 
 pub fn text_write(name: &str, text: &str) -> Result<bool, String> {
@@ -91,18 +118,38 @@ pub fn bytes_write(name: &str, bytes: &[u8]) -> Result<bool, String> {
 
 pub fn bytes_read(name: &str) -> Result<Option<Vec<u8>>, String> {
     let path = resolve(name)?;
-    match std::fs::read(&path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(_) => Ok(None),
-    }
+    Ok(read_capped(&path, DEFAULT_MAX_READ_BYTES))
+}
+
+pub fn bytes_read_capped(name: &str, max_bytes: u64) -> Result<Option<Vec<u8>>, String> {
+    let path = resolve(name)?;
+    Ok(read_capped(&path, max_bytes))
 }
 
 pub fn text_read(name: &str) -> Result<Option<String>, String> {
     let path = resolve(name)?;
-    match std::fs::read(&path) {
-        Ok(bytes) => Ok(String::from_utf8(bytes).ok()),
-        Err(_) => Ok(None),
+    Ok(read_capped(&path, DEFAULT_MAX_READ_BYTES)
+        .and_then(|bytes| String::from_utf8(bytes).ok()))
+}
+
+/// Lists entry names inside the store whose filename starts with `prefix`.
+pub fn list_prefix(prefix: &str) -> Result<Vec<String>, String> {
+    let root = ROOT
+        .lock()
+        .map_err(|_| "store lock poisoned".to_string())?
+        .clone()
+        .ok_or_else(|| "store not initialized".to_string())?;
+    let mut names = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.starts_with(prefix) {
+                    names.push(name.to_string());
+                }
+            }
+        }
     }
+    Ok(names)
 }
 
 /// (size bytes, mtime epoch millis); None when the entry does not exist.
@@ -133,11 +180,17 @@ pub fn import_file(name: &str, from_path: &str) -> Result<bool, String> {
     if dest.exists() {
         return Ok(true);
     }
-    let bytes = match std::fs::read(from_path) {
-        Ok(b) => b,
-        Err(_) => return Ok(false),
-    };
-    Ok(atomic_write(&dest, &bytes))
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dest.with_extension(format!("tmp{seq}"));
+    if std::fs::copy(from_path, &tmp).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return Ok(false);
+    }
+    if std::fs::rename(&tmp, &dest).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 pub fn stat_json(name: &str) -> Result<Value, String> {

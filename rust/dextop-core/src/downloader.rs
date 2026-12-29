@@ -18,15 +18,17 @@ use rustc_hash::FxHashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-const BUFFER_SIZE: usize = 128 * 1024;
+const BUFFER_SIZE: usize = 64 * 1024;
 const MAX_REDIRECTS: i64 = 6;
+const MAX_META_BYTES: u64 = 256 * 1024;
+const MAX_TERMINAL_JOBS: usize = 16;
 const META_SAVE_INTERVAL_MS: i64 = 5_000;
 
 const CTRL_RUN: u8 = 0;
@@ -137,7 +139,8 @@ pub struct Job {
     session_bytes: AtomicI64,
     sample: Mutex<(Instant, i64, i64)>,
     last_meta_save_ms: AtomicI64,
-    sockets: Mutex<Vec<TcpStream>>,
+    next_socket_id: AtomicU64,
+    sockets: Mutex<FxHashMap<u64, TcpStream>>,
 }
 
 // Plain AtomicBool alias kept local to avoid a second import group above.
@@ -151,6 +154,33 @@ fn with_jobs<R>(f: impl FnOnce(&mut FxHashMap<i64, Arc<Job>>) -> R) -> R {
         *g = Some(FxHashMap::default());
     }
     f(g.as_mut().unwrap())
+}
+
+fn prune_terminal_jobs(m: &mut FxHashMap<i64, Arc<Job>>) {
+    let terminal_ids: Vec<i64> = m
+        .iter()
+        .filter(|(_, job)| !matches!(*job.state.lock().unwrap(), JobState::Running))
+        .map(|(id, _)| *id)
+        .collect();
+    if terminal_ids.len() > MAX_TERMINAL_JOBS {
+        let drop_count = terminal_ids.len() - MAX_TERMINAL_JOBS;
+        for id in terminal_ids.into_iter().take(drop_count) {
+            m.remove(&id);
+        }
+    }
+    if m.is_empty() && m.capacity() > 16 {
+        m.shrink_to_fit();
+    }
+}
+
+pub fn remove(id: i64) -> bool {
+    with_jobs(|m| {
+        let removed = m.remove(&id).is_some();
+        if m.is_empty() && m.capacity() > 16 {
+            m.shrink_to_fit();
+        }
+        removed
+    })
 }
 
 pub fn get_job(id: i64) -> Option<Arc<Job>> {
@@ -171,17 +201,40 @@ impl Job {
     fn is_running(&self) -> bool {
         self.control() == CTRL_RUN
     }
-    fn register_socket(&self, handle: Option<TcpStream>) {
-        if let Some(s) = handle {
-            self.sockets.lock().unwrap().push(s);
+    fn register_socket(&self, handle: Option<TcpStream>) -> Option<u64> {
+        let s = handle?;
+        if !self.is_running() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+            return None;
+        }
+        let id = self.next_socket_id.fetch_add(1, Ordering::Relaxed);
+        self.sockets.lock().unwrap().insert(id, s);
+        if !self.is_running() {
+            if let Some(s) = self.sockets.lock().unwrap().remove(&id) {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+            return None;
+        }
+        Some(id)
+    }
+    fn unregister_socket(&self, id: Option<u64>) {
+        if let Some(id) = id {
+            if let Ok(mut g) = self.sockets.lock() {
+                g.remove(&id);
+                if g.is_empty() && g.capacity() > 8 {
+                    g.shrink_to_fit();
+                }
+            }
         }
     }
     fn shutdown_sockets(&self) {
-        let handles: Vec<TcpStream> = {
+        let handles: FxHashMap<u64, TcpStream> = {
             let mut g = self.sockets.lock().unwrap();
-            std::mem::take(&mut *g)
+            let taken = std::mem::take(&mut *g);
+            g.shrink_to_fit();
+            taken
         };
-        for s in handles {
+        for (_, s) in handles {
             let _ = s.shutdown(std::net::Shutdown::Both);
         }
     }
@@ -206,7 +259,7 @@ impl Job {
         let (t, bytes_at_sample, last_speed) = &mut *sample;
         let elapsed_ms = t.elapsed().as_millis() as i64;
         if elapsed_ms >= 500 {
-            let current = self.session_bytes.load(Ordering::SeqCst);
+            let current = self.session_bytes.load(Ordering::Relaxed);
             *last_speed = (current - *bytes_at_sample) * 1000 / elapsed_ms.max(1);
             *t = Instant::now();
             *bytes_at_sample = current;
@@ -250,15 +303,23 @@ pub fn start(args: StartArgs) -> Result<(), String> {
         session_bytes: AtomicI64::new(0),
         sample: Mutex::new((Instant::now(), 0, 0)),
         last_meta_save_ms: AtomicI64::new(0),
-        sockets: Mutex::new(Vec::new()),
+        next_socket_id: AtomicU64::new(1),
+        sockets: Mutex::new(FxHashMap::default()),
     });
     with_jobs(|m| {
+        prune_terminal_jobs(m);
         m.insert(args.id, job.clone());
     });
     let runner = job.clone();
-    let _ = std::thread::Builder::new()
+    if let Err(e) = std::thread::Builder::new()
         .name(format!("dextop-download-{}", args.id))
-        .spawn(move || run_job(runner));
+        .spawn(move || run_job(runner))
+    {
+        with_jobs(|m| {
+            m.remove(&args.id);
+        });
+        return Err(format!("failed to spawn download thread: {e}"));
+    }
     Ok(())
 }
 
@@ -324,12 +385,20 @@ fn classify_connect_message(msg: &str) -> &'static str {
     }
 }
 
-fn connect_tcp(job: &Job, host: &str, port: u16) -> Result<TcpStream, DlError> {
+fn connect_tcp(job: &Job, host: &str, port: u16) -> Result<(TcpStream, Option<u64>), DlError> {
+    if !job.is_running() {
+        return Err(DlError::new("Download cancelled", "socket"));
+    }
     let tcp = resolve_first(host, port, CONNECT_TIMEOUT)
         .map_err(|m| DlError::new(m.clone(), classify_connect_message(&m)))?;
     set_sock_timeouts(&tcp);
-    job.register_socket(tcp.try_clone().ok());
-    Ok(tcp)
+    let sock_id = job.register_socket(tcp.try_clone().ok());
+    if !job.is_running() {
+        job.unregister_socket(sock_id);
+        let _ = tcp.shutdown(std::net::Shutdown::Both);
+        return Err(DlError::new("Download cancelled", "socket"));
+    }
+    Ok((tcp, sock_id))
 }
 
 fn socks5_connect(tcp: &mut TcpStream, target_host: &str, target_port: u16) -> Result<(), DlError> {
@@ -361,8 +430,9 @@ fn socks5_connect(tcp: &mut TcpStream, target_host: &str, target_port: u16) -> R
         0x04 => 16usize,
         _ => return Err(DlError::new("Invalid SOCKS reply address", "protocol")),
     };
-    let mut rest = vec![0u8; addr_len + 2];
-    tcp.read_exact(&mut rest).map_err(|e| DlError::io(&e))?;
+    let mut rest = [0u8; 257];
+    tcp.read_exact(&mut rest[..addr_len + 2])
+        .map_err(|e| DlError::io(&e))?;
     if head[1] != 0x00 {
         return Err(DlError::new(
             format!("SOCKS connect failed ({})", head[1]),
@@ -405,32 +475,47 @@ fn http_connect_tunnel(tcp: &mut TcpStream, host: &str, port: u16) -> Result<(),
 /// Connects to the origin (directly, via the loopback HTTP proxy bridge,
 /// or via its SOCKS5 front) and wraps TLS when the URL is https.
 /// `via_http_proxy` reports whether the request line must use absolute-form.
-fn connect_origin(job: &Job, parsed: &crate::http_io::ParsedUrl) -> Result<(AnyStream, bool), DlError> {
+fn connect_origin(job: &Job, parsed: &crate::http_io::ParsedUrl) -> Result<(AnyStream, bool, Option<u64>), DlError> {
     if job.proxy_port > 0 {
-        let mut tcp = connect_tcp(job, &job.proxy_host, job.proxy_port)?;
+        let (mut tcp, sock_id) = connect_tcp(job, &job.proxy_host, job.proxy_port)?;
         if job.proxy_type == "socks" {
-            socks5_connect(&mut tcp, &parsed.host, parsed.port)?;
-            if parsed.https {
-                let stream = wrap_tls(tcp, &parsed.host).map_err(|m| DlError::new(m, "tls"))?;
-                return Ok((stream, false));
+            if let Err(e) = socks5_connect(&mut tcp, &parsed.host, parsed.port) {
+                job.unregister_socket(sock_id);
+                return Err(e);
             }
-            return Ok((AnyStream::Plain(tcp), false));
+            if parsed.https {
+                let stream = wrap_tls(tcp, &parsed.host).map_err(|m| {
+                    job.unregister_socket(sock_id);
+                    DlError::new(m, "tls")
+                })?;
+                return Ok((stream, false, sock_id));
+            }
+            return Ok((AnyStream::Plain(tcp), false, sock_id));
         }
         // HTTP proxy bridge.
         if parsed.https {
-            http_connect_tunnel(&mut tcp, &parsed.host, parsed.port)?;
-            let stream = wrap_tls(tcp, &parsed.host).map_err(|m| DlError::new(m, "tls"))?;
-            Ok((stream, false))
+            if let Err(e) = http_connect_tunnel(&mut tcp, &parsed.host, parsed.port) {
+                job.unregister_socket(sock_id);
+                return Err(e);
+            }
+            let stream = wrap_tls(tcp, &parsed.host).map_err(|m| {
+                job.unregister_socket(sock_id);
+                DlError::new(m, "tls")
+            })?;
+            Ok((stream, false, sock_id))
         } else {
-            Ok((AnyStream::Plain(tcp), true))
+            Ok((AnyStream::Plain(tcp), true, sock_id))
         }
     } else {
-        let tcp = connect_tcp(job, &parsed.host, parsed.port)?;
+        let (tcp, sock_id) = connect_tcp(job, &parsed.host, parsed.port)?;
         if parsed.https {
-            let stream = wrap_tls(tcp, &parsed.host).map_err(|m| DlError::new(m, "tls"))?;
-            Ok((stream, false))
+            let stream = wrap_tls(tcp, &parsed.host).map_err(|m| {
+                job.unregister_socket(sock_id);
+                DlError::new(m, "tls")
+            })?;
+            Ok((stream, false, sock_id))
         } else {
-            Ok((AnyStream::Plain(tcp), false))
+            Ok((AnyStream::Plain(tcp), false, sock_id))
         }
     }
 }
@@ -511,99 +596,119 @@ fn open_stream(
     let mut current_url = url.to_string();
     let mut redirects_done: i64 = 0;
     loop {
+        if !job.is_running() {
+            return Err(DlError::new("Download cancelled", "socket"));
+        }
         let parsed = parse_url(&current_url)
             .map_err(|m| DlError::new(m, "protocol"))?;
-        let (stream, absolute_form) = connect_origin(job, &parsed)?;
-        let host_header = if parsed.port == if parsed.https { 443 } else { 80 } {
-            parsed.host.clone()
-        } else {
-            format!("{}:{}", parsed.host, parsed.port)
-        };
-        let target = if absolute_form {
-            current_url.clone()
-        } else {
-            parsed.path_query.clone()
-        };
-        let mut head = format!("GET {target} HTTP/1.1\r\nHost: {host_header}\r\n");
-        head.push_str("Accept-Encoding: identity\r\n");
-        let mut has_user_agent = false;
-        for (k, v) in &job.headers {
-            if k.eq_ignore_ascii_case("Range") {
-                continue;
-            }
-            if k.eq_ignore_ascii_case("User-Agent") {
-                has_user_agent = true;
-            }
-            head.push_str(&format!("{k}: {v}\r\n"));
-        }
-        if !has_user_agent && !job.default_user_agent.is_empty() {
-            head.push_str(&format!("User-Agent: {}\r\n", job.default_user_agent));
-        }
-        if let Some(range) = range {
-            head.push_str(&format!("Range: {range}\r\n"));
-        }
-        head.push_str("Connection: close\r\n\r\n");
-        let mut stream = stream;
-        stream
-            .write_all(head.as_bytes())
-            .map_err(|e| DlError::io(&e))?;
-        let _ = stream.flush();
-        let mut reader = LineReader::new(stream, 16 * 1024);
-        let status_line = match reader.read_line() {
-            LineRead::Line(l) => l,
-            LineRead::Eof => return Err(DlError::new("EOF", "eof")),
-            _ => return Err(DlError::new("empty response", "protocol")),
-        };
-        let status = parse_status_code(&status_line)
-            .ok_or_else(|| DlError::new("Bad response status line", "protocol"))?;
-        let mut headers: Vec<(String, String)> = Vec::new();
-        loop {
-            match reader.read_line() {
-                LineRead::Line(l) => {
-                    if l.is_empty() {
-                        break;
-                    }
-                    if let Some((k, v)) = l.split_once(':') {
-                        headers.push((k.trim().to_string(), v.trim().to_string()));
-                    }
-                    if headers.len() > 100 {
-                        return Err(DlError::new("too many response headers", "protocol"));
-                    }
-                }
-                _ => return Err(DlError::new("truncated response headers", "protocol")),
-            }
-        }
-        if (300..=399).contains(&(status as i64)) {
-            let location = header_ignore_case(&headers, "location");
-            let next_url = location.as_deref().map(|loc| resolve_redirect(&current_url, loc));
-            let next_is_http = next_url
-                .as_deref()
-                .map(|u| u.to_lowercase().starts_with("http://"))
-                .unwrap_or(false);
-            match redirect_decision(
-                status as i64,
-                location.is_some(),
-                redirects_done,
-                MAX_REDIRECTS,
-                parsed.https,
-                next_is_http,
-            ) {
-                RedirectDecision::Error(message) => return Err(DlError::new(message, "")),
-                RedirectDecision::Redirect => {
-                    current_url = next_url.unwrap();
-                    redirects_done += 1;
-                    drop(reader);
+        let (stream, absolute_form, sock_id) = connect_origin(job, &parsed)?;
+        let res = (|| -> Result<Option<Opened>, DlError> {
+            let host_header = if parsed.port == if parsed.https { 443 } else { 80 } {
+                parsed.host.clone()
+            } else {
+                format!("{}:{}", parsed.host, parsed.port)
+            };
+            let target = if absolute_form {
+                current_url.clone()
+            } else {
+                parsed.path_query.clone()
+            };
+            let mut head = format!("GET {target} HTTP/1.1\r\nHost: {host_header}\r\n");
+            head.push_str("Accept-Encoding: identity\r\n");
+            let mut has_user_agent = false;
+            for (k, v) in &job.headers {
+                if k.eq_ignore_ascii_case("Range") {
                     continue;
                 }
-                RedirectDecision::Return => unreachable!("3xx always decides redirect/error"),
+                if k.eq_ignore_ascii_case("User-Agent") {
+                    has_user_agent = true;
+                }
+                head.push_str(&format!("{k}: {v}\r\n"));
+            }
+            if !has_user_agent && !job.default_user_agent.is_empty() {
+                head.push_str(&format!("User-Agent: {}\r\n", job.default_user_agent));
+            }
+            if let Some(range) = range {
+                head.push_str(&format!("Range: {range}\r\n"));
+            }
+            head.push_str("Connection: close\r\n\r\n");
+            let mut stream = stream;
+            stream
+                .write_all(head.as_bytes())
+                .map_err(|e| DlError::io(&e))?;
+            let _ = stream.flush();
+            let mut reader = LineReader::new(stream, 16 * 1024);
+            let status_line = match reader.read_line() {
+                LineRead::Line(l) => l,
+                LineRead::Eof => return Err(DlError::new("EOF", "eof")),
+                _ => return Err(DlError::new("empty response", "protocol")),
+            };
+            let status = parse_status_code(&status_line)
+                .ok_or_else(|| DlError::new("Bad response status line", "protocol"))?;
+            let mut headers: Vec<(String, String)> = Vec::new();
+            loop {
+                match reader.read_line() {
+                    LineRead::Line(l) => {
+                        if l.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = l.split_once(':') {
+                            headers.push((k.trim().to_string(), v.trim().to_string()));
+                        }
+                        if headers.len() > 100 {
+                            return Err(DlError::new("too many response headers", "protocol"));
+                        }
+                    }
+                    _ => return Err(DlError::new("truncated response headers", "protocol")),
+                }
+            }
+            if (300..=399).contains(&(status as i64)) {
+                let location = header_ignore_case(&headers, "location");
+                let next_url = location.as_deref().map(|loc| resolve_redirect(&current_url, loc));
+                let next_is_http = next_url
+                    .as_deref()
+                    .map(|u| u.to_ascii_lowercase().starts_with("http://"))
+                    .unwrap_or(false);
+                match redirect_decision(
+                    status as i64,
+                    location.is_some(),
+                    redirects_done,
+                    MAX_REDIRECTS,
+                    parsed.https,
+                    next_is_http,
+                ) {
+                    RedirectDecision::Error(message) => return Err(DlError::new(message, "")),
+                    RedirectDecision::Redirect => {
+                        current_url = next_url.unwrap();
+                        redirects_done += 1;
+                        return Ok(None);
+                    }
+                    RedirectDecision::Return => unreachable!("3xx always decides redirect/error"),
+                }
+            }
+            Ok(Some(Opened {
+                status,
+                headers,
+                final_url: current_url.clone(),
+                reader,
+            }))
+        })();
+        match res {
+            Ok(Some(opened)) => {
+                // Socket stays registered in job.sockets until finalize() or error;
+                // remove after caller finishes reading by relying on shutdown_sockets in finalize.
+                return Ok(opened);
+            }
+            Ok(None) => {
+                // Release redirect hop FD immediately so hops never leak.
+                job.unregister_socket(sock_id);
+                continue;
+            }
+            Err(e) => {
+                job.unregister_socket(sock_id);
+                return Err(e);
             }
         }
-        return Ok(Opened {
-            status,
-            headers,
-            final_url: current_url,
-            reader,
-        });
     }
 }
 
@@ -753,7 +858,7 @@ fn stream_to_file(
             slice = &slice[w..];
         }
         written_total += n as i64;
-        job.session_bytes.fetch_add(n as i64, Ordering::SeqCst);
+        job.session_bytes.fetch_add(n as i64, Ordering::Relaxed);
         {
             let mut chunks = job.chunks.lock().unwrap();
             if let Some(c) = chunks.iter_mut().find(|c| c.index == chunk_index) {
@@ -827,6 +932,9 @@ fn save_meta(job: &Job, sync: bool) {
 }
 
 fn load_meta(path: &Path, expected_final_url: &str, expected_etag: &str) -> Vec<DownloadChunk> {
+    if std::fs::metadata(path).map(|m| m.len() > MAX_META_BYTES).unwrap_or(true) {
+        return Vec::new();
+    }
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(_) => return Vec::new(),
@@ -1119,6 +1227,8 @@ fn run_job(job: Arc<Job>) {
 }
 
 fn finalize(job: &Job, result: Result<(), DlError>, transfer_started: bool) {
+    // Always release all duplicated TCP socket FDs on every terminal exit.
+    job.shutdown_sockets();
     let control = job.control();
     let meta_save = transfer_started
         && job.supports_range.load(Ordering::SeqCst)

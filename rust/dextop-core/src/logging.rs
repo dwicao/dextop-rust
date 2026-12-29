@@ -25,11 +25,16 @@ fn is_regex_space(b: u8) -> bool {
 }
 
 pub fn sanitize_message(raw: &str) -> String {
+    sanitize_message_bounded(raw, usize::MAX)
+}
+
+fn sanitize_message_bounded(raw: &str, max_chars: usize) -> String {
     let bytes = raw.as_bytes();
     let lower = |b: u8| b.to_ascii_lowercase();
-    let mut out = String::with_capacity(raw.len());
+    let mut out = String::new();
     let mut i = 0usize;
     let mut last = 0usize;
+    let mut out_chars = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'?' || bytes[i] == b'&' {
             let matched_name_len = SENSITIVE_NAMES
@@ -54,8 +59,29 @@ pub fn sanitize_message(raw: &str) -> String {
                     value_end += 1;
                 }
                 if value_end > value_start {
-                    out.push_str(&raw[last..value_start]);
-                    out.push_str("[REDACTED]");
+                    let prefix = &raw[last..value_start];
+                    if max_chars != usize::MAX {
+                        for ch in prefix.chars() {
+                            if out_chars >= max_chars {
+                                return out;
+                            }
+                            out.push(ch);
+                            out_chars += 1;
+                        }
+                        for ch in "[REDACTED]".chars() {
+                            if out_chars >= max_chars {
+                                return out;
+                            }
+                            out.push(ch);
+                            out_chars += 1;
+                        }
+                    } else {
+                        if out.is_empty() {
+                            out.reserve(raw.len());
+                        }
+                        out.push_str(prefix);
+                        out.push_str("[REDACTED]");
+                    }
                     last = value_end;
                     i = value_end;
                     continue;
@@ -64,18 +90,34 @@ pub fn sanitize_message(raw: &str) -> String {
         }
         i += 1;
     }
+    if max_chars != usize::MAX {
+        for ch in raw[last..].chars() {
+            if out_chars >= max_chars {
+                break;
+            }
+            out.push(ch);
+            out_chars += 1;
+        }
+        return out;
+    }
+    if last == 0 {
+        return raw.to_string();
+    }
     out.push_str(&raw[last..]);
     out
 }
 
 pub fn truncate_chars(s: &str, max: usize) -> String {
-    s.chars().take(max).collect()
+    match s.char_indices().nth(max) {
+        Some((idx, _)) => s[..idx].to_string(),
+        None => s.to_string(),
+    }
 }
 
 /// Sanitize + truncate in one pass for the hot `WebDebugLogger.log` path
-/// (previously two JNI round-trips per log line).
+/// without allocating a sanitized copy of huge inputs past `max`.
 pub fn clean_message(raw: &str, max: usize) -> String {
-    truncate_chars(&sanitize_message(raw), max)
+    sanitize_message_bounded(raw, max)
 }
 
 // --- civil date conversion (Howard Hinnant's algorithms) ----------------------
@@ -200,17 +242,7 @@ pub fn build_webdebug_report(
     let now = format_datetime_z(now_ms, now_offset_ms);
     let active = match active_url {
         Some(u) if !u.trim().is_empty() => sanitize_message(u),
-        _ => sanitize_message("(none)"),
-    };
-    // Note: Kotlin sanitizes "(none)" too (no-op) and trims nothing else;
-    // a whitespace-only URL becomes "(none)" via ifBlank in Kotlin.
-    let active = if active_url
-        .map(|u| u.trim().is_empty())
-        .unwrap_or(true)
-    {
-        "(none)".to_string()
-    } else {
-        active
+        _ => "(none)".to_string(),
     };
     let mut out = String::new();
     out.push_str("=== DEXTOP WEB DEBUG LOG ===\n");

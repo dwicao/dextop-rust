@@ -247,10 +247,26 @@ object UpdateChecker {
                 setRequestProperty("Cache-Control", "no-cache")
                 setRequestProperty("User-Agent", "DextopRust-Updater/${BuildConfig.VERSION_NAME}")
             }
-            if (conn.responseCode !in 200..299) return@runCatching null
+            if (conn.responseCode !in 200..299) {
+                runCatching { conn.errorStream?.close() }
+                conn.disconnect()
+                return@runCatching null
+            }
             // Closing the stream returns the connection to the pool for reuse;
             // disconnect() would force a fresh TCP+TLS handshake on the next fetch.
-            conn.inputStream.bufferedReader().use { it.readText() }
+            conn.inputStream.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(8 * 1024)
+                val maxBytes = 1024 * 1024
+                while (true) {
+                    val rem = maxBytes - out.size()
+                    if (rem <= 0) break
+                    val n = input.read(buf, 0, minOf(buf.size, rem))
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                }
+                out.toString(Charsets.UTF_8.name())
+            }
         }.getOrNull()
     }
 }

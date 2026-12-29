@@ -180,20 +180,39 @@ class LocalWorkspaceTools(
             return McpCallResponse(false, "Binary file skipped: ${file.path} (${file.length()} bytes)")
         }
 
-        if (RustCore.available) {
-            val slice = RustCore.callString(
-                "ws.formatReadSlice",
-                JSONObject()
-                    .put("path", file.path)
-                    .put("text", file.readText(Charsets.UTF_8))
-                    .put("startLine", args.optInt("startLine", 1))
-                    .put("explicitEnd", args.optInt("endLine", -1)),
-                "result"
-            )
-            return McpCallResponse(true, capOutput(slice))
+        val start = args.optInt("startLine", 1).coerceAtLeast(1)
+        val explicitEnd = args.optInt("endLine", -1)
+        val collectEnd = if (explicitEnd >= 0) {
+            maxOf(start, explicitEnd)
+        } else {
+            start + DEFAULT_READ_LIMIT - 1
         }
-
-        return McpCallResponse(false, "Rust core unavailable")
+        val sliceLines = ArrayList<String>(minOf(collectEnd - start + 1, 512).coerceAtLeast(16))
+        var total = 0
+        file.bufferedReader(Charsets.UTF_8).useLines { lines ->
+            for (line in lines) {
+                total++
+                if (total in start..collectEnd && sliceLines.size < 4096) {
+                    sliceLines.add(line)
+                }
+            }
+        }
+        if (start > total) {
+            return McpCallResponse(true, capOutput("(file has $total lines; requested startLine=$start)"))
+        }
+        val end = if (explicitEnd >= 0) {
+            explicitEnd.coerceIn(start, maxOf(total, start))
+        } else {
+            minOf(total, start + DEFAULT_READ_LIMIT - 1)
+        }
+        val sb = StringBuilder(256 + sliceLines.size * 48)
+        sb.append("// ").append(file.path)
+            .append(" (lines ").append(start).append('-').append(end)
+            .append(" of ").append(total).append(")\n")
+        for (idx in sliceLines.indices) {
+            sb.append(start + idx).append(": ").append(sliceLines[idx]).append('\n')
+        }
+        return McpCallResponse(true, capOutput(sb.toString()))
     }
 
     private fun editFile(rootDir: File, args: JSONObject): McpCallResponse {
@@ -311,17 +330,23 @@ class LocalWorkspaceTools(
             start()
         }
 
-        val finished = proc.waitFor(COMMAND_TIMEOUT_SEC, TimeUnit.SECONDS)
-        if (!finished) {
-            proc.destroyForcibly()
-            readerThread.join(600L)
-            return McpCallResponse(false, capOutput("Timed out after ${COMMAND_TIMEOUT_SEC}s\n$sb"))
+        try {
+            val finished = proc.waitFor(COMMAND_TIMEOUT_SEC, TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                readerThread.join(600L)
+                return McpCallResponse(false, capOutput("Timed out after ${COMMAND_TIMEOUT_SEC}s\n$sb"))
+            }
+            readerThread.join(1000L)
+            val output = sb.toString()
+            val code = proc.exitValue()
+            val formatted = "[exit=$code]\n${output.ifBlank { "(no output)" }}"
+            return McpCallResponse(ok = code == 0, output = capOutput(formatted))
+        } finally {
+            runCatching { proc.outputStream.close() }
+            runCatching { proc.errorStream.close() }
+            runCatching { proc.inputStream.close() }
         }
-        readerThread.join(1000L)
-        val output = sb.toString()
-        val code = proc.exitValue()
-        val formatted = "[exit=$code]\n${output.ifBlank { "(no output)" }}"
-        return McpCallResponse(ok = code == 0, output = capOutput(formatted))
     }
 
     private fun capOutput(raw: String): String {

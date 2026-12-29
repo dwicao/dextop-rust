@@ -94,6 +94,23 @@ class FilterListRepository(
     var currentSnapshot: AbpFilterEngine.CompiledFilterSnapshot = AbpFilterEngine.CompiledFilterSnapshot.empty()
         private set
 
+    /** True when the compiled ABP snapshot lives solely in Rust native memory (zero JVM copy). */
+    @Volatile
+    var rustHeldActive: Boolean = false
+        private set
+
+    @Volatile
+    var heldRevision: String = "empty"
+        private set
+
+    @Volatile
+    var heldNetworkRuleCount: Int = 0
+        private set
+
+    @Volatile
+    var heldCosmeticRuleCount: Int = 0
+        private set
+
     @Volatile
     var localProxyProvider: (() -> Pair<ProxyConfig, Int>)? = null
 
@@ -494,6 +511,86 @@ class FilterListRepository(
                 revBuilder.append("extra_abpindo:v1;")
             }
             val rev = if (!hasListText && !anyEnabled) "empty" else sha256Short(revBuilder.toString())
+            if (RustCore.available) {
+                if (rev == "empty") {
+                    RustCore.callOrNull("abp.releaseHeld")
+                    rustHeldActive = true
+                    heldRevision = "empty"
+                    heldNetworkRuleCount = 0
+                    heldCosmeticRuleCount = 0
+                    lastCompiledMetaRev = metaRev
+                    currentSnapshot = AbpFilterEngine.CompiledFilterSnapshot.empty("empty")
+                    _state.value = _state.value.copy(
+                        items = items,
+                        compiledRevision = "empty",
+                        networkRuleCount = 0,
+                        cosmeticRuleCount = 0
+                    )
+                    onSnapshotCompiled(currentSnapshot)
+                    return@withLock
+                }
+                val loadRes = RustCore.callOrNull("abp.loadAndHold", JSONObject().put("revision", rev))
+                val metaObj = if (loadRes?.optBoolean("hit") == true) {
+                    loadRes.optJSONObject("meta")
+                } else {
+                    val storeKeys = JSONArray()
+                    val inlineSources = JSONArray()
+                    for (item in items) {
+                        if (!item.enabled) continue
+                        val stat = cacheStat(item.id)
+                        if (stat != null && stat.first > 0L) {
+                            storeKeys.put(cacheStoreName(item.id))
+                        } else {
+                            val text = bundledTexts[item.id]
+                                ?: if (item.isBuiltin) readBundledAssetText(item.id) else null
+                            if (!text.isNullOrBlank()) {
+                                inlineSources.put(JSONObject().put("id", item.id).put("rawText", text))
+                            }
+                        }
+                    }
+                    if (anyEnabled) {
+                        inlineSources.put(
+                            JSONObject()
+                                .put("id", "dextop_extra_global")
+                                .put("rawText", AbpFilterEngine.BUNDLED_EXTRA_GLOBAL_RULES)
+                        )
+                    }
+                    if (abpindoEnabled) {
+                        inlineSources.put(
+                            JSONObject()
+                                .put("id", "dextop_extra_abpindo")
+                                .put("rawText", AbpFilterEngine.BUNDLED_EXTRA_ABPINDO_RULES)
+                        )
+                    }
+                    bundledTexts.clear()
+                    RustCore.callOrNull(
+                        "abp.compileAndHold",
+                        JSONObject()
+                            .put("storeKeys", storeKeys)
+                            .put("sources", inlineSources)
+                            .put("revision", rev)
+                    )?.optJSONObject("meta")
+                }
+                if (metaObj != null) {
+                    rustHeldActive = true
+                    heldRevision = metaObj.optString("revision", rev)
+                    heldNetworkRuleCount = metaObj.optInt("networkRuleCount")
+                    heldCosmeticRuleCount =
+                        metaObj.optInt("genericCosmeticCount") + metaObj.optInt("specificCosmeticCount")
+                    lastCompiledMetaRev = metaRev
+                    // Keep JVM currentSnapshot empty: Rust owns the single compiled copy.
+                    currentSnapshot = AbpFilterEngine.CompiledFilterSnapshot.empty(heldRevision)
+                    _state.value = _state.value.copy(
+                        items = items,
+                        compiledRevision = heldRevision,
+                        networkRuleCount = heldNetworkRuleCount,
+                        cosmeticRuleCount = heldCosmeticRuleCount
+                    )
+                    onSnapshotCompiled(currentSnapshot)
+                    return@withLock
+                }
+            }
+            rustHeldActive = false
             val cached = if (rev != "empty") AbpFilterEngine.loadCachedSnapshot(rev) else null
             val compiled = cached ?: if (!hasListText && !anyEnabled) {
                 AbpFilterEngine.CompiledFilterSnapshot.empty("empty")
@@ -517,6 +614,9 @@ class FilterListRepository(
             }
             lastCompiledMetaRev = metaRev
             currentSnapshot = compiled
+            heldRevision = compiled.revision
+            heldNetworkRuleCount = compiled.networkRuleCount
+            heldCosmeticRuleCount = compiled.genericCosmeticCount + compiled.specificCosmeticCount
             _state.value = _state.value.copy(
                 items = items,
                 compiledRevision = compiled.revision,

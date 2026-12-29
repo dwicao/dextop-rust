@@ -236,29 +236,53 @@ pub fn build_address_suggestions(
     max_results: usize,
 ) -> Vec<Suggestion> {
     let query = raw_query.trim().to_lowercase();
-    struct Scored {
-        suggestion: Suggestion,
+    let max_out = max_results.max(1);
+    struct Scored<'a> {
+        title: &'a str,
+        url: &'a str,
+        source: &'static str,
         score: i64,
         order: usize,
     }
-    let mut candidates: Vec<Scored> = Vec::new();
+    let mut candidates: Vec<Scored<'_>> = Vec::new();
     let mut seq = 0usize;
 
-    let score_candidate = |title: &str,
-                               url: &str,
-                               source: &'static str,
-                               recency_boost: i64,
-                               candidates: &mut Vec<Scored>,
-                               seq: &mut usize| {
-        if url.trim().is_empty()
-            || url.to_lowercase().starts_with("about:blank")
-            || url.to_lowercase().starts_with("data:")
+    fn score_candidate<'a>(
+        query: &str,
+        title: &'a str,
+        url: &'a str,
+        source: &'static str,
+        recency_boost: i64,
+        candidates: &mut Vec<Scored<'a>>,
+        seq: &mut usize,
+    ) {
+        let contains_ci = |hay: &str, needle: &str| -> bool {
+            if hay.is_ascii() && needle.is_ascii() {
+                let hb = hay.as_bytes();
+                let nb = needle.as_bytes();
+                if nb.is_empty() {
+                    return true;
+                }
+                return hb
+                    .windows(nb.len())
+                    .any(|w| w.iter().zip(nb).all(|(a, b)| a.to_ascii_lowercase() == *b));
+            }
+            hay.to_lowercase().contains(needle)
+        };
+        let starts_ci = |hay: &str, needle: &str| -> bool {
+            if hay.is_ascii() && needle.is_ascii() {
+                return hay.len() >= needle.len()
+                    && hay.as_bytes()[..needle.len()].eq_ignore_ascii_case(needle.as_bytes());
+            }
+            hay.to_lowercase().starts_with(needle)
+        };
+        let trimmed_url = url.trim();
+        if trimmed_url.is_empty()
+            || starts_ci(url, "about:blank")
+            || starts_ci(url, "data:")
         {
             return;
         }
-        let url_lower = url.to_lowercase();
-        let title_lower = title.to_lowercase();
-        let host_lower = display_host(Some(url)).to_lowercase();
         let source_boost: i64 = match source {
             "BOOKMARK" => 45,
             "OPEN_TAB" => 30,
@@ -270,64 +294,65 @@ pub fn build_address_suggestions(
                 "HISTORY" => 100,
                 _ => 80,
             }
-        } else if host_lower.starts_with(&query) {
-            320
-        } else if url_lower.starts_with(&query) {
-            270
-        } else if host_lower.contains(&query) {
-            200
-        } else if url_lower.contains(&query) {
-            150
-        } else if title_lower.starts_with(&query) {
-            130
-        } else if title_lower.contains(&query) {
-            100
         } else {
-            return;
-        };
-        let display_title = if title.trim().is_empty() {
-            let h = display_host(Some(url));
-            if h.is_empty() {
-                url.to_string()
+            let host = display_host(Some(url));
+            if starts_ci(&host, query) {
+                320
+            } else if starts_ci(url, query) {
+                270
+            } else if contains_ci(&host, query) {
+                200
+            } else if contains_ci(url, query) {
+                150
+            } else if starts_ci(title, query) {
+                130
+            } else if contains_ci(title, query) {
+                100
             } else {
-                h
+                return;
             }
-        } else {
-            title.to_string()
         };
         candidates.push(Scored {
-            suggestion: Suggestion {
-                title: display_title,
-                url: url.to_string(),
-                source,
-            },
+            title,
+            url,
+            source,
             score: base_score + source_boost + recency_boost,
             order: *seq,
         });
         *seq += 1;
-    };
+    }
 
     for (idx, b) in bookmarks.iter().enumerate() {
         let boost = (20i64 - idx as i64).max(0);
-        score_candidate(&b.title, &b.url, "BOOKMARK", boost, &mut candidates, &mut seq);
+        score_candidate(&query, &b.title, &b.url, "BOOKMARK", boost, &mut candidates, &mut seq);
     }
     for (idx, h) in history.iter().enumerate() {
         let boost = (30i64 - idx as i64).max(0);
-        score_candidate(&h.title, &h.url, "HISTORY", boost, &mut candidates, &mut seq);
+        score_candidate(&query, &h.title, &h.url, "HISTORY", boost, &mut candidates, &mut seq);
     }
     for (idx, (title, url)) in open_tabs.iter().enumerate() {
         let boost = (15i64 - idx as i64).max(0);
-        score_candidate(title, url, "OPEN_TAB", boost, &mut candidates, &mut seq);
+        score_candidate(&query, title, url, "OPEN_TAB", boost, &mut candidates, &mut seq);
     }
 
     candidates.sort_by(|a, b| b.score.cmp(&a.score).then(a.order.cmp(&b.order)));
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::with_capacity(max_out);
+    let mut out = Vec::with_capacity(max_out);
     for c in candidates {
-        let key = c.suggestion.url.trim().trim_end_matches('/').to_lowercase();
+        let key = c.url.trim().trim_end_matches('/').to_lowercase();
         if seen.insert(key) {
-            out.push(c.suggestion);
-            if out.len() >= max_results.max(1) {
+            let display_title = if c.title.trim().is_empty() {
+                let h = display_host(Some(c.url));
+                if h.is_empty() { c.url.to_string() } else { h }
+            } else {
+                c.title.to_string()
+            };
+            out.push(Suggestion {
+                title: display_title,
+                url: c.url.to_string(),
+                source: c.source,
+            });
+            if out.len() >= max_out {
                 break;
             }
         }

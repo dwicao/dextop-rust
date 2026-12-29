@@ -1,11 +1,11 @@
 {
-  "versionName": "1.15.6",
-  "versionCode": 37,
-  "tag": "v1.15.6",
+  "versionName": "1.16.0",
+  "versionCode": 38,
+  "tag": "v1.16.0",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.6/DextopRust-v1.15.6-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.6/DextopRust-v1.15.6-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.15.6/DextopRust-v1.15.6-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.15.6 \u2014 Gemini / heavy AI chat responsiveness. (1) Heavy AI hosts (Gemini, AI Studio, ChatGPT, Claude, Perplexity, DeepSeek, Copilot) no longer sit hidden behind the anti-FOUC cosmetic wait on fresh loads: they paint immediately like ordinary browsers, with cosmetic containment CSS still injected at document_start. (2) The first-party RPC namespace (/_/) of gemini.google.com and aistudio.google.com is never cancelled by filter rules, so a stray rule can no longer leave the chat transport hanging forever; explicit user domain blocks still win. Rust perf policy flags aligned (skip_anti_fouc for gemini_ai/ai_chat). Signed with the standard AOSP testkey.",
-  "publishedAt": "2026-12-23"
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.16.0/DextopRust-v1.16.0-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.16.0/DextopRust-v1.16.0-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.16.0/DextopRust-v1.16.0-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.16.0 — Comprehensive memory & leak optimization pass across Rust core, Kotlin shell, and WebExtension JS. (1) Rust core: mimalloc v3 Android RSS purge tuning + core.trimMemory; StringArena-backed single-copy ABP engine + Rust-held snapshot (zero JVM duplicate) + dropped specificCssByDomain boilerplate; RAM-scaled GeckoView caches & tighter adaptive tab caps; packed bitsets in PiecePicker & PeerConn.have; 24-FD LRU FileStorage handle cache; download/socket/listener/upcall/TLS-resumption/HTTP-streaming leak fixes. (2) Kotlin shell: DextopApp.onTrimMemory, RustStore duplicate docCache removal, BrowserRepository bookmark/override caches, Activity/MediaPlaybackService/GeckoPromptHelper/TabManager/Downloader/MCP leak fixes, single shared TorrentManager watcher & bounded IO pool, streaming workspace reads. (3) WebExtension JS: shared generic cosmetic CSS via browser.contentScripts.register (cssOrigin: user), tighter decision cache, 4 MB YT JSON buffer cap, canvas zeroing, and pagehide observer cleanup. Signed with the standard AOSP testkey.",
+  "publishedAt": "2026-12-30"
 }

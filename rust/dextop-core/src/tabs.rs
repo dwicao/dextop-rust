@@ -10,7 +10,7 @@
 //! viewport modes) stay single-sourced in Kotlin: Rust receives symbolic
 //! kinds or the constant values as arguments.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 #[derive(Debug, Clone)]
 pub struct HibernateCandidate {
@@ -70,38 +70,38 @@ pub fn compute_adaptive_caps(total_mem_mb: i64) -> AdaptiveMemoryCaps {
     if total_mem_mb >= 11_000 {
         // 12-16 GB flagships / DeX
         AdaptiveMemoryCaps {
-            max_live_sessions: 28,
-            moderate_keep_recent: 16,
-            critical_keep_recent: 4,
-            moderate_grace_ms: 5 * 60 * 1000,
-            trim_cooldown_ms: 30_000,
+            max_live_sessions: 16,
+            moderate_keep_recent: 8,
+            critical_keep_recent: 3,
+            moderate_grace_ms: 4 * 60 * 1000,
+            trim_cooldown_ms: 25_000,
         }
     } else if total_mem_mb >= 7_000 {
         // 8 GB phones / tablets
         AdaptiveMemoryCaps {
-            max_live_sessions: 20,
-            moderate_keep_recent: 12,
-            critical_keep_recent: 3,
-            moderate_grace_ms: 5 * 60 * 1000,
-            trim_cooldown_ms: 30_000,
-        }
-    } else if total_mem_mb >= 5_000 {
-        // 6 GB devices
-        AdaptiveMemoryCaps {
-            max_live_sessions: 16,
-            moderate_keep_recent: 8,
+            max_live_sessions: 12,
+            moderate_keep_recent: 6,
             critical_keep_recent: 2,
             moderate_grace_ms: 3 * 60 * 1000,
             trim_cooldown_ms: 25_000,
         }
+    } else if total_mem_mb >= 5_000 {
+        // 6 GB devices
+        AdaptiveMemoryCaps {
+            max_live_sessions: 8,
+            moderate_keep_recent: 4,
+            critical_keep_recent: 2,
+            moderate_grace_ms: 2 * 60 * 1000,
+            trim_cooldown_ms: 20_000,
+        }
     } else {
         // <= 4 GB devices
         AdaptiveMemoryCaps {
-            max_live_sessions: 10,
-            moderate_keep_recent: 5,
+            max_live_sessions: 5,
+            moderate_keep_recent: 3,
             critical_keep_recent: 1,
-            moderate_grace_ms: 2 * 60 * 1000,
-            trim_cooldown_ms: 20_000,
+            moderate_grace_ms: 90 * 1000,
+            trim_cooldown_ms: 15_000,
         }
     }
 }
@@ -242,29 +242,51 @@ pub fn partition_after_pin_toggle(pinned_remaining: &[bool]) -> (Vec<usize>, Vec
 /// Unknown ids are ignored, duplicates apply once, unmentioned tabs keep
 /// their relative order at the end (then pin-grouped). Returns positions.
 pub fn reorder_by_ids(ids: &[String], pinned: &[bool], ordered_ids: &[String]) -> Vec<usize> {
-    let mut by_id: HashMap<&str, usize> = HashMap::new();
+    let mut by_id: FxHashMap<&str, usize> =
+        FxHashMap::with_capacity_and_hasher(ids.len(), Default::default());
     for (i, id) in ids.iter().enumerate() {
         by_id.insert(id.as_str(), i); // last wins, like Kotlin associateBy
     }
-    let mut seen: HashSet<&str> = HashSet::new();
-    let mut ordered: Vec<usize> = Vec::new();
+    let mut seen: FxHashSet<&str> =
+        FxHashSet::with_capacity_and_hasher(ids.len(), Default::default());
+    let mut pinned_out: Vec<usize> = Vec::new();
+    let mut unpinned_out: Vec<usize> = Vec::with_capacity(ids.len());
     for wanted in ordered_ids {
         if let Some(&pos) = by_id.get(wanted.as_str()) {
             if seen.insert(wanted.as_str()) {
-                ordered.push(pos);
+                if pinned[pos] {
+                    pinned_out.push(pos);
+                } else {
+                    unpinned_out.push(pos);
+                }
             }
         }
     }
-    let rest: Vec<usize> = ids
-        .iter()
-        .enumerate()
-        .filter(|(_, id)| !seen.contains(id.as_str()))
-        .map(|(i, _)| i)
-        .collect();
-    let all: Vec<usize> = ordered.into_iter().chain(rest).collect();
-    let mut out: Vec<usize> = all.iter().copied().filter(|&i| pinned[i]).collect();
-    out.extend(all.iter().copied().filter(|&i| !pinned[i]));
-    out
+    for (i, id) in ids.iter().enumerate() {
+        if !seen.contains(id.as_str()) {
+            if pinned[i] {
+                pinned_out.push(i);
+            } else {
+                unpinned_out.push(i);
+            }
+        }
+    }
+    pinned_out.extend(unpinned_out);
+    pinned_out
+}
+
+fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        if n.is_empty() {
+            return true;
+        }
+        return h
+            .windows(n.len())
+            .any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b));
+    }
+    haystack.to_lowercase().contains(needle_lower)
 }
 
 /// Indices of tabs whose title or URL contains the query (case-insensitive).
@@ -280,7 +302,7 @@ pub fn filter_tab_indices(titles: &[String], urls: &[String], query: &str) -> Ve
         .zip(urls.iter())
         .enumerate()
         .filter(|(_, (title, url))| {
-            title.to_lowercase().contains(&needle) || url.to_lowercase().contains(&needle)
+            contains_ignore_case(title, &needle) || contains_ignore_case(url, &needle)
         })
         .map(|(i, _)| i)
         .collect()
@@ -622,8 +644,8 @@ mod tests {
     #[test]
     fn adaptive_trim_never_kills_on_ui_hidden_or_ample_ram() {
         let flagship = compute_adaptive_caps(12_288);
-        assert_eq!(flagship.max_live_sessions, 28);
-        assert_eq!(flagship.moderate_keep_recent, 16);
+        assert_eq!(flagship.max_live_sessions, 16);
+        assert_eq!(flagship.moderate_keep_recent, 8);
 
         // UI_HIDDEN (20) must NEVER kill tabs.
         assert!(!decide_trim_action(20, 12_288, 6_000, false, 999_999).should_hibernate);
@@ -632,14 +654,14 @@ mod tests {
         // RUNNING_LOW (10) with tight RAM (< 25%) trims gently with grace period.
         let mod_trim = decide_trim_action(10, 12_288, 2_000, false, 60_000);
         assert!(mod_trim.should_hibernate);
-        assert_eq!(mod_trim.keep_most_recent, 16);
+        assert_eq!(mod_trim.keep_most_recent, 8);
         assert!(mod_trim.grace_ms > 0);
         // Respects cooldown.
         assert!(!decide_trim_action(10, 12_288, 2_000, false, 5_000).should_hibernate);
         // Critical trim keeps a small hot set unless nearly OOM.
         let crit = decide_trim_action(15, 12_288, 1_000, false, 1_000);
         assert!(crit.should_hibernate);
-        assert_eq!(crit.keep_most_recent, 4);
+        assert_eq!(crit.keep_most_recent, 3);
         assert!(crit.clear_favicon_cache);
         let oom = decide_trim_action(80, 4_096, 180, true, 0);
         assert!(oom.should_hibernate);

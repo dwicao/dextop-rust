@@ -17,9 +17,6 @@ import java.util.TimeZone
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import kotlin.system.exitProcess
 
 /**
@@ -246,7 +243,6 @@ object CrashLogger {
         throwable: Throwable?,
         extraMessage: String? = null
     ): String {
-        val now = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS Z", Locale.US).format(Date())
         val proc = currentProcessName(context) ?: "unknown"
         val dexInfo = runCatching {
             val dex = DexEnvironment.inspect(context)

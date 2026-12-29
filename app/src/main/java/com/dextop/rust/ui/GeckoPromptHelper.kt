@@ -210,6 +210,30 @@ class GeckoPromptHelper(
         suppressedSessions.remove(session)
     }
 
+    /**
+     * Releases Activity/session references when the owning Activity is destroyed.
+     * Clears process-wide pending file prompts when not recreating for a config change.
+     */
+    fun destroy() {
+        pendingPermissionCallback?.let { runCatching { it.reject() } }
+        pendingPermissionCallback = null
+        onTreeChosen = null
+        onAllFilesChecked = null
+        dialogCounts.clear()
+        suppressedSessions.clear()
+        if (!activity.isChangingConfigurations) {
+            pendingFileResult?.let { res ->
+                pendingFilePrompt?.let { prompt ->
+                    runCatching { res.complete(prompt.dismiss()) }
+                }
+            }
+            pendingFilePrompt = null
+            pendingFileResult = null
+            pendingCaptureUri = null
+            pendingCaptureFile = null
+        }
+    }
+
     private fun nextDialogCount(session: GeckoSession): Int {
         val next = (dialogCounts[session] ?: 0) + 1
         dialogCounts[session] = next

@@ -82,7 +82,7 @@ pub fn effective_entry_mime(name: &str, raw_mime: &str) -> String {
 /// the total number of entries after filtering (before paging).
 /// `limit == 0` means "to the end".
 pub fn rank_entries(
-    mut entries: Vec<FileEntry>,
+    entries: Vec<FileEntry>,
     mime_types: &[String],
     query: &str,
     sort: SortMode,
@@ -90,23 +90,32 @@ pub fn rank_entries(
     limit: usize,
 ) -> (Vec<FileEntry>, usize) {
     let q = query.trim().to_lowercase();
-    entries.retain(|e| {
-        let eff_mime = effective_entry_mime(&e.name, &e.mime);
-        mime_matches(&eff_mime, mime_types)
-            && (q.is_empty() || e.name.to_lowercase().contains(&q))
-    });
-    let total = entries.len();
-    entries.sort_by(|a, b| {
+    // Precompute lowercase name once per surviving entry (avoids O(N log N) allocations).
+    let mut keyed: Vec<(String, FileEntry)> = entries
+        .into_iter()
+        .filter_map(|e| {
+            let eff_mime = effective_entry_mime(&e.name, &e.mime);
+            if !mime_matches(&eff_mime, mime_types) {
+                return None;
+            }
+            let lower_name = e.name.to_lowercase();
+            if !q.is_empty() && !lower_name.contains(&q) {
+                return None;
+            }
+            Some((lower_name, e))
+        })
+        .collect();
+    let total = keyed.len();
+    keyed.sort_by(|a, b| {
         let by_name = a
-            .name
-            .to_lowercase()
-            .cmp(&b.name.to_lowercase())
-            .then_with(|| a.modified_ms.cmp(&b.modified_ms));
+            .0
+            .cmp(&b.0)
+            .then_with(|| a.1.modified_ms.cmp(&b.1.modified_ms));
         match sort {
-            SortMode::Recent => b.modified_ms.cmp(&a.modified_ms).then(by_name),
+            SortMode::Recent => b.1.modified_ms.cmp(&a.1.modified_ms).then(by_name),
             SortMode::Name => by_name,
-            SortMode::SizeDesc => b.size.cmp(&a.size).then(by_name),
-            SortMode::SizeAsc => a.size.cmp(&b.size).then(by_name),
+            SortMode::SizeDesc => b.1.size.cmp(&a.1.size).then(by_name),
+            SortMode::SizeAsc => a.1.size.cmp(&b.1.size).then(by_name),
         }
     });
     if offset >= total {
@@ -117,7 +126,13 @@ pub fn rank_entries(
     } else {
         (offset + limit).min(total)
     };
-    (entries[offset..end].to_vec(), total)
+    let page = keyed
+        .into_iter()
+        .skip(offset)
+        .take(end - offset)
+        .map(|(_, e)| e)
+        .collect();
+    (page, total)
 }
 
 const KNOWN_EXTENSIONS: &[&str] = &[

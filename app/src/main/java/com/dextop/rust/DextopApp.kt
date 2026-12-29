@@ -292,14 +292,45 @@ class DextopApp : Application() {
         }
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (!CrashLogger.isMainProcess(this)) return
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            FaviconLoader.clearMemoryCache()
+            WebDebugLogger.trimOnMemoryPressure(level)
+        }
+        if (RustCore.available) {
+            RustCore.callOrNull(
+                "core.trimMemory",
+                org.json.JSONObject().put(
+                    "force",
+                    level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+                )
+            )
+        }
+    }
+
     @androidx.annotation.OptIn(markerClass = [org.mozilla.geckoview.ExperimentalGeckoViewApi::class])
     @OptIn(org.mozilla.geckoview.ExperimentalGeckoViewApi::class)
     private fun tuneGeckoHttpCache() {
         runCatching {
             val branch = org.mozilla.geckoview.GeckoPreferenceController.PREF_BRANCH_USER
             val prefsToSet = mutableListOf<org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference<*>>()
+            val totalMemMb = runCatching {
+                val am = getSystemService(ACTIVITY_SERVICE) as? android.app.ActivityManager
+                val info = android.app.ActivityManager.MemoryInfo()
+                if (am != null) {
+                    am.getMemoryInfo(info)
+                    (info.totalMem / (1024L * 1024L)).coerceAtLeast(1024L)
+                } else {
+                    8192L
+                }
+            }.getOrDefault(8192L)
             if (RustCore.available) {
-                val arr = RustCore.callOrNull("perf.geckoPrefs")?.optJSONArray("prefs")
+                val arr = RustCore.callOrNull(
+                    "perf.geckoPrefs",
+                    org.json.JSONObject().put("totalMemMb", totalMemMb)
+                )?.optJSONArray("prefs")
                 if (arr != null && arr.length() > 0) {
                     for (i in 0 until arr.length()) {
                         val obj = arr.optJSONObject(i) ?: continue
@@ -323,10 +354,19 @@ class DextopApp : Application() {
                 prefsToSet.addAll(
                     listOf(
                         org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setIntPref(
-                            "browser.cache.disk.capacity", 524288, branch
+                            "browser.cache.disk.capacity", 262144, branch
                         ),
                         org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setIntPref(
-                            "browser.cache.memory.capacity", 131072, branch
+                            "browser.cache.memory.capacity", 49152, branch
+                        ),
+                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setIntPref(
+                            "browser.sessionhistory.max_total_viewers", 2, branch
+                        ),
+                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setIntPref(
+                            "media.cache_size", 98304, branch
+                        ),
+                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setIntPref(
+                            "image.cache.size", 8388608, branch
                         ),
                         org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
                             "layout.css.content-visibility.enabled", true, branch
@@ -344,7 +384,7 @@ class DextopApp : Application() {
                             "network.dns.disablePrefetch", false, branch
                         ),
                         org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
-                            "network.prefetch-next", true, branch
+                            "network.prefetch-next", false, branch
                         ),
                         org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
                             "browser.cache.use_new_backend", true, branch

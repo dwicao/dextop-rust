@@ -168,11 +168,85 @@ const abpMatcher =
 let filterRevision = "empty";
 let validGenericSelectors = [];
 let cachedGenericCss = "";
+let excludedGenericDomains = [];
+let sharedGenericCssHandle = null;
+let sharedGenericCssSignature = "";
+let sharedGenericCssActive = false;
 const siteCosmeticCache = new Map();
 const MAX_SITE_COSMETIC_CACHE = 150;
 const pendingSiteCosmeticRequests = new Map();
 let siteCosmeticReqCounter = 1;
 let activePullState = null;
+
+function toExcludeMatchPattern(rawHost) {
+  if (!rawHost || typeof rawHost !== "string") return null;
+  const h = rawHost.trim().toLowerCase().replace(/^\.+|\.+$/g, "");
+  if (!h || h.includes("*") || h.includes(":") || h.includes("/") || h.includes(" ")) return null;
+  if (!/^[a-z0-9.-]+$/.test(h) || !h.includes(".")) return null;
+  return `*://*.${h}/*`;
+}
+
+function buildGenericExcludeMatches() {
+  const seen = new Set();
+  const out = [];
+  const add = (host) => {
+    const pat = toExcludeMatchPattern(host);
+    if (pat && !seen.has(pat)) {
+      seen.add(pat);
+      out.push(pat);
+    }
+  };
+  const perf = state.perfConfig;
+  if (perf && Array.isArray(perf.heavyGenericSkipHosts)) {
+    for (const h of perf.heavyGenericSkipHosts) add(h);
+  }
+  if (state.allowlistedHosts) {
+    for (const h of state.allowlistedHosts) add(h);
+  }
+  if (Array.isArray(excludedGenericDomains)) {
+    for (const h of excludedGenericDomains) add(h);
+  }
+  return out;
+}
+
+async function syncSharedGenericCssRegistration() {
+  const want =
+    Boolean(state.enabled) &&
+    Boolean(state.cosmeticEnabled) &&
+    Boolean(cachedGenericCss) &&
+    typeof browser !== "undefined" &&
+    browser.contentScripts &&
+    typeof browser.contentScripts.register === "function";
+  const excludes = want ? buildGenericExcludeMatches() : [];
+  const sig = want ? `${filterRevision}|${excludes.length}|${excludes.join(",")}` : "off";
+  if (sig === sharedGenericCssSignature) return;
+  sharedGenericCssSignature = sig;
+  const prev = sharedGenericCssHandle;
+  sharedGenericCssHandle = null;
+  sharedGenericCssActive = false;
+  if (prev) {
+    try {
+      await prev.unregister();
+    } catch (e) {}
+  }
+  if (!want) return;
+  try {
+    const opts = {
+      matches: ["<all_urls>"],
+      css: [{ code: cachedGenericCss }],
+      cssOrigin: "user",
+      runAt: "document_start",
+      allFrames: true
+    };
+    if (excludes.length > 0) opts.excludeMatches = excludes;
+    sharedGenericCssHandle = await browser.contentScripts.register(opts);
+    sharedGenericCssActive = true;
+  } catch (e) {
+    sharedGenericCssHandle = null;
+    sharedGenericCssActive = false;
+    sharedGenericCssSignature = "";
+  }
+}
 
 function applyCompiledFilters(revision, netTsv, cssRawText, prevalidatedSelectors) {
   filterRevision = revision || "empty";
@@ -202,7 +276,10 @@ function applyCompiledFilters(revision, netTsv, cssRawText, prevalidatedSelector
     validGenericSelectors = [];
     cachedGenericCss = "";
   }
+  excludedGenericCacheKey = null;
+  excludedGenericCacheCss = "";
   siteCosmeticCache.clear();
+  syncSharedGenericCssRegistration();
 }
 
 (function hydrateCachedFilterLists() {
@@ -320,8 +397,11 @@ const MAX_HOST_CACHE = 2048;
 
 function extractHost(url) {
   if (!url || typeof url !== "string") return "";
-  const cached = HOST_CACHE.get(url);
-  if (cached !== undefined) return cached;
+  const cacheable = url.length <= 256;
+  if (cacheable) {
+    const cached = HOST_CACHE.get(url);
+    if (cached !== undefined) return cached;
+  }
   let host = "";
   const schemeIdx = url.indexOf("://");
   if (schemeIdx > 0) {
@@ -351,11 +431,13 @@ function extractHost(url) {
       host = "";
     }
   }
-  if (HOST_CACHE.size >= MAX_HOST_CACHE) {
-    const first = HOST_CACHE.keys().next().value;
-    if (first !== undefined) HOST_CACHE.delete(first);
+  if (cacheable) {
+    if (HOST_CACHE.size >= MAX_HOST_CACHE) {
+      const first = HOST_CACHE.keys().next().value;
+      if (first !== undefined) HOST_CACHE.delete(first);
+    }
+    HOST_CACHE.set(url, host);
   }
-  HOST_CACHE.set(url, host);
   return host;
 }
 
@@ -496,6 +578,8 @@ function pruneYoutubeAdsInObject(node, depth = 0) {
   return removed;
 }
 
+const MAX_YT_JSON_FILTER_BYTES = 4 * 1024 * 1024;
+
 function attachYoutubeJsonFilter(details) {
   if (typeof browser.webRequest.filterResponseData !== "function") return;
   try {
@@ -503,13 +587,28 @@ function attachYoutubeJsonFilter(details) {
     const decoder = new TextDecoder("utf-8");
     const encoder = new TextEncoder();
     const chunks = [];
+    let bufferedBytes = 0;
+    let bypassed = false;
 
     filter.ondata = (event) => {
+      if (bypassed) {
+        filter.write(event.data);
+        return;
+      }
+      bufferedBytes += event.data.byteLength;
+      if (bufferedBytes > MAX_YT_JSON_FILTER_BYTES) {
+        bypassed = true;
+        for (const c of chunks) filter.write(c);
+        chunks.length = 0;
+        filter.write(event.data);
+        return;
+      }
       chunks.push(event.data);
     };
 
     filter.onstop = () => {
       try {
+        if (bypassed) return;
         let totalLen = 0;
         for (const c of chunks) totalLen += c.byteLength;
         const merged = new Uint8Array(totalLen);
@@ -518,6 +617,7 @@ function attachYoutubeJsonFilter(details) {
           merged.set(new Uint8Array(c), offset);
           offset += c.byteLength;
         }
+        chunks.length = 0;
         const text = decoder.decode(merged);
         const parsed = JSON.parse(text);
         const removed = pruneYoutubeAdsInObject(parsed);
@@ -537,6 +637,7 @@ function attachYoutubeJsonFilter(details) {
           filter.write(c);
         }
       } finally {
+        chunks.length = 0;
         filter.close();
       }
     };
@@ -755,6 +856,9 @@ function connectNativeBridge() {
           syncDebugErrorListener();
         }
         if (typeof msg.ohttpDnsActive === "boolean") {
+          if (!msg.ohttpDnsActive && state.ohttpDnsActive) {
+            notifiedOhttpBypassHosts.clear();
+          }
           state.ohttpDnsActive = msg.ohttpDnsActive;
         }
         if (msg.perfConfig && typeof msg.perfConfig === "object") {
@@ -772,6 +876,7 @@ function connectNativeBridge() {
             msg.allowlistedHosts.map((h) => String(h).toLowerCase())
           );
         }
+        syncSharedGenericCssRegistration();
         if (Array.isArray(msg.customBlockedDomains)) {
           state.customBlockedDomains = new Set(
             msg.customBlockedDomains.map((h) => String(h).toLowerCase())
@@ -783,6 +888,9 @@ function connectNativeBridge() {
           );
         }
       } else if (msg.type === "filterSyncMeta") {
+        if (Array.isArray(msg.excludedGenericDomains)) {
+          excludedGenericDomains = msg.excludedGenericDomains.map((h) => String(h).toLowerCase());
+        }
         const rev = String(msg.revision || "empty");
         if (rev === "empty") {
           activePullState = null;
@@ -797,6 +905,8 @@ function connectNativeBridge() {
             cssChunks: []
           };
           requestNextFilterChunk();
+        } else {
+          syncSharedGenericCssRegistration();
         }
       } else if (msg.type === "filterChunk" && activePullState) {
         const chunkRev = String(msg.revision || "");
@@ -908,6 +1018,12 @@ function connectNativeBridge() {
       }    });
     nativePort.onDisconnect.addListener(() => {
       nativePort = null;
+      activePullState = null;
+      for (const [id, entry] of pendingSiteCosmeticRequests) {
+        clearTimeout(entry.timer);
+        entry.resolve({ siteCss: "", excludedSelectors: [] });
+        pendingSiteCosmeticRequests.delete(id);
+      }
       setTimeout(connectNativeBridge, 1500);
     });
   } catch (e) {
@@ -1454,10 +1570,10 @@ browser.webRequest.onCompleted.addListener(
     const status = details.statusCode || 0;
     // OHTTP 403 bypass runs regardless of debug logging (deduped per host);
     // only the human-readable logging below is gated on the debug flag.
-    if (status === 403 && nativePort) {
+    if (status === 403 && nativePort && state.ohttpDnsActive) {
       try {
         const host = extractHost(url);
-        if (host && !notifiedOhttpBypassHosts.has(host)) {
+        if (host && !notifiedOhttpBypassHosts.has(host) && notifiedOhttpBypassHosts.size < 256) {
           notifiedOhttpBypassHosts.add(host);
           nativePort.postMessage({ type: "ohttpBypass", isPrivate: false, host: host });
         }
@@ -1547,6 +1663,18 @@ browser.runtime.onMessage.addListener((message, sender) => {
     return fetchSiteCosmeticFromNative(targetCosmeticHost).then((siteRes) => {
       if (perfPolicy.skipGeneric) {
         return buildPayload((siteRes && siteRes.siteCss) || "", "");
+      }
+      // When the shared user stylesheet is registered with excludeMatches for
+      // heavy, allowlisted, and exception domains, avoid shipping 352 KB of
+      // generic CSS over IPC or creating per-frame <style> nodes.
+      if (sharedGenericCssActive) {
+        const hasExclusions =
+          siteRes &&
+          Array.isArray(siteRes.excludedSelectors) &&
+          siteRes.excludedSelectors.length > 0;
+        if (!hasExclusions) {
+          return buildPayload((siteRes && siteRes.siteCss) || "", "");
+        }
       }
       let genericCss = cachedGenericCss;
       if (

@@ -6,9 +6,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.InetSocketAddress
-import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledExecutorService
-import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
 enum class TorrentState {
@@ -27,7 +24,7 @@ enum class TorrentState {
  * bitfield and completion transitions all run in Rust. This class keeps
  * the original public API, caches snapshot fields for synchronous readers
  * (manager/tests read [state]/[metainfo] directly), and forwards Rust
- * completion/metadata events to [Listener] from a watcher poll.
+ * completion/metadata events to [Listener] from a shared manager poll.
  */
 class TorrentSession(
     val infoHash: ByteArray,
@@ -85,10 +82,6 @@ class TorrentSession(
     private var lastCompletionEvents = 0L
     private var lastMetadataEvents = 0L
     private var lastSnapshotKey = ""
-    private val watcher: ScheduledExecutorService =
-        Executors.newSingleThreadScheduledExecutor { runnable ->
-            Thread(runnable, "dextop-torrent-watch").apply { isDaemon = true }
-        }
 
     init {
         val trackersJson = JSONArray()
@@ -114,10 +107,6 @@ class TorrentSession(
             lastMetadataEvents = initial.optLong("metadataReadyEvents", 0L)
             lastSnapshotKey = snapshotKey(initial)
         }
-        watcher.scheduleWithFixedDelay(
-            { runCatching { pollRefresh() } },
-            WATCH_INTERVAL_MS, WATCH_INTERVAL_MS, TimeUnit.MILLISECONDS
-        )
     }
 
     fun trackers(): List<String> =
@@ -155,7 +144,6 @@ class TorrentSession(
     fun dispose() {
         if (disposed) return
         disposed = true
-        watcher.shutdownNow()
         RustCore.callOrNull("torrent.sessionDispose", JSONObject().put("id", rustId))
         runCatching { storage?.close() }
     }
@@ -294,7 +282,14 @@ class TorrentSession(
         }
     }
 
-    private fun pollRefresh() {
+    internal fun needsPolling(): Boolean =
+        !disposed && (
+            state == TorrentState.DOWNLOADING ||
+                state == TorrentState.SEEDING ||
+                state == TorrentState.FETCHING_METADATA
+            )
+
+    internal fun pollRefresh() {
         if (disposed) return
         val packed = fetchSnapshotPacked()
         if (packed != null) {
@@ -400,7 +395,6 @@ class TorrentSession(
         const val DEFAULT_ANNOUNCE_INTERVAL_SEC = 1800
         const val UPLOAD_LIMIT_BYTES_PER_SEC = 512L * 1024L
         const val MAX_METADATA_BYTES = 10L * 1024 * 1024
-        private const val WATCH_INTERVAL_MS = 500L
 
         fun generatePeerId(): ByteArray {
             val charset = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"

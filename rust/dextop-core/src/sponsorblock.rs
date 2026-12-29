@@ -28,7 +28,7 @@ pub fn sha256_prefix4(video_id: &str) -> String {
     to_hex(&digest[..2])
 }
 
-fn opt_string(obj: &Value, key: &str, default: &str) -> String {
+fn opt_string_map(obj: &serde_json::Map<String, Value>, key: &str, default: &str) -> String {
     obj.get(key)
         .and_then(|v| v.as_str())
         .unwrap_or(default)
@@ -44,16 +44,18 @@ pub fn parse_segments_response(json_text: &str, target_video_id: &str) -> Vec<Sp
     };
     for item in &array {
         let Some(item) = item.as_object() else { continue };
-        if opt_string(&Value::Object(item.clone()), "videoID", "") != target_video_id {
+        if item.get("videoID").and_then(Value::as_str).unwrap_or("") != target_video_id {
             continue;
         }
-        let item_value = Value::Object(item.clone());
-        let Some(segments) = item_value.get("segments").and_then(|v| v.as_array()) else {
+        let Some(segments) = item.get("segments").and_then(|v| v.as_array()) else {
             return Vec::new();
         };
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(segments.len());
         for seg_obj in segments {
-            let Some(bounds) = seg_obj.get("segment").and_then(|v| v.as_array()) else {
+            let Some(seg_map) = seg_obj.as_object() else {
+                continue;
+            };
+            let Some(bounds) = seg_map.get("segment").and_then(|v| v.as_array()) else {
                 continue;
             };
             if bounds.len() < 2 {
@@ -64,11 +66,14 @@ pub fn parse_segments_response(json_text: &str, target_video_id: &str) -> Vec<Sp
             if start < 0.0 || end <= start {
                 continue;
             }
-            let fallback_uuid = format!("{start}-{end}");
+            let uuid = match seg_map.get("UUID").and_then(Value::as_str) {
+                Some(u) => u.to_string(),
+                None => format!("{start}-{end}"),
+            };
             out.push(SponsorSegment {
-                uuid: opt_string(seg_obj, "UUID", &fallback_uuid),
-                category: opt_string(seg_obj, "category", "sponsor"),
-                action_type: opt_string(seg_obj, "actionType", "skip"),
+                uuid,
+                category: opt_string_map(seg_map, "category", "sponsor"),
+                action_type: opt_string_map(seg_map, "actionType", "skip"),
                 start_seconds: start,
                 end_seconds: end,
             });

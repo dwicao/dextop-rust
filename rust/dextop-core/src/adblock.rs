@@ -12,62 +12,33 @@ use crate::url_rewriter::parse_url;
 
 pub fn normalize_host(raw_input: Option<&str>) -> Option<String> {
     let raw_input = raw_input?;
-    if raw_input.trim().is_empty() {
+    let trimmed_raw = raw_input.trim();
+    if trimmed_raw.is_empty() {
         return None;
     }
-    let trimmed = raw_input.trim().to_lowercase();
-    let candidate: String = if trimmed.contains("://") {
+    let trimmed = trimmed_raw.to_lowercase();
+    let candidate = if trimmed.contains("://") {
         match parse_url(&trimmed) {
             Some(p) if !p.host.is_empty() => p.host,
             _ => extract_host_fallback(&trimmed),
         }
     } else {
-        trimmed
-            .rsplit('@')
+        // Kotlin substringAfter('@') keeps everything after the FIRST '@'.
+        let after_at = match trimmed.find('@') {
+            Some(idx) => &trimmed[idx + 1..],
+            None => trimmed.as_str(),
+        };
+        let host = after_at
+            .split(['/', ':', '?'])
             .next()
-            .unwrap_or(&trimmed)
-            .split('/')
-            .next()
-            .unwrap_or(&trimmed)
-            .split(':')
-            .next()
-            .unwrap_or(&trimmed)
-            .split('?')
-            .next()
-            .unwrap_or(&trimmed)
-            .to_string()
+            .unwrap_or(after_at);
+        let clean = host.trim_matches('.');
+        if clean.is_empty() || clean.contains(' ') || !clean.contains('.') {
+            return None;
+        }
+        return Some(clean.to_string());
     };
-    // Kotlin substringAfter('@') keeps everything after the FIRST '@' for
-    // the no-scheme branch; rsplit would differ for "a@b@c.com". Use first.
-    let candidate = if trimmed.contains("://") {
-        candidate
-    } else {
-        trimmed
-            .split('@')
-            .nth(1)
-            .map(|rest| {
-                let joined = trimmed.split('@').skip(1).collect::<Vec<_>>().join("@");
-                let _ = rest;
-                joined
-            })
-            .unwrap_or_else(|| candidate.clone())
-    };
-    let candidate = if trimmed.contains("://") {
-        candidate
-    } else {
-        candidate
-            .split('/')
-            .next()
-            .unwrap_or(&candidate)
-            .split(':')
-            .next()
-            .unwrap_or(&candidate)
-            .split('?')
-            .next()
-            .unwrap_or(&candidate)
-            .to_string()
-    };
-    let clean = candidate.trim_start_matches('.').trim_end_matches('.');
+    let clean = candidate.trim_matches('.');
     if clean.is_empty() || clean.contains(' ') || !clean.contains('.') {
         return None;
     }
@@ -156,11 +127,17 @@ pub fn is_google_sign_in_host(host: Option<&str>) -> bool {
     if clean == "apis.google.com" {
         return true;
     }
-    let parts: Vec<&str> = clean.split('.').collect();
-    if parts.len() < 3 || parts[0] != "accounts" || parts[1] != "google" {
+    let mut it = clean.split('.');
+    let Some(p0) = it.next() else { return false };
+    let Some(p1) = it.next() else { return false };
+    let Some(p2) = it.next() else { return false };
+    if p0 != "accounts" || p1 != "google" {
         return false;
     }
-    parts.len() == 3 || (parts.len() == 4 && parts[2].len() == 2)
+    match it.next() {
+        None => true,
+        Some(_) => it.next().is_none() && p2.len() == 2,
+    }
 }
 
 fn url_path(raw_url: &str) -> Option<String> {

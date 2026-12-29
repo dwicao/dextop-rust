@@ -527,9 +527,13 @@ class AdblockManager(context: Context) {
     }
     val filterListState: StateFlow<FilterListSummaryState> = filterListRepository.state
 
-    private val pageStatsMap = ConcurrentHashMap<String, PageBlockStats>()
+    private val pageStatsMap = object : java.util.LinkedHashMap<String, PageBlockStats>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PageBlockStats>?): Boolean =
+            size > 200
+    }
+    private val pageStatsLock = Any()
     private val topDomainCounts = ConcurrentHashMap<String, Int>(_status.value.topBlockedDomains)
-    private val hostFaviconHints = ConcurrentHashMap<String, String>()
+    private val hostFaviconHints = android.util.LruCache<String, String>(256)
     private val pendingMcpEvals = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
     private val pendingCookieOps = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
     private val faviconListeners = mutableListOf<java.lang.ref.WeakReference<(String, String) -> Unit>>()
@@ -545,7 +549,9 @@ class AdblockManager(context: Context) {
 
     private var attachedRuntime: GeckoRuntime? = null
     private var proxyBridge: LocalProxyBridge? = null
-    private val agentScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val fontSyncExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "DextopFontSync").apply { isDaemon = true }
+    }
     private val ohttpRelayBridge = ObliviousHttpRelayBridge(
         firefoxVersion = BuildConfig.FIREFOX_VERSION,
         androidVersion = Build.VERSION.RELEASE ?: "16"
@@ -780,7 +786,7 @@ class AdblockManager(context: Context) {
 
     fun getFaviconHint(pageUrl: String?): String? {
         val host = AdblockRuleMatcher.normalizeHost(pageUrl) ?: return null
-        return hostFaviconHints[host]
+        return hostFaviconHints.get(host)
     }
 
     private fun loadInitialStatus(): AdblockStatus {
@@ -963,7 +969,7 @@ class AdblockManager(context: Context) {
             runCatching { proxyBridge?.configure(snap.activeProxy) ?: 0 }.getOrDefault(0)
         } else {
             lastAppliedProxy = snap.activeProxy
-            runCatching { proxyBridge?.configure(ProxyConfig()) }
+            runCatching { proxyBridge?.stop() }
             0
         }
         // ensureStarted() opens a ServerSocket, a thread pool and a warm-up request. Cache the
@@ -1011,13 +1017,10 @@ class AdblockManager(context: Context) {
             return
         }
         val desktopFontsEnabled = config.desktopMode && config.fingerprintingMode != FingerprintingMode.OFF
-        Thread {
+        fontSyncExecutor.execute {
             runCatching {
                 DesktopFontInstaller.syncProfileFonts(appContext, desktopFontsEnabled, config.identityPreset)
             }
-        }.apply {
-            isDaemon = true
-            start()
         }
         if (!hasRuntime) {
             // Do not call GeckoPreferenceController or cache specs before GeckoRuntime.create().
@@ -1264,9 +1267,11 @@ class AdblockManager(context: Context) {
                 if (json.optBoolean("isPrivate", false)) return
                 val pageUrl = json.optString("pageUrl")
                 val iconUrl = json.optString("iconUrl")
-                if (pageUrl.isNotBlank() && iconUrl.isNotBlank()) {
+                // Skip huge inline data: URIs so favicon hints never bloat JVM heap.
+                val cacheable = !(iconUrl.startsWith("data:", ignoreCase = true) && iconUrl.length > 16_384)
+                if (pageUrl.isNotBlank() && iconUrl.isNotBlank() && cacheable) {
                     AdblockRuleMatcher.normalizeHost(pageUrl)?.let { host ->
-                        hostFaviconHints[host] = iconUrl
+                        hostFaviconHints.put(host, iconUrl)
                     }
                     val targetListener = synchronized(faviconListeners) {
                         faviconListeners.removeAll { it.get() == null }
@@ -1315,6 +1320,31 @@ class AdblockManager(context: Context) {
                 val rev = json.optString("revision")
                 val offset = json.optInt("offset", 0)
                 val maxChars = json.optInt("maxChars", 120_000).coerceIn(4_096, 200_000)
+                if (filterListRepository.rustHeldActive && RustCore.available) {
+                    val heldRev = filterListRepository.heldRevision
+                    if (rev.isNotBlank() && rev != heldRev) {
+                        pushFilterSyncMetaToExtension(filterListRepository.currentSnapshot)
+                        return
+                    }
+                    val res = RustCore.callOrNull(
+                        "abp.getChunk",
+                        JSONObject()
+                            .put("kind", kind)
+                            .put("offset", offset)
+                            .put("maxChars", maxChars)
+                    ) ?: return
+                    postToExtensionPort(
+                        JSONObject()
+                            .put("type", "filterChunk")
+                            .put("kind", kind)
+                            .put("revision", res.optString("revision", heldRev))
+                            .put("offset", res.optInt("offset", offset))
+                            .put("totalLength", res.optInt("totalLength", 0))
+                            .put("data", res.optString("data"))
+                            .put("done", res.optBoolean("done", true))
+                    )
+                    return
+                }
                 val snapshot = filterListRepository.currentSnapshot
                 if (rev.isNotBlank() && rev != snapshot.revision) {
                     pushFilterSyncMetaToExtension(snapshot)
@@ -1343,6 +1373,20 @@ class AdblockManager(context: Context) {
                 val requestId = json.optString("requestId")
                 val host = json.optString("host")
                 if (requestId.isBlank()) return
+                if (filterListRepository.rustHeldActive && RustCore.available) {
+                    val res = RustCore.callOrNull(
+                        "abp.resolveSiteCosmetic",
+                        JSONObject().put("host", host)
+                    )
+                    postToExtensionPort(
+                        JSONObject()
+                            .put("type", "siteCosmeticResponse")
+                            .put("requestId", requestId)
+                            .put("siteCss", res?.optString("siteCss").orEmpty())
+                            .put("excludedSelectors", res?.optJSONArray("excludedSelectors") ?: JSONArray())
+                    )
+                    return
+                }
                 val snapshot = filterListRepository.currentSnapshot
                 val res = snapshot.resolveSiteCosmetic(host)
                 postToExtensionPort(
@@ -1457,15 +1501,17 @@ class AdblockManager(context: Context) {
         isTracker: Boolean,
         isFingerprinting: Boolean
     ) {
-        val current = pageStatsMap[pageHost] ?: PageBlockStats()
-        val updatedDomains = buildList {
-            add(blockedHost)
-            current.recentDomains.forEach { if (it != blockedHost && size < MAX_RECENT_DOMAINS) add(it) }
+        synchronized(pageStatsLock) {
+            val current = pageStatsMap[pageHost] ?: PageBlockStats()
+            val updatedDomains = buildList {
+                add(blockedHost)
+                current.recentDomains.forEach { if (it != blockedHost && size < MAX_RECENT_DOMAINS) add(it) }
+            }
+            pageStatsMap[pageHost] = PageBlockStats(
+                count = current.count + 1,
+                recentDomains = updatedDomains
+            )
         }
-        pageStatsMap[pageHost] = PageBlockStats(
-            count = current.count + 1,
-            recentDomains = updatedDomains
-        )
 
         if (!isFingerprinting) {
             topDomainCounts.merge(blockedHost, 1) { old, one -> old + one }
@@ -1509,7 +1555,7 @@ class AdblockManager(context: Context) {
                 .sortedByDescending { it.value }
                 .take(MAX_TOP_DOMAINS)
                 .associate { it.key to it.value }
-            val pageMapSnapshot = pageStatsMap.toMap()
+            val pageMapSnapshot = synchronized(pageStatsLock) { HashMap(pageStatsMap) }
             _status.update { snap ->
                 snap.copy(
                     totalBlockedSession = totalBlockedSessionAcc,
@@ -1559,7 +1605,7 @@ class AdblockManager(context: Context) {
     }
 
     fun resetPrivacyStats() {
-        pageStatsMap.clear()
+        synchronized(pageStatsLock) { pageStatsMap.clear() }
         topDomainCounts.clear()
         accInitialized = false
         prefs.edit()
@@ -1586,13 +1632,16 @@ class AdblockManager(context: Context) {
 
     fun clearPageStats(url: String?) {
         val host = AdblockRuleMatcher.normalizeHost(url) ?: return
-        pageStatsMap.remove(host)
-        _status.update { it.copy(blockedByPageHost = pageStatsMap.toMap()) }
+        val snapshot = synchronized(pageStatsLock) {
+            pageStatsMap.remove(host)
+            HashMap(pageStatsMap)
+        }
+        _status.update { it.copy(blockedByPageHost = snapshot) }
     }
 
     fun statsForUrl(url: String?): PageBlockStats {
         val host = AdblockRuleMatcher.normalizeHost(url) ?: return PageBlockStats()
-        return pageStatsMap[host] ?: PageBlockStats()
+        return synchronized(pageStatsLock) { pageStatsMap[host] } ?: PageBlockStats()
     }
 
     fun isProtectedForUrl(url: String?): Boolean {
@@ -1956,12 +2005,25 @@ class AdblockManager(context: Context) {
     }
 
     private fun pushFilterSyncMetaToExtension(snapshot: AbpFilterEngine.CompiledFilterSnapshot) {
+        val rev = if (filterListRepository.rustHeldActive) filterListRepository.heldRevision else snapshot.revision
+        val netCount = if (filterListRepository.rustHeldActive) filterListRepository.heldNetworkRuleCount else snapshot.networkRuleCount
+        val cosCount = if (filterListRepository.rustHeldActive) {
+            filterListRepository.heldCosmeticRuleCount
+        } else {
+            snapshot.genericCosmeticCount + snapshot.specificCosmeticCount
+        }
+        val excludedDomains = if (filterListRepository.rustHeldActive && RustCore.available && rev != "empty") {
+            RustCore.callOrNull("abp.excludedGenericDomains")?.optJSONArray("domains") ?: JSONArray()
+        } else {
+            JSONArray()
+        }
         postToExtensionPort(
             JSONObject()
                 .put("type", "filterSyncMeta")
-                .put("revision", snapshot.revision)
-                .put("networkRuleCount", snapshot.networkRuleCount)
-                .put("cosmeticRuleCount", snapshot.genericCosmeticCount + snapshot.specificCosmeticCount)
+                .put("revision", rev)
+                .put("networkRuleCount", netCount)
+                .put("cosmeticRuleCount", cosCount)
+                .put("excludedGenericDomains", excludedDomains)
         )
     }
 

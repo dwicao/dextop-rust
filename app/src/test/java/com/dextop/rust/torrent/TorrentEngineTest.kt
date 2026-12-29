@@ -285,7 +285,12 @@ class TorrentEngineTest {
         try {
             session.start()
             session.addPeerEndpoint(InetSocketAddress("127.0.0.1", fakePeer.port))
-            val completed = completedLatch.await(30, TimeUnit.SECONDS)
+            val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+            var completed = false
+            while (!completed && System.nanoTime() < deadlineNs) {
+                session.pollRefresh()
+                completed = completedLatch.await(100, TimeUnit.MILLISECONDS)
+            }
             System.err.println(
                 "loopback-diag state=${session.state} err=${session.errorMessage} " +
                     "peers=${session.snapshot().peerCount} " +

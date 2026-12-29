@@ -212,7 +212,7 @@ object ProxyChecker {
             if (statusCode !in 200..299) {
                 throw IOException("Geo endpoint returned HTTP $statusCode")
             }
-            val bodyBytes = if (chunked) readChunked(input) else input.readBytes()
+            val bodyBytes = if (chunked) readChunked(input) else readCapped(input, MAX_RESPONSE_BYTES)
             return String(bodyBytes, Charsets.UTF_8).trim()
         } finally {
             runCatching { sslSocket?.close() }
@@ -220,20 +220,36 @@ object ProxyChecker {
         }
     }
 
+    private fun readCapped(input: InputStream, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream(minOf(4096, maxBytes))
+        val buf = ByteArray(4096)
+        while (true) {
+            val remaining = maxBytes - out.size()
+            if (remaining <= 0) break
+            val n = input.read(buf, 0, minOf(buf.size, remaining))
+            if (n <= 0) break
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
     private fun readChunked(input: InputStream): ByteArray {
         val out = ByteArrayOutputStream()
+        val scratch = ByteArray(4096)
         while (true) {
             val sizeLine = readAsciiLine(input) ?: break
             val size = sizeLine.substringBefore(';').trim().toIntOrNull(16) ?: break
-            if (size == 0) break
-            val buf = ByteArray(size)
-            var off = 0
-            while (off < size) {
-                val n = input.read(buf, off, size - off)
-                if (n <= 0) break
-                off += n
+            if (size <= 0) break
+            if (size > MAX_RESPONSE_BYTES - out.size()) {
+                throw IOException("Geo response exceeds ${MAX_RESPONSE_BYTES} byte limit")
             }
-            out.write(buf, 0, off)
+            var remaining = size
+            while (remaining > 0) {
+                val n = input.read(scratch, 0, minOf(scratch.size, remaining))
+                if (n <= 0) break
+                out.write(scratch, 0, n)
+                remaining -= n
+            }
             readAsciiLine(input)
         }
         return out.toByteArray()
@@ -250,8 +266,14 @@ object ProxyChecker {
                 val len = if (prev == '\r'.code && raw.isNotEmpty()) raw.size - 1 else raw.size
                 return String(raw, 0, len, Charsets.US_ASCII)
             }
+            if (out.size() >= MAX_HEADER_LINE_BYTES) {
+                throw IOException("HTTP header line too long")
+            }
             out.write(b)
             prev = b
         }
     }
+
+    private const val MAX_RESPONSE_BYTES = 64 * 1024
+    private const val MAX_HEADER_LINE_BYTES = 16 * 1024
 }

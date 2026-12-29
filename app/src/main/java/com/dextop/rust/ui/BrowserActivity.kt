@@ -604,6 +604,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         if (decision != null) {
             if (decision.optBoolean("clearFaviconCache")) {
                 FaviconLoader.clearMemoryCache()
+                WebDebugLogger.trimOnMemoryPressure(level)
             }
             if (decision.optBoolean("shouldHibernate")) {
                 val keep = decision.optInt("keepMostRecent", TabManager.TRIM_KEEP_LIVE_SESSIONS)
@@ -617,6 +618,13 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 WebDebugLogger.log(
                     "MEM_TRIM",
                     "level=$level avail=${availMb}/${totalMb}MB low=$lowMem keep=$keep graceMs=$grace slept=$slept"
+                )
+            }
+            if (com.dextop.rust.RustCore.available) {
+                val forcePurge = lowMem || level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+                com.dextop.rust.RustCore.callOrNull(
+                    "core.trimMemory",
+                    org.json.JSONObject().put("force", forcePurge)
                 )
             }
             return
@@ -960,14 +968,25 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             app.adblockManager.onExtensionReady = null
         }
         pendingExtensionReadyCallback = null
+        if (app.adblockManager.onVideoDimensionsChanged === attachedVideoDimsListener) {
+            app.adblockManager.onVideoDimensionsChanged = null
+        }
+        attachedVideoDimsListener = null
+        if (::promptHelper.isInitialized) promptHelper.destroy()
         app.mcpBridge.detachHost(this)
         app.extensionManager.detachUiHost(this)
         if (pipReceiverRegistered) {
             runCatching { unregisterReceiver(pipActionsReceiver) }
             pipReceiverRegistered = false
         }
-        MediaPlaybackService.transport = null
-        MediaPlaybackService.onExternalPauseRequested = null
+        if (MediaPlaybackService.transport === attachedMediaTransport) {
+            MediaPlaybackService.transport = null
+        }
+        attachedMediaTransport = null
+        if (MediaPlaybackService.onExternalPauseRequested === attachedExternalPauseListener) {
+            MediaPlaybackService.onExternalPauseRequested = null
+        }
+        attachedExternalPauseListener = null
         attachedFaviconListener?.let { app.adblockManager.removeFaviconListener(it) }
         attachedOpenTabListener?.let { app.adblockManager.removeOpenTabListener(it) }
         binding.geckoView.releaseSession()
@@ -1187,30 +1206,53 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         menuBtnHomeParams = swap(binding.btnMobileMenu, menuBtnHomeParams)
     }
 
+    private data class MediaSyncState(
+        val hasPlaying: Boolean,
+        val hasActiveSession: Boolean,
+        val title: String,
+        val started: Boolean,
+        val inPip: Boolean
+    )
+
+    private var lastMediaSyncState: MediaSyncState? = null
+    private var attachedMediaTransport: MediaPlaybackService.MediaTransport? = null
+    private var attachedExternalPauseListener: (() -> Unit)? = null
+    private var attachedVideoDimsListener: ((Int, Int) -> Unit)? = null
+
     private fun syncMediaPlaybackService(tabs: List<com.dextop.rust.tabs.BrowserTab>) {
         val playingTab = tabs.firstOrNull { it.isMediaPlaying }
+        val hasSession = playingTab != null || tabManager.hasActiveMediaSession()
+        val title = when {
+            playingTab != null -> playingTab.mediaTitle.ifBlank { playingTab.title }.ifBlank { playingTab.url }
+            hasSession -> tabs.firstOrNull { it.mediaTitle.isNotBlank() }?.mediaTitle.orEmpty()
+            else -> ""
+        }
+        val started = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        val syncState = MediaSyncState(
+            hasPlaying = playingTab != null,
+            hasActiveSession = hasSession,
+            title = title,
+            started = started,
+            inPip = isInPipMode
+        )
+        if (syncState == lastMediaSyncState) return
+        lastMediaSyncState = syncState
+
         val serviceIntent = Intent(this, MediaPlaybackService::class.java)
         when {
             playingTab != null -> {
                 serviceIntent.action = MediaPlaybackService.ACTION_SYNC
-                serviceIntent.putExtra(
-                    MediaPlaybackService.EXTRA_TITLE,
-                    playingTab.mediaTitle.ifBlank { playingTab.title }
-                        .ifBlank { playingTab.url },
-                )
+                serviceIntent.putExtra(MediaPlaybackService.EXTRA_TITLE, title)
                 serviceIntent.putExtra(MediaPlaybackService.EXTRA_PLAYING, true)
                 runCatching { startForegroundService(serviceIntent) }
                 updatePictureInPictureParams()
             }
-            tabManager.hasActiveMediaSession() -> {
+            hasSession -> {
                 serviceIntent.action = MediaPlaybackService.ACTION_SYNC
-                serviceIntent.putExtra(
-                    MediaPlaybackService.EXTRA_TITLE,
-                    tabs.firstOrNull { it.mediaTitle.isNotBlank() }?.mediaTitle.orEmpty(),
-                )
+                serviceIntent.putExtra(MediaPlaybackService.EXTRA_TITLE, title)
                 serviceIntent.putExtra(MediaPlaybackService.EXTRA_PLAYING, false)
                 // Avoid Android 8+ IllegalStateException from calling startService() in background.
-                if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                if (started) {
                     runCatching { startService(serviceIntent) }.onFailure { err ->
                         WebDebugLogger.log("MEDIA_DEBUG", "sync paused startService failed: ${err.message}", force = true)
                     }
@@ -1222,9 +1264,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 // While stopped/PiP the Gecko session may transiently
                 // deactivate; killing the service then freezes playback
                 // for good. Only stop from a started, non-PiP state.
-                val foregroundish = lifecycle.currentState
-                    .isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
-                if (foregroundish && !isInPipMode) {
+                if (started && !isInPipMode) {
                     WebDebugLogger.log(
                         "MEDIA_DEBUG",
                         "sync: stopping service (no active session)",
@@ -1753,7 +1793,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     }
 
     private fun observeState() {
-        MediaPlaybackService.transport = object : MediaPlaybackService.MediaTransport {
+        val transport = object : MediaPlaybackService.MediaTransport {
             override fun play() = tabManager.playActiveMedia()
             override fun pause() = tabManager.pauseActiveMedia()
             override fun stop() = tabManager.stopActiveMedia()
@@ -1761,21 +1801,29 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             override fun notifyAudioFocusChange(change: Int) =
                 tabManager.notifyActiveMediaAudioFocus(change)
         }
-        MediaPlaybackService.onExternalPauseRequested = {
+        attachedMediaTransport = transport
+        MediaPlaybackService.transport = transport
+
+        val externalPause: () -> Unit = {
             app.adblockManager.sendPipCommand("pause")
         }
+        attachedExternalPauseListener = externalPause
+        MediaPlaybackService.onExternalPauseRequested = externalPause
+
         tabManager.onMediaVideoInfoChanged = {
             runOnUiThread {
                 if (!isDestroyed) updatePictureInPictureParams()
             }
         }
-        app.adblockManager.onVideoDimensionsChanged = { w, h ->
+        val videoDims: (Int, Int) -> Unit = { w, h ->
             runOnUiThread {
                 if (!isDestroyed && ::tabManager.isInitialized) {
                     tabManager.updateActiveVideoDimensions(w, h)
                 }
             }
         }
+        attachedVideoDimsListener = videoDims
+        app.adblockManager.onVideoDimensionsChanged = videoDims
         lifecycleScope.launch {
             tabManager.tabs.collect { tabs -> syncMediaPlaybackService(tabs) }
         }
@@ -1823,7 +1871,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                         pinnedTabStripAdapter.submitList(pinnedItems)
                         tabStripAdapter.submitList(unpinnedItems) {
                             binding.tabStripRecycler.post {
-                                updateCaptionExclusionRects(force = true)
+                                updateCaptionExclusionRects(force = false)
                                 updateTabStripScrollButtons()
                                 if (activeId != null && activeId != lastScrolledActiveTabId) {
                                     lastScrolledActiveTabId = activeId
@@ -2690,7 +2738,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                     return@accept
                 }
                 val appCtx = applicationContext
-                lifecycleScope.launch {
+                val pdfJob = lifecycleScope.launch {
                     val savedPath = withContext(Dispatchers.IO) {
                         runCatching {
                             inputStream.use { src ->
@@ -2740,6 +2788,9 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                             Toast.makeText(appCtx, "Failed to save PDF to Downloads", Toast.LENGTH_SHORT).show()
                         }
                     }
+                }
+                pdfJob.invokeOnCompletion { cause ->
+                    if (cause != null) runCatching { inputStream.close() }
                 }
             },
             { err ->
@@ -3603,7 +3654,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             val torrentBody = response.body
             if (torrentBody != null) {
                 response.setReadTimeoutMillis(60_000L)
-                lifecycleScope.launch(Dispatchers.IO) {
+                val torrentJob = lifecycleScope.launch(Dispatchers.IO) {
                     val bytes = runCatching { DownloadHelper.readTorrentBytes(torrentBody) }
                         .getOrElse { err ->
                             withContext(Dispatchers.Main) {
@@ -3618,6 +3669,9 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                     withContext(Dispatchers.Main) {
                         showTorrentPickerForBytes(bytes)
                     }
+                }
+                torrentJob.invokeOnCompletion { cause ->
+                    if (cause != null) runCatching { torrentBody.close() }
                 }
                 return
             }
@@ -3974,7 +4028,15 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 }
                 geckoView.releaseSession()
                 app.extensionManager.unbindSessionDelegates(session)
-                runCatching { session.close() }
+                promptHelper.resetSessionPromptState(session)
+                runCatching {
+                    session.progressDelegate = null
+                    session.contentDelegate = null
+                    session.navigationDelegate = null
+                    session.promptDelegate = null
+                    session.permissionDelegate = null
+                    session.close()
+                }
             }
             .create()
 

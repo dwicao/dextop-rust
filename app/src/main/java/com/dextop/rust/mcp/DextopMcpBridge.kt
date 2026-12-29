@@ -438,9 +438,15 @@ class DextopMcpBridge(private val app: DextopApp) {
                 val saveToFile = args.optBoolean("saveToFile", false)
                 val bmp = captureBitmapSync(host)
                     ?: return DextopMcpServer.ToolExecutionResult.text("Screenshot unavailable", true)
-                val baos = ByteArrayOutputStream()
-                bmp.compress(Bitmap.CompressFormat.PNG, 92, baos)
-                val bytes = baos.toByteArray()
+                val width = bmp.width
+                val height = bmp.height
+                val bytes = try {
+                    val baos = ByteArrayOutputStream()
+                    bmp.compress(Bitmap.CompressFormat.PNG, 92, baos)
+                    baos.toByteArray()
+                } finally {
+                    runCatching { bmp.recycle() }
+                }
                 val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
 
                 var savedPath: String? = null
@@ -449,12 +455,19 @@ class DextopMcpBridge(private val app: DextopApp) {
                     val file = File(dir, "dextop-${System.currentTimeMillis()}.png")
                     FileOutputStream(file).use { it.write(bytes) }
                     savedPath = file.absolutePath
+                    runCatching {
+                        dir.listFiles()
+                            ?.filter { it.isFile && it.name.endsWith(".png") }
+                            ?.sortedByDescending { it.lastModified() }
+                            ?.drop(5)
+                            ?.forEach { it.delete() }
+                    }
                 }
 
                 val meta = JSONObject()
                     .put("ok", true)
-                    .put("width", bmp.width)
-                    .put("height", bmp.height)
+                    .put("width", width)
+                    .put("height", height)
                     .put("bytes", bytes.size)
                 if (savedPath != null) meta.put("path", savedPath)
 

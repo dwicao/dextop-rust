@@ -81,7 +81,19 @@ object TrackerClient {
             setRequestProperty("User-Agent", "DextopTorrent/1.0")
         }
         try {
-            val body = connection.inputStream.use { it.readBytes() }
+            val body = connection.inputStream.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(8 * 1024)
+                val maxBytes = 1024 * 1024
+                while (true) {
+                    val remaining = maxBytes - out.size()
+                    if (remaining <= 0) break
+                    val n = input.read(buf, 0, minOf(buf.size, remaining))
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            }
             val result = runCatching {
                 RustCore.callBinaryJson("torrent.trackerParseHttpResponse", JSONObject(), body)
                     ?: throw IllegalStateException("trackerParseHttpResponse failed")

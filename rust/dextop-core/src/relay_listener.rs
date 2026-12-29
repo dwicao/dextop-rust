@@ -15,12 +15,15 @@ use crate::profile;
 use crate::http_io::{http_request, LineRead, LineReader};
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
 const MAX_HEADER_LINE: usize = 16_384;
+const MAX_HEADERS: usize = 64;
 const MAX_BODY_BYTES: usize = 65_536;
+const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_CONNECTIONS: usize = 32;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const READ_TIMEOUT: Duration = Duration::from_secs(8);
@@ -36,72 +39,107 @@ pub struct RelayCfg {
 static CONFIG: Mutex<Option<RelayCfg>> = Mutex::new(None);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static BOUND_PORT: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+struct ActiveGuard;
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        ACTIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 pub fn port() -> u16 {
     BOUND_PORT.load(Ordering::SeqCst) as u16
 }
 
 pub fn start(cfg: RelayCfg) -> u16 {
-    let warmup_url = if !cfg.use_upcall && cfg.upstream_url.to_lowercase().starts_with("https://") {
+    let warmup_url = if !cfg.use_upcall && cfg.upstream_url.to_ascii_lowercase().starts_with("https://") {
         Some(cfg.upstream_url.clone())
     } else {
         None
     };
     let ua = profile::relay_user_agent(&cfg.firefox_version, &cfg.android_version);
     *CONFIG.lock().expect("config lock") = Some(cfg);
-    if !RUNNING.load(Ordering::SeqCst) {
+    if !RUNNING.swap(true, Ordering::SeqCst) {
         let listener = match std::net::TcpListener::bind(("127.0.0.1", 0)) {
             Ok(l) => l,
-            Err(_) => return 0,
+            Err(_) => {
+                RUNNING.store(false, Ordering::SeqCst);
+                return 0;
+            }
         };
         let local = match listener.local_addr() {
             Ok(a) => a,
-            Err(_) => return 0,
+            Err(_) => {
+                RUNNING.store(false, Ordering::SeqCst);
+                return 0;
+            }
         };
         BOUND_PORT.store(local.port() as usize, Ordering::SeqCst);
-        RUNNING.store(true, Ordering::SeqCst);
-        let _ = std::thread::Builder::new()
+        let my_epoch = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+        if std::thread::Builder::new()
             .name("dextop-ohttp-accept".to_string())
-            .spawn(move || accept_loop(listener));
+            .spawn(move || accept_loop(listener, my_epoch))
+            .is_err()
+        {
+            BOUND_PORT.store(0, Ordering::SeqCst);
+            RUNNING.store(false, Ordering::SeqCst);
+            return 0;
+        }
         if let Some(url) = warmup_url {
-            std::thread::spawn(move || {
-                let _ = http_request(
-                    "HEAD",
-                    &url,
-                    &[("User-Agent".to_string(), ua)],
-                    &[],
-                    CONNECT_TIMEOUT,
-                    READ_TIMEOUT,
-                    false,
-                    0,
-                );
-            });
+            let _ = std::thread::Builder::new()
+                .name("dextop-ohttp-warmup".to_string())
+                .spawn(move || {
+                    let _ = http_request(
+                        "HEAD",
+                        &url,
+                        &[("User-Agent".to_string(), ua)],
+                        &[],
+                        CONNECT_TIMEOUT,
+                        READ_TIMEOUT,
+                        false,
+                        MAX_RESPONSE_BYTES,
+                    );
+                });
         }
     }
     port()
 }
 
 pub fn stop() {
+    EPOCH.fetch_add(1, Ordering::SeqCst);
     RUNNING.store(false, Ordering::SeqCst);
     let p = port();
-    if p != 0 {
-        let _ = TcpStream::connect(("127.0.0.1", p));
-    }
+    BOUND_PORT.store(0, Ordering::SeqCst);
     if let Ok(mut g) = CONFIG.lock() {
         *g = None;
     }
+    if p != 0 {
+        let _ = TcpStream::connect(("127.0.0.1", p));
+    }
 }
 
-fn accept_loop(listener: std::net::TcpListener) {
-    while RUNNING.load(Ordering::SeqCst) {
+fn accept_loop(listener: std::net::TcpListener, my_epoch: u64) {
+    while RUNNING.load(Ordering::SeqCst) && EPOCH.load(Ordering::SeqCst) == my_epoch {
         match listener.accept() {
             Ok((stream, _)) => {
                 if !RUNNING.load(Ordering::SeqCst) {
                     break;
                 }
+                if ACTIVE.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    ACTIVE.fetch_sub(1, Ordering::SeqCst);
+                    let mut s = stream;
+                    write_simple(&mut s, 503, "Service Unavailable", "text/plain", &[], true);
+                    continue;
+                }
+                let guard = ActiveGuard;
                 let _ = std::thread::Builder::new()
                     .name("dextop-ohttp-client".to_string())
-                    .spawn(move || handle_client(stream));
+                    .spawn(move || {
+                        let _guard = guard;
+                        handle_client(stream);
+                    });
             }
             Err(_) => {
                 if !RUNNING.load(Ordering::SeqCst) {
@@ -167,11 +205,20 @@ fn read_chunked_relay(reader: &mut LineReader<TcpStream>) -> Result<Vec<u8>, ()>
             }
             break;
         }
-        if chunk_size < 0 || out.len() + chunk_size as usize > MAX_BODY_BYTES {
+        if chunk_size < 0 || (chunk_size as usize) > MAX_BODY_BYTES.saturating_sub(out.len()) {
             return Err(());
         }
-        let chunk = read_exact_relay(reader, chunk_size as usize)?;
-        out.extend_from_slice(&chunk);
+        let mut remaining = chunk_size as usize;
+        let mut scratch = [0u8; 4096];
+        while remaining > 0 {
+            let to_read = remaining.min(scratch.len());
+            let n = reader.read_exact_into(&mut scratch[..to_read]);
+            if n == 0 {
+                return Err(());
+            }
+            out.extend_from_slice(&scratch[..n]);
+            remaining -= n;
+        }
         // Trailing CRLF line after each chunk.
         let _ = reader.read_line();
     }
@@ -208,6 +255,10 @@ fn handle_client(stream: TcpStream) {
                 LineRead::Line(l) => {
                     if l.is_empty() {
                         break;
+                    }
+                    if header_lines.len() >= MAX_HEADERS {
+                        write_simple(&mut writer, 431, "Request Header Fields Too Large", "text/plain", &[], true);
+                        break 'conn;
                     }
                     header_lines.push(l);
                 }
@@ -272,7 +323,7 @@ fn handle_client(stream: TcpStream) {
                 CONNECT_TIMEOUT,
                 READ_TIMEOUT,
                 false,
-                0,
+                MAX_RESPONSE_BYTES,
             )
             .ok()
             .map(|r| {

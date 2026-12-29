@@ -603,9 +603,36 @@
       }
     });
     obs.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] });
-    window.addEventListener("yt-navigate-finish", checkSponsorBlockVideoChange);
+    const clearDomRefs = () => {
+      cachedChatEl = null;
+      cachedPlayerEl = null;
+      cachedVideoEl = null;
+    };
+    window.addEventListener("yt-navigate-finish", () => {
+      clearDomRefs();
+      checkSponsorBlockVideoChange();
+    });
     window.addEventListener("yt-page-data-updated", checkSponsorBlockVideoChange);
-    window.addEventListener("popstate", checkSponsorBlockVideoChange);
+    window.addEventListener("popstate", () => {
+      clearDomRefs();
+      checkSponsorBlockVideoChange();
+    });
+    window.addEventListener("pagehide", (ev) => {
+      clearDomRefs();
+      if (adSweepTimer !== null) {
+        clearTimeout(adSweepTimer);
+        adSweepTimer = null;
+      }
+      if (sbIntervalId !== null) {
+        clearInterval(sbIntervalId);
+        sbIntervalId = null;
+      }
+      if (!ev || !ev.persisted) {
+        try {
+          obs.disconnect();
+        } catch (e) {}
+      }
+    });
     document.addEventListener("loadedmetadata", renderSponsorBarMarkers, true);
     // Only poll SponsorBlock in the top frame when actively watching a video.
     let sbIntervalId = null;

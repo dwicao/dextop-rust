@@ -8,8 +8,11 @@
 //! LinkedHashSet insertion-order semantics of the Kotlin original are
 //! preserved with an ordered-set helper.
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::hash::Hasher;
+use std::sync::RwLock;
 
 pub const TYPE_SCRIPT: i64 = 1 << 0;
 pub const TYPE_IMAGE: i64 = 1 << 1;
@@ -48,60 +51,162 @@ const COMMON_NOISE_TOKENS: &[&str] = &[
 
 /// Bump whenever `CompiledSnapshot`'s serialized shape changes; cached
 /// blobs with any other version are treated as a miss.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 2;
 
+const MAX_SNAPSHOT_CACHE_BYTES: u64 = 24 * 1024 * 1024;
+
+#[inline]
+fn hash_str(s: &str) -> u64 {
+    let mut h = FxHasher::default();
+    h.write(s.as_bytes());
+    h.finish()
+}
+
+/// Contiguous single-copy string interner preserving insertion order.
+/// Eliminates the duplicate `Vec<String>` + `FxHashSet<String>` heap copies.
+#[derive(Default)]
+struct StringArena {
+    buf: String,
+    spans: Vec<(u32, u32)>,
+    index: FxHashMap<u64, u32>,
+    overflow: Vec<(u64, u32)>,
+}
+
+impl StringArena {
+    #[inline]
+    fn get(&self, id: u32) -> &str {
+        let (start, len) = self.spans[id as usize];
+        &self.buf[start as usize..(start + len) as usize]
+    }
+    #[inline]
+    fn find(&self, value: &str, h: u64) -> Option<u32> {
+        if let Some(&id) = self.index.get(&h) {
+            if self.get(id) == value {
+                return Some(id);
+            }
+            for &(oh, oid) in &self.overflow {
+                if oh == h && self.get(oid) == value {
+                    return Some(oid);
+                }
+            }
+        }
+        None
+    }
+    fn intern(&mut self, value: &str) -> (u32, bool) {
+        let h = hash_str(value);
+        if let Some(id) = self.find(value, h) {
+            return (id, false);
+        }
+        let start = self.buf.len() as u32;
+        self.buf.push_str(value);
+        let len = value.len() as u32;
+        let id = self.spans.len() as u32;
+        self.spans.push((start, len));
+        if self.index.contains_key(&h) {
+            self.overflow.push((h, id));
+        } else {
+            self.index.insert(h, id);
+        }
+        (id, true)
+    }
+    fn contains(&self, value: &str) -> bool {
+        self.find(value, hash_str(value)).is_some()
+    }
+    fn len(&self) -> usize {
+        self.spans.len()
+    }
+    fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+    fn iter(&self) -> impl Iterator<Item = &str> {
+        self.spans
+            .iter()
+            .map(|&(s, l)| &self.buf[s as usize..(s + l) as usize])
+    }
+    fn into_vec(self) -> Vec<String> {
+        self.spans
+            .into_iter()
+            .map(|(s, l)| self.buf[s as usize..(s + l) as usize].to_string())
+            .collect()
+    }
+    fn retain_excluding(&mut self, others: &StringArena) -> Vec<String> {
+        self.spans
+            .iter()
+            .filter_map(|&(s, l)| {
+                let slice = &self.buf[s as usize..(s + l) as usize];
+                if others.contains(slice) {
+                    None
+                } else {
+                    Some(slice.to_string())
+                }
+            })
+            .collect()
+    }
+}
+
+/// Ordered deduplicated set of strings backed by a single `StringArena`.
 #[derive(Default)]
 struct OrderedSet {
-    vec: Vec<String>,
-    set: FxHashSet<String>,
+    arena: StringArena,
 }
 
 impl OrderedSet {
     fn insert(&mut self, value: &str) -> bool {
-        // Check membership before allocating: duplicates (common in
-        // filter lists) used to pay for two throwaway Strings.
-        if self.set.contains(value) {
-            return false;
-        }
-        let owned = value.to_string();
-        self.set.insert(owned.clone());
-        self.vec.push(owned);
-        true
+        self.arena.intern(value).1
     }
     fn contains(&self, value: &str) -> bool {
-        self.set.contains(value)
-    }
-    fn remove_all(&mut self, others: &OrderedSet) {
-        if others.vec.is_empty() {
-            return;
-        }
-        self.vec.retain(|v| !others.set.contains(v));
-        self.set = self.vec.iter().cloned().collect();
+        self.arena.contains(value)
     }
     fn len(&self) -> usize {
-        self.vec.len()
+        self.arena.len()
     }
-    fn iter(&self) -> impl Iterator<Item = &String> {
-        self.vec.iter()
+    fn is_empty(&self) -> bool {
+        self.arena.is_empty()
+    }
+    fn iter(&self) -> impl Iterator<Item = &str> {
+        self.arena.iter()
+    }
+    fn into_vec(self) -> Vec<String> {
+        self.arena.into_vec()
+    }
+    fn into_vec_excluding(mut self, others: &OrderedSet) -> Vec<String> {
+        if others.is_empty() {
+            return self.arena.into_vec();
+        }
+        self.arena.retain_excluding(&others.arena)
     }
 }
 
-/// Domain -> ordered selector set, preserving first-encounter domain order.
+/// Domain -> ordered selector set, preserving first-encounter domain order
+/// without duplicating domain key strings.
 #[derive(Default)]
 struct DomainMap {
     entries: Vec<(String, OrderedSet)>,
-    index: FxHashMap<String, usize>,
+    index: FxHashMap<u64, u32>,
+    overflow: Vec<(u64, u32)>,
 }
 
 impl DomainMap {
     fn get_or_insert(&mut self, domain: &str) -> &mut OrderedSet {
-        if let Some(&idx) = self.index.get(domain) {
-            return &mut self.entries[idx].1;
+        let h = hash_str(domain);
+        if let Some(&idx) = self.index.get(&h) {
+            if self.entries[idx as usize].0 == domain {
+                return &mut self.entries[idx as usize].1;
+            }
+            for &(oh, oidx) in &self.overflow {
+                if oh == h && self.entries[oidx as usize].0 == domain {
+                    return &mut self.entries[oidx as usize].1;
+                }
+            }
+            let new_idx = self.entries.len() as u32;
+            self.overflow.push((h, new_idx));
+            self.entries.push((domain.to_string(), OrderedSet::default()));
+            return &mut self.entries[new_idx as usize].1;
         }
-        let idx = self.entries.len();
-        self.index.insert(domain.to_string(), idx);
+        let idx = self.entries.len() as u32;
+        self.index.insert(h, idx);
         self.entries.push((domain.to_string(), OrderedSet::default()));
-        &mut self.entries[idx].1
+        &mut self.entries[idx as usize].1
     }
 }
 
@@ -116,9 +221,6 @@ pub struct CompiledSnapshot {
     pub specific_exceptions_by_domain: Vec<(String, Vec<String>)>,
     pub excluded_rules_by_domain: Vec<(String, Vec<String>)>,
     pub global_cosmetic_exceptions: Vec<String>,
-    /// Per-domain pre-joined cosmetic CSS (same rendering the Kotlin
-    /// `buildChunkedCosmeticCss` produced from `specific_rules_by_domain`).
-    pub specific_css_by_domain: Vec<(String, String)>,
     pub format_version: u32,
     /// Accepted network entries before badfilter/dedup passes.
     pub raw_network_rules: i64,
@@ -139,17 +241,15 @@ struct ParsedNetworkOptionsOwned {
     supported: bool,
 }
 
-/// One accepted network rule collected by the parse loop. The multi-pass
-/// optimization pipeline (badfilter resolution, exact dedup, host
-/// subsumption) operates on this list before anything is emitted into
-/// the TSV buckets.
+/// One accepted network rule collected by the parse loop. `suffix_id` points
+/// into the shared `StringArena` (90%+ of rules share ~10–50 option suffixes).
 struct NetEntry {
     pattern: String,
     host: String,
     kind: NetKind,
     is_regex: bool,
     candidates: Vec<String>,
-    suffix: String,
+    suffix_id: u32,
     exc: bool,
     imp: bool,
     badfilter: bool,
@@ -166,14 +266,12 @@ enum NetKind {
     General,
 }
 
-/// One `@TK` bucket entry collected during parsing. The bucket key token
-/// is chosen only after all rules are seen (rarest-token selection), so
-/// entries carry every candidate literal token extracted from the pattern.
+/// One `@TK` bucket entry collected during parsing.
 struct TkEntry {
     pattern: String,
     is_regex: bool,
     candidates: Vec<String>,
-    opts_suffix: String,
+    suffix_id: u32,
 }
 
 pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> CompiledSnapshot {
@@ -182,6 +280,7 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
     let mut h3_hosts = OrderedSet::default();
     let mut hx_hosts = OrderedSet::default();
     let mut entries: Vec<NetEntry> = Vec::new();
+    let mut suffix_arena = StringArena::default();
 
     let mut generic_cosmetic = OrderedSet::default();
     let mut global_cosmetic_exc = OrderedSet::default();
@@ -189,6 +288,8 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
     let mut specific_exceptions = DomainMap::default();
     let mut excluded_rules = DomainMap::default();
     let mut specific_cosmetic_count: i64 = 0;
+    let mut has_badfilter = false;
+    let mut opts_suffix_buf = String::with_capacity(64);
 
     for (_id, raw_text) in sources {
         if raw_text.trim().is_empty() {
@@ -273,23 +374,55 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
                 continue;
             }
 
-            let opts = parse_network_options(&raw_opts);
+            let opts = parse_network_options(raw_opts);
             if !opts.supported {
                 continue;
             }
+            if opts.badfilter {
+                has_badfilter = true;
+            }
 
-            let exc_flag = if is_exception { "1" } else { "0" };
-            let imp_flag = if opts.important { "1" } else { "0" };
+            let exc_flag = if is_exception { '1' } else { '0' };
+            let imp_flag = if opts.important { '1' } else { '0' };
             let has_domains = !opts.domain_include.is_empty() || !opts.domain_exclude.is_empty();
 
-            let opts_suffix = format!(
-                "{exc_flag}\t{imp_flag}\t{}\t{}\t{}\t{}\t{}",
-                opts.third_party,
-                opts.type_include_mask,
-                opts.type_exclude_mask,
-                opts.domain_include,
-                opts.domain_exclude
-            );
+            {
+                use std::fmt::Write as _;
+                opts_suffix_buf.clear();
+                let _ = write!(
+                    opts_suffix_buf,
+                    "{exc_flag}\t{imp_flag}\t{}\t{}\t{}\t{}\t{}",
+                    opts.third_party,
+                    opts.type_include_mask,
+                    opts.type_exclude_mask,
+                    opts.domain_include,
+                    opts.domain_exclude
+                );
+            }
+            let (suffix_id, _) = suffix_arena.intern(&opts_suffix_buf);
+
+            let is_regex = raw_pattern.len() > 2 && raw_pattern.starts_with('/') && raw_pattern.ends_with('/');
+            if is_regex {
+                let regex_body = &raw_pattern[1..raw_pattern.len() - 1];
+                if !regex_body.contains('\t') && !regex_body.contains('\n') {
+                    entries.push(NetEntry {
+                        pattern: regex_body.to_string(),
+                        host: String::new(),
+                        kind: NetKind::General,
+                        is_regex: true,
+                        candidates: Vec::new(),
+                        suffix_id,
+                        exc: is_exception,
+                        imp: opts.important,
+                        badfilter: opts.badfilter,
+                        third_party: opts.third_party,
+                        type_inc: opts.type_include_mask,
+                        type_exc: opts.type_exclude_mask,
+                        has_domains,
+                    });
+                }
+                continue;
+            }
 
             let lower_pattern = fold_wildcards(&raw_pattern.to_lowercase());
             if let Some(after_anchor) = lower_pattern.strip_prefix("||") {
@@ -300,9 +433,10 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
                 };
                 if !host_candidate.is_empty() && is_simple_host(host_candidate) {
                     let is_pure_host = remainder.is_empty() || remainder == "^" || remainder == "^*";
+                    let host = host_candidate.to_string();
                     entries.push(NetEntry {
-                        pattern: lower_pattern.clone(),
-                        host: host_candidate.to_string(),
+                        pattern: if is_pure_host { String::new() } else { lower_pattern },
+                        host,
                         kind: if is_pure_host {
                             NetKind::PureHost
                         } else {
@@ -310,7 +444,7 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
                         },
                         is_regex: false,
                         candidates: Vec::new(),
-                        suffix: opts_suffix.clone(),
+                        suffix_id,
                         exc: is_exception,
                         imp: opts.important,
                         badfilter: opts.badfilter,
@@ -323,122 +457,105 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
                 }
             }
 
-            let is_regex = raw_pattern.len() > 2 && raw_pattern.starts_with('/') && raw_pattern.ends_with('/');
-            if is_regex {
-                let regex_body = &raw_pattern[1..raw_pattern.len() - 1];
-                if !regex_body.contains('\t') && !regex_body.contains('\n') {
-                    // Regex rules keep the empty bucket key (JS fallback
-                    // scan): a literal token from the regex source is not
-                    // guaranteed to appear in every matching URL.
-                    entries.push(NetEntry {
-                        pattern: regex_body.to_string(),
-                        host: String::new(),
-                        kind: NetKind::General,
-                        is_regex: true,
-                        candidates: Vec::new(),
-                        suffix: opts_suffix.clone(),
-                        exc: is_exception,
-                        imp: opts.important,
-                        badfilter: opts.badfilter,
-                        third_party: opts.third_party,
-                        type_inc: opts.type_include_mask,
-                        type_exc: opts.type_exclude_mask,
-                        has_domains,
-                    });
-                }
-            } else {
-                entries.push(NetEntry {
-                    pattern: lower_pattern.clone(),
-                    host: String::new(),
-                    kind: NetKind::General,
-                    is_regex: false,
-                    candidates: extract_tokens(&lower_pattern),
-                    suffix: opts_suffix.clone(),
-                    exc: is_exception,
-                    imp: opts.important,
-                    badfilter: opts.badfilter,
-                    third_party: opts.third_party,
-                    type_inc: opts.type_include_mask,
-                    type_exc: opts.type_exclude_mask,
-                    has_domains,
-                });
-            }
+            let candidates = extract_tokens(&lower_pattern);
+            entries.push(NetEntry {
+                pattern: lower_pattern,
+                host: String::new(),
+                kind: NetKind::General,
+                is_regex: false,
+                candidates,
+                suffix_id,
+                exc: is_exception,
+                imp: opts.important,
+                badfilter: opts.badfilter,
+                third_party: opts.third_party,
+                type_inc: opts.type_include_mask,
+                type_exc: opts.type_exclude_mask,
+                has_domains,
+            });
         }
     }
 
     let raw_network_rules = entries.len() as i64;
 
-    // Pass 3: $badfilter resolution. A carrier disables the entry with
-    // the identical canonical key (exception flag + pattern + options
-    // suffix, which is already canonical via bitmasks and sorted domain
-    // lists); carriers themselves never reach the snapshot.
-    let entry_key = |e: &NetEntry| -> String {
-        format!(
-            "{}\t{}\t{}",
-            if e.exc { "1" } else { "0" },
-            e.pattern,
-            e.suffix
-        )
-    };
-    let badfilter_keys: FxHashSet<String> = entries
-        .iter()
-        .filter(|e| e.badfilter)
-        .map(&entry_key)
-        .collect();
-    let entries: Vec<NetEntry> = entries
-        .into_iter()
-        .filter(|e| !e.badfilter && !badfilter_keys.contains(&entry_key(e)))
-        .collect();
+    // Pass 3: $badfilter resolution (in-place retain; skipped entirely if no carriers exist).
+    if has_badfilter {
+        let badfilter_keys: FxHashSet<(bool, u32, String)> = entries
+            .iter()
+            .filter(|e| e.badfilter)
+            .map(|e| {
+                let key_pat = if e.kind == NetKind::PureHost {
+                    format!("||{}", e.host)
+                } else {
+                    e.pattern.clone()
+                };
+                (e.exc, e.suffix_id, key_pat)
+            })
+            .collect();
+        entries.retain(|e| {
+            if e.badfilter {
+                return false;
+            }
+            let key_pat = if e.kind == NetKind::PureHost {
+                Cow::Owned(format!("||{}", e.host))
+            } else {
+                Cow::Borrowed(e.pattern.as_str())
+            };
+            !badfilter_keys.contains(&(e.exc, e.suffix_id, key_pat.into_owned()))
+        });
+    }
 
-    // Pass 6 (narrow): drop host-path entries already covered by an
-    // unconditional pure-host block (same host or a subdomain). Guards:
-    // the subsumed entry must be a plain block with no options at all,
-    // and the covering host rule must be unconditional.
-    let h1_set: FxHashSet<String> = entries
-        .iter()
-        .filter(|e| {
-            e.kind == NetKind::PureHost
-                && !e.exc
-                && e.third_party == -1
-                && !e.imp
-                && e.type_inc == 0
-                && e.type_exc == 0
-                && !e.has_domains
-        })
-        .map(|e| e.host.clone())
-        .collect();
-    let covered_by_h1 = |host: &str| -> bool {
-        let mut cand = host;
-        loop {
-            if h1_set.contains(cand) {
-                return true;
-            }
-            match cand.find('.') {
-                Some(i) => cand = &cand[i + 1..],
-                None => return false,
-            }
+    // Pass 6 (narrow): drop host-path entries covered by an unconditional pure-host block.
+    // Hash only into an arena-free FxHashSet of &str? Build String keys only for pure H1,
+    // filter in-place via retain(), and immediately drop h1_set.
+    {
+        let h1_set: FxHashSet<String> = entries
+            .iter()
+            .filter(|e| {
+                e.kind == NetKind::PureHost
+                    && !e.exc
+                    && e.third_party == -1
+                    && !e.imp
+                    && e.type_inc == 0
+                    && e.type_exc == 0
+                    && !e.has_domains
+            })
+            .map(|e| e.host.clone())
+            .collect();
+        if !h1_set.is_empty() {
+            entries.retain(|e| {
+                if !(e.kind == NetKind::HostPath
+                    && !e.exc
+                    && !e.imp
+                    && e.third_party == -1
+                    && e.type_inc == 0
+                    && e.type_exc == 0
+                    && !e.has_domains)
+                {
+                    return true;
+                }
+                let mut cand = e.host.as_str();
+                loop {
+                    if h1_set.contains(cand) {
+                        return false;
+                    }
+                    match cand.find('.') {
+                        Some(i) => cand = &cand[i + 1..],
+                        None => return true,
+                    }
+                }
+            });
         }
-    };
-    let entries: Vec<NetEntry> = entries
-        .into_iter()
-        .filter(|e| {
-            !(e.kind == NetKind::HostPath
-                && !e.exc
-                && !e.imp
-                && e.third_party == -1
-                && e.type_inc == 0
-                && e.type_exc == 0
-                && !e.has_domains
-                && covered_by_h1(&e.host))
-        })
-        .collect();
+    }
 
-    // Emission into buckets, with Pass 4 exact dedup for HO/HP lines.
+    // Consume `entries` by value so NetEntry heap memory frees as we emit into buckets.
     let mut ho_lines: Vec<String> = Vec::new();
     let mut hp_lines: Vec<String> = Vec::new();
     let mut tk_entries: Vec<TkEntry> = Vec::new();
     let mut seen_lines: FxHashSet<String> = FxHashSet::default();
-    for e in &entries {
+    let mut seen_tk: FxHashSet<(String, bool, u32)> = FxHashSet::default();
+    for e in entries {
+        let suffix = suffix_arena.get(e.suffix_id);
         match e.kind {
             NetKind::PureHost => {
                 let complex = e.imp || e.type_inc != 0 || e.type_exc != 0 || e.has_domains;
@@ -449,52 +566,52 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
                 } else if !complex && !e.exc && e.third_party == 1 {
                     h3_hosts.insert(&e.host);
                 } else {
-                    let line = format!("{}\t{}", e.host, e.suffix);
+                    let line = format!("{}\t{suffix}", e.host);
                     if seen_lines.insert(line.clone()) {
                         ho_lines.push(line);
                     }
                 }
             }
             NetKind::HostPath => {
-                let line = format!("{}\t{}\t{}", e.host, sanitize_tsv(&e.pattern), e.suffix);
+                let pat = sanitize_tsv(&e.pattern);
+                let line = format!("{}\t{pat}\t{suffix}", e.host);
                 if seen_lines.insert(line.clone()) {
                     hp_lines.push(line);
                 }
             }
             NetKind::General => {
-                tk_entries.push(TkEntry {
-                    pattern: e.pattern.clone(),
-                    is_regex: e.is_regex,
-                    candidates: e.candidates.clone(),
-                    opts_suffix: e.suffix.clone(),
-                });
+                // Pass 4: exact dedup inline while consuming entries.
+                let key = (e.pattern, e.is_regex, e.suffix_id);
+                if seen_tk.insert(key.clone()) {
+                    tk_entries.push(TkEntry {
+                        pattern: key.0,
+                        is_regex: key.1,
+                        candidates: e.candidates,
+                        suffix_id: key.2,
+                    });
+                }
             }
         }
     }
-    // Pass 4: exact dedup for token-bucket entries.
-    let mut seen_tk: FxHashSet<(String, bool, String)> = FxHashSet::default();
-    tk_entries.retain(|t| seen_tk.insert((t.pattern.clone(), t.is_regex, t.opts_suffix.clone())));
+    drop(seen_lines);
+    drop(seen_tk);
 
-    // Rarest-token bucket keys for @TK: count each candidate token once
-    // per rule, then key every rule by its least frequent candidate
-    // (ties: longest token, then lexicographic) so JS token lookup only
-    // surfaces a handful of candidates per request URL.
+    // Rarest-token bucket keys for @TK.
     let mut token_freq: FxHashMap<&str, u32> = FxHashMap::default();
     for entry in &tk_entries {
         for tok in &entry.candidates {
             *token_freq.entry(tok.as_str()).or_insert(0) += 1;
         }
     }
+    let tk_count = tk_entries.len() as i64;
     let mut tk_lines: Vec<String> = Vec::with_capacity(tk_entries.len());
     let mut fallback_count: i64 = 0;
     let mut plain_fallback_count: i64 = 0;
     for entry in &tk_entries {
+        let suffix = suffix_arena.get(entry.suffix_id);
         if entry.is_regex {
             fallback_count += 1;
-            tk_lines.push(format!(
-                "\t{}\t1\t{}",
-                entry.pattern, entry.opts_suffix
-            ));
+            tk_lines.push(format!("\t{}\t1\t{suffix}", entry.pattern));
             continue;
         }
         let token = entry
@@ -513,83 +630,103 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
             fallback_count += 1;
             plain_fallback_count += 1;
         }
-        tk_lines.push(format!(
-            "{token}\t{}\t0\t{}",
-            sanitize_tsv(&entry.pattern),
-            entry.opts_suffix
-        ));
+        let pat = sanitize_tsv(&entry.pattern);
+        tk_lines.push(format!("{token}\t{pat}\t0\t{suffix}"));
     }
+    drop(token_freq);
+    drop(tk_entries);
+    drop(suffix_arena);
 
-    if !global_cosmetic_exc.vec.is_empty() {
-        generic_cosmetic.remove_all(&global_cosmetic_exc);
-    }
+    let generic_vec = generic_cosmetic.into_vec_excluding(&global_cosmetic_exc);
+    let generic_cosmetic_count = generic_vec.len() as i64;
+    let mut generic_selectors_text = generic_vec.join("\n");
+    generic_selectors_text.shrink_to_fit();
+    drop(generic_vec);
 
-    let mut network = String::new();
+    let h1_count = h1_hosts.len() as i64;
+    let hx_count = hx_hosts.len() as i64;
+    let ho_count = ho_lines.len() as i64;
+    let hp_count = hp_lines.len() as i64;
+    let est_net_bytes = h1_hosts.arena.buf.len()
+        + h3_hosts.arena.buf.len()
+        + hx_hosts.arena.buf.len()
+        + ho_lines.iter().map(|s| s.len() + 1).sum::<usize>()
+        + hp_lines.iter().map(|s| s.len() + 1).sum::<usize>()
+        + tk_lines.iter().map(|s| s.len() + 1).sum::<usize>()
+        + 64;
+    let mut network = String::with_capacity(est_net_bytes);
     network.push_str("@H1\n");
     for h in h1_hosts.iter() {
         network.push_str(h);
         network.push('\n');
     }
     network.push_str("@H3\n");
+    let mut h3_emitted: i64 = 0;
     for h in h3_hosts.iter() {
         if !h1_hosts.contains(h) {
             network.push_str(h);
             network.push('\n');
+            h3_emitted += 1;
         }
     }
+    drop(h1_hosts);
+    drop(h3_hosts);
     network.push_str("@HX\n");
     for h in hx_hosts.iter() {
         network.push_str(h);
         network.push('\n');
     }
+    drop(hx_hosts);
     network.push_str("@HO\n");
-    for l in &ho_lines {
-        network.push_str(l);
+    for l in ho_lines {
+        network.push_str(&l);
         network.push('\n');
     }
     network.push_str("@HP\n");
-    for l in &hp_lines {
-        network.push_str(l);
+    for l in hp_lines {
+        network.push_str(&l);
         network.push('\n');
     }
     network.push_str("@TK\n");
-    for l in &tk_lines {
-        network.push_str(l);
+    for l in tk_lines {
+        network.push_str(&l);
         network.push('\n');
     }
+    network.shrink_to_fit();
 
     let to_pairs = |map: DomainMap| -> Vec<(String, Vec<String>)> {
-        map.entries
+        let mut out: Vec<(String, Vec<String>)> = map
+            .entries
             .into_iter()
-            .map(|(d, set)| (d, set.vec))
-            .collect()
+            .map(|(mut d, set)| {
+                d.shrink_to_fit();
+                let mut v = set.into_vec();
+                v.shrink_to_fit();
+                (d, v)
+            })
+            .collect();
+        out.shrink_to_fit();
+        out
     };
 
-    let specific_pairs = to_pairs(specific_rules);
-    let specific_css_by_domain: Vec<(String, String)> = specific_pairs
-        .iter()
-        .map(|(domain, selectors)| (domain.clone(), build_cosmetic_css(selectors)))
-        .collect();
+    let specific_rules_by_domain = to_pairs(specific_rules);
+    let specific_exceptions_by_domain = to_pairs(specific_exceptions);
+    let excluded_rules_by_domain = to_pairs(excluded_rules);
+    let mut global_cosmetic_exceptions = global_cosmetic_exc.into_vec();
+    global_cosmetic_exceptions.shrink_to_fit();
 
-    let h3_emitted = h3_hosts.iter().filter(|h| !h1_hosts.contains(h)).count() as i64;
-    let network_rule_count = h1_hosts.len() as i64
-        + hx_hosts.len() as i64
-        + h3_emitted
-        + ho_lines.len() as i64
-        + hp_lines.len() as i64
-        + tk_entries.len() as i64;
+    let network_rule_count = h1_count + hx_count + h3_emitted + ho_count + hp_count + tk_count;
 
     CompiledSnapshot {
         compiled_network_tsv: network,
-        generic_selectors_text: generic_cosmetic.vec.join("\n"),
+        generic_selectors_text,
         network_rule_count,
-        generic_cosmetic_count: generic_cosmetic.len() as i64,
+        generic_cosmetic_count,
         specific_cosmetic_count,
-        specific_rules_by_domain: specific_pairs,
-        specific_exceptions_by_domain: to_pairs(specific_exceptions),
-        excluded_rules_by_domain: to_pairs(excluded_rules),
-        global_cosmetic_exceptions: global_cosmetic_exc.vec,
-        specific_css_by_domain,
+        specific_rules_by_domain,
+        specific_exceptions_by_domain,
+        excluded_rules_by_domain,
+        global_cosmetic_exceptions,
         format_version: SNAPSHOT_FORMAT_VERSION,
         raw_network_rules,
         fallback_count,
@@ -615,36 +752,39 @@ fn is_valid_standard_css_selector(selector: &str) -> bool {
 }
 
 fn is_non_standard_cosmetic(selector: &str) -> bool {
-    // Regex (ignore case):
-    // :-(?:abp|ext)-|:has-text\(|:xpath\(|:matches-(?:css|path)\(|:style\(|:upward\(|:remove\(|:min-text-length\(|^\+js\(
-    let lower = selector.to_lowercase();
-    const NEEDLES: &[&str] = &[
-        ":-abp-",
-        ":-ext-",
-        ":has-text(",
-        ":xpath(",
-        ":matches-css(",
-        ":matches-path(",
-        ":style(",
-        ":upward(",
-        ":remove(",
-        ":min-text-length(",
+    const NEEDLES: &[&[u8]] = &[
+        b":-abp-",
+        b":-ext-",
+        b":has-text(",
+        b":xpath(",
+        b":matches-css(",
+        b":matches-path(",
+        b":style(",
+        b":upward(",
+        b":remove(",
+        b":min-text-length(",
     ];
-    if NEEDLES.iter().any(|n| lower.contains(n)) {
+    let bytes = selector.as_bytes();
+    if bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"+js(") {
         return true;
     }
-    lower.starts_with("+js(")
+    NEEDLES.iter().any(|needle| {
+        bytes.len() >= needle.len()
+            && bytes
+                .windows(needle.len())
+                .any(|w| w.eq_ignore_ascii_case(needle))
+    })
 }
 
 fn normalize_rule_domain(raw: &str) -> String {
-    let trimmed = raw.trim().to_lowercase().trim_end_matches('.').to_string();
+    let trimmed = raw.trim().trim_end_matches('.');
     if trimmed.is_empty() || trimmed.contains(' ') || !trimmed.contains('.') {
         return String::new();
     }
-    trimmed
+    trimmed.to_lowercase()
 }
 
-fn split_pattern_and_options(body: &str) -> (String, String) {
+fn split_pattern_and_options(body: &str) -> (&str, &str) {
     if body.starts_with('/') {
         if let Some(last_slash) = body.rfind('/') {
             if last_slash > 0 {
@@ -652,21 +792,18 @@ fn split_pattern_and_options(body: &str) -> (String, String) {
                 match after_slash.find('$') {
                     Some(dollar_idx) => {
                         return (
-                            body[..last_slash + 1 + dollar_idx].to_string(),
-                            after_slash[dollar_idx + 1..].to_string(),
+                            &body[..last_slash + 1 + dollar_idx],
+                            &after_slash[dollar_idx + 1..],
                         );
                     }
-                    None => return (body.to_string(), String::new()),
+                    None => return (body, ""),
                 }
             }
         }
     }
     match body.rfind('$') {
-        Some(dollar_idx) if dollar_idx > 0 => (
-            body[..dollar_idx].to_string(),
-            body[dollar_idx + 1..].to_string(),
-        ),
-        _ => (body.to_string(), String::new()),
+        Some(dollar_idx) if dollar_idx > 0 => (&body[..dollar_idx], &body[dollar_idx + 1..]),
+        _ => (body, ""),
     }
 }
 
@@ -892,25 +1029,26 @@ pub fn domain_candidates(host: &str) -> Vec<String> {
     result
 }
 
-/// Joins selectors into chunked cosmetic CSS (same rule template used across Rust & Kotlin).
+/// Joins selectors into chunked cosmetic CSS without allocating intermediate `batch.join` strings.
 pub fn build_chunked_cosmetic_css(selectors: &[String], chunk_size: usize) -> String {
     const RULE_SUFFIX: &str = " {\n  display: none !important;\n  visibility: hidden !important;\n  height: 0 !important;\n  min-height: 0 !important;\n  pointer-events: none !important;\n}\n";
     if selectors.is_empty() {
         return String::new();
     }
     let size = chunk_size.max(1);
-    let mut out = String::with_capacity(selectors.len() * 24);
+    let est = selectors.iter().map(|s| s.len() + 2).sum::<usize>()
+        + selectors.len().div_ceil(size) * RULE_SUFFIX.len();
+    let mut out = String::with_capacity(est);
     for batch in selectors.chunks(size) {
-        out.push_str(&batch.join(",\n"));
+        for (i, sel) in batch.iter().enumerate() {
+            if i > 0 {
+                out.push_str(",\n");
+            }
+            out.push_str(sel);
+        }
         out.push_str(RULE_SUFFIX);
     }
     out
-}
-
-/// Joins selectors into cosmetic CSS exactly like the Kotlin
-/// `buildChunkedCosmeticCss` (batches of 150, same rule template).
-fn build_cosmetic_css(selectors: &[String]) -> String {
-    build_chunked_cosmetic_css(selectors, 150)
 }
 
 fn snapshot_cache_name(revision: &str) -> Option<String> {
@@ -920,32 +1058,298 @@ fn snapshot_cache_name(revision: &str) -> Option<String> {
     Some(format!("abpcache_{revision}"))
 }
 
-/// Persists a compiled snapshot (postcard blob) in the Rust store under
-/// the compile revision's fingerprint so cold starts can skip re-parsing
-/// every filter list. Best-effort: any failure just recompiles next time.
+/// Persists a compiled snapshot (postcard blob) in the Rust store and prunes
+/// older `abpcache_*` revisions so disk usage never grows unboundedly.
 pub fn save_snapshot_cache(revision: &str, snapshot: &CompiledSnapshot) {
     let Some(name) = snapshot_cache_name(revision) else {
         return;
     };
     if let Ok(bytes) = postcard::to_allocvec(snapshot) {
-        let _ = crate::store::bytes_write(&name, &bytes);
+        if crate::store::bytes_write(&name, &bytes).unwrap_or(false) {
+            if let Ok(entries) = crate::store::list_prefix("abpcache_") {
+                for entry in entries {
+                    if entry != name {
+                        let _ = crate::store::delete(&entry);
+                    }
+                }
+            }
+        }
     }
 }
 
-/// Loads a cached snapshot for `revision`; None on miss or corrupt blob.
+/// Loads a cached snapshot for `revision`; None on miss, oversize, or corrupt blob.
 pub fn load_snapshot_cache(revision: &str) -> Option<CompiledSnapshot> {
     let name = snapshot_cache_name(revision)?;
-    let bytes = crate::store::bytes_read(&name).ok()??;
-    let snapshot: CompiledSnapshot = postcard::from_bytes(&bytes).ok()?;
+    let bytes = crate::store::bytes_read_capped(&name, MAX_SNAPSHOT_CACHE_BYTES).ok()??;
+    let mut snapshot: CompiledSnapshot = postcard::from_bytes(&bytes).ok()?;
     if snapshot.format_version != SNAPSHOT_FORMAT_VERSION {
         return None;
     }
+    snapshot.compiled_network_tsv.shrink_to_fit();
+    snapshot.generic_selectors_text.shrink_to_fit();
+    snapshot.specific_rules_by_domain.shrink_to_fit();
+    snapshot.specific_exceptions_by_domain.shrink_to_fit();
+    snapshot.excluded_rules_by_domain.shrink_to_fit();
+    snapshot.global_cosmetic_exceptions.shrink_to_fit();
     Some(snapshot)
+}
+
+// --- Process-wide held snapshot (eliminates Kotlin JVM duplicate copy) -------
+
+pub struct HeldMeta {
+    pub revision: String,
+    pub network_rule_count: i64,
+    pub generic_cosmetic_count: i64,
+    pub specific_cosmetic_count: i64,
+    pub format_version: u32,
+    pub raw_network_rules: i64,
+    pub fallback_count: i64,
+    pub plain_fallback_count: i64,
+}
+
+struct HeldSnapshot {
+    revision: String,
+    compiled_network_tsv: String,
+    generic_selectors_text: String,
+    network_rule_count: i64,
+    generic_cosmetic_count: i64,
+    specific_cosmetic_count: i64,
+    format_version: u32,
+    raw_network_rules: i64,
+    fallback_count: i64,
+    plain_fallback_count: i64,
+    /// Sorted by domain for O(log N) binary lookup with zero HashMap bucket overhead.
+    specific_rules: Vec<(String, Vec<String>)>,
+    specific_exceptions: Vec<(String, Vec<String>)>,
+    excluded_rules: Vec<(String, Vec<String>)>,
+    global_exceptions: Vec<String>,
+}
+
+impl HeldSnapshot {
+    fn from_compiled(revision: String, mut s: CompiledSnapshot) -> Self {
+        s.specific_rules_by_domain.sort_by(|a, b| a.0.cmp(&b.0));
+        s.specific_exceptions_by_domain.sort_by(|a, b| a.0.cmp(&b.0));
+        s.excluded_rules_by_domain.sort_by(|a, b| a.0.cmp(&b.0));
+        Self {
+            revision,
+            compiled_network_tsv: s.compiled_network_tsv,
+            generic_selectors_text: s.generic_selectors_text,
+            network_rule_count: s.network_rule_count,
+            generic_cosmetic_count: s.generic_cosmetic_count,
+            specific_cosmetic_count: s.specific_cosmetic_count,
+            format_version: s.format_version,
+            raw_network_rules: s.raw_network_rules,
+            fallback_count: s.fallback_count,
+            plain_fallback_count: s.plain_fallback_count,
+            specific_rules: s.specific_rules_by_domain,
+            specific_exceptions: s.specific_exceptions_by_domain,
+            excluded_rules: s.excluded_rules_by_domain,
+            global_exceptions: s.global_cosmetic_exceptions,
+        }
+    }
+
+    fn meta(&self) -> HeldMeta {
+        HeldMeta {
+            revision: self.revision.clone(),
+            network_rule_count: self.network_rule_count,
+            generic_cosmetic_count: self.generic_cosmetic_count,
+            specific_cosmetic_count: self.specific_cosmetic_count,
+            format_version: self.format_version,
+            raw_network_rules: self.raw_network_rules,
+            fallback_count: self.fallback_count,
+            plain_fallback_count: self.plain_fallback_count,
+        }
+    }
+
+    fn lookup_domain<'a>(sorted: &'a [(String, Vec<String>)], domain: &str) -> Option<&'a [String]> {
+        sorted
+            .binary_search_by(|(d, _)| d.as_str().cmp(domain))
+            .ok()
+            .map(|idx| sorted[idx].1.as_slice())
+    }
+
+    fn resolve_site_cosmetic(&self, raw_host: &str) -> (String, Vec<String>) {
+        let Some(host) = crate::adblock::normalize_host(Some(raw_host)) else {
+            return (String::new(), Vec::new());
+        };
+        let candidates = domain_candidates(&host);
+        let mut included: Vec<String> = Vec::new();
+        let mut included_set: FxHashSet<String> = FxHashSet::default();
+        let mut excluded: Vec<String> = self.global_exceptions.clone();
+        let mut excluded_set: FxHashSet<String> = excluded.iter().cloned().collect();
+
+        for key in &candidates {
+            if let Some(sels) = Self::lookup_domain(&self.specific_rules, key) {
+                for sel in sels {
+                    if included_set.insert(sel.clone()) {
+                        included.push(sel.clone());
+                    }
+                }
+            }
+            if let Some(sels) = Self::lookup_domain(&self.specific_exceptions, key) {
+                for sel in sels {
+                    if excluded_set.insert(sel.clone()) {
+                        excluded.push(sel.clone());
+                    }
+                }
+            }
+            if let Some(sels) = Self::lookup_domain(&self.excluded_rules, key) {
+                for sel in sels {
+                    if excluded_set.insert(sel.clone()) {
+                        excluded.push(sel.clone());
+                    }
+                }
+            }
+        }
+        if !excluded_set.is_empty() {
+            included.retain(|s| !excluded_set.contains(s));
+        }
+        let css = build_chunked_cosmetic_css(&included, 150);
+        (css, excluded)
+    }
+
+    fn excluded_generic_domains(&self) -> Vec<String> {
+        let mut seen: FxHashSet<&str> = FxHashSet::default();
+        let mut out: Vec<String> = Vec::new();
+        for (d, _) in self.specific_exceptions.iter().chain(self.excluded_rules.iter()) {
+            if seen.insert(d.as_str()) {
+                out.push(d.clone());
+            }
+        }
+        out
+    }
+}
+
+static HELD_SNAPSHOT: RwLock<Option<HeldSnapshot>> = RwLock::new(None);
+
+pub fn hold_snapshot(revision: &str, snapshot: CompiledSnapshot) -> HeldMeta {
+    let held = HeldSnapshot::from_compiled(revision.to_string(), snapshot);
+    let meta = held.meta();
+    if let Ok(mut g) = HELD_SNAPSHOT.write() {
+        *g = Some(held);
+    }
+    meta
+}
+
+pub fn load_and_hold(revision: &str) -> Option<HeldMeta> {
+    if revision.is_empty() {
+        return None;
+    }
+    if let Ok(g) = HELD_SNAPSHOT.read() {
+        if let Some(h) = g.as_ref() {
+            if h.revision == revision {
+                return Some(h.meta());
+            }
+        }
+    }
+    let compiled = load_snapshot_cache(revision)?;
+    Some(hold_snapshot(revision, compiled))
+}
+
+pub fn release_held() {
+    if let Ok(mut g) = HELD_SNAPSHOT.write() {
+        *g = None;
+    }
+}
+
+/// Slices the held TSV or generic selector string by UTF-16 code units so
+/// offsets match Kotlin/JS `String.length` cleanly.
+pub fn held_chunk(kind: &str, offset: usize, max_chars: usize) -> Option<(String, String, usize, usize, bool)> {
+    let g = HELD_SNAPSHOT.read().ok()?;
+    let h = g.as_ref()?;
+    let source = if kind == "css" {
+        h.generic_selectors_text.as_str()
+    } else {
+        h.compiled_network_tsv.as_str()
+    };
+    let step = max_chars.max(1024);
+    let (data, safe_offset, total_units, done) = if source.is_ascii() {
+        let total = source.len();
+        let start = offset.min(total);
+        let end = start.saturating_add(step).min(total);
+        (source[start..end].to_string(), start, total, end >= total)
+    } else {
+        let mut total = 0usize;
+        let mut start_byte = source.len();
+        let mut end_byte = source.len();
+        let mut found_start = false;
+        let mut found_end = false;
+        for (byte_idx, ch) in source.char_indices() {
+            if !found_start && total >= offset {
+                start_byte = byte_idx;
+                found_start = true;
+            }
+            if found_start && !found_end && total >= offset.saturating_add(step) {
+                end_byte = byte_idx;
+                found_end = true;
+            }
+            total += ch.len_utf16();
+        }
+        let safe_off = offset.min(total);
+        let slice = if found_start {
+            &source[start_byte..end_byte]
+        } else {
+            ""
+        };
+        (slice.to_string(), safe_off, total, !found_end)
+    };
+    Some((h.revision.clone(), data, safe_offset, total_units, done))
+}
+
+pub fn held_resolve_site_cosmetic(host: &str) -> (String, Vec<String>) {
+    if let Ok(g) = HELD_SNAPSHOT.read() {
+        if let Some(h) = g.as_ref() {
+            return h.resolve_site_cosmetic(host);
+        }
+    }
+    (String::new(), Vec::new())
+}
+
+pub fn held_excluded_generic_domains() -> Vec<String> {
+    if let Ok(g) = HELD_SNAPSHOT.read() {
+        if let Some(h) = g.as_ref() {
+            return h.excluded_generic_domains();
+        }
+    }
+    Vec::new()
+}
+
+pub fn held_meta() -> Option<HeldMeta> {
+    HELD_SNAPSHOT.read().ok()?.as_ref().map(HeldSnapshot::meta)
+}
+
+/// Compiles filter sources directly from `store` keys (plus optional inline
+/// sources) so Kotlin never has to JSON-escape 4 MB of raw filter lists across JNI.
+pub fn compile_from_store_and_hold(
+    store_keys: &[String],
+    inline_sources: &[(String, String)],
+    revision: &str,
+) -> HeldMeta {
+    let mut sources: Vec<(String, String)> = Vec::with_capacity(store_keys.len() + inline_sources.len());
+    for key in store_keys {
+        if let Ok(Some(text)) = crate::store::text_read(key) {
+            if !text.trim().is_empty() {
+                sources.push((key.clone(), text));
+            }
+        }
+    }
+    for (id, text) in inline_sources {
+        if !text.trim().is_empty() {
+            sources.push((id.clone(), text.clone()));
+        }
+    }
+    let compiled = parse_and_compile(&sources, revision);
+    drop(sources);
+    save_snapshot_cache(revision, &compiled);
+    hold_snapshot(revision, compiled)
 }
 
 /// Collapse runs of `*` into one (ABP `*` already matches any sequence,
 /// so `***` is semantically identical to `*` but canonicalizes dedup keys).
 fn fold_wildcards(pattern: &str) -> String {
+    if !pattern.contains("**") {
+        return pattern.to_string();
+    }
     let mut out = String::with_capacity(pattern.len());
     let mut prev_star = false;
     for ch in pattern.chars() {
@@ -962,8 +1366,11 @@ fn fold_wildcards(pattern: &str) -> String {
     out
 }
 
-fn sanitize_tsv(raw: &str) -> String {
-    raw.replace('\t', " ").replace('\n', " ").replace('\r', " ")
+fn sanitize_tsv(raw: &str) -> Cow<'_, str> {
+    if !raw.bytes().any(|b| matches!(b, b'\t' | b'\n' | b'\r')) {
+        return Cow::Borrowed(raw);
+    }
+    Cow::Owned(raw.replace('\t', " ").replace('\n', " ").replace('\r', " "))
 }
 
 #[cfg(test)]
@@ -1090,19 +1497,27 @@ mod tests {
     }
 
     #[test]
-    fn specific_css_prejoined_matches_kotlin_rendering() {
-        let sample = "example.com##.ad1\nexample.com##.ad2\n";
-        let compiled = parse_and_compile(&src(sample), "css-test");
-        let css = compiled
-            .specific_css_by_domain
-            .iter()
-            .find(|(d, _)| d == "example.com")
-            .map(|(_, c)| c.clone())
-            .expect("example.com css");
+    fn held_snapshot_resolves_cosmetic_and_chunks() {
+        let sample = "example.com##.ad1\nexample.com##.ad2\n~safe.org##.gen\n##.gen\n";
+        let compiled = parse_and_compile(&src(sample), "held-test");
+        let meta = hold_snapshot("held-test", compiled);
+        assert_eq!(meta.revision, "held-test");
+        let (css, exc) = held_resolve_site_cosmetic("https://www.example.com/page");
         assert_eq!(
             css,
             ".ad1,\n.ad2 {\n  display: none !important;\n  visibility: hidden !important;\n  height: 0 !important;\n  min-height: 0 !important;\n  pointer-events: none !important;\n}\n"
         );
+        assert!(exc.is_empty());
+        let (_, safe_exc) = held_resolve_site_cosmetic("safe.org");
+        assert!(safe_exc.contains(&".gen".to_string()));
+        assert!(held_excluded_generic_domains().contains(&"safe.org".to_string()));
+        let (rev, chunk, off, total, done) = held_chunk("css", 0, 1024).unwrap();
+        assert_eq!(rev, "held-test");
+        assert_eq!(off, 0);
+        assert_eq!(chunk.len(), total);
+        assert!(done);
+        release_held();
+        assert!(held_meta().is_none());
     }
 
     #[test]
@@ -1117,7 +1532,7 @@ mod tests {
         save_snapshot_cache("rev-cache-test", &compiled);
         let loaded = load_snapshot_cache("rev-cache-test").expect("cache hit");
         assert_eq!(loaded.compiled_network_tsv, compiled.compiled_network_tsv);
-        assert_eq!(loaded.specific_css_by_domain, compiled.specific_css_by_domain);
+        assert_eq!(loaded.specific_rules_by_domain, compiled.specific_rules_by_domain);
         assert_eq!(loaded.network_rule_count, compiled.network_rule_count);
         assert_eq!(loaded.format_version, compiled.format_version);
         assert_eq!(loaded.raw_network_rules, compiled.raw_network_rules);
@@ -1128,6 +1543,8 @@ mod tests {
         future.format_version = 999;
         save_snapshot_cache("rev-future-test", &future);
         assert!(load_snapshot_cache("rev-future-test").is_none());
+        // Saving a newer cache prunes older abpcache_* entries.
+        assert!(crate::store::stat("abpcache_rev-cache-test").unwrap().is_none());
         let _ = crate::store::delete("abpcache_rev-future-test");
         let _ = crate::store::delete("abpcache_rev-cache-test");
         let _ = crate::store::delete("abpcache_rev-corrupt-test");

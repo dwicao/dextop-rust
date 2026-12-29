@@ -283,7 +283,7 @@ fn copy_stream_polling(
     dst: &mut dyn Write,
     idle_limit: std::time::Duration,
 ) {
-    let mut buf = vec![0u8; 16 * 1024];
+    let mut buf = [0u8; 8 * 1024];
     let mut last_progress = std::time::Instant::now();
     loop {
         match src.read(&mut buf) {
@@ -312,7 +312,7 @@ fn copy_stream_polling(
 }
 
 fn copy_stream(src: &mut dyn Read, dst: &mut dyn Write) {
-    let mut buf = vec![0u8; 16 * 1024];
+    let mut buf = [0u8; 8 * 1024];
     loop {
         match src.read(&mut buf) {
             Ok(0) => break,
@@ -348,15 +348,17 @@ fn tls_config() -> &'static std::sync::Arc<rustls::ClientConfig> {
     CFG.get_or_init(|| {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        std::sync::Arc::new(
-            rustls::ClientConfig::builder_with_provider(
-                std::sync::Arc::new(rustls::crypto::ring::default_provider()),
-            )
-            .with_safe_default_protocol_versions()
-            .expect("tls12+tls13 versions")
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
+        let mut cfg = rustls::ClientConfig::builder_with_provider(
+            std::sync::Arc::new(rustls::crypto::ring::default_provider()),
         )
+        .with_safe_default_protocol_versions()
+        .expect("tls12+tls13 versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        // Disable rustls's default 256-session in-memory cache to save RAM and
+        // prevent cross-profile session ticket reuse.
+        cfg.resumption = rustls::client::Resumption::disabled();
+        std::sync::Arc::new(cfg)
     })
 }
 
@@ -373,8 +375,9 @@ pub fn wrap_tls(tcp: TcpStream, host: &str) -> Result<AnyStream, String> {
                 .map_err(|e| format!("bad server name {host}: {e}")),
         }?;
     let handle = tcp.try_clone().ok();
-    let conn = rustls::client::ClientConnection::new(tls_config().clone(), server_name)
+    let mut conn = rustls::client::ClientConnection::new(tls_config().clone(), server_name)
         .map_err(|e| format!("tls client conn: {e}"))?;
+    conn.set_buffer_limit(Some(64 * 1024));
     let stream = rustls::StreamOwned::new(conn, tcp);
     Ok(AnyStream::Tls(Box::new(stream), handle))
 }
@@ -470,8 +473,9 @@ pub fn http_request(
 ) -> Result<HttpResponseData, String> {
     let mut current_url = url.to_string();
     let mut current_method = method.to_string();
-    let mut current_body: Vec<u8> = body.to_vec();
+    let mut has_body = !body.is_empty();
     for _hop in 0..=5 {
+        let current_body: &[u8] = if has_body { body } else { &[] };
         let parsed = parse_url(&current_url)?;
         let tcp = resolve_first(&parsed.host, parsed.port, connect_timeout)?;
         let _ = tcp.set_read_timeout(Some(read_timeout));
@@ -537,7 +541,7 @@ pub fn http_request(
                 current_url = resolve_redirect(&current_url, &location, &parsed)?;
                 if matches!(status, 301 | 302 | 303) {
                     current_method = "GET".to_string();
-                    current_body = Vec::new();
+                    has_body = false;
                 }
                 continue;
             }
@@ -610,10 +614,11 @@ fn read_response_body(
     headers: &[(String, String)],
     max_body: usize,
 ) -> Result<Vec<u8>, String> {
-    let cap = if max_body == 0 { 64 * 1024 * 1024 } else { max_body };
+    let cap = if max_body == 0 { 8 * 1024 * 1024 } else { max_body };
     let chunked = header_value(headers, "transfer-encoding")
-        .map(|v| v.to_lowercase().contains("chunked"))
+        .map(|v| v.to_ascii_lowercase().contains("chunked"))
         .unwrap_or(false);
+    let mut scratch = [0u8; 8 * 1024];
     if chunked {
         let mut out: Vec<u8> = Vec::new();
         loop {
@@ -632,13 +637,19 @@ fn read_response_body(
                 }
                 break;
             }
-            if out.len() + size > cap {
+            if size > cap.saturating_sub(out.len()) {
                 return Err("response body exceeds limit".to_string());
             }
-            let mut chunk = vec![0u8; size];
-            let read = reader.read_exact_into(&mut chunk);
-            chunk.truncate(read);
-            out.extend_from_slice(&chunk);
+            let mut remaining = size;
+            while remaining > 0 {
+                let to_read = remaining.min(scratch.len());
+                let n = reader.read_exact_into(&mut scratch[..to_read]);
+                if n == 0 {
+                    return Err("truncated chunk body".to_string());
+                }
+                out.extend_from_slice(&scratch[..n]);
+                remaining -= n;
+            }
             // Trailing CRLF line.
             let _ = reader.read_line();
         }
@@ -649,23 +660,31 @@ fn read_response_body(
         if len > cap {
             return Err("response body exceeds limit".to_string());
         }
-        let mut buf = vec![0u8; len];
-        let read = reader.read_exact_into(&mut buf);
-        buf.truncate(read);
-        return Ok(buf);
+        // Stream incrementally instead of allocating an untrusted Content-Length upfront.
+        let mut out: Vec<u8> = Vec::with_capacity(len.min(16 * 1024));
+        let mut remaining = len;
+        while remaining > 0 {
+            let to_read = remaining.min(scratch.len());
+            let n = reader.read_exact_into(&mut scratch[..to_read]);
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&scratch[..n]);
+            remaining -= n;
+        }
+        return Ok(out);
     }
     // Close-delimited: read to EOF (bounded).
     let mut out: Vec<u8> = Vec::new();
-    let mut buf = vec![0u8; 16 * 1024];
     loop {
-        let n = reader.read_exact_into(&mut buf);
-        out.extend_from_slice(&buf[..n]);
-        if out.len() > cap {
-            return Err("response body exceeds limit".to_string());
-        }
+        let n = reader.read_exact_into(&mut scratch);
         if n == 0 {
             break;
         }
+        if n > cap.saturating_sub(out.len()) {
+            return Err("response body exceeds limit".to_string());
+        }
+        out.extend_from_slice(&scratch[..n]);
     }
     Ok(out)
 }

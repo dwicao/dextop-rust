@@ -500,6 +500,7 @@
       if (!href) continue;
       const cleanPath = href.split("?")[0].toLowerCase();
       if (cleanPath.endsWith(".svg") || href.startsWith("data:image/svg")) continue;
+      if (href.startsWith("data:") && href.length > 16384) continue;
       let score = 10;
       const rel = (link.getAttribute("rel") || "").toLowerCase();
       if (rel.includes("icon") && !rel.includes("apple")) score += 20;
@@ -550,6 +551,13 @@
           scheduleFaviconReport();
         });
         iconObserver.observe(document.head, { childList: true });
+        window.addEventListener("pagehide", (ev) => {
+          if (!ev || !ev.persisted) {
+            try {
+              iconObserver.disconnect();
+            } catch (e) {}
+          }
+        });
         return true;
       };
       if (!attachHeadObserver() && document.documentElement) {

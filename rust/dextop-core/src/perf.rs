@@ -235,26 +235,40 @@ impl GeckoPerfPref {
     }
 }
 
-/// Safe, well-supported GeckoView performance & cache prefs (single source of
-/// truth replacing the inline list in `DextopApp.kt`).
-pub fn gecko_perf_prefs() -> Vec<GeckoPerfPref> {
+/// Safe, well-supported GeckoView performance & cache prefs scaled to device
+/// RAM (`total_mem_mb`) so Android devices do not hold desktop-sized caches.
+pub fn gecko_perf_prefs_for_ram(total_mem_mb: i64) -> Vec<GeckoPerfPref> {
+    let (disk_cache_kb, mem_cache_kb, bfcache_viewers, media_cache_kb, image_cache_bytes, prefetch) =
+        if total_mem_mb >= 11_000 {
+            // 12-16 GB flagships / DeX
+            (393_216, 65_536, 2, 131_072, 12_582_912, true)
+        } else if total_mem_mb >= 7_000 {
+            // 8 GB phones / tablets
+            (262_144, 49_152, 2, 98_304, 8_388_608, false)
+        } else if total_mem_mb >= 5_000 {
+            // 6 GB devices
+            (196_608, 32_768, 1, 65_536, 6_291_456, false)
+        } else {
+            // <= 4 GB devices
+            (131_072, 16_384, 1, 32_768, 4_194_304, false)
+        };
     vec![
-        // Larger caches reduce repeated parsing of heavy SPA bundles (Gemini, YouTube).
-        GeckoPerfPref::int_pref("browser.cache.disk.capacity", 524_288),
+        // RAM-scaled caches balance SPA re-parse speed against Android LMK pressure.
+        GeckoPerfPref::int_pref("browser.cache.disk.capacity", disk_cache_kb),
         GeckoPerfPref::bool_pref("browser.cache.disk.smart_size.enabled", false),
-        GeckoPerfPref::int_pref("browser.cache.memory.capacity", 131_072),
+        GeckoPerfPref::int_pref("browser.cache.memory.capacity", mem_cache_kb),
         GeckoPerfPref::int_pref("browser.cache.check_doc_frequency", 0),
         GeckoPerfPref::bool_pref("browser.cache.use_new_backend", true),
-        // Keep a compact bfcache for instant Back/Forward navigation.
-        GeckoPerfPref::int_pref("browser.sessionhistory.max_total_viewers", 4),
+        // Compact bfcache keeps recent Back/Forward instant without pinning many DOM trees.
+        GeckoPerfPref::int_pref("browser.sessionhistory.max_total_viewers", bfcache_viewers),
         // Networking concurrency for complex SPAs & media streams.
         GeckoPerfPref::bool_pref("network.http.http2.enabled", true),
         GeckoPerfPref::bool_pref("network.http.spdy.enabled", true),
         GeckoPerfPref::bool_pref("network.http.pacing.requests.enabled", false),
-        GeckoPerfPref::int_pref("network.http.max-persistent-connections-per-server", 10),
+        GeckoPerfPref::int_pref("network.http.max-persistent-connections-per-server", 6),
         GeckoPerfPref::bool_pref("network.dns.disablePrefetch", false),
-        GeckoPerfPref::bool_pref("network.prefetch-next", true),
-        GeckoPerfPref::bool_pref("network.predictor.enabled", true),
+        GeckoPerfPref::bool_pref("network.prefetch-next", prefetch),
+        GeckoPerfPref::bool_pref("network.predictor.enabled", prefetch),
         // Enable CSS content-visibility so offscreen chat turns skip layout/paint.
         GeckoPerfPref::bool_pref("layout.css.content-visibility.enabled", true),
         // Batch DOM layout notifications slightly while streaming huge responses.
@@ -262,15 +276,20 @@ pub fn gecko_perf_prefs() -> Vec<GeckoPerfPref> {
         GeckoPerfPref::int_pref("nglayout.initialpaint.delay", 0),
         // Aggressive timer throttling on inactive background tabs so the active tab stays smooth.
         GeckoPerfPref::int_pref("dom.min_background_timeout_value", 10_000),
-        // Smoother media & image decode buffering.
-        GeckoPerfPref::int_pref("media.cache_size", 512_000),
-        GeckoPerfPref::int_pref("image.cache.size", 16_777_216),
+        // RAM-scaled media & image decode buffering.
+        GeckoPerfPref::int_pref("media.cache_size", media_cache_kb),
+        GeckoPerfPref::int_pref("image.cache.size", image_cache_bytes),
         GeckoPerfPref::int_pref("image.mem.decode_bytes_at_a_time", 65_536),
         // Disable background telemetry overhead.
         GeckoPerfPref::bool_pref("toolkit.telemetry.enabled", false),
         GeckoPerfPref::bool_pref("datareporting.healthreport.uploadEnabled", false),
         GeckoPerfPref::bool_pref("experiments.enabled", false),
     ]
+}
+
+/// Default balanced GeckoView performance & cache prefs (assumes 8 GB tier).
+pub fn gecko_perf_prefs() -> Vec<GeckoPerfPref> {
+    gecko_perf_prefs_for_ram(8_192)
 }
 
 #[cfg(test)]
@@ -334,6 +353,12 @@ mod tests {
     fn perf_prefs_contain_cache_and_content_visibility() {
         let prefs = gecko_perf_prefs();
         assert!(prefs.iter().any(|p| p.name == "layout.css.content-visibility.enabled" && p.bool_val));
-        assert!(prefs.iter().any(|p| p.name == "browser.cache.memory.capacity" && p.int_val >= 131_072));
+        assert!(prefs.iter().any(|p| p.name == "browser.cache.memory.capacity" && p.int_val == 49_152));
+        let low = gecko_perf_prefs_for_ram(4_096);
+        assert!(low.iter().any(|p| p.name == "browser.cache.memory.capacity" && p.int_val == 16_384));
+        assert!(low.iter().any(|p| p.name == "browser.sessionhistory.max_total_viewers" && p.int_val == 1));
+        assert!(low.iter().any(|p| p.name == "network.prefetch-next" && !p.bool_val));
+        let high = gecko_perf_prefs_for_ram(12_000);
+        assert!(high.iter().any(|p| p.name == "browser.cache.memory.capacity" && p.int_val == 65_536));
     }
 }

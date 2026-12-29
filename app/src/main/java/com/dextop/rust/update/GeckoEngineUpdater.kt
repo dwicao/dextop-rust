@@ -90,8 +90,24 @@ object GeckoEngineUpdater {
                     setRequestProperty("Accept", "application/xml,text/xml,*/*")
                     setRequestProperty("Cache-Control", "no-cache")
                 }
-                if (conn.responseCode !in 200..299) return@runCatching null
-                val xml = conn.inputStream.bufferedReader().use { it.readText() }
+                if (conn.responseCode !in 200..299) {
+                    runCatching { conn.errorStream?.close() }
+                    conn.disconnect()
+                    return@runCatching null
+                }
+                val xml = conn.inputStream.use { input ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(8 * 1024)
+                    val maxBytes = 1024 * 1024
+                    while (true) {
+                        val rem = maxBytes - out.size()
+                        if (rem <= 0) break
+                        val n = input.read(buf, 0, minOf(buf.size, rem))
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                    }
+                    out.toString(Charsets.UTF_8.name())
+                }
                 parseMavenLatestVersion(xml)
             }.getOrNull()
         }

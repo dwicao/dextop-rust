@@ -207,7 +207,11 @@
               if (clone) {
                 try {
                   return orig.apply(clone, arguments);
-                } catch (e) {}
+                } catch (e) {
+                } finally {
+                  clone.width = 0;
+                  clone.height = 0;
+                }
               }
               return orig.apply(this, arguments);
             };
@@ -217,9 +221,31 @@
             return function toBlob(callback) {
               const clone = clonePerturbedCanvas(this);
               if (clone) {
+                const args = Array.prototype.slice.call(arguments);
+                const origCb = typeof callback === "function" ? callback : null;
+                let released = false;
+                const releaseClone = () => {
+                  if (released) return;
+                  released = true;
+                  clone.width = 0;
+                  clone.height = 0;
+                };
+                if (origCb) {
+                  args[0] = function () {
+                    try {
+                      return origCb.apply(this, arguments);
+                    } finally {
+                      releaseClone();
+                    }
+                  };
+                }
                 try {
-                  return orig.apply(clone, arguments);
-                } catch (e) {}
+                  const res = orig.apply(clone, args);
+                  if (!origCb) releaseClone();
+                  return res;
+                } catch (e) {
+                  releaseClone();
+                }
               }
               return orig.apply(this, arguments);
             };
@@ -241,9 +267,20 @@
                     const img = tctx.getImageData(0, 0, w, h);
                     if (perturbRgbaBuffer(img.data, w, h)) {
                       tctx.putImageData(img, 0, 0);
-                      return orig.apply(tmp, arguments);
+                      const p = orig.apply(tmp, arguments);
+                      if (p && typeof p.finally === "function") {
+                        return p.finally(() => {
+                          tmp.width = 0;
+                          tmp.height = 0;
+                        });
+                      }
+                      tmp.width = 0;
+                      tmp.height = 0;
+                      return p;
                     }
                   }
+                  tmp.width = 0;
+                  tmp.height = 0;
                 }
               } catch (e) {}
               return orig.apply(this, arguments);

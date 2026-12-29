@@ -77,6 +77,7 @@ class MediaPlaybackService : Service() {
             .build()
     }
     @Volatile private var hasAudioFocus = false
+    @Volatile private var focusRequested = false
     @Volatile private var pausedForFocusLoss = false
     private var currentTitle = ""
     private var currentPlaying = false
@@ -205,10 +206,15 @@ class MediaPlaybackService : Service() {
             runCatching { unregisterReceiver(becomingNoisyReceiver) }
             noisyReceiverRegistered = false
         }
-        mediaSession?.release()
+        mediaSession?.apply {
+            isActive = false
+            setCallback(null)
+            release()
+        }
         mediaSession = null
         isForegroundStarted = false
         abandonAudioFocus()
+        audioManager = null
         super.onDestroy()
     }
 
@@ -347,17 +353,21 @@ class MediaPlaybackService : Service() {
         WebDebugLogger.log("MEDIA_DEBUG", "audio focus request result=$result", force = true)
         if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
             hasAudioFocus = true
+            focusRequested = true
             // Clear any prior W3C Audio Session interrupt without ever sending
             // PERMANENT_LOSS (which leaves GeckoView stuck auto-pausing).
             transport?.notifyAudioFocusChange(MediaSession.SYSTEM_AUDIO_FOCUS_GAIN)
+        } else if (result == AudioManager.AUDIOFOCUS_REQUEST_DELAYED) {
+            focusRequested = true
         }
     }
 
     private fun abandonAudioFocus() {
         val manager = audioManager ?: return
-        if (hasAudioFocus) {
+        if (hasAudioFocus || focusRequested) {
             runCatching { manager.abandonAudioFocusRequest(focusRequest) }
             hasAudioFocus = false
+            focusRequested = false
         }
     }
 

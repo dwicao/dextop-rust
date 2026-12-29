@@ -67,9 +67,9 @@ pub fn path_within_root(root_path: &str, target_path: &str) -> bool {
 /// Formats a bounded read slice exactly like `LocalWorkspaceTools.readFile`.
 /// `explicit_end < 0` means "default window".
 pub fn format_read_slice(path: &str, text: &str, start_line: i64, explicit_end: i64) -> String {
+    use std::fmt::Write;
     let start = start_line.max(1);
-    let lines: Vec<&str> = text.lines().collect();
-    let total = lines.len() as i64;
+    let total = text.lines().count() as i64;
     if start > total {
         return format!("(file has {total} lines; requested startLine={start})");
     }
@@ -83,28 +83,44 @@ pub fn format_read_slice(path: &str, text: &str, start_line: i64, explicit_end: 
     } else {
         total.min(start + DEFAULT_READ_LIMIT - 1)
     };
-    let mut out = format!("// {path} (lines {start}-{end} of {total})\n");
-    let mut n = start;
-    while n <= collect_end && n <= total {
-        out.push_str(&format!("{n}: {}\n", lines[(n - 1) as usize]));
-        n += 1;
+    let mut out = String::with_capacity(256 + ((end - start + 1).max(0) as usize).min(4096) * 48);
+    let _ = writeln!(out, "// {path} (lines {start}-{end} of {total})");
+    let skip = (start - 1) as usize;
+    let take = (collect_end.min(total) - start + 1).max(0) as usize;
+    for (idx, line) in text.lines().skip(skip).take(take).enumerate() {
+        let _ = writeln!(out, "{}: {line}", start + idx as i64);
     }
     out
 }
 
-fn find_subslice(haystack: &[char], needle: &str, from: usize) -> Option<usize> {
-    let n: Vec<char> = needle.chars().collect();
-    if n.is_empty() || haystack.len() < n.len() {
+fn find_bytes(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < from + needle.len() {
         return None;
     }
-    (from..=haystack.len() - n.len()).find(|&i| haystack[i..i + n.len()] == n[..])
+    haystack[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|rel| from + rel)
 }
 
-fn skip_ws(chars: &[char], mut i: usize) -> usize {
-    while i < chars.len() && is_ws(chars[i]) {
-        i += 1;
+fn skip_ws_bytes(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+        } else {
+            break;
+        }
     }
     i
+}
+
+fn is_ws_byte(b: u8) -> bool {
+    b.is_ascii_whitespace()
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
 }
 
 fn is_word_char(c: char) -> bool {
@@ -112,28 +128,29 @@ fn is_word_char(c: char) -> bool {
 }
 
 /// Mirrors the DESTRUCTIVE_PATTERNS guard list in LocalWorkspaceTools.
+/// Operates directly on UTF-8 bytes (all guarded tokens are ASCII) to avoid
+/// `Vec<char>` expansion and O(N²) tail copies on large commands.
 pub fn is_destructive_command(cmd: &str) -> bool {
-    let chars: Vec<char> = cmd.chars().collect();
+    let bytes = cmd.as_bytes();
 
     // rm\s+-[^\s]*r[^\s]*\s+/(\s|$)
     let mut from = 0;
-    while let Some(at) = find_subslice(&chars, "rm", from) {
+    while let Some(at) = find_bytes(bytes, b"rm", from) {
         let mut i = at + 2;
         let ws_start = i;
-        i = skip_ws(&chars, i);
-        if i > ws_start && i < chars.len() && chars[i] == '-' {
+        i = skip_ws_bytes(bytes, i);
+        if i > ws_start && i < bytes.len() && bytes[i] == b'-' {
             let tok_start = i;
-            while i < chars.len() && !is_ws(chars[i]) {
+            while i < bytes.len() && !is_ws_byte(bytes[i]) {
                 i += 1;
             }
-            let token: String = chars[tok_start..i].iter().collect();
-            if token.contains('r') {
+            if bytes[tok_start..i].contains(&b'r') {
                 let ws2 = i;
-                i = skip_ws(&chars, i);
+                i = skip_ws_bytes(bytes, i);
                 if i > ws2
-                    && i < chars.len()
-                    && chars[i] == '/'
-                    && (i + 1 >= chars.len() || is_ws(chars[i + 1]))
+                    && i < bytes.len()
+                    && bytes[i] == b'/'
+                    && (i + 1 >= bytes.len() || is_ws_byte(bytes[i + 1]))
                 {
                     return true;
                 }
@@ -148,22 +165,20 @@ pub fn is_destructive_command(cmd: &str) -> bool {
 
     // \bdd\s+if=.*of=/dev/
     let mut from = 0;
-    while let Some(at) = find_subslice(&chars, "dd", from) {
-        let mut i = skip_ws(&chars, at + 2);
-        if i > at + 2 && cmd[chars[..i].iter().map(|c| c.len_utf8()).sum::<usize>()..].starts_with("if=") {
-            let rest: String = chars[i..].iter().collect();
-            if rest.contains("of=/dev/") {
-                return true;
-            }
+    while let Some(at) = find_bytes(bytes, b"dd", from) {
+        let i = skip_ws_bytes(bytes, at + 2);
+        if i > at + 2 && bytes[i..].starts_with(b"if=") && find_bytes(bytes, b"of=/dev/", i).is_some()
+        {
+            return true;
         }
         from = at + 2;
     }
 
     // >:\s*/dev/
     let mut from = 0;
-    while let Some(at) = find_subslice(&chars, ">:", from) {
-        let i = skip_ws(&chars, at + 2);
-        if i + 5 <= chars.len() && chars[i..i + 5] == ['/', 'd', 'e', 'v', '/'] {
+    while let Some(at) = find_bytes(bytes, b">:", from) {
+        let i = skip_ws_bytes(bytes, at + 2);
+        if bytes[i..].starts_with(b"/dev/") {
             return true;
         }
         from = at + 2;
@@ -171,20 +186,17 @@ pub fn is_destructive_command(cmd: &str) -> bool {
 
     // :\(\)\s*\{\s*:\|:\s*&\s*\}\s*;
     let mut from = 0;
-    while let Some(at) = find_subslice(&chars, ":()", from) {
-        let mut i = skip_ws(&chars, at + 3);
-        let ok = i < chars.len() && chars[i] == '{';
-        if ok {
-            i = skip_ws(&chars, i + 1);
-            if chars[i..].iter().collect::<String>().starts_with(":|:") {
-                i = skip_ws(&chars, i + 3);
-                let ok2 = i < chars.len() && chars[i] == '&';
-                if ok2 {
-                    i = skip_ws(&chars, i + 1);
-                    let ok3 = i < chars.len() && chars[i] == '}';
-                    if ok3 {
-                        i = skip_ws(&chars, i + 1);
-                        if i < chars.len() && chars[i] == ';' {
+    while let Some(at) = find_bytes(bytes, b":()", from) {
+        let mut i = skip_ws_bytes(bytes, at + 3);
+        if i < bytes.len() && bytes[i] == b'{' {
+            i = skip_ws_bytes(bytes, i + 1);
+            if bytes[i..].starts_with(b":|:") {
+                i = skip_ws_bytes(bytes, i + 3);
+                if i < bytes.len() && bytes[i] == b'&' {
+                    i = skip_ws_bytes(bytes, i + 1);
+                    if i < bytes.len() && bytes[i] == b'}' {
+                        i = skip_ws_bytes(bytes, i + 1);
+                        if i < bytes.len() && bytes[i] == b';' {
                             return true;
                         }
                     }
@@ -196,15 +208,17 @@ pub fn is_destructive_command(cmd: &str) -> bool {
 
     // chmod\s+-R\s+777\s+/(\s|$)
     let mut from = 0;
-    while let Some(at) = find_subslice(&chars, "chmod", from) {
-        let mut i = skip_ws(&chars, at + 5);
-        let rest: String = chars[i..].iter().collect();
-        if i > at + 5 && rest.starts_with("-R") {
-            i = skip_ws(&chars, i + 2);
-            let rest2: String = chars[i..].iter().collect();
-            if rest2.starts_with("777") {
-                let j = skip_ws(&chars, i + 3);
-                if j > i + 3 && j < chars.len() && chars[j] == '/' && (j + 1 >= chars.len() || is_ws(chars[j + 1])) {
+    while let Some(at) = find_bytes(bytes, b"chmod", from) {
+        let mut i = skip_ws_bytes(bytes, at + 5);
+        if i > at + 5 && bytes[i..].starts_with(b"-R") {
+            i = skip_ws_bytes(bytes, i + 2);
+            if bytes[i..].starts_with(b"777") {
+                let j = skip_ws_bytes(bytes, i + 3);
+                if j > i + 3
+                    && j < bytes.len()
+                    && bytes[j] == b'/'
+                    && (j + 1 >= bytes.len() || is_ws_byte(bytes[j + 1]))
+                {
                     return true;
                 }
             }
@@ -214,10 +228,10 @@ pub fn is_destructive_command(cmd: &str) -> bool {
 
     // \bwipefs\b
     let mut from = 0;
-    while let Some(at) = find_subslice(&chars, "wipefs", from) {
-        let before_ok = at == 0 || !is_word_char(chars[at - 1]);
+    while let Some(at) = find_bytes(bytes, b"wipefs", from) {
+        let before_ok = at == 0 || !is_word_byte(bytes[at - 1]);
         let after = at + 6;
-        let after_ok = after >= chars.len() || !is_word_char(chars[after]);
+        let after_ok = after >= bytes.len() || !is_word_byte(bytes[after]);
         if before_ok && after_ok {
             return true;
         }
@@ -225,28 +239,16 @@ pub fn is_destructive_command(cmd: &str) -> bool {
     }
 
     // /data/(data|user/\d+)/com\.dextop\.browser\b
-    let check_browser = |text: &str| -> bool {
-        let suffix = "/com.dextop.browser";
-        if let Some(idx) = text.find(suffix) {
-            let after = idx + suffix.len();
-            let next = text[after..].chars().next();
-            return next.map(|c| !is_word_char(c)).unwrap_or(true);
-        }
-        false
-    };
-    if cmd.contains("/data/data") && check_browser(cmd) {
-        // Ensure the /data/data prefix is the one feeding the browser suffix.
-        if let Some(db) = cmd.find("/data/data/com.dextop.browser") {
-            let after = db + "/data/data/com.dextop.browser".len();
-            let next = cmd[after..].chars().next();
-            if next.map(|c| !is_word_char(c)).unwrap_or(true) {
-                return true;
-            }
+    if let Some(db) = cmd.find("/data/data/com.dextop.browser") {
+        let after = db + "/data/data/com.dextop.browser".len();
+        let next = cmd[after..].chars().next();
+        if next.map(|c| !is_word_char(c)).unwrap_or(true) {
+            return true;
         }
     }
     if let Some(u) = cmd.find("/data/user/") {
         let rest = &cmd[u + "/data/user/".len()..];
-        let digits: usize = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+        let digits: usize = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
         if digits > 0 && rest[digits..].starts_with("/com.dextop.browser") {
             let after = digits + "/com.dextop.browser".len();
             let next = rest[after..].chars().next();
@@ -331,27 +333,30 @@ pub fn is_safe_mcp_endpoint_url(raw_url: &str) -> bool {
 }
 
 /// Mirrors `body.replace(BEARER_TOKEN_REGEX, "Bearer ••••")` (case-insensitive).
+/// Scans UTF-8 bytes directly (no `Vec<char>` copies) so large logs don't spike 8× RAM.
 pub fn redact_bearer_tokens(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let lower: Vec<char> = chars.iter().map(|c| c.to_ascii_lowercase()).collect();
-    let needle: Vec<char> = "bearer".chars().collect();
+    let bytes = text.as_bytes();
+    const NEEDLE: &[u8] = b"bearer";
     let mut out = String::new();
     let mut i = 0;
     let mut last = 0;
-    while i + needle.len() <= chars.len() {
-        if lower[i..i + needle.len()] == needle[..] {
-            let mut j = i + needle.len();
+    while i + NEEDLE.len() <= bytes.len() {
+        if bytes[i..i + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE) {
+            let mut j = i + NEEDLE.len();
             let ws_start = j;
-            while j < chars.len() && is_ws(chars[j]) {
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
             if j > ws_start {
                 let tok_start = j;
-                while j < chars.len() && !is_ws(chars[j]) {
+                while j < bytes.len() && !bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
                 if j > tok_start {
-                    out.push_str(&chars[last..i].iter().collect::<String>());
+                    if last == 0 {
+                        out.reserve(bytes.len());
+                    }
+                    out.push_str(&text[last..i]);
                     out.push_str("Bearer ••••");
                     last = j;
                     i = j;
@@ -361,18 +366,21 @@ pub fn redact_bearer_tokens(text: &str) -> String {
         }
         i += 1;
     }
-    out.push_str(&chars[last..].iter().collect::<String>());
+    if last == 0 {
+        return text.to_string();
+    }
+    out.push_str(&text[last..]);
     out
 }
 
 pub fn looks_like_html_error_page(text: &str) -> bool {
-    let head: String = text
-        .trim_start()
-        .chars()
-        .take(256)
-        .collect::<String>()
-        .to_lowercase();
-    head.starts_with("<!doctype html") || head.starts_with("<html")
+    let trimmed = text.trim_start();
+    trimmed
+        .get(..14)
+        .is_some_and(|p| p.eq_ignore_ascii_case("<!doctype html"))
+        || trimmed
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("<html"))
 }
 
 /// Mirrors `FilterListRepository.deriveCustomLabel` (java.net.URL host/path).

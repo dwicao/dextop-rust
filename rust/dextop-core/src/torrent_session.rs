@@ -11,22 +11,26 @@
 use crate::torrent::{
     build_http_announce_query, build_peer_handshake, build_udp_announce_request,
     build_udp_connect_request, effective_wanted_indices, extended_handshake_frame,
-    extended_message_frame, frame_peer_message, have_message, keep_alive_frame, metainfo_from_info_dict,
-    parse_http_announce_response, parse_peer_handshake,
-    parse_udp_announce_response, parse_udp_connect_response, verify_piece_single, wanted_pieces_for_files,
-    AnnounceResult, BencodeValue, PiecePicker, TorrentMetainfo, EVENT_COMPLETED, EVENT_NONE,
-    EVENT_STARTED,
+    extended_message_frame, frame_peer_message, have_message, keep_alive_frame,
+    metainfo_from_info_dict, parse_http_announce_response, parse_peer_handshake,
+    parse_udp_announce_response, parse_udp_connect_response, verify_piece_single,
+    wanted_pieces_for_files, AnnounceResult, BencodeValue, PiecePicker, TorrentMetainfo,
+    EVENT_COMPLETED, EVENT_NONE, EVENT_STARTED, MAX_PIECES,
 };
-use std::collections::{HashMap, HashSet};
+use rustc_hash::FxHashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const LISTEN_PORT: u16 = 6881;
 const MAX_PEERS: usize = 50;
+const MAX_DIALING: usize = 16;
+const MAX_OPEN_FILES: usize = 24;
+const MAX_TRACKER_BODY_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_ANNOUNCE_INTERVAL_SEC: i64 = 1800;
 const UPLOAD_LIMIT_BPS: i64 = 512 * 1024;
 const MAX_METADATA_BYTES: i64 = 10 * 1024 * 1024;
@@ -36,6 +40,7 @@ const MAX_MESSAGE_SIZE: usize = 2 * 1024 * 1024;
 const METADATA_PIECE_SIZE: usize = 16 * 1024;
 const MAX_OUTSTANDING_REQUESTS: usize = 32;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Disconnect a peer that has sent nothing (not even a keepalive) for
 /// this long; a merely slow peer keeps resetting its own clock.
 const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -204,12 +209,60 @@ impl RateLimiter {
 
 // --- positional piece storage (port of TorrentStorage) ---------------------
 
+struct HandleCache {
+    map: FxHashMap<usize, std::fs::File>,
+    order: VecDeque<usize>,
+}
+
+impl HandleCache {
+    fn new() -> Self {
+        Self {
+            map: FxHashMap::default(),
+            order: VecDeque::new(),
+        }
+    }
+    fn get_clone(&mut self, index: usize) -> Option<std::fs::File> {
+        let cloned = self.map.get(&index)?.try_clone().ok()?;
+        if let Some(pos) = self.order.iter().position(|&k| k == index) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(index);
+        Some(cloned)
+    }
+    fn insert(&mut self, index: usize, file: std::fs::File) {
+        if let Some(pos) = self.order.iter().position(|&k| k == index) {
+            self.order.remove(pos);
+        }
+        while self.map.len() >= MAX_OPEN_FILES {
+            if let Some(evict) = self.order.pop_front() {
+                self.map.remove(&evict);
+            } else {
+                break;
+            }
+        }
+        self.map.insert(index, file);
+        self.order.push_back(index);
+    }
+    fn remove(&mut self, index: usize) {
+        self.map.remove(&index);
+        if let Some(pos) = self.order.iter().position(|&k| k == index) {
+            self.order.remove(pos);
+        }
+    }
+    fn clear(&mut self) {
+        self.map.clear();
+        self.map.shrink_to_fit();
+        self.order.clear();
+        self.order.shrink_to_fit();
+    }
+}
+
 pub struct FileStorage {
     torrent_dir: PathBuf,
     // Shared with the session: cloning the whole metainfo (all piece
     // hashes) per piece/request was pure allocation churn.
     metainfo: Arc<TorrentMetainfo>,
-    handles: Mutex<HashMap<usize, std::fs::File>>,
+    handles: Mutex<HandleCache>,
     last_sync: Mutex<Instant>,
 }
 
@@ -220,7 +273,7 @@ impl FileStorage {
         FileStorage {
             torrent_dir,
             metainfo,
-            handles: Mutex::new(HashMap::new()),
+            handles: Mutex::new(HandleCache::new()),
             last_sync: Mutex::new(Instant::now()),
         }
     }
@@ -238,38 +291,45 @@ impl FileStorage {
     }
 
     pub fn ensure_files(&self) {
-        let mut handles = self.handles.lock().unwrap();
         for (index, entry) in self.metainfo.files.iter().enumerate() {
             let file = self.file_for_index(index);
             if let Some(parent) = file.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            match std::fs::OpenOptions::new().read(true).write(true).create(true).open(&file) {
-                Ok(mut f) => {
-                    let current_len = f.metadata().map(|m| m.len()).unwrap_or(0);
-                    if entry.length > 0 && current_len < entry.length as u64 {
-                        let _ = f.set_len(entry.length as u64);
-                    }
-                    handles.insert(index, f);
+            if let Ok(f) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(&file)
+            {
+                let current_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                if entry.length > 0 && current_len < entry.length as u64 {
+                    let _ = f.set_len(entry.length as u64);
                 }
-                Err(_) => {}
+                // Drop handle immediately instead of keeping hundreds/thousands of FDs open.
             }
         }
     }
 
     fn handle_for(&self, index: usize) -> Option<std::fs::File> {
-        let mut handles = self.handles.lock().unwrap();
-        if let Some(f) = handles.get(&index) {
-            // Files are not Sync-shared across clones; callers use try_clone.
-            return f.try_clone().ok();
+        {
+            let mut cache = self.handles.lock().unwrap();
+            if let Some(cloned) = cache.get_clone(index) {
+                return Some(cloned);
+            }
         }
         let file = self.file_for_index(index);
         if let Some(parent) = file.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).open(&file).ok()?;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&file)
+            .ok()?;
         let cloned = f.try_clone().ok()?;
-        handles.insert(index, f);
+        self.handles.lock().unwrap().insert(index, f);
         Some(cloned)
     }
 
@@ -284,7 +344,7 @@ impl FileStorage {
             ));
         }
         let mut written: i64 = 0;
-        let mut touched: Vec<usize> = Vec::new();
+        let mut touched: Vec<usize> = Vec::with_capacity(2);
         for (index, entry) in self.metainfo.files.iter().enumerate() {
             let file_start = entry.offset;
             let file_end = entry.offset + entry.length;
@@ -387,11 +447,14 @@ impl FileStorage {
     }
 
     pub fn prune_unwanted(&self, wanted_files: &HashSet<i64>) {
+        let mut cache = self.handles.lock().unwrap();
         for (index, _) in self.metainfo.files.iter().enumerate() {
             if !wanted_files.contains(&(index as i64)) {
+                cache.remove(index);
                 let _ = std::fs::remove_file(self.file_for_index(index));
             }
         }
+        drop(cache);
         self.prune_empty_dirs(&self.torrent_dir.clone());
     }
 
@@ -431,9 +494,27 @@ struct SpeedSample {
     up_speed: i64,
 }
 
+#[inline]
+fn bit_get_peer(bits: &[u8], piece: usize) -> bool {
+    bits.get(piece / 8)
+        .is_some_and(|&b| (b & (0x80u8 >> (piece % 8))) != 0)
+}
+
+#[inline]
+fn bit_set_peer(bits: &mut Vec<u8>, piece: usize, max_pieces: usize) {
+    if piece >= max_pieces {
+        return;
+    }
+    let byte_idx = piece / 8;
+    if byte_idx >= bits.len() {
+        bits.resize(byte_idx + 1, 0);
+    }
+    bits[byte_idx] |= 0x80u8 >> (piece % 8);
+}
+
 pub struct PeerConn {
     pub key: String,
-    pub have: Mutex<HashSet<i64>>,
+    pub have: Mutex<Vec<u8>>,
     pub uploaded: AtomicI64,
     pub downloaded: AtomicI64,
     pub closed: AtomicBool,
@@ -446,7 +527,7 @@ impl PeerConn {
     fn new(key: String, write_sock: TcpStream) -> Self {
         PeerConn {
             key,
-            have: Mutex::new(HashSet::new()),
+            have: Mutex::new(Vec::new()),
             uploaded: AtomicI64::new(0),
             downloaded: AtomicI64::new(0),
             closed: AtomicBool::new(false),
@@ -515,10 +596,11 @@ pub struct SessionInner {
 
     generation: AtomicU64,
     disposed: AtomicBool,
+    dialing: AtomicUsize,
     downloaded_confirmed: AtomicI64,
     uploaded_total: AtomicI64,
     peers: Mutex<HashMap<String, Arc<PeerConn>>>,
-    connecting: Mutex<HashSet<String>>,
+    connecting: Mutex<FxHashMap<String, u64>>,
     known_endpoints: Mutex<HashMap<String, (String, u16)>>,
     metadata: Mutex<MetadataState>,
     download_limiter: RateLimiter,
@@ -633,8 +715,12 @@ pub fn create_session(args: CreateArgs) -> Result<String, String> {
         }
         None => 0,
     };
+    let id = args.info_hash_hex.to_lowercase();
+    if let Some(old) = get_session(&id) {
+        old.dispose();
+    }
     let session = Arc::new(SessionInner {
-        id: args.info_hash_hex.to_lowercase(),
+        id,
         info_hash,
         peer_id,
         root_dir: PathBuf::from(&args.root_dir),
@@ -652,10 +738,11 @@ pub fn create_session(args: CreateArgs) -> Result<String, String> {
         seed_after_complete: AtomicBool::new(args.seed_after_complete),
         generation: AtomicU64::new(0),
         disposed: AtomicBool::new(false),
+        dialing: AtomicUsize::new(0),
         downloaded_confirmed: AtomicI64::new(0),
         uploaded_total: AtomicI64::new(0),
         peers: Mutex::new(HashMap::new()),
-        connecting: Mutex::new(HashSet::new()),
+        connecting: Mutex::new(FxHashMap::default()),
         known_endpoints: Mutex::new(HashMap::new()),
         metadata: Mutex::new(MetadataState {
             pieces: HashMap::new(),
@@ -759,14 +846,7 @@ impl SessionInner {
     }
 
     fn confirmed_bytes(&self, meta: &TorrentMetainfo, picker: &PiecePicker) -> i64 {
-        let completed = picker.completed_snapshot();
-        let mut total = 0i64;
-        for (piece, done) in completed.iter().enumerate() {
-            if *done && picker.is_wanted(piece) {
-                total += meta.piece_byte_count(piece as i64);
-            }
-        }
-        total
+        picker.completed_wanted_bytes(meta)
     }
 
     fn bitfield_path(&self) -> PathBuf {
@@ -775,6 +855,10 @@ impl SessionInner {
 
     fn restore_resume_bitfield(&self, meta: &TorrentMetainfo) {
         let path = self.bitfield_path();
+        let max_len = meta.piece_count().div_ceil(8) as u64;
+        if std::fs::metadata(&path).map(|m| m.len() > max_len + 64).unwrap_or(true) {
+            return;
+        }
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
             Err(_) => return,
@@ -815,13 +899,7 @@ impl SessionInner {
             Some(p) => p,
             None => return,
         };
-        let completed = picker.completed_snapshot();
-        let mut bytes = vec![0u8; (completed.len() + 7) / 8];
-        for (piece, done) in completed.iter().enumerate() {
-            if *done {
-                bytes[piece / 8] |= 0x80u8 >> (piece % 8);
-            }
-        }
+        let (_piece_count, bytes) = picker.completed_bitset_snapshot();
         let target = self.bitfield_path();
         let tmp = self.root_dir.join("bitfield.bin.tmp");
         if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &target).is_ok() {
@@ -921,11 +999,27 @@ impl SessionInner {
         self.bump_generation();
         self.close_all_peers();
         self.persist_bitfield(true);
-        if let Some(storage) = self.storage.lock().unwrap().clone() {
+        if let Some(storage) = self.storage.lock().unwrap().take() {
             storage.close();
         }
+        {
+            let mut md = self.metadata.lock().unwrap();
+            md.pieces.clear();
+            md.pieces.shrink_to_fit();
+        }
+        {
+            let mut ep = self.known_endpoints.lock().unwrap();
+            ep.clear();
+            ep.shrink_to_fit();
+        }
+        self.connecting.lock().unwrap().clear();
+        *self.metainfo.lock().unwrap() = None;
+        *self.picker.lock().unwrap() = None;
         with_sessions(|m| {
             m.remove(&self.id);
+            if m.is_empty() && m.capacity() > 8 {
+                m.shrink_to_fit();
+            }
         });
     }
 
@@ -1106,21 +1200,39 @@ impl SessionInner {
     fn launch_connect_task(self: &Arc<Self>, gen: u64, key: String, host: String, port: u16) {
         {
             let peers = self.peers.lock().unwrap();
-            if peers.contains_key(&key) {
+            if peers.contains_key(&key) || peers.len() >= MAX_PEERS {
                 return;
             }
+        }
+        // Bound concurrent outbound peer dialer threads so large tracker responses
+        // never spawn hundreds of sleeping OS threads.
+        if self.dialing.fetch_add(1, Ordering::AcqRel) >= MAX_DIALING {
+            self.dialing.fetch_sub(1, Ordering::AcqRel);
+            return;
         }
         {
             let mut connecting = self.connecting.lock().unwrap();
-            if !connecting.insert(key.clone()) {
-                return;
+            if let Some(&prev_gen) = connecting.get(&key) {
+                if prev_gen == gen {
+                    self.dialing.fetch_sub(1, Ordering::AcqRel);
+                    return;
+                }
             }
+            connecting.insert(key.clone(), gen);
         }
         let me = self.clone();
-        let _ = std::thread::Builder::new()
+        let key_task = key.clone();
+        if std::thread::Builder::new()
             .name("dextop-torrent-peer".to_string())
             .spawn(move || {
-                let session = me.clone();
+                let session = me;
+                struct DialGuard<'a>(&'a AtomicUsize);
+                impl Drop for DialGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let _dial_guard = DialGuard(&session.dialing);
                 let mut failures: usize = 0;
                 while session.is_generation_active(gen) {
                     if session.peers.lock().unwrap().len() >= MAX_PEERS {
@@ -1128,9 +1240,12 @@ impl SessionInner {
                         continue;
                     }
                     let started_at = Instant::now();
-                    let conn = run_peer_connection(&session, gen, &key, &host, port);
+                    let conn = run_peer_connection(&session, gen, &key_task, &host, port);
                     if let Some(c) = &conn {
-                        session.peers.lock().unwrap().remove(&c.key);
+                        let mut peers = session.peers.lock().unwrap();
+                        if peers.get(&c.key).is_some_and(|cur| Arc::ptr_eq(cur, c)) {
+                            peers.remove(&c.key);
+                        }
                     }
                     if !session.is_generation_active(gen) {
                         break;
@@ -1144,7 +1259,7 @@ impl SessionInner {
                         failures += 1;
                     }
                     if failures >= ENDPOINT_MAX_FAILURES {
-                        session.known_endpoints.lock().unwrap().remove(&key);
+                        session.known_endpoints.lock().unwrap().remove(&key_task);
                         break;
                     }
                     let backoff_ms = (5_000u64 << failures.min(4)).min(60_000);
@@ -1155,8 +1270,19 @@ impl SessionInner {
                         % 1_000;
                     session.sleep_interruptibly(backoff_ms + jitter_ms, gen);
                 }
-                session.connecting.lock().unwrap().remove(&key);
-            });
+                let mut connecting = session.connecting.lock().unwrap();
+                if connecting.get(&key_task).copied() == Some(gen) {
+                    connecting.remove(&key_task);
+                }
+            })
+            .is_err()
+        {
+            self.dialing.fetch_sub(1, Ordering::AcqRel);
+            let mut connecting = self.connecting.lock().unwrap();
+            if connecting.get(&key).copied() == Some(gen) {
+                connecting.remove(&key);
+            }
+        }
     }
 
     fn refresh_total_selected(&self, meta: &TorrentMetainfo) {
@@ -1329,7 +1455,7 @@ fn tracker_announce(
             Duration::from_secs(10),
             Duration::from_secs(10),
             true,
-            0,
+            MAX_TRACKER_BODY_BYTES,
         )?;
         parse_http_announce_response(&resp.body)
     } else {
@@ -1413,9 +1539,6 @@ struct PeerState {
     outstanding_requests: usize,
     metadata_next_piece: i64,
     metadata_in_flight_piece: Option<i64>,
-    /// Peer bitfield as a dense slice for the picker (replaces cloning
-    /// the `HashSet` of have-pieces on every pick).
-    have_bits: Vec<bool>,
     last_recv_at: Instant,
     last_block_at: Instant,
     stall_resets: usize,
@@ -1465,10 +1588,13 @@ fn read_message_poll(stream: &mut TcpStream) -> Result<Option<(u8, Vec<u8>)>, St
     if len > MAX_MESSAGE_SIZE {
         return Err(format!("Invalid peer message length: {len}"));
     }
-    let mut body = vec![0u8; len];
-    read_exact_from(stream, &mut body)?;
-    let id = body[0];
-    Ok(Some((id, body[1..].to_vec())))
+    let mut body = vec![0u8; len - 1];
+    let mut id_buf = [0u8; 1];
+    read_exact_from(stream, &mut id_buf)?;
+    if !body.is_empty() {
+        read_exact_from(stream, &mut body)?;
+    }
+    Ok(Some((id_buf[0], body)))
 }
 
 fn run_peer_connection(
@@ -1484,6 +1610,7 @@ fn run_peer_connection(
         .and_then(|mut it| it.next())?;
     let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).ok()?;
     let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let write_sock = stream.try_clone().ok()?;
     let conn = Arc::new(PeerConn::new(key.to_string(), write_sock));
     {
@@ -1530,7 +1657,6 @@ fn run_peer_connection(
         outstanding_requests: 0,
         metadata_next_piece: 0,
         metadata_in_flight_piece: None,
-        have_bits: Vec::new(),
         last_recv_at: Instant::now(),
         last_block_at: Instant::now(),
         stall_resets: 0,
@@ -1566,6 +1692,21 @@ fn run_peer_connection(
     Some(conn)
 }
 
+fn release_peer_piece_buffer(session: &SessionInner, st: &mut PeerState) {
+    let reserved = std::mem::take(&mut st.piece_reserved);
+    session.assembly.release(reserved);
+    if let Some(piece) = st.current_piece.take() {
+        if let Some(picker) = session.picker.lock().unwrap().clone() {
+            picker.release_in_flight(piece);
+        }
+    }
+    st.current_buffer = Vec::new();
+    st.block_received.clear();
+    st.block_requested.clear();
+    st.received_blocks = 0;
+    st.outstanding_requests = 0;
+}
+
 fn finish_peer_disconnect(
     session: &SessionInner,
     conn: &PeerConn,
@@ -1575,14 +1716,17 @@ fn finish_peer_disconnect(
     session.assembly.release(piece_reserved);
     conn.close();
     if let Some(picker) = session.picker.lock().unwrap().clone() {
-        let have = conn.have.lock().unwrap().clone();
-        picker.on_peer_pieces_gone(&have);
+        let have = conn.have.lock().unwrap();
+        picker.on_peer_bitset_gone(&have);
         // The piece this peer was assembling must become pickable as a
         // fresh piece again, not stay marked in-flight forever.
         if let Some(piece) = current_piece {
             picker.release_in_flight(piece);
         }
     }
+    let mut have = conn.have.lock().unwrap();
+    have.clear();
+    have.shrink_to_fit();
 }
 
 fn be_i32(payload: &[u8], offset: usize) -> i64 {
@@ -1604,10 +1748,7 @@ fn handle_peer_message(
     match id {
         MSG_CHOKE => {
             st.remote_choking_me = true;
-            for requested in st.block_requested.iter_mut() {
-                *requested = false;
-            }
-            st.outstanding_requests = 0;
+            release_peer_piece_buffer(session, st);
         }
         MSG_UNCHOKE => {
             st.remote_choking_me = false;
@@ -1619,37 +1760,39 @@ fn handle_peer_message(
         MSG_HAVE => {
             if payload.len() >= 4 {
                 let piece = be_i32(payload, 0);
-                if piece >= 0 && (piece as usize) < st.have_bits.len() {
-                    st.have_bits[piece as usize] = true;
-                }
-                conn.have.lock().unwrap().insert(piece);
-                if let Some(picker) = session.picker.lock().unwrap().clone() {
-                    picker.on_have(piece);
+                let max_pieces = session
+                    .metainfo
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|m| m.piece_count())
+                    .unwrap_or(MAX_PIECES);
+                if piece >= 0 && (piece as usize) < max_pieces {
+                    bit_set_peer(&mut conn.have.lock().unwrap(), piece as usize, max_pieces);
+                    if let Some(picker) = session.picker.lock().unwrap().clone() {
+                        picker.on_have(piece);
+                    }
                 }
             }
         }
         MSG_BITFIELD => {
-            st.have_bits = (0..payload.len() * 8)
-                .map(|i| payload[i / 8] & (0x80u8 >> (i % 8)) != 0)
-                .collect();
-            let mut have = conn.have.lock().unwrap();
-            have.clear();
-            for (byte_index, byte) in payload.iter().enumerate() {
-                for bit in 0..8 {
-                    if byte & (0x80u8 >> bit) != 0 {
-                        have.insert((byte_index * 8 + bit) as i64);
-                    }
-                }
+            let max_bytes = session
+                .metainfo
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|m| m.piece_count().div_ceil(8))
+                .unwrap_or_else(|| MAX_PIECES.div_ceil(8));
+            let capped_len = payload.len().min(max_bytes);
+            {
+                let mut have = conn.have.lock().unwrap();
+                have.clear();
+                have.extend_from_slice(&payload[..capped_len]);
+                have.shrink_to_fit();
             }
-            drop(have);
-            let meta = session.metainfo.lock().unwrap().clone();
-            let picker = session.picker.lock().unwrap().clone();
-            if let (Some(meta), Some(picker)) = (meta, picker) {
+            if let Some(picker) = session.picker.lock().unwrap().clone() {
                 let have = conn.have.lock().unwrap();
-                let bits: Vec<bool> = (0..meta.piece_count())
-                    .map(|i| have.contains(&(i as i64)))
-                    .collect();
-                picker.on_peer_bitfield(&bits);
+                picker.on_peer_bitset(&have);
             }
         }
         MSG_REQUEST => handle_upload_request(session, conn, payload),
@@ -1701,25 +1844,12 @@ fn drive_requests(session: &Arc<SessionInner>, conn: &PeerConn, st: &mut PeerSta
     };
     while st.outstanding_requests < MAX_OUTSTANDING_REQUESTS {
         if st.current_piece.is_none() {
-            // Size the dense bitfield once (magnet peers connect before
-            // metainfo exists); it is then maintained by HAVE/BITFIELD
-            // handlers instead of cloning the have-set per pick. The
-            // metainfo is only lock-read briefly here — cloning the
-            // whole TorrentMetainfo (all piece hashes) per loop
-            // iteration was a large hidden per-message cost.
-            let piece_count = match session.metainfo.lock().unwrap().as_ref() {
-                Some(m) => m.piece_count(),
-                None => return false,
-            };
-            if st.have_bits.len() != piece_count {
+            let piece = {
                 let have = conn.have.lock().unwrap();
-                st.have_bits = (0..piece_count)
-                    .map(|i| have.contains(&(i as i64)))
-                    .collect();
-            }
-            let piece = match picker.pick_bitfield_acquire(&st.have_bits) {
-                Some(p) => p,
-                None => return false,
+                match picker.pick_bitset_acquire(&have) {
+                    Some(p) => p,
+                    None => return false,
+                }
             };
             let piece_size = session
                 .metainfo
@@ -1811,6 +1941,7 @@ fn handle_piece_block(session: &Arc<SessionInner>, conn: &PeerConn, st: &mut Pee
         st.received_blocks = 0;
         st.outstanding_requests = 0;
         session.handle_piece_data(piece, &buffer);
+        drop(buffer);
     }
 }
 
@@ -1996,15 +2127,21 @@ impl SessionInner {
         if self.metainfo.lock().unwrap().is_some() {
             return;
         }
+        if piece_index < 0 || data.len() > METADATA_PIECE_SIZE {
+            return;
+        }
         let assembled: Vec<u8> = {
             let mut md = self.metadata.lock().unwrap();
-            md.pieces.insert(piece_index, data);
             let total_size = match md.total_size {
-                Some(v) => v,
-                None => return,
+                Some(v) if (1..=MAX_METADATA_BYTES).contains(&v) => v,
+                _ => return,
             };
             let total_pieces =
                 (total_size + METADATA_PIECE_SIZE as i64 - 1) / METADATA_PIECE_SIZE as i64;
+            if piece_index >= total_pieces {
+                return;
+            }
+            md.pieces.insert(piece_index, data);
             if (md.pieces.len() as i64) < total_pieces {
                 return;
             }
@@ -2013,8 +2150,11 @@ impl SessionInner {
             }
             let mut joined = Vec::with_capacity(total_size.max(0) as usize);
             for i in 0..total_pieces {
-                joined.extend_from_slice(&md.pieces[&i]);
+                if let Some(chunk) = md.pieces.remove(&i) {
+                    joined.extend_from_slice(&chunk);
+                }
             }
+            md.pieces.shrink_to_fit();
             joined
         };
         let total_expected = self.metadata.lock().unwrap().total_size.unwrap_or(-1);
@@ -2058,6 +2198,11 @@ impl SessionInner {
     }
 
     fn on_metainfo_ready(&self, meta: TorrentMetainfo) {
+        {
+            let mut md = self.metadata.lock().unwrap();
+            md.pieces.clear();
+            md.pieces.shrink_to_fit();
+        }
         let meta = Arc::new(meta);
         *self.metainfo.lock().unwrap() = Some(meta.clone());
         self.refresh_total_selected(&meta);
@@ -2067,10 +2212,7 @@ impl SessionInner {
                 self.peers.lock().unwrap().values().cloned().collect();
             for conn in peers {
                 let have = conn.have.lock().unwrap();
-                let bits: Vec<bool> = (0..meta.piece_count())
-                    .map(|i| have.contains(&(i as i64)))
-                    .collect();
-                picker.on_peer_bitfield(&bits);
+                picker.on_peer_bitset(&have);
             }
         }
         let all_complete = self
@@ -2149,9 +2291,9 @@ mod tests {
 
     fn two_file_meta() -> (TorrentMetainfo, Vec<u8>) {
         let data: Vec<u8> = (0..12u8).collect();
-        let hashes: Vec<Vec<u8>> = data
+        let hashes: Vec<[u8; 20]> = data
             .chunks(4)
-            .map(|c| crate::sha1::sha1(c).to_vec())
+            .map(crate::sha1::sha1)
             .collect();
         let meta = TorrentMetainfo {
             info_hash: vec![7u8; 20],

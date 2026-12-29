@@ -15,6 +15,7 @@ serde_json = "1"
 postcard = { version = "1", features = ["alloc"] }
 rustc-hash = "2"
 mimalloc = "0.1"
+libmimalloc-sys = { version = "0.1", features = ["extended"] }
 jni = "0.22"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # Direct edge on the same ring rustls already links: SHA-1 digests

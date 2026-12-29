@@ -270,6 +270,10 @@ class BrowserRepository(
             sitePermissionsCache.clear()
             sitePermissionsCache.putAll(loadSitePermissions(nextId))
         }
+        synchronized(siteDesktopOverridesLock) {
+            siteDesktopOverridesCache.clear()
+            siteDesktopOverridesCacheProfile = null
+        }
     }
 
     fun clearProfileData(profileId: String) {
@@ -280,7 +284,14 @@ class BrowserRepository(
             .remove(downloadsKey(profileId))
             .remove(savedTabsKey(profileId))
             .remove(sitePermissionsKey(profileId))
+            .remove(siteDesktopOverridesKey(profileId))
             .apply()
+        synchronized(siteDesktopOverridesLock) {
+            if (siteDesktopOverridesCacheProfile == profileId) {
+                siteDesktopOverridesCache.clear()
+                siteDesktopOverridesCacheProfile = null
+            }
+        }
     }
 
     private fun seedDefaultBookmarks() {
@@ -293,14 +304,27 @@ class BrowserRepository(
         saveBookmarks(defaults)
     }
 
+    @Volatile
+    private var cachedBookmarkListRef: List<BookmarkItem>? = null
+    @Volatile
+    private var cachedBookmarkNormalizedUrls: Set<String> = emptySet()
+
     fun isBookmarked(url: String?): Boolean {
         if (url.isNullOrBlank()) return false
-        if (RustCore.available) {
-            val args = JSONObject().apply { put("urls", JSONArray().apply { _bookmarks.value.forEach { put(it.url) } }); put("target", url) }
-            val result = RustCore.callOrNull("repo.urlInList", args)
-            if (result != null) return result.optBoolean("result")
+        val list = _bookmarks.value
+        val urls = if (cachedBookmarkListRef === list) {
+            cachedBookmarkNormalizedUrls
+        } else {
+            HashSet<String>(list.size * 2).apply {
+                for (b in list) {
+                    add(b.url.trim().trimEnd('/').lowercase())
+                }
+            }.also {
+                cachedBookmarkNormalizedUrls = it
+                cachedBookmarkListRef = list
+            }
         }
-        return false
+        return urls.contains(url.trim().trimEnd('/').lowercase())
     }
 
     fun toggleBookmark(title: String, url: String): Boolean {
@@ -631,20 +655,26 @@ class BrowserRepository(
     // --- Per-site Desktop / Mobile overrides (scoped per profile) ---
 
     private val siteDesktopOverridesLock = Any()
+    private val siteDesktopOverridesCache = LinkedHashMap<String, Boolean>()
+    private var siteDesktopOverridesCacheProfile: String? = null
 
     fun listSiteDesktopOverrides(profileId: String = activeProfileId): Map<String, Boolean> {
         synchronized(siteDesktopOverridesLock) {
+            if (siteDesktopOverridesCacheProfile == profileId) {
+                return LinkedHashMap(siteDesktopOverridesCache)
+            }
+            siteDesktopOverridesCache.clear()
+            siteDesktopOverridesCacheProfile = profileId
             val raw = prefs.getString(siteDesktopOverridesKey(profileId), null) ?: return emptyMap()
-            return runCatching {
+            runCatching {
                 val obj = JSONObject(raw)
-                val out = LinkedHashMap<String, Boolean>(obj.length())
                 val keys = obj.keys()
                 while (keys.hasNext()) {
                     val k = keys.next()
-                    if (k.isNotBlank()) out[k] = obj.optBoolean(k, true)
+                    if (k.isNotBlank()) siteDesktopOverridesCache[k] = obj.optBoolean(k, true)
                 }
-                out
-            }.getOrDefault(emptyMap())
+            }
+            return LinkedHashMap(siteDesktopOverridesCache)
         }
     }
 
@@ -687,6 +717,10 @@ class BrowserRepository(
                 val obj = JSONObject()
                 next.forEach { (k, v) -> obj.put(k, v) }
                 prefs.edit().putString(key, obj.toString()).commit()
+            }
+            if (siteDesktopOverridesCacheProfile == profileId) {
+                siteDesktopOverridesCache.clear()
+                siteDesktopOverridesCache.putAll(next)
             }
         }
     }

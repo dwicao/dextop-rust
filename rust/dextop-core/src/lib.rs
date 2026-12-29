@@ -41,6 +41,33 @@ pub const CORE_VERSION: &str = "1.15.6";
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+const MAX_PICKER_PIECES: usize = torrent::MAX_PIECES;
+const MAX_PICKER_HANDLES: usize = 64;
+const MAX_BINARY_PAYLOAD: usize = 64 * 1024 * 1024;
+const MAX_JSON_DEPTH: usize = 64;
+
+/// Configures mimalloc for Android RSS hygiene (decommit freed pages immediately
+/// instead of retaining idle slab arenas) and forces collection on demand.
+fn configure_allocator_for_android() {
+    // Verified against libmimalloc-sys 0.1.49 c_src/mimalloc/v3/include/mimalloc.h.
+    const MI_OPTION_PURGE_DECOMMITS: libmimalloc_sys::mi_option_t = 5;
+    const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+    const MI_OPTION_ARENA_PURGE_MULT: libmimalloc_sys::mi_option_t = 24;
+    static CONFIGURED: std::sync::Once = std::sync::Once::new();
+    CONFIGURED.call_once(|| unsafe {
+        libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DECOMMITS, 1);
+        libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, 0);
+        libmimalloc_sys::mi_option_set(MI_OPTION_ARENA_PURGE_MULT, 1);
+    });
+}
+
+pub fn trim_allocator_memory(force: bool) {
+    configure_allocator_for_android();
+    unsafe {
+        libmimalloc_sys::mi_collect(force);
+    }
+}
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -85,7 +112,12 @@ fn b64_val(c: u8) -> Option<u8> {
 }
 
 pub fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
-    let clean: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let clean_cow: std::borrow::Cow<'_, [u8]> = if s.bytes().any(|b| b.is_ascii_whitespace()) {
+        std::borrow::Cow::Owned(s.bytes().filter(|b| !b.is_ascii_whitespace()).collect())
+    } else {
+        std::borrow::Cow::Borrowed(s.as_bytes())
+    };
+    let clean = clean_cow.as_ref();
     if clean.len() % 4 != 0 {
         return Err("invalid base64 length".to_string());
     }
@@ -188,6 +220,13 @@ fn get_picker(args: &Value) -> Result<Arc<PiecePicker>, String> {
 // --- bencode JSON tree conversion ------------------------------------------------
 
 fn tree_from_json(v: &Value) -> Result<BencodeValue, String> {
+    tree_from_json_depth(v, 0)
+}
+
+fn tree_from_json_depth(v: &Value, depth: usize) -> Result<BencodeValue, String> {
+    if depth > MAX_JSON_DEPTH {
+        return Err("bencode tree nesting too deep".to_string());
+    }
     let t = v.get("t").and_then(|x| x.as_str()).unwrap_or("");
     match t {
         "i" => Ok(BencodeValue::Int(v.get("v").and_then(|x| x.as_i64()).unwrap_or(0))),
@@ -203,9 +242,9 @@ fn tree_from_json(v: &Value) -> Result<BencodeValue, String> {
                 .get("v")
                 .and_then(|x| x.as_array())
                 .ok_or("list tree needs v[]")?;
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(tree_from_json(item)?);
+                out.push(tree_from_json_depth(item, depth + 1)?);
             }
             Ok(BencodeValue::List(out))
         }
@@ -214,9 +253,9 @@ fn tree_from_json(v: &Value) -> Result<BencodeValue, String> {
                 .get("v")
                 .and_then(|x| x.as_object())
                 .ok_or("dict tree needs v{}")?;
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity(obj.len());
             for (k, val) in obj {
-                out.push((k.clone(), tree_from_json(val)?));
+                out.push((k.clone(), tree_from_json_depth(val, depth + 1)?));
             }
             Ok(BencodeValue::Dict(out))
         }
@@ -225,16 +264,23 @@ fn tree_from_json(v: &Value) -> Result<BencodeValue, String> {
 }
 
 fn tree_to_json(value: &BencodeValue) -> Value {
+    tree_to_json_depth(value, 0)
+}
+
+fn tree_to_json_depth(value: &BencodeValue, depth: usize) -> Value {
+    if depth > MAX_JSON_DEPTH {
+        return Value::Null;
+    }
     match value {
         BencodeValue::Int(n) => json!({"t": "i", "v": n}),
         BencodeValue::Bytes(b) => json!({"t": "b", "b64": b64_encode(b)}),
         BencodeValue::List(items) => {
-            json!({"t": "l", "v": items.iter().map(tree_to_json).collect::<Vec<_>>()})
+            json!({"t": "l", "v": items.iter().map(|it| tree_to_json_depth(it, depth + 1)).collect::<Vec<_>>()})
         }
         BencodeValue::Dict(entries) => {
-            let mut obj = serde_json::Map::new();
+            let mut obj = serde_json::Map::with_capacity(entries.len());
             for (k, v) in entries {
-                obj.insert(k.clone(), tree_to_json(v));
+                obj.insert(k.clone(), tree_to_json_depth(v, depth + 1));
             }
             json!({"t": "d", "v": obj})
         }
@@ -306,6 +352,19 @@ fn session_or_err(id: &str) -> Result<std::sync::Arc<torrent_session::SessionInn
     torrent_session::get_session(id).ok_or_else(|| "unknown torrent session".to_string())
 }
 
+fn abp_held_meta_json(meta: &abp_engine::HeldMeta) -> Value {
+    json!({
+        "revision": meta.revision,
+        "networkRuleCount": meta.network_rule_count,
+        "genericCosmeticCount": meta.generic_cosmetic_count,
+        "specificCosmeticCount": meta.specific_cosmetic_count,
+        "formatVersion": meta.format_version,
+        "rawNetworkRules": meta.raw_network_rules,
+        "fallbackCount": meta.fallback_count,
+        "plainFallbackCount": meta.plain_fallback_count,
+    })
+}
+
 fn abp_snapshot_json(compiled: &abp_engine::CompiledSnapshot) -> Value {
     let pairs_json = |pairs: &[(String, Vec<String>)]| {
         pairs
@@ -323,11 +382,7 @@ fn abp_snapshot_json(compiled: &abp_engine::CompiledSnapshot) -> Value {
         "specificExceptionsByDomain": pairs_json(&compiled.specific_exceptions_by_domain),
         "excludedRulesByDomain": pairs_json(&compiled.excluded_rules_by_domain),
         "globalCosmeticExceptions": compiled.global_cosmetic_exceptions,
-        "specificCssByDomain": compiled
-            .specific_css_by_domain
-            .iter()
-            .map(|(d, css)| json!([d, css]))
-            .collect::<Vec<_>>(),
+        "specificCssByDomain": [],
         "formatVersion": compiled.format_version,
         "rawNetworkRules": compiled.raw_network_rules,
         "fallbackCount": compiled.fallback_count,
@@ -339,24 +394,31 @@ fn abp_snapshot_json(compiled: &abp_engine::CompiledSnapshot) -> Value {
 
 pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
     match method {
-        "core.version" => Ok(json!({
-            "version": CORE_VERSION,
-            "core": "dextop-core/1.0.0",
-        })),
+        "core.version" => {
+            configure_allocator_for_android();
+            Ok(json!({
+                "version": CORE_VERSION,
+                "core": "dextop-core/1.0.0",
+            }))
+        }
+        "core.trimMemory" => {
+            trim_allocator_memory(arg_bool(args, "force"));
+            Ok(json!({"ok": true}))
+        }
 
         // Store (Rust-owned persistence; see store.rs)
         "store.init" => Ok(json!({"result": store::init(&arg_str(args, "dir")?)})),
 
         "files.rankEntries" => {
-            let raw_entries = args
+            let entries: Vec<files::FileEntry> = args
                 .get("entries")
                 .and_then(|v| v.as_array())
-                .cloned()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                        .collect()
+                })
                 .unwrap_or_default();
-            let entries: Vec<files::FileEntry> = raw_entries
-                .iter()
-                .filter_map(|v| serde_json::from_value(v.clone()).ok())
-                .collect();
             let mime_types = arg_str_vec(args, "mimeTypes");
             let query = arg_opt_str(args, "query").unwrap_or_default();
             let sort_raw = arg_opt_str(args, "sort").unwrap_or_default();
@@ -433,7 +495,10 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         }
         "perf.extensionConfig" => Ok(perf::extension_perf_config_json()),
         "perf.geckoPrefs" => {
-            let prefs = perf::gecko_perf_prefs();
+            let prefs = match args.get("totalMemMb").and_then(|v| v.as_i64()) {
+                Some(mb) if mb > 0 => perf::gecko_perf_prefs_for_ram(mb),
+                _ => perf::gecko_perf_prefs(),
+            };
             Ok(json!({"prefs": prefs}))
         }
         "store.read" => {
@@ -605,6 +670,9 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         "download.cancel" => Ok(json!({
             "result": downloader::cancel(arg_i64(args, "id")?)
         })),
+        "download.remove" => Ok(json!({
+            "result": downloader::remove(arg_i64(args, "id")?)
+        })),
         "download.extractFilename" => Ok(json!({
             "result": opt_str_value(download_planner::extract_content_disposition_filename(
                 arg_opt_str(args, "contentDisposition").as_deref()
@@ -671,13 +739,13 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             }))
         }
         "adblock.blockedEventsBatch" => {
+            let empty_vec = Vec::new();
             let events = args
                 .get("events")
                 .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
+                .unwrap_or(&empty_vec);
             let mut out = Vec::with_capacity(events.len());
-            for item in &events {
+            for item in events {
                 if item.get("isPrivate").and_then(|x| x.as_bool()).unwrap_or(false) {
                     continue;
                 }
@@ -798,11 +866,11 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             )
         })),
         "dex.computeCaptionReserves" => {
+            let empty_vec = Vec::new();
             let raw_rects = args
                 .get("rects")
                 .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
+                .unwrap_or(&empty_vec);
             let rects: Vec<(i64, i64, i64, i64)> = raw_rects
                 .iter()
                 .filter_map(|r| {
@@ -1031,6 +1099,9 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         }
         "torrent.filePieceRange" => {
             let piece_length = arg_i64(args, "pieceLength")?;
+            if piece_length <= 0 {
+                return Err("pieceLength must be positive".to_string());
+            }
             let offset = arg_i64(args, "offset")?;
             let length = arg_i64(args, "length")?;
             let (first, last) = if length <= 0 {
@@ -1116,7 +1187,11 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
 
         // PiecePicker (stateful handles)
         "picker.create" => {
-            let piece_count = arg_i64(args, "pieceCount")? as usize;
+            let piece_count_raw = arg_i64(args, "pieceCount")?;
+            if piece_count_raw < 0 || piece_count_raw as usize > MAX_PICKER_PIECES {
+                return Err(format!("invalid pieceCount: {piece_count_raw}"));
+            }
+            let piece_count = piece_count_raw as usize;
             let wanted: Vec<bool> = args
                 .get("wanted")
                 .and_then(|v| v.as_array())
@@ -1124,18 +1199,32 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 .unwrap_or_default();
             let picker = PiecePicker::new(piece_count, wanted)?;
             let handle = NEXT_HANDLE.fetch_add(1, Ordering::SeqCst);
-            pickers()
+            let mut map = pickers()
                 .lock()
-                .map_err(|_| "picker registry poisoned".to_string())?
-                .insert(handle, Arc::new(picker));
+                .map_err(|_| "picker registry poisoned".to_string())?;
+            if map.len() >= MAX_PICKER_HANDLES {
+                return Err("picker handle limit reached".to_string());
+            }
+            map.insert(handle, Arc::new(picker));
             Ok(json!({"handle": handle}))
         }
         "picker.free" => {
             let handle = arg_i64(args, "handle")?;
-            pickers()
+            let mut map = pickers()
                 .lock()
-                .map_err(|_| "picker registry poisoned".to_string())?
-                .remove(&handle);
+                .map_err(|_| "picker registry poisoned".to_string())?;
+            map.remove(&handle);
+            if map.is_empty() && map.capacity() > 8 {
+                map.shrink_to_fit();
+            }
+            Ok(json!({"result": true}))
+        }
+        "picker.freeAll" => {
+            let mut map = pickers()
+                .lock()
+                .map_err(|_| "picker registry poisoned".to_string())?;
+            map.clear();
+            map.shrink_to_fit();
             Ok(json!({"result": true}))
         }
         "picker.setWanted" => {
@@ -1274,17 +1363,93 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 .unwrap_or_default();
             let revision = arg_str(args, "revision").unwrap_or_default();
             let compiled = abp_engine::parse_and_compile(&sources, &revision);
+            drop(sources);
             abp_engine::save_snapshot_cache(&revision, &compiled);
-            Ok(json!({"snapshot": abp_snapshot_json(&compiled)}))
+            let out = abp_snapshot_json(&compiled);
+            drop(compiled);
+            trim_allocator_memory(false);
+            Ok(json!({"snapshot": out}))
         }
         "abp.loadCachedSnapshot" => {
             let revision = arg_str(args, "revision").unwrap_or_default();
             match abp_engine::load_snapshot_cache(&revision) {
                 Some(compiled) => {
-                    Ok(json!({"hit": true, "snapshot": abp_snapshot_json(&compiled)}))
+                    let out = abp_snapshot_json(&compiled);
+                    drop(compiled);
+                    trim_allocator_memory(false);
+                    Ok(json!({"hit": true, "snapshot": out}))
                 }
                 None => Ok(json!({"hit": false})),
             }
+        }
+        "abp.compileAndHold" => {
+            let store_keys = arg_str_vec(args, "storeKeys");
+            let inline_sources: Vec<(String, String)> = args
+                .get("sources")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|o| {
+                            (
+                                o.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                o.get("rawText").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let revision = arg_str(args, "revision").unwrap_or_default();
+            let meta = abp_engine::compile_from_store_and_hold(&store_keys, &inline_sources, &revision);
+            drop(inline_sources);
+            trim_allocator_memory(true);
+            Ok(json!({"meta": abp_held_meta_json(&meta)}))
+        }
+        "abp.loadAndHold" => {
+            let revision = arg_str(args, "revision").unwrap_or_default();
+            match abp_engine::load_and_hold(&revision) {
+                Some(meta) => {
+                    trim_allocator_memory(false);
+                    Ok(json!({"hit": true, "meta": abp_held_meta_json(&meta)}))
+                }
+                None => Ok(json!({"hit": false})),
+            }
+        }
+        "abp.getChunk" => {
+            let kind = arg_str(args, "kind").unwrap_or_else(|_| "net".to_string());
+            let offset = arg_i64_default(args, "offset", 0).max(0) as usize;
+            let max_chars = arg_i64_default(args, "maxChars", 120_000).max(1024) as usize;
+            match abp_engine::held_chunk(&kind, offset, max_chars) {
+                Some((rev, data, safe_off, total, done)) => Ok(json!({
+                    "revision": rev,
+                    "offset": safe_off,
+                    "totalLength": total,
+                    "data": data,
+                    "done": done,
+                })),
+                None => Ok(json!({
+                    "revision": "empty",
+                    "offset": 0,
+                    "totalLength": 0,
+                    "data": "",
+                    "done": true,
+                })),
+            }
+        }
+        "abp.resolveSiteCosmetic" => {
+            let host = arg_opt_str(args, "host").unwrap_or_default();
+            let (site_css, excluded) = abp_engine::held_resolve_site_cosmetic(&host);
+            Ok(json!({
+                "siteCss": site_css,
+                "excludedSelectors": excluded,
+            }))
+        }
+        "abp.excludedGenericDomains" => Ok(json!({
+            "domains": abp_engine::held_excluded_generic_domains()
+        })),
+        "abp.releaseHeld" => {
+            abp_engine::release_held();
+            trim_allocator_memory(true);
+            Ok(json!({"ok": true}))
         }
         "abp.domainCandidates" => {
             let host = arg_opt_str(args, "host").unwrap_or_default();
@@ -1973,12 +2138,14 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             )
         })),
         "mcpserver.classify" => {
-            let req = arg_obj(args, "req")?;
-            let tools = args.get("tools").cloned().unwrap_or_else(|| json!([]));
+            let req = args.get("req").ok_or_else(|| "missing arg: req".to_string())?;
             let empty_tools = json!([]);
-            let tools_ref = if tools.is_null() { &empty_tools } else { &tools };
+            let tools_ref = match args.get("tools") {
+                Some(t) if !t.is_null() => t,
+                _ => &empty_tools,
+            };
             match mcp::dispatch_classify(
-                &req,
+                req,
                 &arg_str(args, "serverVersion")?,
                 tools_ref,
             ) {
@@ -1992,9 +2159,15 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             }
         }
         "mcpserver.callResult" => {
-            let id: Value = serde_json::from_str(&arg_str(args, "idJson")?)
+            let id: Value = args
+                .get("idJson")
+                .and_then(|v| v.as_str())
+                .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or(Value::Null);
-            let content: Value = serde_json::from_str(&arg_str(args, "contentJson")?)
+            let content: Value = args
+                .get("contentJson")
+                .and_then(|v| v.as_str())
+                .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or(Value::Null);
             Ok(json!({
                 "response": mcp::build_call_result(&id, &content, arg_bool(args, "isError"))
@@ -2101,14 +2274,7 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             )
         })),
         "repo.bookmarkAction" => {
-            let urls = arg_str_set(args, "urls");
-            let urls_vec: Vec<String> = urls.into_iter().collect();
-            // Order matters for the remove index: preserve caller order instead.
-            let ordered: Vec<String> = args
-                .get("urls")
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-                .unwrap_or(urls_vec);
+            let ordered = arg_str_vec(args, "urls");
             match repo::bookmark_action(&ordered, &arg_str(args, "target")?) {
                 repo::BookmarkAction::Ignore => Ok(json!({"action": "ignore", "index": -1})),
                 repo::BookmarkAction::Remove(i) => Ok(json!({"action": "remove", "index": i as i64})),
@@ -2555,28 +2721,59 @@ pub fn dispatch_binary(method: &str, args: &Value, payload: &[u8]) -> Result<Vec
         }
         "torrent.sha1" => Ok(crate::sha1::sha1(payload).to_vec()),
         "peer.buildHandshake" => {
-            let a = hex_args_to_b64(args, &[("infoHashHex", "infoHash"), ("peerIdHex", "peerId")])?;
-            binary_out(method, &a, "bytes")
+            let info_hash = hex_decode(&arg_str(args, "infoHashHex")?)
+                .ok_or_else(|| "bad `infoHashHex`".to_string())?;
+            let peer_id = hex_decode(&arg_str(args, "peerIdHex")?)
+                .ok_or_else(|| "bad `peerIdHex`".to_string())?;
+            Ok(torrent::build_peer_handshake(&info_hash, &peer_id))
         }
         "peer.parseHandshake" => {
-            let a = hex_args_to_b64(args, &[("infoHashHex", "infoHash")])?;
-            binary_in(method, &a, "header", payload)
+            let info_hash = hex_decode(&arg_str(args, "infoHashHex")?)
+                .ok_or_else(|| "bad `infoHashHex`".to_string())?;
+            let parsed = torrent::parse_peer_handshake(payload, &info_hash)?;
+            Ok(json!({
+                "peerIdText": parsed.peer_id_text,
+                "supportsExtensions": parsed.supports_extensions
+            })
+            .to_string()
+            .into_bytes())
         }
-        "peer.frameMessage" | "peer.extendedMessage" => {
-            binary_in_out(method, args, "payload", payload, "bytes")
-        }
-        "peer.keepAlive" | "peer.haveMessage" | "peer.extendedHandshake" => {
-            binary_out(method, args, "bytes")
-        }
+        "peer.frameMessage" => Ok(torrent::frame_peer_message(
+            (arg_i64(args, "id")? & 0xFF) as u8,
+            payload,
+        )),
+        "peer.extendedMessage" => Ok(torrent::extended_message_frame(
+            (arg_i64(args, "id")? & 0xFF) as u8,
+            payload,
+        )),
+        "peer.keepAlive" => Ok(torrent::keep_alive_frame().to_vec()),
+        "peer.haveMessage" => Ok(torrent::have_message(arg_i64(args, "piece")? as i32)),
+        "peer.extendedHandshake" => Ok(torrent::extended_handshake_frame()),
         "torrent.trackerAnnounceRequest" => {
-            let a = hex_args_to_b64(
-                args,
-                &[("infoHashHex", "infoHashB64"), ("peerIdHex", "peerIdB64")],
-            )?;
-            binary_out(method, &a, "dataB64")
+            let info_hash = hex_decode(&arg_str(args, "infoHashHex")?)
+                .ok_or_else(|| "bad `infoHashHex`".to_string())?;
+            let peer_id = hex_decode(&arg_str(args, "peerIdHex")?)
+                .ok_or_else(|| "bad `peerIdHex`".to_string())?;
+            torrent::build_udp_announce_request(
+                arg_i64(args, "connectionId")?,
+                arg_i64(args, "transactionId")? as i32,
+                &info_hash,
+                &peer_id,
+                arg_i64(args, "downloaded")?,
+                arg_i64(args, "left")?,
+                arg_i64(args, "uploaded")?,
+                arg_i64(args, "event")?,
+                arg_i64_default(args, "ip", 0) as i32,
+                arg_i64(args, "key")? as i32,
+                arg_i64(args, "listenPort")?,
+            )
         }
-        "torrent.bencodeEncode" | "torrent.trackerConnectRequest" => {
-            binary_out(method, args, "dataB64")
+        "torrent.bencodeEncode" => {
+            let tree = tree_from_json(args.get("tree").ok_or("missing arg: tree")?)?;
+            Ok(torrent::bencode_encode(&tree))
+        }
+        "torrent.trackerConnectRequest" => {
+            Ok(torrent::build_udp_connect_request(arg_i64(args, "transactionId")? as i32))
         }
         "store.readText" => {
             let name = arg_str(args, "name")?;
@@ -2589,30 +2786,132 @@ pub fn dispatch_binary(method: &str, args: &Value, payload: &[u8]) -> Result<Vec
             let text = std::str::from_utf8(payload).map_err(|_| "payload not UTF-8".to_string())?;
             Ok(vec![store::text_write(&name, text)? as u8])
         }
-        "proxy.socks5Greeting"
-        | "proxy.socks5Auth"
-        | "proxy.socks5Connect"
-        | "proxy.socks4aRequest"
-        | "proxy.httpConnect"
-        | "proxy.socks5Reply" => binary_out(method, args, "bytes"),
+        "proxy.socks5Greeting" => Ok(profile::socks5_greeting_bytes(arg_bool(args, "hasAuth")).to_vec()),
+        "proxy.socks5Auth" => profile::socks5_auth_bytes(
+            &arg_str(args, "username")?,
+            &arg_str(args, "password")?,
+        )
+        .ok_or_else(|| "socks5 auth credentials too long".to_string()),
+        "proxy.socks5Connect" => profile::socks5_connect_request(
+            &arg_str(args, "host")?,
+            arg_i64(args, "port")?,
+        )
+        .ok_or_else(|| "socks5 host too long".to_string()),
+        "proxy.socks4aRequest" => Ok(profile::socks4a_request(
+            &arg_str(args, "host")?,
+            arg_i64(args, "port")?,
+            &arg_str(args, "username").unwrap_or_default(),
+        )),
+        "proxy.httpConnect" => Ok(profile::http_connect_request(
+            &arg_str(args, "host")?,
+            arg_i64(args, "port")?,
+            arg_opt_str(args, "authHeader").as_deref(),
+        )),
+        "proxy.socks5Reply" => {
+            Ok(profile::socks5_reply_bytes((arg_i64(args, "code")? & 0xFF) as u8).to_vec())
+        }
         "torrent.trackerHttpQuery" => {
-            let a = hex_args_to_b64(
-                args,
-                &[("infoHashHex", "infoHashB64"), ("peerIdHex", "peerIdB64")],
+            let info_hash = hex_decode(&arg_str(args, "infoHashHex")?)
+                .ok_or_else(|| "bad `infoHashHex`".to_string())?;
+            let peer_id = hex_decode(&arg_str(args, "peerIdHex")?)
+                .ok_or_else(|| "bad `peerIdHex`".to_string())?;
+            Ok(json!({
+                "query": torrent::build_http_announce_query(
+                    &info_hash, &peer_id,
+                    arg_i64(args, "listenPort")?,
+                    arg_i64(args, "uploaded")?,
+                    arg_i64(args, "downloaded")?,
+                    arg_i64(args, "left")?,
+                    arg_i64(args, "event")?,
+                )
+            })
+            .to_string()
+            .into_bytes())
+        }
+        "torrent.bencodeParse" => {
+            let value = torrent::bencode_parse(payload)?;
+            Ok(json!({"tree": tree_to_json(&value)}).to_string().into_bytes())
+        }
+        "torrent.bencodeParsePrefix" => {
+            let offset = arg_i64_default(args, "offset", 0).max(0) as usize;
+            let (value, consumed) = torrent::bencode_parse_prefix(payload, offset)?;
+            Ok(json!({"tree": tree_to_json(&value), "consumed": consumed as i64})
+                .to_string()
+                .into_bytes())
+        }
+        "torrent.metainfoParse" => {
+            let meta = torrent::parse_metainfo(payload)?;
+            Ok(json!({"metainfo": metainfo_to_json(&meta)}).to_string().into_bytes())
+        }
+        "torrent.trackerParseConnectResponse" => {
+            let connection_id = torrent::parse_udp_connect_response(
+                payload,
+                arg_i64(args, "transactionId")? as i32,
             )?;
-            binary_in(method, &a, "dataB64", payload)
+            Ok(json!({"connectionId": connection_id}).to_string().into_bytes())
         }
-        "torrent.bencodeParse"
-        | "torrent.bencodeParsePrefix"
-        | "torrent.metainfoParse"
-        | "torrent.trackerParseConnectResponse"
-        | "torrent.trackerParseAnnounceResponse"
-        | "torrent.trackerParseHttpResponse"
-        | "torrent.trackerParseCompactPeers" => binary_in(method, args, "dataB64", payload),
-        "favicon.icoPngRange" | "ws.isBinaryBytes" | "proxy.socks5Domain" => {
-            binary_in(method, args, "bytes", payload)
+        "torrent.trackerParseAnnounceResponse" => {
+            let result = torrent::parse_udp_announce_response(
+                payload,
+                arg_i64(args, "transactionId")? as i32,
+            )?;
+            Ok(json!({
+                "intervalSec": result.interval_sec,
+                "peers": result.peers.iter().map(|(ip, port)| json!({"ip": ip, "port": *port})).collect::<Vec<_>>(),
+            })
+            .to_string()
+            .into_bytes())
         }
-        "proxy.socks5ClientDecision" => binary_in(method, args, "header", payload),
+        "torrent.trackerParseHttpResponse" => {
+            let result = torrent::parse_http_announce_response(payload)?;
+            Ok(json!({
+                "intervalSec": result.interval_sec,
+                "warning": opt_str_value(result.warning),
+                "peers": result.peers.iter().map(|(ip, port)| json!({"ip": ip, "port": *port})).collect::<Vec<_>>(),
+            })
+            .to_string()
+            .into_bytes())
+        }
+        "torrent.trackerParseCompactPeers" => {
+            let peers = torrent::parse_compact_peers(payload);
+            Ok(json!({
+                "peers": peers.iter().map(|(ip, port)| json!({"ip": ip, "port": *port})).collect::<Vec<_>>()
+            })
+            .to_string()
+            .into_bytes())
+        }
+        "favicon.icoPngRange" => Ok(json!({
+            "range": repo::embedded_png_range(payload).map(|(s, e)| json!([s as i64, e as i64]))
+        })
+        .to_string()
+        .into_bytes()),
+        "ws.isBinaryBytes" => Ok(json!({"result": workspace::is_binary_bytes(payload)})
+            .to_string()
+            .into_bytes()),
+        "proxy.socks5Domain" => Ok(json!({"result": profile::socks5_domain(payload)})
+            .to_string()
+            .into_bytes()),
+        "proxy.socks5ClientDecision" => {
+            let decision = profile::socks5_client_request_decision(payload);
+            let (kind, reply): (&str, Option<Vec<u8>>) = match decision {
+                profile::Socks5ClientDecision::Close => ("close", None),
+                profile::Socks5ClientDecision::CmdUnsupported => {
+                    ("cmdUnsupported", Some(profile::socks5_reply_bytes(0x07).to_vec()))
+                }
+                profile::Socks5ClientDecision::AddrUnsupported => {
+                    ("addrUnsupported", Some(profile::socks5_reply_bytes(0x08).to_vec()))
+                }
+                profile::Socks5ClientDecision::NeedIpv4 => ("needIpv4", None),
+                profile::Socks5ClientDecision::NeedDomain => ("needDomain", None),
+                profile::Socks5ClientDecision::NeedIpv6 => ("needIpv6", None),
+            };
+            Ok(json!({
+                "kind": kind,
+                "replyBytes": reply.map(|b| b64_encode(&b))
+            })
+            .to_string()
+            .into_bytes())
+        }
         "torrent.createSession" => {
             let bytes = if payload.is_empty() {
                 None
@@ -2783,12 +3082,15 @@ fn metainfo_from_json(v: &Value) -> torrent::TorrentMetainfo {
                 .collect()
         })
         .unwrap_or_default();
-    let piece_hashes = v
+    let piece_hashes: Vec<[u8; 20]> = v
         .get("pieceHashesHex")
         .and_then(|x| x.as_array())
         .map(|a| {
             a.iter()
-                .filter_map(|h| h.as_str().and_then(sha1::hex_to_bytes))
+                .filter_map(|h| {
+                    let bytes = h.as_str().and_then(sha1::hex_to_bytes)?;
+                    bytes.try_into().ok()
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -3025,17 +3327,19 @@ mod jni_bridge {
         env.with_env(|env| -> Result<jstring, jni::errors::Error> {
             let method_text: String = env.get_string(&method)?.into();
             let args_text: String = env.get_string(&args_json)?.into();
-            let text = match serde_json::from_str::<serde_json::Value>(&args_text) {
-                Ok(args) if !args_text.trim().is_empty() => match crate::dispatch(&method_text, &args) {
+            let text = if args_text.trim().is_empty() {
+                let empty = serde_json::json!({});
+                match crate::dispatch(&method_text, &empty) {
                     Ok(value) => value.to_string(),
                     Err(message) => serde_json::json!({"error": message}).to_string(),
-                },
-                _ => {
-                    let empty = serde_json::json!({});
-                    match crate::dispatch(&method_text, &empty) {
+                }
+            } else {
+                match serde_json::from_str::<serde_json::Value>(&args_text) {
+                    Ok(args) => match crate::dispatch(&method_text, &args) {
                         Ok(value) => value.to_string(),
                         Err(message) => serde_json::json!({"error": message}).to_string(),
-                    }
+                    },
+                    Err(e) => serde_json::json!({"error": format!("invalid args JSON: {e}")}).to_string(),
                 }
             };
             Ok(env.new_string(text)?.into_raw())
@@ -3361,6 +3665,7 @@ mod jni_bridge {
     ) {
         let _ = env.with_env(|env| -> Result<(), jni::errors::Error> {
             if executor.is_null() {
+                crate::upcall::clear_relay();
                 return Ok(());
             }
             let vm = env.get_java_vm()?;
@@ -3411,7 +3716,19 @@ mod jni_bridge {
             };
             let mut payload_bytes: Vec<u8> = Vec::new();
             if !payload.is_null() {
-                let len = env.get_array_length(&payload)? as usize;
+                let raw_len = env.get_array_length(&payload)?;
+                if raw_len < 0 || raw_len as usize > crate::MAX_BINARY_PAYLOAD {
+                    let msg = b"binary payload out of bounds";
+                    let arr = env.new_byte_array(1 + msg.len())?;
+                    let tag = [0i8];
+                    env.set_byte_array_region(&arr, 0, &tag)?;
+                    let msg_i8: &[i8] = unsafe {
+                        std::slice::from_raw_parts(msg.as_ptr() as *const i8, msg.len())
+                    };
+                    env.set_byte_array_region(&arr, 1, msg_i8)?;
+                    return Ok(arr.into_raw() as jni::sys::jbyteArray);
+                }
+                let len = raw_len as usize;
                 if len > 0 {
                     payload_bytes = vec![0u8; len];
                     // SAFETY: i8 and u8 have identical size/alignment and
@@ -3422,33 +3739,25 @@ mod jni_bridge {
                     env.get_byte_array_region(&payload, 0, buf_i8)?;
                 }
             }
-            // Tagged envelope: 0x01 + payload bytes, or 0x00 + UTF-8 error
-            // message so Rust dispatch errors reach Kotlin intact (the JSON
-            // channel reports them as {"error": ...}).
-            let out: Vec<u8> = match crate::dispatch_binary(&method_text, &args, &payload_bytes) {
-                Ok(bytes) => {
-                    let mut v = Vec::with_capacity(bytes.len() + 1);
-                    v.push(1);
-                    v.extend_from_slice(&bytes);
-                    v
-                }
-                Err(message) => {
-                    let mut v = Vec::with_capacity(message.len() + 1);
-                    v.push(0);
-                    v.extend_from_slice(message.as_bytes());
-                    v
-                }
-            };
-            let arr = env.new_byte_array(out.len())?;
-            if !out.is_empty() {
+            // Write tagged envelope (0x01 + payload, or 0x00 + UTF-8 error)
+            // straight into the JByteArray without allocating an extra copy Vec.
+            let (tag, body_bytes): (i8, Vec<u8>) =
+                match crate::dispatch_binary(&method_text, &args, &payload_bytes) {
+                    Ok(bytes) => (1i8, bytes),
+                    Err(message) => (0i8, message.into_bytes()),
+                };
+            drop(payload_bytes);
+            let arr = env.new_byte_array(1 + body_bytes.len())?;
+            env.set_byte_array_region(&arr, 0, &[tag])?;
+            if !body_bytes.is_empty() {
                 // SAFETY: i8 and u8 have identical size/alignment; the
                 // slice is only read by the JNI call.
                 let out_i8: &[i8] = unsafe {
-                    std::slice::from_raw_parts(out.as_ptr() as *const i8, out.len())
+                    std::slice::from_raw_parts(body_bytes.as_ptr() as *const i8, body_bytes.len())
                 };
-                env.set_byte_array_region(&arr, 0, out_i8)?;
+                env.set_byte_array_region(&arr, 1, out_i8)?;
             }
-            Ok(arr.as_raw() as jni::sys::jbyteArray)
+            Ok(arr.into_raw() as jni::sys::jbyteArray)
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
     }

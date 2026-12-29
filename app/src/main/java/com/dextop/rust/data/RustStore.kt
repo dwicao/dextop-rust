@@ -65,8 +65,10 @@ object RustStore {
         val docName = "prefs_" + sanitize(name) + ".json"
         prefInstances[docName]?.let { return it }
         val created = createSharedPrefs(context, docName, name)
-        prefInstances[docName] = created
-        return created
+        val existing = prefInstances.putIfAbsent(docName, created)
+        // Drop the transient JSON copy now that RustSharedPreferences owns the map.
+        docCache.remove(docName)
+        return existing ?: created
     }
 
     private fun createSharedPrefs(context: Context, docName: String, legacyName: String): SharedPreferences {
@@ -106,17 +108,27 @@ object RustStore {
     }
 
     fun readDoc(name: String): JSONObject? {
-        docCache[name]?.let { return it }
+        if (!prefInstances.containsKey(name)) {
+            docCache[name]?.let { return it }
+        }
         if (!isReady()) return null
         val result = RustCore.callOrNull("store.read", JSONObject().put("name", name)) ?: return null
         val json = result.opt("json") as? JSONObject ?: return null
-        docCache[name] = json
+        if (!prefInstances.containsKey(name)) {
+            docCache[name] = json
+        }
         return json
     }
 
-    /** Persists [doc]; async unless [sync], which waits for the write. */
+    /** Persists [doc]; async unless [sync], which waits for the write.
+     *  Skips retaining a duplicate JSONObject copy once a SharedPreferences
+     *  instance already owns the in-memory map. */
     fun writeDoc(name: String, doc: JSONObject, sync: Boolean = false): Boolean {
-        docCache[name] = doc
+        if (prefInstances.containsKey(name)) {
+            docCache.remove(name)
+        } else {
+            docCache[name] = doc
+        }
         if (!isReady()) return false
         if (sync) {
             // Synchronous commits bypass coalescing (SharedPreferences

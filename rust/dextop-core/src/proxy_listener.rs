@@ -14,7 +14,7 @@ use crate::http_io::{
 use crate::profile;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -22,7 +22,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_HEADER_LINE: usize = 16_384;
-const MAX_CONNECTIONS: usize = 192;
+const MAX_HEADERS: usize = 128;
+const MAX_CONNECTIONS: usize = 96;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ProxyKind {
@@ -53,6 +54,14 @@ static CONFIG: Mutex<Option<ProxyCfg>> = Mutex::new(None);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static BOUND_PORT: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+struct ActiveGuard;
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        ACTIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 pub fn port() -> u16 {
     BOUND_PORT.load(Ordering::SeqCst) as u16
@@ -60,39 +69,63 @@ pub fn port() -> u16 {
 
 pub fn configure(cfg: ProxyCfg) -> u16 {
     let enabled = cfg.enabled;
-    *CONFIG.lock().expect("config lock") = Some(cfg);
-    if enabled && !RUNNING.load(Ordering::SeqCst) {
-        start();
+    *CONFIG.lock().expect("config lock") = if enabled { Some(cfg) } else { None };
+    if enabled {
+        if !RUNNING.load(Ordering::SeqCst) {
+            start();
+        }
+    } else {
+        stop();
+        return 0;
     }
     port()
 }
 
 pub fn stop() {
+    EPOCH.fetch_add(1, Ordering::SeqCst);
     RUNNING.store(false, Ordering::SeqCst);
     let p = port();
+    BOUND_PORT.store(0, Ordering::SeqCst);
+    if let Ok(mut g) = CONFIG.lock() {
+        *g = None;
+    }
     if p != 0 {
         let _ = TcpStream::connect(("127.0.0.1", p));
     }
 }
 
 fn start() {
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let listener = match std::net::TcpListener::bind(("127.0.0.1", 0)) {
         Ok(l) => l,
-        Err(_) => return,
+        Err(_) => {
+            RUNNING.store(false, Ordering::SeqCst);
+            return;
+        }
     };
     let local = match listener.local_addr() {
         Ok(a) => a,
-        Err(_) => return,
+        Err(_) => {
+            RUNNING.store(false, Ordering::SeqCst);
+            return;
+        }
     };
     BOUND_PORT.store(local.port() as usize, Ordering::SeqCst);
-    RUNNING.store(true, Ordering::SeqCst);
-    let _ = std::thread::Builder::new()
+    let my_epoch = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+    if std::thread::Builder::new()
         .name("dextop-proxy-accept".to_string())
-        .spawn(move || accept_loop(listener));
+        .spawn(move || accept_loop(listener, my_epoch))
+        .is_err()
+    {
+        BOUND_PORT.store(0, Ordering::SeqCst);
+        RUNNING.store(false, Ordering::SeqCst);
+    }
 }
 
-fn accept_loop(listener: std::net::TcpListener) {
-    while RUNNING.load(Ordering::SeqCst) {
+fn accept_loop(listener: std::net::TcpListener, my_epoch: u64) {
+    while RUNNING.load(Ordering::SeqCst) && EPOCH.load(Ordering::SeqCst) == my_epoch {
         match listener.accept() {
             Ok((stream, _)) => {
                 if !RUNNING.load(Ordering::SeqCst) {
@@ -102,12 +135,16 @@ fn accept_loop(listener: std::net::TcpListener) {
                     ACTIVE.fetch_sub(1, Ordering::SeqCst);
                     continue;
                 }
-                let _ = std::thread::Builder::new()
+                let guard = ActiveGuard;
+                if let Err(_) = std::thread::Builder::new()
                     .name("dextop-proxy-client".to_string())
                     .spawn(move || {
+                        let _guard = guard;
                         handle_client(stream);
-                        ACTIVE.fetch_sub(1, Ordering::SeqCst);
-                    });
+                    })
+                {
+                    // guard drops here and decrements ACTIVE automatically
+                }
             }
             Err(_) => {
                 if !RUNNING.load(Ordering::SeqCst) {
@@ -251,8 +288,9 @@ fn handle_socks5_server(
     if !(ver == 0x05 && n_methods > 0) {
         return;
     }
-    let mut methods = vec![0u8; n_methods as usize];
-    if reader.read_exact_into(&mut methods) < methods.len() {
+    let mut methods_buf = [0u8; 255];
+    let methods = &mut methods_buf[..n_methods as usize];
+    if reader.read_exact_into(methods) < methods.len() {
         return;
     }
     if writer.write_all(&[0x05, 0x00]).is_err() || writer.flush().is_err() {
@@ -350,6 +388,10 @@ fn handle_http_proxy(
             Some(l) => {
                 if l.is_empty() {
                     break;
+                }
+                if header_lines.len() >= MAX_HEADERS {
+                    write_http_error(&mut writer, 431, "Request Header Fields Too Large");
+                    return;
                 }
                 header_lines.push(l);
             }

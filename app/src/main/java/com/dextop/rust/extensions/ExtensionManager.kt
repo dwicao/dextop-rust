@@ -495,6 +495,7 @@ class ExtensionManager(context: Context) {
         // A rapid second popup open must not strand the previous opened session;
         // its dialog dismiss listener re-runs release/close idempotently.
         if (previousPopupSession != null && previousPopupSession !== popupSession) {
+            unbindSessionDelegates(previousPopupSession)
             runCatching { previousPopupSession.close() }
         }
         bindSessionDelegates(popupSession)

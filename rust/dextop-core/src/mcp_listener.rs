@@ -7,19 +7,27 @@
 //! dispatch via `mcp::dispatch_json_rpc` — tool execution upcalls into
 //! Kotlin through `upcall::execute_tool`.
 
-use crate::http_io::{lossy, LineRead, LineReader};
+use crate::http_io::{LineRead, LineReader};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const MAX_BODY_BYTES: usize = 1_048_576;
 const MAX_HEADER_LINE: usize = 16_384;
 const MAX_HEADERS: usize = 64;
 const MAX_CONNECTIONS: usize = 16;
+const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const IO_TIMEOUT: Duration = Duration::from_secs(150);
+
+struct ActiveGuard;
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        ACTIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 pub struct McpConfig {
     pub token: String,
@@ -29,7 +37,15 @@ pub struct McpConfig {
     pub tools: Value,
 }
 
-static CONFIG: Mutex<Option<McpConfig>> = Mutex::new(None);
+struct McpConfigState {
+    token: String,
+    require_auth: bool,
+    session_id: String,
+    version: String,
+    tools: Arc<Value>,
+}
+
+static CONFIG: Mutex<Option<McpConfigState>> = Mutex::new(None);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static BOUND_PORT: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -46,16 +62,57 @@ pub fn start(preferred_port: u16, cfg: McpConfig) -> Result<u16, String> {
     if RUNNING.swap(true, Ordering::SeqCst) {
         return Ok(port());
     }
-    *CONFIG.lock().map_err(|_| "config lock poisoned")? = Some(cfg);
-    let listener = TcpListener::bind(("127.0.0.1", preferred_port))
+    let internal = McpConfigState {
+        token: cfg.token,
+        require_auth: cfg.require_auth,
+        session_id: cfg.session_id,
+        version: cfg.version,
+        tools: Arc::new(cfg.tools),
+    };
+    let mut cfg_guard = match CONFIG.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            RUNNING.store(false, Ordering::SeqCst);
+            return Err("config lock poisoned".to_string());
+        }
+    };
+    *cfg_guard = Some(internal);
+    drop(cfg_guard);
+
+    let listener = match TcpListener::bind(("127.0.0.1", preferred_port))
         .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))
-        .map_err(|e| format!("bind failed: {e}"))?;
-    let local = listener.local_addr().map_err(|e| e.to_string())?;
+    {
+        Ok(l) => l,
+        Err(e) => {
+            if let Ok(mut g) = CONFIG.lock() {
+                *g = None;
+            }
+            RUNNING.store(false, Ordering::SeqCst);
+            return Err(format!("bind failed: {e}"));
+        }
+    };
+    let local = match listener.local_addr() {
+        Ok(a) => a,
+        Err(e) => {
+            if let Ok(mut g) = CONFIG.lock() {
+                *g = None;
+            }
+            RUNNING.store(false, Ordering::SeqCst);
+            return Err(e.to_string());
+        }
+    };
     BOUND_PORT.store(local.port() as usize, Ordering::SeqCst);
-    std::thread::Builder::new()
+    if let Err(e) = std::thread::Builder::new()
         .name("dextop-mcp-accept".to_string())
         .spawn(move || accept_loop(listener))
-        .map_err(|e| format!("spawn accept loop: {e}"))?;
+    {
+        BOUND_PORT.store(0, Ordering::SeqCst);
+        if let Ok(mut g) = CONFIG.lock() {
+            *g = None;
+        }
+        RUNNING.store(false, Ordering::SeqCst);
+        return Err(format!("spawn accept loop: {e}"));
+    }
     Ok(local.port())
 }
 
@@ -64,6 +121,10 @@ pub fn stop() {
     // Wake the blocking accept() so the loop observes the flag now
     // instead of after the next real connection.
     let p = port();
+    BOUND_PORT.store(0, Ordering::SeqCst);
+    if let Ok(mut g) = CONFIG.lock() {
+        *g = None;
+    }
     if p != 0 {
         let _ = TcpStream::connect(("127.0.0.1", p));
     }
@@ -95,11 +156,12 @@ fn accept_loop(listener: TcpListener) {
                     let _ = write_response(&mut s, "503 Service Unavailable", None, &[]);
                     continue;
                 }
+                let guard = ActiveGuard;
                 let _ = std::thread::Builder::new()
                     .name("dextop-mcp-client".to_string())
                     .spawn(move || {
+                        let _guard = guard;
                         handle_client(stream);
-                        ACTIVE.fetch_sub(1, Ordering::SeqCst);
                     });
             }
             Err(_) => {
@@ -113,19 +175,17 @@ fn accept_loop(listener: TcpListener) {
 }
 
 
-fn read_chunked_body(reader: &mut LineReader<TcpStream>) -> Result<String, ()> {
+fn read_chunked_body(reader: &mut LineReader<TcpStream>) -> Result<Vec<u8>, ()> {
     let mut out: Vec<u8> = Vec::new();
+    let mut scratch = [0u8; 8 * 1024];
     loop {
         match reader.read_line() {
             LineRead::Line(line) => {
                 let size_hex = line.split(';').next().unwrap_or("").trim();
-                let chunk_size = match i64::from_str_radix(size_hex, 16) {
+                let chunk_size = match usize::from_str_radix(size_hex, 16) {
                     Ok(v) => v,
-                    Err(_) => break,
+                    Err(_) => return Err(()),
                 };
-                if chunk_size < 0 {
-                    break;
-                }
                 if chunk_size == 0 {
                     loop {
                         match reader.read_line() {
@@ -139,15 +199,19 @@ fn read_chunked_body(reader: &mut LineReader<TcpStream>) -> Result<String, ()> {
                     }
                     break;
                 }
-                if out.len() + chunk_size as usize > MAX_BODY_BYTES {
+                if chunk_size > MAX_BODY_BYTES.saturating_sub(out.len()) {
                     return Err(());
                 }
-                let mut chunk = vec![0u8; chunk_size as usize];
-                let read = reader.read_exact_into(&mut chunk);
-                chunk.truncate(read);
-                out.extend_from_slice(&chunk);
-                // Kotlin discards the trailing line after each chunk;
-                // an oversize trailer line propagates as PayloadTooLarge.
+                let mut remaining = chunk_size;
+                while remaining > 0 {
+                    let to_read = remaining.min(scratch.len());
+                    let n = reader.read_exact_into(&mut scratch[..to_read]);
+                    if n == 0 {
+                        return Err(());
+                    }
+                    out.extend_from_slice(&scratch[..n]);
+                    remaining -= n;
+                }
                 if matches!(reader.read_line(), LineRead::Oversize) {
                     return Err(());
                 }
@@ -156,17 +220,26 @@ fn read_chunked_body(reader: &mut LineReader<TcpStream>) -> Result<String, ()> {
             _ => break,
         }
     }
-    Ok(lossy(&out))
+    Ok(out)
 }
 
-fn read_fixed_body(reader: &mut LineReader<TcpStream>, len: usize) -> String {
+fn read_fixed_body(reader: &mut LineReader<TcpStream>, len: usize) -> Vec<u8> {
     if len == 0 {
-        return String::new();
+        return Vec::new();
     }
-    let mut buf = vec![0u8; len];
-    let read = reader.read_exact_into(&mut buf);
-    buf.truncate(read);
-    lossy(&buf)
+    let mut out = Vec::with_capacity(len.min(16 * 1024));
+    let mut scratch = [0u8; 8 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        let to_read = remaining.min(scratch.len());
+        let n = reader.read_exact_into(&mut scratch[..to_read]);
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&scratch[..n]);
+        remaining -= n;
+    }
+    out
 }
 
 fn write_response(
@@ -175,23 +248,24 @@ fn write_response(
     body: Option<&[u8]>,
     extra_headers: &[(&str, &str)],
 ) -> Result<(), ()> {
-    let mut out: Vec<u8> = Vec::new();
-    let mut head = format!("HTTP/1.1 {status}\r\n");
+    use std::fmt::Write as _;
+    let mut head = String::with_capacity(256);
+    let _ = write!(head, "HTTP/1.1 {status}\r\n");
     if body.is_some() {
         head.push_str("Content-Type: application/json\r\n");
     }
-    head.push_str(&format!("Content-Length: {}\r\n", body.map(|b| b.len()).unwrap_or(0)));
+    let _ = write!(head, "Content-Length: {}\r\n", body.map(|b| b.len()).unwrap_or(0));
     head.push_str("X-Content-Type-Options: nosniff\r\n");
     head.push_str("Cache-Control: no-store\r\n");
     for (k, v) in extra_headers {
-        head.push_str(&format!("{k}: {v}\r\n"));
+        let _ = write!(head, "{k}: {v}\r\n");
     }
     head.push_str("Connection: close\r\n\r\n");
-    out.extend_from_slice(head.as_bytes());
+    stream.write_all(head.as_bytes()).map_err(|_| ())?;
     if let Some(b) = body {
-        out.extend_from_slice(b);
+        stream.write_all(b).map_err(|_| ())?;
     }
-    stream.write_all(&out).map_err(|_| ())
+    Ok(())
 }
 
 fn write_json(
@@ -204,7 +278,7 @@ fn write_json(
 }
 
 fn handle_client(stream: TcpStream) {
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(HEADER_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_nodelay(true);
     let mut writer = match stream.try_clone() {
@@ -239,17 +313,21 @@ fn handle_client(stream: TcpStream) {
         if line.is_empty() {
             break;
         }
-        let lower = line.to_lowercase();
-        if let Some(rest) = lower.strip_prefix("content-length:") {
-            content_len = rest.trim().parse::<i64>().unwrap_or(0).max(0);
-        } else if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
-            is_chunked = true;
-        } else if lower.starts_with("authorization:") {
-            auth_header = Some(line.splitn(2, ':').nth(1).unwrap_or("").trim().to_string());
-        } else if lower.starts_with("host:") {
-            host_header = Some(line.splitn(2, ':').nth(1).unwrap_or("").trim().to_string());
-        } else if lower.starts_with("origin:") {
-            origin_header = Some(line.splitn(2, ':').nth(1).unwrap_or("").trim().to_string());
+        if let Some((name, val)) = line.split_once(':') {
+            let trimmed_val = val.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                content_len = trimmed_val.parse::<i64>().unwrap_or(0).max(0);
+            } else if name.eq_ignore_ascii_case("transfer-encoding")
+                && trimmed_val.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if name.eq_ignore_ascii_case("authorization") {
+                auth_header = Some(trimmed_val.to_string());
+            } else if name.eq_ignore_ascii_case("host") {
+                host_header = Some(trimmed_val.to_string());
+            } else if name.eq_ignore_ascii_case("origin") {
+                origin_header = Some(trimmed_val.to_string());
+            }
         }
     }
 
@@ -261,7 +339,7 @@ fn handle_client(stream: TcpStream) {
                 c.require_auth,
                 c.session_id.clone(),
                 c.version.clone(),
-                c.tools.clone(),
+                Arc::clone(&c.tools),
             ),
             None => return,
         }
@@ -343,13 +421,13 @@ fn handle_client(stream: TcpStream) {
     } else if content_len > 0 {
         read_fixed_body(&mut reader, content_len as usize)
     } else {
-        String::new()
+        Vec::new()
     };
 
-    let req_json: Value = if body.trim().is_empty() {
+    let req_json: Value = if body.iter().all(|b| b.is_ascii_whitespace()) {
         json!({})
     } else {
-        match serde_json::from_str::<Value>(&body) {
+        match serde_json::from_slice::<Value>(&body) {
             Ok(v) => v,
             Err(_) => {
                 let _ = write_json(
@@ -362,6 +440,7 @@ fn handle_client(stream: TcpStream) {
             }
         }
     };
+    drop(body);
 
     let session_header = [("Mcp-Session-Id", session_id.as_str())];
     let executor = |name: &str, arguments: &Value| -> (Value, bool) {

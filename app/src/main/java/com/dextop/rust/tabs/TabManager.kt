@@ -358,7 +358,13 @@ class TabManager(
     fun switchToProfileContext(newContextId: String?, defaultDesktopMode: Boolean) {
         persistOpenTabsSync()
         val oldTabs = _tabs.value
+        persistHandler.removeCallbacks(persistRunnable)
+        persistHandler.removeCallbacks(nativeBlockFlushRunnable)
+        nativeBlockFlushScheduled = false
+        pendingNativeBlockDeltas.clear()
         activeMediaSessions.clear()
+        mediaVideoDims.clear()
+        mediaHasVideoTabs.clear()
         recentDesktopRewrites.clear()
         recentPopupTimestamps.clear()
         pendingPopupTabIds.clear()
@@ -370,6 +376,7 @@ class TabManager(
         lastNotifiedActiveSession = null
         lastNotifiedWasOpen = false
         oldTabs.forEach { tab ->
+            clearSessionDelegates(tab.session)
             callbacks.onSessionClosed(tab.session)
             runCatching { tab.session.close() }
         }
@@ -625,12 +632,9 @@ class TabManager(
         }
 
         val updated = list.filterNot { it.id == tabId }
-        recentDesktopRewrites.remove(tabId)
-        recentPopupTimestamps.remove(tabId)
-        pendingPopupTabIds.remove(tabId)
-        activeMediaSessions.remove(tabId)
-        loadRetryAttempts.remove(tabId)
+        cleanupTabState(tabId)
         if (updated.isEmpty()) {
+            clearSessionDelegates(closing.session)
             callbacks.onSessionClosed(closing.session)
             closing.session.close()
             _tabs.value = emptyList()
@@ -652,6 +656,7 @@ class TabManager(
             _tabs.value = updated
             schedulePersistOpenTabs()
         }
+        clearSessionDelegates(closing.session)
         callbacks.onSessionClosed(closing.session)
         closing.session.close()
         return true
@@ -905,9 +910,33 @@ class TabManager(
         return victimIds.size
     }
 
+    private fun cleanupTabState(tabId: String) {
+        recentDesktopRewrites.remove(tabId)
+        recentPopupTimestamps.remove(tabId)
+        pendingPopupTabIds.remove(tabId)
+        pendingNativeBlockDeltas.remove(tabId)
+        activeMediaSessions.remove(tabId)
+        mediaVideoDims.remove(tabId)
+        mediaHasVideoTabs.remove(tabId)
+        loadRetryAttempts.remove(tabId)
+    }
+
+    private fun clearSessionDelegates(session: GeckoSession) {
+        runCatching {
+            session.contentDelegate = null
+            session.progressDelegate = null
+            session.navigationDelegate = null
+            session.mediaSessionDelegate = null
+            session.contentBlockingDelegate = null
+            session.promptDelegate = null
+            session.permissionDelegate = null
+        }
+    }
+
     private fun replaceSessionWithHibernatedShell(tab: BrowserTab) {
         val oldSession = tab.session
-        activeMediaSessions.remove(tab.id)
+        cleanupTabState(tab.id)
+        clearSessionDelegates(oldSession)
         callbacks.onSessionClosed(oldSession)
         if (oldSession.isOpen) {
             runCatching { oldSession.close() }
@@ -923,7 +952,8 @@ class TabManager(
                 isHibernated = true,
                 isLoading = false,
                 hasCrashed = false,
-                isMediaPlaying = false
+                isMediaPlaying = false,
+                favicon = null
             )
         }
     }
@@ -962,15 +992,10 @@ class TabManager(
             }
         }
         _tabs.value = current.filterNot { it.id in closingIds }
-        closingIds.forEach {
-            recentDesktopRewrites.remove(it)
-            recentPopupTimestamps.remove(it)
-            pendingPopupTabIds.remove(it)
-            activeMediaSessions.remove(it)
-            loadRetryAttempts.remove(it)
-        }
+        closingIds.forEach { cleanupTabState(it) }
         schedulePersistOpenTabs()
         toClose.forEach { closing ->
+            clearSessionDelegates(closing.session)
             callbacks.onSessionClosed(closing.session)
             closing.session.close()
         }
@@ -1687,9 +1712,15 @@ class TabManager(
         // one daemon thread per multi-window instance. shutdown() drains queued writes.
         persistExecutor.shutdown()
         activeMediaSessions.clear()
+        mediaVideoDims.clear()
+        mediaHasVideoTabs.clear()
+        recentDesktopRewrites.clear()
         recentPopupTimestamps.clear()
         pendingPopupTabIds.clear()
+        closedTabStack.clear()
+        onMediaVideoInfoChanged = null
         _tabs.value.forEach {
+            clearSessionDelegates(it.session)
             callbacks.onSessionClosed(it.session)
             runCatching { it.session.close() }
         }

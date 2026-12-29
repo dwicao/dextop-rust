@@ -9,11 +9,21 @@
 use jni::objects::{GlobalRef, JObject, JString, JValue};
 use jni::{jni_sig, jni_str, Env};
 use serde_json::Value;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 static VM: Mutex<Option<jni::JavaVM>> = Mutex::new(None);
-static EXECUTOR: Mutex<Option<GlobalRef<JObject<'static>>>> = Mutex::new(None);
-static RELAY_EXECUTOR: Mutex<Option<GlobalRef<JObject<'static>>>> = Mutex::new(None);
+static EXECUTOR: Mutex<Option<Arc<GlobalRef<JObject<'static>>>>> = Mutex::new(None);
+static RELAY_EXECUTOR: Mutex<Option<Arc<GlobalRef<JObject<'static>>>>> = Mutex::new(None);
+
+fn clear_vm_if_idle() {
+    let exec_empty = EXECUTOR.lock().map(|g| g.is_none()).unwrap_or(true);
+    let relay_empty = RELAY_EXECUTOR.lock().map(|g| g.is_none()).unwrap_or(true);
+    if exec_empty && relay_empty {
+        if let Ok(mut g) = VM.lock() {
+            *g = None;
+        }
+    }
+}
 
 pub fn register(
     vm: jni::JavaVM,
@@ -23,7 +33,7 @@ pub fn register(
     let gref = env
         .new_global_ref(executor)
         .map_err(|e| format!("new_global_ref: {e}"))?;
-    *EXECUTOR.lock().map_err(|_| "executor lock poisoned")? = Some(gref);
+    *EXECUTOR.lock().map_err(|_| "executor lock poisoned")? = Some(Arc::new(gref));
     *VM.lock().map_err(|_| "vm lock poisoned")? = Some(vm);
     Ok(())
 }
@@ -32,9 +42,14 @@ pub fn clear() {
     if let Ok(mut g) = EXECUTOR.lock() {
         *g = None;
     }
-    if let Ok(mut g) = VM.lock() {
+    clear_vm_if_idle();
+}
+
+pub fn clear_relay() {
+    if let Ok(mut g) = RELAY_EXECUTOR.lock() {
         *g = None;
     }
+    clear_vm_if_idle();
 }
 
 pub fn register_relay(
@@ -45,7 +60,7 @@ pub fn register_relay(
     let gref = env
         .new_global_ref(executor)
         .map_err(|e| format!("new_global_ref: {e}"))?;
-    *RELAY_EXECUTOR.lock().map_err(|_| "relay executor lock poisoned")? = Some(gref);
+    *RELAY_EXECUTOR.lock().map_err(|_| "relay executor lock poisoned")? = Some(Arc::new(gref));
     *VM.lock().map_err(|_| "vm lock poisoned")? = Some(vm);
     Ok(())
 }
@@ -58,17 +73,19 @@ fn with_attached<T>(
         let holder = VM.lock().ok()?;
         holder.clone()?
     };
-    vm.attach_current_thread(|env| {
+    // Clone the Arc<GlobalRef> and drop the mutex immediately so blocking JNI
+    // upcalls never serialize each other or deadlock against register/clear.
+    let executor = {
         let holder = if relay {
             RELAY_EXECUTOR.lock()
         } else {
             EXECUTOR.lock()
         }
-        .map_err(|_| jni::errors::Error::NullPtr("executor lock poisoned"))?;
-        let executor = holder
-            .as_ref()
-            .ok_or(jni::errors::Error::NullPtr("executor not registered"))?;
-        f(env, executor)
+        .ok()?;
+        holder.as_ref().map(Arc::clone)?
+    };
+    vm.attach_current_thread(|env| {
+        env.with_local_frame(16, |env| f(env, executor.as_ref()))
     })
     .ok()
 }
@@ -94,8 +111,11 @@ pub fn forward_upstream(
             let j_ua = env.new_string(user_agent)?;
             let j_body = env.new_byte_array(body.len())?;
             if !body.is_empty() {
-                let body_i8: Vec<i8> = body.iter().map(|&b| b as i8).collect();
-                env.set_byte_array_region(&j_body, 0, &body_i8)?;
+                // SAFETY: i8 and u8 have identical size/alignment and the slice is read-only.
+                let body_i8: &[i8] = unsafe {
+                    std::slice::from_raw_parts(body.as_ptr() as *const i8, body.len())
+                };
+                env.set_byte_array_region(&j_body, 0, body_i8)?;
             }
             let result = env.call_method(
                 executor,

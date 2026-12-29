@@ -258,7 +258,7 @@ pub fn extract_tool_calls(response_text: &str) -> Vec<McpCallRequest> {
     if response_text.trim().is_empty() {
         return Vec::new();
     }
-    let lower = response_text.to_lowercase();
+    let lower = response_text.to_ascii_lowercase();
     let mut occurrences: Vec<usize> = Vec::new(); // byte offsets just past opener
 
     // Tag openers: (<|&lt;)(mcp_call|tool_call)(>|&gt;)\s*
@@ -267,8 +267,7 @@ pub fn extract_tool_calls(response_text: &str) -> Vec<McpCallRequest> {
         while let Some(pos) = lower[from..].find(tag) {
             let abs = from + pos;
             // must be preceded by '<' or '&lt;' and followed by '>' or '&gt;'
-            let before_ok = response_text[..abs].ends_with('<')
-                || response_text[..abs].to_lowercase().ends_with("&lt;");
+            let before_ok = lower[..abs].ends_with('<') || lower[..abs].ends_with("&lt;");
             let after_start = abs + tag.len();
             let after = &lower[after_start..];
             let after_ok = after.starts_with('>') || after.starts_with("&gt;");

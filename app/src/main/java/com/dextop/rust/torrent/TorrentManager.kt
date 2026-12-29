@@ -20,6 +20,9 @@ import java.io.File
 import java.net.URLConnection
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 /** UI-facing snapshot of one torrent (rendered inside the Downloads list). */
 data class TorrentRecord(
@@ -122,9 +125,13 @@ class TorrentManager(
 
     private val sessions = ConcurrentHashMap<String, TorrentSession>()
     private val extras = ConcurrentHashMap<String, Extra>()
-    private val ioExecutor = Executors.newCachedThreadPool { runnable ->
+    private val ioExecutor = Executors.newFixedThreadPool(3) { runnable ->
         Thread(runnable, "dextop-torrent-io").apply { isDaemon = true }
     }
+    private val watchLock = Any()
+    private var watchExecutor: ScheduledExecutorService? = null
+    private var watchFuture: ScheduledFuture<*>? = null
+    @Volatile private var isShutdown = false
 
     private val _torrents = MutableStateFlow<List<TorrentRecord>>(emptyList())
     val torrents: StateFlow<List<TorrentRecord>> = _torrents.asStateFlow()
@@ -190,6 +197,7 @@ class TorrentManager(
         persist()
         WebDebugLogger.log("AUTH_FLOW", "magnet added hash=${hex.take(8)} trackers=${magnet.trackers.size}")
         session.start()
+        ensureWatcherRunning()
         syncForegroundService()
         snapshotOf(session)
     }
@@ -229,6 +237,7 @@ class TorrentManager(
             "torrent file added hash=${hex.take(8)} files=${wantedFiles.size}/${metainfo.files.size}"
         )
         session.start()
+        ensureWatcherRunning()
         syncForegroundService()
         snapshotOf(session)
     }
@@ -237,6 +246,7 @@ class TorrentManager(
         val session = sessions[infoHashHex] ?: return
         session.setWantedFiles(wantedFiles, seedAfterComplete)
         persist()
+        ensureWatcherRunning()
         syncForegroundService()
         emit(force = true)
     }
@@ -261,6 +271,7 @@ class TorrentManager(
         WebDebugLogger.log("AUTH_FLOW", "torrent resume hash=${infoHashHex.take(8)}")
         session.start()
         persist()
+        ensureWatcherRunning()
         syncForegroundService()
         emit(force = true)
     }
@@ -285,7 +296,7 @@ class TorrentManager(
         ioExecutor.execute {
             val arr = runCatching {
                 val file = stateFile()
-                if (!file.exists()) return@runCatching JSONArray()
+                if (!file.exists() || file.length() > MAX_STATE_FILE_BYTES) return@runCatching JSONArray()
                 JSONArray(file.readText())
             }.getOrDefault(JSONArray())
             for (i in 0 until arr.length()) {
@@ -293,9 +304,11 @@ class TorrentManager(
                 val hex = obj.optString("infoHashHex")
                 if (hex.isBlank() || sessions.containsKey(hex)) continue
                 val infoHash = hexToBytes(hex) ?: continue
-                val metainfo = metainfoFileFor(hex).takeIf { it.exists() }?.let { file ->
-                    runCatching { TorrentMetainfo.parse(file.readBytes()) }.getOrNull()
-                }
+                val metainfo = metainfoFileFor(hex)
+                    .takeIf { it.exists() && it.length() <= TorrentSession.MAX_METADATA_BYTES }
+                    ?.let { file ->
+                        runCatching { TorrentMetainfo.parse(file.readBytes()) }.getOrNull()
+                    }
                 val wanted = buildSet {
                     val wantedArr = obj.optJSONArray("wantedFiles") ?: JSONArray()
                     for (j in 0 until wantedArr.length()) add(wantedArr.optInt(j))
@@ -337,7 +350,56 @@ class TorrentManager(
                 }
             }
             emit(force = true)
+            ensureWatcherRunning()
             syncForegroundService()
+        }
+    }
+
+    fun shutdown() {
+        isShutdown = true
+        synchronized(watchLock) {
+            watchFuture?.cancel(false)
+            watchFuture = null
+            watchExecutor?.shutdownNow()
+            watchExecutor = null
+        }
+        ioExecutor.shutdownNow()
+        sessions.values.forEach { runCatching { it.dispose() } }
+        sessions.clear()
+        extras.clear()
+    }
+
+    private fun ensureWatcherRunning() {
+        if (isShutdown || sessions.values.none { it.needsPolling() }) return
+        synchronized(watchLock) {
+            if (isShutdown || watchFuture != null) return
+            val exec = watchExecutor ?: Executors.newSingleThreadScheduledExecutor { runnable ->
+                Thread(runnable, "dextop-torrent-watch").apply { isDaemon = true }
+            }.also { watchExecutor = it }
+            watchFuture = exec.scheduleWithFixedDelay(
+                { runCatching { pollActiveSessions() } },
+                WATCH_INTERVAL_MS,
+                WATCH_INTERVAL_MS,
+                TimeUnit.MILLISECONDS
+            )
+        }
+    }
+
+    private fun pollActiveSessions() {
+        var anyActive = false
+        for (session in sessions.values) {
+            if (session.needsPolling()) {
+                anyActive = true
+                runCatching { session.pollRefresh() }
+            }
+        }
+        if (!anyActive) {
+            synchronized(watchLock) {
+                if (sessions.values.none { it.needsPolling() }) {
+                    watchFuture?.cancel(false)
+                    watchFuture = null
+                }
+            }
         }
     }
 
@@ -559,9 +621,14 @@ class TorrentManager(
         val uri: Uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
             ?: return false
         return try {
-            resolver.openOutputStream(uri)?.use { out ->
-                source.inputStream().use { input -> input.copyTo(out) }
-            } ?: return false
+            val out = resolver.openOutputStream(uri)
+            if (out == null) {
+                runCatching { resolver.delete(uri, null, null) }
+                return false
+            }
+            out.use { stream ->
+                source.inputStream().use { input -> input.copyTo(stream) }
+            }
             values.clear()
             values.put(MediaStore.Downloads.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
@@ -586,5 +653,10 @@ class TorrentManager(
             }
             true
         }.getOrDefault(false)
+    }
+
+    companion object {
+        private const val WATCH_INTERVAL_MS = 500L
+        private const val MAX_STATE_FILE_BYTES = 4L * 1024 * 1024
     }
 }

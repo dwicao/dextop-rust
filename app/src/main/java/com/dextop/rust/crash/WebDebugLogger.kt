@@ -91,15 +91,15 @@ object WebDebugLogger {
 
     fun log(category: String, message: String, force: Boolean = false) {
         if (!force && !_enabled.value) return
-        val cleanMsg = if (RustCore.available) {
+        val cleanMsg = if (_enabled.value && RustCore.available) {
             val args = JSONObject().apply {
                 put("raw", message)
                 put("max", 1200)
             }
             val result = RustCore.callOrNull("log.cleanMessage", args)
-            result?.optString("result") ?: sanitizeMessage(message).take(1200)
+            result?.optString("result") ?: message.take(1200)
         } else {
-            sanitizeMessage(message).take(1200)
+            message.take(1200)
         }
         synchronized(lock) {
             if (buffer.size >= MAX_ENTRIES) {
@@ -121,6 +121,21 @@ object WebDebugLogger {
             buffer.clear()
         }
         _logVersion.value = _logVersion.value + 1L
+    }
+
+    fun trimOnMemoryPressure(level: Int) {
+        synchronized(lock) {
+            val target = if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+                level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+            ) {
+                0
+            } else {
+                100
+            }
+            while (buffer.size > target) {
+                buffer.removeFirst()
+            }
+        }
     }
 
     fun snapshot(): List<WebDebugEntry> = synchronized(lock) { buffer.toList() }

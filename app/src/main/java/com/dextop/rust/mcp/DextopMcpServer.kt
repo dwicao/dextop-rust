@@ -579,6 +579,7 @@ class DextopMcpServer(
             future.get(150_000L, TimeUnit.MILLISECONDS)
         } catch (err: Throwable) {
             future.cancel(true)
+            job.cancel()
             ToolExecutionResult.text(
                 "Tool execution failed: ${err.message ?: err.javaClass.simpleName}",
                 true
@@ -592,6 +593,7 @@ class DextopMcpServer(
     fun stop(disablePref: Boolean = false) {
         if (RustCore.available) {
             runCatching { RustCore.callOrNull("mcpserver.stopListener", JSONObject()) }
+            runCatching { RustCore.nativeRegisterMcpExecutor(null) }
         }
         serverJob.cancel()
         if (disablePref) {

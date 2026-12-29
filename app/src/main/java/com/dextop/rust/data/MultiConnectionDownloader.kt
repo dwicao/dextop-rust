@@ -340,6 +340,8 @@ class MultiConnectionDownloader(
                             )
                         }
                     }
+                    // Release any Activity-capturing completion callback on terminal failure.
+                    completionCallbacks.remove(id)
                     postNotification(
                         id = id.toInt(),
                         title = "Download failed",
@@ -379,7 +381,12 @@ class MultiConnectionDownloader(
     }
 
     private suspend fun executeDownload(id: Long, ctrl: ActiveControl) {
-        val initial = _downloads.value.firstOrNull { it.id == id } ?: return
+        val pending = pendingStreams.remove(id)
+        val initial = _downloads.value.firstOrNull { it.id == id }
+        if (initial == null) {
+            pending?.let { runCatching { it.stream.close() } }
+            return
+        }
         val candidatePart = if (initial.localPartPath.isNotBlank()) {
             File(initial.localPartPath)
         } else {
@@ -392,7 +399,6 @@ class MultiConnectionDownloader(
         }
 
         val metaFile = metaFileFor(id)
-        val pending = pendingStreams.remove(id)
 
         // Routing (v1.15.3): public http(s) downloads with no session
         // dependency run in the Rust engine even when Gecko is attached
@@ -775,6 +781,9 @@ class MultiConnectionDownloader(
         } catch (ce: CancellationException) {
             runCatching { RustCore.callOrNull("download.pause", JSONObject().put("id", id)) }
             throw ce
+        } finally {
+            // Reclaim terminal Rust job entry immediately once we've read its final state.
+            runCatching { RustCore.callOrNull("download.remove", JSONObject().put("id", id)) }
         }
         val finalSize = partFile.length()
         val finishedRecord = _downloads.value.firstOrNull { it.id == id }
