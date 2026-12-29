@@ -30,6 +30,7 @@ import org.json.JSONObject
 import org.mozilla.geckoview.ContentBlocking
 import org.mozilla.geckoview.ExperimentalGeckoViewApi
 import org.mozilla.geckoview.GeckoPreferenceController
+import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoRuntimeSettings
 import org.mozilla.geckoview.WebExtension
@@ -1141,6 +1142,54 @@ class AdblockManager(context: Context) {
                 if (ext == null) return@accept
                 controller.setAllowedInPrivateBrowsing(ext, true)
                 ext.setMessageDelegate(object : WebExtension.MessageDelegate {
+                    override fun onMessage(
+                        nativeApp: String,
+                        message: Any,
+                        sender: WebExtension.MessageSender
+                    ): GeckoResult<Any>? {
+                        val json = message as? JSONObject ?: return null
+                        return when (json.optString("type")) {
+                            "abpMatch" -> {
+                                if (!filterListRepository.rustHeldActive || !RustCore.available) {
+                                    return GeckoResult.fromValue(4 as Any)
+                                }
+                                val code = RustCore.nativeAbpMatch(
+                                    url = json.optString("u"),
+                                    reqHost = json.optString("h"),
+                                    originHost = json.optString("o"),
+                                    reqType = json.optString("t", "other")
+                                )
+                                GeckoResult.fromValue(code as Any)
+                            }
+                            "getGenericCss" -> {
+                                if (!filterListRepository.rustHeldActive || !RustCore.available) {
+                                    return GeckoResult.fromValue(
+                                        JSONObject().put("revision", "empty").put("css", "") as Any
+                                    )
+                                }
+                                val res = RustCore.callOrNull("abp.getGenericCss")
+                                    ?: JSONObject().put("revision", "empty").put("css", "")
+                                GeckoResult.fromValue(res as Any)
+                            }
+                            "setRejectedGeneric" -> {
+                                if (!filterListRepository.rustHeldActive || !RustCore.available) {
+                                    return GeckoResult.fromValue(false as Any)
+                                }
+                                val rev = json.optString("revision")
+                                val rejected = json.optJSONArray("rejected") ?: JSONArray()
+                                val updated = RustCore.callOrNull(
+                                    "abp.setRejectedGeneric",
+                                    JSONObject().put("revision", rev).put("rejected", rejected)
+                                )?.optBoolean("updated", false) ?: false
+                                if (updated) {
+                                    filterListRepository.markHeldCssValidated()
+                                }
+                                GeckoResult.fromValue(updated as Any)
+                            }
+                            else -> null
+                        }
+                    }
+
                     override fun onConnect(port: WebExtension.Port) {
                         activePort = port
                         port.setDelegate(object : WebExtension.PortDelegate {
@@ -1372,17 +1421,21 @@ class AdblockManager(context: Context) {
             "getSiteCosmetic" -> {
                 val requestId = json.optString("requestId")
                 val host = json.optString("host")
+                val includeFilteredGeneric = json.optBoolean("includeFilteredGeneric", false)
                 if (requestId.isBlank()) return
                 if (filterListRepository.rustHeldActive && RustCore.available) {
                     val res = RustCore.callOrNull(
                         "abp.resolveSiteCosmetic",
-                        JSONObject().put("host", host)
+                        JSONObject()
+                            .put("host", host)
+                            .put("includeFilteredGeneric", includeFilteredGeneric)
                     )
                     postToExtensionPort(
                         JSONObject()
                             .put("type", "siteCosmeticResponse")
                             .put("requestId", requestId)
                             .put("siteCss", res?.optString("siteCss").orEmpty())
+                            .put("genericCss", res?.optString("genericCss").orEmpty())
                             .put("excludedSelectors", res?.optJSONArray("excludedSelectors") ?: JSONArray())
                     )
                     return
@@ -1394,6 +1447,7 @@ class AdblockManager(context: Context) {
                         .put("type", "siteCosmeticResponse")
                         .put("requestId", requestId)
                         .put("siteCss", res.siteCss)
+                        .put("genericCss", "")
                         .put("excludedSelectors", JSONArray(res.excludedGenericSelectors))
                 )
             }
@@ -2023,6 +2077,7 @@ class AdblockManager(context: Context) {
                 .put("revision", rev)
                 .put("networkRuleCount", netCount)
                 .put("cosmeticRuleCount", cosCount)
+                .put("cssValidated", filterListRepository.rustHeldActive && filterListRepository.heldCssValidated)
                 .put("excludedGenericDomains", excludedDomains)
         )
     }

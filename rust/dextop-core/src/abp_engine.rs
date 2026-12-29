@@ -1105,12 +1105,103 @@ pub struct HeldMeta {
     pub raw_network_rules: i64,
     pub fallback_count: i64,
     pub plain_fallback_count: i64,
+    pub css_validated: bool,
+}
+
+const CSS_REJ_PREFIX: &str = "abpcssrej_";
+const MAX_CSS_REJ_BYTES: u64 = 1024 * 1024;
+
+fn css_rej_name(revision: &str) -> Option<String> {
+    if revision.is_empty() || revision.len() > 180 {
+        return None;
+    }
+    Some(format!("{CSS_REJ_PREFIX}{revision}"))
+}
+
+fn load_rejected_generic(revision: &str) -> Option<FxHashSet<String>> {
+    let name = css_rej_name(revision)?;
+    let bytes = crate::store::bytes_read_capped(&name, MAX_CSS_REJ_BYTES).ok()??;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let mut set = FxHashSet::default();
+    for line in text.lines() {
+        let s = line.trim();
+        if !s.is_empty() {
+            set.insert(s.to_string());
+        }
+    }
+    Some(set)
+}
+
+fn save_rejected_generic(revision: &str, rejected: &[String]) {
+    let Some(name) = css_rej_name(revision) else {
+        return;
+    };
+    let mut buf = String::new();
+    for sel in rejected {
+        let trimmed = sel.trim();
+        if !trimmed.is_empty() {
+            buf.push_str(trimmed);
+            buf.push('\n');
+        }
+    }
+    if crate::store::bytes_write(&name, buf.as_bytes()).unwrap_or(false) {
+        if let Ok(entries) = crate::store::list_prefix(CSS_REJ_PREFIX) {
+            for entry in entries {
+                if entry != name {
+                    let _ = crate::store::delete(&entry);
+                }
+            }
+        }
+    }
+}
+
+fn build_generic_css_filtered(
+    generic_selectors_text: &str,
+    rejected: &FxHashSet<String>,
+    excluded: &FxHashSet<String>,
+    chunk_size: usize,
+) -> String {
+    const RULE_SUFFIX: &str = " {\n  display: none !important;\n  visibility: hidden !important;\n  height: 0 !important;\n  min-height: 0 !important;\n  pointer-events: none !important;\n}\n";
+    if generic_selectors_text.is_empty() {
+        return String::new();
+    }
+    let size = chunk_size.max(1);
+    let mut out = String::with_capacity(generic_selectors_text.len() + 2048);
+    let mut in_batch = 0usize;
+    for raw in generic_selectors_text.lines() {
+        let sel = raw.trim();
+        if sel.is_empty() {
+            continue;
+        }
+        if !rejected.is_empty() && rejected.contains(sel) {
+            continue;
+        }
+        if !excluded.is_empty() && excluded.contains(sel) {
+            continue;
+        }
+        if in_batch > 0 {
+            out.push_str(",\n");
+        }
+        out.push_str(sel);
+        in_batch += 1;
+        if in_batch >= size {
+            out.push_str(RULE_SUFFIX);
+            in_batch = 0;
+        }
+    }
+    if in_batch > 0 {
+        out.push_str(RULE_SUFFIX);
+    }
+    out.shrink_to_fit();
+    out
 }
 
 struct HeldSnapshot {
     revision: String,
-    compiled_network_tsv: String,
+    net_matcher: crate::abp_matcher::NetMatcher,
     generic_selectors_text: String,
+    rejected_generic: FxHashSet<String>,
+    css_validated: bool,
     network_rule_count: i64,
     generic_cosmetic_count: i64,
     specific_cosmetic_count: i64,
@@ -1127,13 +1218,21 @@ struct HeldSnapshot {
 
 impl HeldSnapshot {
     fn from_compiled(revision: String, mut s: CompiledSnapshot) -> Self {
+        let net_matcher = crate::abp_matcher::NetMatcher::from_tsv(&s.compiled_network_tsv);
+        drop(s.compiled_network_tsv);
+        let (rejected_generic, css_validated) = match load_rejected_generic(&revision) {
+            Some(set) => (set, true),
+            None => (FxHashSet::default(), false),
+        };
         s.specific_rules_by_domain.sort_by(|a, b| a.0.cmp(&b.0));
         s.specific_exceptions_by_domain.sort_by(|a, b| a.0.cmp(&b.0));
         s.excluded_rules_by_domain.sort_by(|a, b| a.0.cmp(&b.0));
         Self {
             revision,
-            compiled_network_tsv: s.compiled_network_tsv,
+            net_matcher,
             generic_selectors_text: s.generic_selectors_text,
+            rejected_generic,
+            css_validated,
             network_rule_count: s.network_rule_count,
             generic_cosmetic_count: s.generic_cosmetic_count,
             specific_cosmetic_count: s.specific_cosmetic_count,
@@ -1158,6 +1257,7 @@ impl HeldSnapshot {
             raw_network_rules: self.raw_network_rules,
             fallback_count: self.fallback_count,
             plain_fallback_count: self.plain_fallback_count,
+            css_validated: self.css_validated,
         }
     }
 
@@ -1168,9 +1268,23 @@ impl HeldSnapshot {
             .map(|idx| sorted[idx].1.as_slice())
     }
 
-    fn resolve_site_cosmetic(&self, raw_host: &str) -> (String, Vec<String>) {
+    fn resolve_site_cosmetic_full(
+        &self,
+        raw_host: &str,
+        include_filtered_generic: bool,
+    ) -> (String, String, Vec<String>) {
         let Some(host) = crate::adblock::normalize_host(Some(raw_host)) else {
-            return (String::new(), Vec::new());
+            let gen = if include_filtered_generic {
+                build_generic_css_filtered(
+                    &self.generic_selectors_text,
+                    &self.rejected_generic,
+                    &FxHashSet::default(),
+                    200,
+                )
+            } else {
+                String::new()
+            };
+            return (String::new(), gen, Vec::new());
         };
         let candidates = domain_candidates(&host);
         let mut included: Vec<String> = Vec::new();
@@ -1204,8 +1318,18 @@ impl HeldSnapshot {
         if !excluded_set.is_empty() {
             included.retain(|s| !excluded_set.contains(s));
         }
-        let css = build_chunked_cosmetic_css(&included, 150);
-        (css, excluded)
+        let site_css = build_chunked_cosmetic_css(&included, 150);
+        let filtered_generic_css = if include_filtered_generic {
+            build_generic_css_filtered(
+                &self.generic_selectors_text,
+                &self.rejected_generic,
+                &excluded_set,
+                200,
+            )
+        } else {
+            String::new()
+        };
+        (site_css, filtered_generic_css, excluded)
     }
 
     fn excluded_generic_domains(&self) -> Vec<String> {
@@ -1252,16 +1376,16 @@ pub fn release_held() {
     }
 }
 
-/// Slices the held TSV or generic selector string by UTF-16 code units so
-/// offsets match Kotlin/JS `String.length` cleanly.
+/// Slices the held generic selector string by UTF-16 code units so
+/// offsets match Kotlin/JS `String.length` cleanly. Network TSV is no
+/// longer retained in `HeldSnapshot` (matching runs natively in Rust).
 pub fn held_chunk(kind: &str, offset: usize, max_chars: usize) -> Option<(String, String, usize, usize, bool)> {
+    if kind != "css" {
+        return None;
+    }
     let g = HELD_SNAPSHOT.read().ok()?;
     let h = g.as_ref()?;
-    let source = if kind == "css" {
-        h.generic_selectors_text.as_str()
-    } else {
-        h.compiled_network_tsv.as_str()
-    };
+    let source = h.generic_selectors_text.as_str();
     let step = max_chars.max(1024);
     let (data, safe_offset, total_units, done) = if source.is_ascii() {
         let total = source.len();
@@ -1296,13 +1420,68 @@ pub fn held_chunk(kind: &str, offset: usize, max_chars: usize) -> Option<(String
     Some((h.revision.clone(), data, safe_offset, total_units, done))
 }
 
-pub fn held_resolve_site_cosmetic(host: &str) -> (String, Vec<String>) {
+pub fn held_match_request(
+    raw_url: &str,
+    req_host: &str,
+    origin_host: &str,
+    req_type: &str,
+) -> u8 {
     if let Ok(g) = HELD_SNAPSHOT.read() {
         if let Some(h) = g.as_ref() {
-            return h.resolve_site_cosmetic(host);
+            return h.net_matcher.match_request(raw_url, req_host, origin_host, req_type);
         }
     }
-    (String::new(), Vec::new())
+    crate::abp_matcher::MATCH_EMPTY
+}
+
+pub fn held_generic_css() -> Option<(String, String)> {
+    let g = HELD_SNAPSHOT.read().ok()?;
+    let h = g.as_ref()?;
+    let css = build_generic_css_filtered(
+        &h.generic_selectors_text,
+        &h.rejected_generic,
+        &FxHashSet::default(),
+        200,
+    );
+    Some((h.revision.clone(), css))
+}
+
+pub fn held_set_rejected_generic(revision: &str, rejected: Vec<String>) -> bool {
+    if revision.is_empty() {
+        return false;
+    }
+    save_rejected_generic(revision, &rejected);
+    if let Ok(mut g) = HELD_SNAPSHOT.write() {
+        if let Some(h) = g.as_mut() {
+            if h.revision == revision {
+                h.rejected_generic = rejected
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                h.css_validated = true;
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn held_resolve_site_cosmetic_full(
+    host: &str,
+    include_filtered_generic: bool,
+) -> (String, String, Vec<String>) {
+    if let Ok(g) = HELD_SNAPSHOT.read() {
+        if let Some(h) = g.as_ref() {
+            return h.resolve_site_cosmetic_full(host, include_filtered_generic);
+        }
+    }
+    (String::new(), String::new(), Vec::new())
+}
+
+pub fn held_resolve_site_cosmetic(host: &str) -> (String, Vec<String>) {
+    let (site_css, _gen_css, excluded) = held_resolve_site_cosmetic_full(host, false);
+    (site_css, excluded)
 }
 
 pub fn held_excluded_generic_domains() -> Vec<String> {
@@ -1498,26 +1677,43 @@ mod tests {
 
     #[test]
     fn held_snapshot_resolves_cosmetic_and_chunks() {
-        let sample = "example.com##.ad1\nexample.com##.ad2\n~safe.org##.gen\n##.gen\n";
+        let sample = "||ads.example.com^\nexample.com##.ad1\nexample.com##.ad2\n~safe.org##.gen\n##.gen\n##.bad-sel\n";
         let compiled = parse_and_compile(&src(sample), "held-test");
         let meta = hold_snapshot("held-test", compiled);
         assert_eq!(meta.revision, "held-test");
+        assert_eq!(
+            held_match_request("https://ads.example.com/a.js", "ads.example.com", "site.org", "script"),
+            crate::abp_matcher::MATCH_BLOCK
+        );
+        assert!(held_chunk("net", 0, 1024).is_none());
         let (css, exc) = held_resolve_site_cosmetic("https://www.example.com/page");
         assert_eq!(
             css,
             ".ad1,\n.ad2 {\n  display: none !important;\n  visibility: hidden !important;\n  height: 0 !important;\n  min-height: 0 !important;\n  pointer-events: none !important;\n}\n"
         );
         assert!(exc.is_empty());
-        let (_, safe_exc) = held_resolve_site_cosmetic("safe.org");
+        let (_, safe_gen, safe_exc) = held_resolve_site_cosmetic_full("safe.org", true);
         assert!(safe_exc.contains(&".gen".to_string()));
+        assert!(!safe_gen.contains(".gen"));
         assert!(held_excluded_generic_domains().contains(&"safe.org".to_string()));
         let (rev, chunk, off, total, done) = held_chunk("css", 0, 1024).unwrap();
         assert_eq!(rev, "held-test");
         assert_eq!(off, 0);
         assert_eq!(chunk.len(), total);
         assert!(done);
+        let dir = std::env::temp_dir().join(format!("dextop-store-test-{}", std::process::id()));
+        let _ = crate::store::init(&dir.to_string_lossy());
+        assert!(held_set_rejected_generic("held-test", vec![".bad-sel".to_string()]));
+        let (_, gen_css) = held_generic_css().unwrap();
+        assert!(gen_css.contains(".gen"));
+        assert!(!gen_css.contains(".bad-sel"));
         release_held();
         assert!(held_meta().is_none());
+        assert_eq!(
+            held_match_request("https://ads.example.com/a.js", "ads.example.com", "site.org", "script"),
+            crate::abp_matcher::MATCH_EMPTY
+        );
+        let _ = crate::store::delete("abpcssrej_held-test");
     }
 
     #[test]

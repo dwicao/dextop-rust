@@ -1,4 +1,4 @@
-/* global DextopPrivacyBuilder, DextopAbpEngine */
+/* global DextopPrivacyBuilder */
 
 const state = {
   enabled: true,
@@ -163,11 +163,11 @@ function buildDesktopUaHeader(rawUaValue) {
 const tabOriginHosts = new Map();
 let nativePort = null;
 
-const abpMatcher =
-  typeof DextopAbpEngine !== "undefined" ? new DextopAbpEngine.AbpMatcher() : null;
+const MAX_DECISION_CACHE = 1024;
+const MAX_CACHE_URL_LEN = 384;
+const decisionCache = new Map();
 let filterRevision = "empty";
-let validGenericSelectors = [];
-let cachedGenericCss = "";
+let genericCssValidatedRev = "";
 let excludedGenericDomains = [];
 let sharedGenericCssHandle = null;
 let sharedGenericCssSignature = "";
@@ -177,6 +177,24 @@ const MAX_SITE_COSMETIC_CACHE = 150;
 const pendingSiteCosmeticRequests = new Map();
 let siteCosmeticReqCounter = 1;
 let activePullState = null;
+
+// One-time cleanup of legacy v1.16.0 storage.local filter caches.
+try {
+  if (typeof browser !== "undefined" && browser.storage && browser.storage.local) {
+    browser.storage.local.remove(["dextop_abp_cache", "dextop_abp_valid_css"]).catch(() => {});
+  }
+} catch (e) {}
+
+function cacheDecision(key, code) {
+  if (decisionCache.size >= MAX_DECISION_CACHE) {
+    let drop = MAX_DECISION_CACHE >> 2;
+    for (const k of decisionCache.keys()) {
+      decisionCache.delete(k);
+      if (--drop <= 0) break;
+    }
+  }
+  decisionCache.set(key, code);
+}
 
 function toExcludeMatchPattern(rawHost) {
   if (!rawHost || typeof rawHost !== "string") return null;
@@ -213,12 +231,14 @@ async function syncSharedGenericCssRegistration() {
   const want =
     Boolean(state.enabled) &&
     Boolean(state.cosmeticEnabled) &&
-    Boolean(cachedGenericCss) &&
+    filterRevision !== "empty" &&
     typeof browser !== "undefined" &&
     browser.contentScripts &&
     typeof browser.contentScripts.register === "function";
   const excludes = want ? buildGenericExcludeMatches() : [];
-  const sig = want ? `${filterRevision}|${excludes.length}|${excludes.join(",")}` : "off";
+  const sig = want
+    ? `${filterRevision}|${genericCssValidatedRev}|${excludes.length}|${excludes.join(",")}`
+    : "off";
   if (sig === sharedGenericCssSignature) return;
   sharedGenericCssSignature = sig;
   const prev = sharedGenericCssHandle;
@@ -231,9 +251,22 @@ async function syncSharedGenericCssRegistration() {
   }
   if (!want) return;
   try {
+    const res = await browser.runtime.sendNativeMessage("dextopAdblock", {
+      type: "getGenericCss"
+    });
+    const cssCode = res && typeof res.css === "string" ? res.css : "";
+    if (!cssCode) {
+      sharedGenericCssSignature = "";
+      return;
+    }
+    // Check if revision changed while awaiting native response.
+    if (res && res.revision && String(res.revision) !== filterRevision) {
+      sharedGenericCssSignature = "";
+      return;
+    }
     const opts = {
       matches: ["<all_urls>"],
-      css: [{ code: cachedGenericCss }],
+      css: [{ code: cssCode }],
       cssOrigin: "user",
       runAt: "document_start",
       allFrames: true
@@ -248,77 +281,24 @@ async function syncSharedGenericCssRegistration() {
   }
 }
 
-function applyCompiledFilters(revision, netTsv, cssRawText, prevalidatedSelectors) {
-  filterRevision = revision || "empty";
-  if (abpMatcher) {
-    abpMatcher.compileFromTsv(netTsv || "", filterRevision);
+function collectRejectedSelectors(rawSelectorsText) {
+  if (!rawSelectorsText) return [];
+  const supportsSelector = typeof CSS !== "undefined" && typeof CSS.supports === "function";
+  if (!supportsSelector) return [];
+  const lines = rawSelectorsText.split("\n");
+  const rejected = [];
+  for (let i = 0; i < lines.length; i++) {
+    const sel = lines[i].trim();
+    if (!sel) continue;
+    try {
+      if (!CSS.supports("selector(" + sel + ")")) {
+        rejected.push(sel);
+      }
+    } catch (e) {
+      rejected.push(sel);
+    }
   }
-  if (typeof DextopAbpEngine !== "undefined" && cssRawText) {
-    if (Array.isArray(prevalidatedSelectors)) {
-      validGenericSelectors = prevalidatedSelectors;
-    } else {
-      validGenericSelectors = DextopAbpEngine.filterValidSelectors(cssRawText);
-      try {
-        if (browser.storage && browser.storage.local && filterRevision !== "empty") {
-          browser.storage.local
-            .set({
-              dextop_abp_valid_css: {
-                revision: filterRevision,
-                selectors: validGenericSelectors
-              }
-            })
-            .catch(() => {});
-        }
-      } catch (e) {}
-    }
-    cachedGenericCss = DextopAbpEngine.formatSelectorBatches(validGenericSelectors);
-  } else {
-    validGenericSelectors = [];
-    cachedGenericCss = "";
-  }
-  excludedGenericCacheKey = null;
-  excludedGenericCacheCss = "";
-  siteCosmeticCache.clear();
-  syncSharedGenericCssRegistration();
-}
-
-(function hydrateCachedFilterLists() {
-  try {
-    if (browser.storage && browser.storage.local) {
-      browser.storage.local
-        .get(["dextop_abp_cache", "dextop_abp_valid_css"])
-        .then((res) => {
-          const cached = res && res.dextop_abp_cache;
-          if (!cached || typeof cached !== "object") return;
-          if (filterRevision !== "empty") return;
-          const validCache = res && res.dextop_abp_valid_css;
-          const prevalidated =
-            validCache &&
-            validCache.revision === cached.revision &&
-            Array.isArray(validCache.selectors)
-              ? validCache.selectors
-              : null;
-          applyCompiledFilters(cached.revision, cached.netTsv, cached.cssRaw, prevalidated);
-        })
-        .catch(() => {});
-    }
-  } catch (e) {}
-})();
-
-function persistCachedFilterLists(revision, netTsv, cssRaw) {
-  try {
-    if (browser.storage && browser.storage.local) {
-      browser.storage.local
-        .set({
-          dextop_abp_cache: {
-            revision,
-            netTsv,
-            cssRaw
-          }
-        })
-        .catch(() => {});
-    }
-  } catch (e) {}
+  return rejected;
 }
 
 function requestNextFilterChunk() {
@@ -326,7 +306,7 @@ function requestNextFilterChunk() {
   try {
     nativePort.postMessage({
       type: "pullFilterChunk",
-      kind: activePullState.kind,
+      kind: "css",
       revision: activePullState.revision,
       offset: activePullState.offset,
       maxChars: 120000
@@ -336,34 +316,46 @@ function requestNextFilterChunk() {
   }
 }
 
-function fetchSiteCosmeticFromNative(host) {
+function fetchSiteCosmeticFromNative(host, includeFilteredGeneric = false) {
   if (!host || filterRevision === "empty") {
-    return Promise.resolve({ siteCss: "", excludedSelectors: [] });
+    return Promise.resolve({ siteCss: "", genericCss: "", excludedSelectors: [] });
   }
   const cacheKey = `${filterRevision}|${host}`;
-  if (siteCosmeticCache.has(cacheKey)) {
-    return Promise.resolve(siteCosmeticCache.get(cacheKey));
+  // Never store the large filtered genericCss string inside siteCosmeticCache.
+  if (!includeFilteredGeneric && siteCosmeticCache.has(cacheKey)) {
+    const cached = siteCosmeticCache.get(cacheKey);
+    return Promise.resolve({
+      siteCss: cached.siteCss,
+      genericCss: "",
+      excludedSelectors: cached.excludedSelectors
+    });
   }
   if (!nativePort) {
-    return Promise.resolve({ siteCss: "", excludedSelectors: [] });
+    return Promise.resolve({ siteCss: "", genericCss: "", excludedSelectors: [] });
   }
   const reqId = `sc_${siteCosmeticReqCounter++}`;
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
       pendingSiteCosmeticRequests.delete(reqId);
-      resolve({ siteCss: "", excludedSelectors: [] });
+      resolve({ siteCss: "", genericCss: "", excludedSelectors: [] });
     }, 350);
-    pendingSiteCosmeticRequests.set(reqId, { resolve, timer, cacheKey });
+    pendingSiteCosmeticRequests.set(reqId, {
+      resolve,
+      timer,
+      cacheKey,
+      cacheMeta: !includeFilteredGeneric
+    });
     try {
       nativePort.postMessage({
         type: "getSiteCosmetic",
         requestId: reqId,
-        host
+        host,
+        includeFilteredGeneric: Boolean(includeFilteredGeneric)
       });
     } catch (e) {
       clearTimeout(timer);
       pendingSiteCosmeticRequests.delete(reqId);
-      resolve({ siteCss: "", excludedSelectors: [] });
+      resolve({ siteCss: "", genericCss: "", excludedSelectors: [] });
     }
   });
 }
@@ -699,13 +691,34 @@ function attachDebugErrorBodyCapture(details) {
   } catch (e) {}
 }
 
-function shouldBlockRequest(details, knownReqHost) {
+function maybeAttachPostMatchFilters(details, originHost) {
+  if (
+    state.enabled &&
+    (details.type === "xmlhttprequest" || details.type === "other") &&
+    isYoutubeApiJsonUrl(details.url || "")
+  ) {
+    const effOrigin = originHost || extractHost(details.url || "");
+    if (!isPageAllowlisted(effOrigin)) {
+      attachYoutubeJsonFilter(details);
+    }
+  }
+  if (
+    state.debugLoggingEnabled &&
+    /(content-firebaseappcheck\.googleapis\.com|identitytoolkit\.googleapis\.com)/i.test(
+      details.url || ""
+    )
+  ) {
+    attachDebugErrorBodyCapture(details);
+  }
+}
+
+function evaluateRequestBlocking(details, knownReqHost) {
   const url = details.url || "";
   if (!url.startsWith("http://") && !url.startsWith("https://")) {
     if (details.type === "main_frame" && details.tabId >= 0) {
       tabOriginHosts.delete(details.tabId);
     }
-    return false;
+    return {};
   }
 
   if (!state.enabled) {
@@ -713,67 +726,118 @@ function shouldBlockRequest(details, knownReqHost) {
       const host = extractHost(url);
       if (host) tabOriginHosts.set(details.tabId, host);
     }
-    return false;
+    return {};
   }
 
   const reqHost = knownReqHost !== undefined ? knownReqHost : extractHost(url);
-  if (!reqHost) return false;
+  if (!reqHost) return {};
 
   if (isGoogleSignInHost(reqHost)) {
     if (details.type === "main_frame" && details.tabId >= 0) {
       tabOriginHosts.set(details.tabId, reqHost);
     }
-    return false;
+    maybeAttachPostMatchFilters(details, reqHost);
+    return {};
   }
 
-  if (details.type === "main_frame") {
-    const originHost = extractHost(details.originUrl || details.documentUrl || "");
-    if (!isPageAllowlisted(reqHost) && abpMatcher && abpMatcher.ruleCount > 0) {
-      const abpRes = abpMatcher.match(url, reqHost, originHost, "main_frame");
-      if (abpRes.action === "block") return true;
+  const isMainFrame = details.type === "main_frame";
+  const originHost = isMainFrame
+    ? extractHost(details.originUrl || details.documentUrl || "")
+    : (details.tabId >= 0 ? tabOriginHosts.get(details.tabId) : "") ||
+      extractHost(details.originUrl || details.documentUrl || "");
+
+  if (isMainFrame) {
+    if (isPageAllowlisted(reqHost) || filterRevision === "empty") {
+      if (details.tabId >= 0) tabOriginHosts.set(details.tabId, reqHost);
+      maybeAttachPostMatchFilters(details, originHost);
+      return {};
     }
-    if (details.tabId >= 0) {
-      tabOriginHosts.set(details.tabId, reqHost);
+  } else {
+    if (originHost && isPageAllowlisted(originHost)) {
+      maybeAttachPostMatchFilters(details, originHost);
+      return {};
     }
-    return false;
-  }
-
-  const originHost =
-    (details.tabId >= 0 ? tabOriginHosts.get(details.tabId) : "") ||
-    extractHost(details.originUrl || details.documentUrl || "");
-
-  if (originHost && isPageAllowlisted(originHost)) {
-    return false;
-  }
-
-  if (matchesDomainSet(reqHost, state.customBlockedDomains)) {
-    return true;
-  }
-
-  // First-party RPC namespace of the heavy Google AI apps (batchexecute /
-  // stream endpoints live under /_/). A filter rule matching the app's
-  // own chat transport leaves the page spinning forever, so this
-  // namespace on these exact hosts is never cancelled. Explicit user
-  // domain blocks above still win.
-  if (reqHost === "gemini.google.com" || reqHost === "aistudio.google.com") {
-    const schemeEnd = url.indexOf("://");
-    const pathStart = schemeEnd >= 0 ? url.indexOf("/", schemeEnd + 3) : -1;
-    if (pathStart >= 0 && url.startsWith("/_/", pathStart)) {
-      return false;
+    if (matchesDomainSet(reqHost, state.customBlockedDomains)) {
+      notifyBlocked(details, reqHost);
+      sendWebDebugLog(
+        "ADBLOCK",
+        `CANCEL ${details.type} ${url} (origin=${details.originUrl || details.documentUrl || ""})`,
+        isDetailsPrivate(details, null)
+      );
+      return { cancel: true };
     }
-  }
-
-  if (abpMatcher && abpMatcher.ruleCount > 0) {
-    const abpRes = abpMatcher.match(url, reqHost, originHost, details.type || "other");
-    if (abpRes.action === "allow") {
-      return false;
+    // First-party RPC namespace of the heavy Google AI apps (batchexecute /
+    // stream endpoints live under /_/). Never cancelled by filter rules.
+    if (reqHost === "gemini.google.com" || reqHost === "aistudio.google.com") {
+      const schemeEnd = url.indexOf("://");
+      const pathStart = schemeEnd >= 0 ? url.indexOf("/", schemeEnd + 3) : -1;
+      if (pathStart >= 0 && url.startsWith("/_/", pathStart)) {
+        maybeAttachPostMatchFilters(details, originHost);
+        return {};
+      }
     }
-    if (abpRes.action === "block") {
-      return true;
+    if (filterRevision === "empty") {
+      maybeAttachPostMatchFilters(details, originHost);
+      return {};
     }
   }
 
-  return false;
+  const reqType = details.type || "other";
+  const cacheable = url.length <= MAX_CACHE_URL_LEN;
+  const cacheKey = cacheable
+    ? reqType + "\u0001" + (originHost || "") + "\u0001" + reqHost + "\u0001" + url
+    : "";
+
+  if (cacheable) {
+    const cached = decisionCache.get(cacheKey);
+    if (cached !== undefined) {
+      if (cached === 2 || cached === 3) {
+        notifyBlocked(details, reqHost);
+        sendWebDebugLog(
+          "ADBLOCK",
+          `CANCEL ${reqType} ${url} (origin=${details.originUrl || details.documentUrl || ""})`,
+          isDetailsPrivate(details, null)
+        );
+        return { cancel: true };
+      }
+      if (isMainFrame && details.tabId >= 0) tabOriginHosts.set(details.tabId, reqHost);
+      maybeAttachPostMatchFilters(details, originHost);
+      return {};
+    }
+  }
+
+  const reqRev = filterRevision;
+  return browser.runtime
+    .sendNativeMessage("dextopAdblock", {
+      type: "abpMatch",
+      u: url,
+      h: reqHost,
+      o: originHost || "",
+      t: reqType
+    })
+    .then((code) => {
+      const act = Number(code) || 0;
+      if (cacheable && reqRev === filterRevision && act !== 4) {
+        cacheDecision(cacheKey, act);
+      }
+      if (act === 2 || act === 3) {
+        notifyBlocked(details, reqHost);
+        sendWebDebugLog(
+          "ADBLOCK",
+          `CANCEL ${reqType} ${url} (origin=${details.originUrl || details.documentUrl || ""})`,
+          isDetailsPrivate(details, null)
+        );
+        return { cancel: true };
+      }
+      if (isMainFrame && details.tabId >= 0) tabOriginHosts.set(details.tabId, reqHost);
+      maybeAttachPostMatchFilters(details, originHost);
+      return {};
+    })
+    .catch(() => {
+      if (isMainFrame && details.tabId >= 0) tabOriginHosts.set(details.tabId, reqHost);
+      maybeAttachPostMatchFilters(details, originHost);
+      return {};
+    });
 }
 
 function connectNativeBridge() {
@@ -892,16 +956,24 @@ function connectNativeBridge() {
           excludedGenericDomains = msg.excludedGenericDomains.map((h) => String(h).toLowerCase());
         }
         const rev = String(msg.revision || "empty");
+        const cssValidated = Boolean(msg.cssValidated);
+        if (rev !== filterRevision) {
+          filterRevision = rev;
+          decisionCache.clear();
+          siteCosmeticCache.clear();
+        }
         if (rev === "empty") {
           activePullState = null;
-          applyCompiledFilters("empty", "", "");
-          persistCachedFilterLists("empty", "", "");
-        } else if (rev !== filterRevision) {
+          genericCssValidatedRev = "";
+          syncSharedGenericCssRegistration();
+        } else if (cssValidated) {
+          activePullState = null;
+          genericCssValidatedRev = rev;
+          syncSharedGenericCssRegistration();
+        } else if (genericCssValidatedRev !== rev) {
           activePullState = {
             revision: rev,
-            kind: "net",
             offset: 0,
-            netChunks: [],
             cssChunks: []
           };
           requestNextFilterChunk();
@@ -912,27 +984,30 @@ function connectNativeBridge() {
         const chunkRev = String(msg.revision || "");
         if (chunkRev !== activePullState.revision) return;
         const kind = String(msg.kind || "");
-        if (kind !== activePullState.kind) return;
+        if (kind !== "css") return;
         const data = typeof msg.data === "string" ? msg.data : "";
-        if (kind === "net") {
-          activePullState.netChunks.push(data);
-        } else {
-          activePullState.cssChunks.push(data);
-        }
+        activePullState.cssChunks.push(data);
         if (!msg.done) {
           activePullState.offset += data.length;
           requestNextFilterChunk();
-        } else if (kind === "net") {
-          activePullState.kind = "css";
-          activePullState.offset = 0;
-          requestNextFilterChunk();
         } else {
-          const finalNet = activePullState.netChunks.join("");
           const finalCss = activePullState.cssChunks.join("");
           const finalRev = activePullState.revision;
           activePullState = null;
-          applyCompiledFilters(finalRev, finalNet, finalCss);
-          persistCachedFilterLists(finalRev, finalNet, finalCss);
+          const rejected = collectRejectedSelectors(finalCss);
+          browser.runtime
+            .sendNativeMessage("dextopAdblock", {
+              type: "setRejectedGeneric",
+              revision: finalRev,
+              rejected
+            })
+            .catch(() => {})
+            .finally(() => {
+              if (filterRevision === finalRev) {
+                genericCssValidatedRev = finalRev;
+                syncSharedGenericCssRegistration();
+              }
+            });
         }
       } else if (msg.type === "siteCosmeticResponse" && msg.requestId) {
         const entry = pendingSiteCosmeticRequests.get(String(msg.requestId));
@@ -940,16 +1015,18 @@ function connectNativeBridge() {
           clearTimeout(entry.timer);
           pendingSiteCosmeticRequests.delete(String(msg.requestId));
           const siteCss = typeof msg.siteCss === "string" ? msg.siteCss : "";
+          const genericCss = typeof msg.genericCss === "string" ? msg.genericCss : "";
           const excludedSelectors = Array.isArray(msg.excludedSelectors)
             ? msg.excludedSelectors.map((s) => String(s))
             : [];
-          const value = { siteCss, excludedSelectors };
-          if (siteCosmeticCache.size >= MAX_SITE_COSMETIC_CACHE) {
-            const firstKey = siteCosmeticCache.keys().next().value;
-            if (firstKey) siteCosmeticCache.delete(firstKey);
+          if (entry.cacheMeta) {
+            if (siteCosmeticCache.size >= MAX_SITE_COSMETIC_CACHE) {
+              const firstKey = siteCosmeticCache.keys().next().value;
+              if (firstKey) siteCosmeticCache.delete(firstKey);
+            }
+            siteCosmeticCache.set(entry.cacheKey, { siteCss, excludedSelectors });
           }
-          siteCosmeticCache.set(entry.cacheKey, value);
-          entry.resolve(value);
+          entry.resolve({ siteCss, genericCss, excludedSelectors });
         }
       } else if (msg.type === "exportCookies" && msg.requestId) {
         const requestId = String(msg.requestId);
@@ -1329,39 +1406,7 @@ browser.webRequest.onBeforeRequest.addListener(
       }
     }
 
-    if (shouldBlockRequest(details, reqHost)) {
-      notifyBlocked(details, reqHost);
-      sendWebDebugLog(
-        "ADBLOCK",
-        `CANCEL ${details.type} ${details.url} (origin=${details.originUrl || details.documentUrl || ""})`,
-        isDetailsPrivate(details, null)
-      );
-      return { cancel: true };
-    }
-
-    if (
-      state.enabled &&
-      (details.type === "xmlhttprequest" || details.type === "other") &&
-      isYoutubeApiJsonUrl(details.url || "")
-    ) {
-      const originHost =
-        (details.tabId >= 0 ? tabOriginHosts.get(details.tabId) : "") ||
-        extractHost(details.originUrl || details.documentUrl || details.url);
-      if (!isPageAllowlisted(originHost)) {
-        attachYoutubeJsonFilter(details);
-      }
-    }
-
-    if (
-      state.debugLoggingEnabled &&
-      /(content-firebaseappcheck\.googleapis\.com|identitytoolkit\.googleapis\.com)/i.test(
-        details.url || ""
-      )
-    ) {
-      attachDebugErrorBodyCapture(details);
-    }
-
-    return {};
+    return evaluateRequestBlocking(details, reqHost);
   },
   { urls: ["<all_urls>"] },
   ["blocking"]
@@ -1557,8 +1602,6 @@ browser.webRequest.onBeforeSendHeaders.addListener(
 );
 
 const notifiedOhttpBypassHosts = new Set();
-let excludedGenericCacheKey = null;
-let excludedGenericCacheCss = "";
 
 browser.webRequest.onCompleted.addListener(
   (details) => {
@@ -1660,43 +1703,33 @@ browser.runtime.onMessage.addListener((message, sender) => {
       return Promise.resolve(buildPayload("", ""));
     }
 
-    return fetchSiteCosmeticFromNative(targetCosmeticHost).then((siteRes) => {
+    const wantGenericInline = !perfPolicy.skipGeneric && !sharedGenericCssActive;
+    return fetchSiteCosmeticFromNative(targetCosmeticHost, wantGenericInline).then((siteRes) => {
       if (perfPolicy.skipGeneric) {
         return buildPayload((siteRes && siteRes.siteCss) || "", "");
       }
-      // When the shared user stylesheet is registered with excludeMatches for
-      // heavy, allowlisted, and exception domains, avoid shipping 352 KB of
-      // generic CSS over IPC or creating per-frame <style> nodes.
-      if (sharedGenericCssActive) {
-        const hasExclusions =
-          siteRes &&
-          Array.isArray(siteRes.excludedSelectors) &&
-          siteRes.excludedSelectors.length > 0;
-        if (!hasExclusions) {
-          return buildPayload((siteRes && siteRes.siteCss) || "", "");
-        }
+      if (wantGenericInline) {
+        return buildPayload(
+          (siteRes && siteRes.siteCss) || "",
+          (siteRes && siteRes.genericCss) || ""
+        );
       }
-      let genericCss = cachedGenericCss;
-      if (
+      // Shared user stylesheet is active with excludeMatches for known
+      // excluded domains; only fetch Rust-filtered generic CSS when this
+      // host unexpectedly carries selector exclusions (e.g. wildcard rules).
+      const hasExclusions =
         siteRes &&
         Array.isArray(siteRes.excludedSelectors) &&
-        siteRes.excludedSelectors.length > 0 &&
-        typeof DextopAbpEngine !== "undefined" &&
-        validGenericSelectors.length > 0
-      ) {
-        const excludedCacheKey = filterRevision + "|" + targetCosmeticHost;
-        if (excludedCacheKey === excludedGenericCacheKey) {
-          genericCss = excludedGenericCacheCss;
-        } else {
-          genericCss = DextopAbpEngine.formatSelectorBatches(
-            validGenericSelectors,
-            new Set(siteRes.excludedSelectors)
-          );
-          excludedGenericCacheKey = excludedCacheKey;
-          excludedGenericCacheCss = genericCss;
-        }
+        siteRes.excludedSelectors.length > 0;
+      if (!hasExclusions) {
+        return buildPayload((siteRes && siteRes.siteCss) || "", "");
       }
-      return buildPayload((siteRes && siteRes.siteCss) || "", genericCss);
+      return fetchSiteCosmeticFromNative(targetCosmeticHost, true).then((fullRes) =>
+        buildPayload(
+          (fullRes && fullRes.siteCss) || "",
+          (fullRes && fullRes.genericCss) || ""
+        )
+      );
     });
   }
 

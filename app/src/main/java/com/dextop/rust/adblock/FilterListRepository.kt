@@ -112,6 +112,14 @@ class FilterListRepository(
         private set
 
     @Volatile
+    var heldCssValidated: Boolean = false
+        private set
+
+    fun markHeldCssValidated() {
+        heldCssValidated = true
+    }
+
+    @Volatile
     var localProxyProvider: (() -> Pair<ProxyConfig, Int>)? = null
 
     private val _state = MutableStateFlow(
@@ -518,6 +526,7 @@ class FilterListRepository(
                     heldRevision = "empty"
                     heldNetworkRuleCount = 0
                     heldCosmeticRuleCount = 0
+                    heldCssValidated = false
                     lastCompiledMetaRev = metaRev
                     currentSnapshot = AbpFilterEngine.CompiledFilterSnapshot.empty("empty")
                     _state.value = _state.value.copy(
@@ -577,6 +586,7 @@ class FilterListRepository(
                     heldNetworkRuleCount = metaObj.optInt("networkRuleCount")
                     heldCosmeticRuleCount =
                         metaObj.optInt("genericCosmeticCount") + metaObj.optInt("specificCosmeticCount")
+                    heldCssValidated = metaObj.optBoolean("cssValidated", false)
                     lastCompiledMetaRev = metaRev
                     // Keep JVM currentSnapshot empty: Rust owns the single compiled copy.
                     currentSnapshot = AbpFilterEngine.CompiledFilterSnapshot.empty(heldRevision)
@@ -591,6 +601,7 @@ class FilterListRepository(
                 }
             }
             rustHeldActive = false
+            heldCssValidated = false
             val cached = if (rev != "empty") AbpFilterEngine.loadCachedSnapshot(rev) else null
             val compiled = cached ?: if (!hasListText && !anyEnabled) {
                 AbpFilterEngine.CompiledFilterSnapshot.empty("empty")

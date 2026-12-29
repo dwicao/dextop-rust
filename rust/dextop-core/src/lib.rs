@@ -7,6 +7,7 @@
 //! by opaque i64 handles owned by a process-wide registry.
 
 pub mod abp_engine;
+pub mod abp_matcher;
 pub mod adblock;
 pub mod dex;
 pub mod download_planner;
@@ -362,6 +363,7 @@ fn abp_held_meta_json(meta: &abp_engine::HeldMeta) -> Value {
         "rawNetworkRules": meta.raw_network_rules,
         "fallbackCount": meta.fallback_count,
         "plainFallbackCount": meta.plain_fallback_count,
+        "cssValidated": meta.css_validated,
     })
 }
 
@@ -1437,11 +1439,34 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         }
         "abp.resolveSiteCosmetic" => {
             let host = arg_opt_str(args, "host").unwrap_or_default();
-            let (site_css, excluded) = abp_engine::held_resolve_site_cosmetic(&host);
+            let include_filtered_generic = args
+                .get("includeFilteredGeneric")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let (site_css, generic_css, excluded) =
+                abp_engine::held_resolve_site_cosmetic_full(&host, include_filtered_generic);
             Ok(json!({
                 "siteCss": site_css,
+                "genericCss": generic_css,
                 "excludedSelectors": excluded,
             }))
+        }
+        "abp.getGenericCss" => match abp_engine::held_generic_css() {
+            Some((rev, css)) => Ok(json!({
+                "revision": rev,
+                "css": css,
+            })),
+            None => Ok(json!({
+                "revision": "empty",
+                "css": "",
+            })),
+        },
+        "abp.setRejectedGeneric" => {
+            let revision = arg_str(args, "revision").unwrap_or_default();
+            let rejected = arg_str_vec(args, "rejected");
+            let updated = abp_engine::held_set_rejected_generic(&revision, rejected);
+            trim_allocator_memory(false);
+            Ok(json!({"updated": updated}))
         }
         "abp.excludedGenericDomains" => Ok(json!({
             "domains": abp_engine::held_excluded_generic_domains()
@@ -3546,6 +3571,34 @@ mod jni_bridge {
             env.set_byte_array_region(&arr, 0, bytes_i8)?;
         }
         Ok(arr.as_raw() as jni::sys::jbyteArray)
+    }
+
+    /// `external fun nativeAbpMatch(url: String, reqHost: String, originHost: String, reqType: String): Int`
+    /// Evaluates a network request directly against the Rust-held `NetMatcher`.
+    /// Returns: 0=none, 1=allow, 2=block, 3=block_important, 4=empty.
+    #[allow(deprecated)] // jni 0.22: get_string deprecated alias, same as nativeCall
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeAbpMatch(
+        mut env: JNIEnv,
+        _this: JObject,
+        url: JString,
+        req_host: JString,
+        origin_host: JString,
+        req_type: JString,
+    ) -> jni::sys::jint {
+        env.with_env(|env| -> Result<jni::sys::jint, jni::errors::Error> {
+            let url_s: String = env.get_string(&url)?.into();
+            let req_host_s: String = env.get_string(&req_host)?.into();
+            let origin_host_s: String = env.get_string(&origin_host)?.into();
+            let req_type_s: String = env.get_string(&req_type)?.into();
+            Ok(crate::abp_engine::held_match_request(
+                &url_s,
+                &req_host_s,
+                &origin_host_s,
+                &req_type_s,
+            ) as jni::sys::jint)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
     }
 
     /// `external fun nativeBlockedEvent(pageUrl: String, pageHost: String, blockedHost: String, normalizeBlocked: Boolean, resourceType: String): ByteArray?`

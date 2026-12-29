@@ -22,7 +22,6 @@
   "background": {
     "scripts": [
       "noise_builder.js",
-      "abp_matcher.js",
       "background.js"
     ]
   },

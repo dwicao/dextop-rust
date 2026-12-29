@@ -121,6 +121,17 @@ object RustCore {
     external fun nativeTorrentSnapshot(id: String): ByteArray?
 
     /**
+     * Evaluates a network request directly against the Rust-held ABP `NetMatcher`.
+     * Returns: 0=none, 1=allow, 2=block, 3=block_important, 4=empty.
+     */
+    external fun nativeAbpMatch(
+        url: String,
+        reqHost: String,
+        originHost: String,
+        reqType: String
+    ): Int
+
+    /**
      * Registers the Kotlin MCP tool executor object for Rust listener
      * upcalls (`executeToolBlockingJson`). Pass null to clear.
      */
