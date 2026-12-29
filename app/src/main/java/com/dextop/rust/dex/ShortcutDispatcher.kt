@@ -50,6 +50,15 @@ enum class BrowserShortcut {
 object ShortcutDispatcher {
 
     fun resolve(keyCode: Int, isCtrl: Boolean, isShift: Boolean, isAlt: Boolean): BrowserShortcut? {
+        // Fast-exit plain typing keys without crossing JSON-over-JNI (matches dex.rs::resolve_shortcut).
+        if (!isCtrl && !isAlt &&
+            keyCode != android.view.KeyEvent.KEYCODE_ESCAPE &&
+            keyCode != android.view.KeyEvent.KEYCODE_F5 &&
+            keyCode != android.view.KeyEvent.KEYCODE_F6 &&
+            keyCode != android.view.KeyEvent.KEYCODE_F11
+        ) {
+            return null
+        }
         if (!RustCore.available) return null
         val name = RustCore.callNullableString(
             "shortcut.resolve",

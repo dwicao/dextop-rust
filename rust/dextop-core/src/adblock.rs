@@ -101,14 +101,16 @@ fn extract_host_fallback(url: &str) -> String {
 
 pub fn matches_domain_set(host: Option<&str>, domain_set: &HashSet<String>) -> bool {
     let Some(host) = host else { return false };
-    if host.trim().is_empty() || domain_set.is_empty() {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || domain_set.is_empty() {
         return false;
     }
-    // One lowercase copy, then walk label suffixes as borrowed slices
-    // instead of allocating a fresh String per label.
-    let lowered = host.to_lowercase();
-    let lowered = lowered.trim_end_matches('.');
-    let mut candidate: &str = lowered;
+    let lowered: std::borrow::Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    };
+    let mut candidate: &str = lowered.trim_end_matches('.');
     loop {
         if candidate.is_empty() {
             return false;
@@ -242,18 +244,29 @@ pub fn is_youtube_shorts_feed_url(raw_url: Option<&str>) -> bool {
 }
 
 pub fn estimate_bytes_saved(resource_type: Option<&str>) -> i64 {
-    match resource_type.map(|s| s.to_lowercase()).as_deref() {
-        Some("script") => 45_000,
-        Some("sub_frame") | Some("media") | Some("youtube-ad-payload") => 96_000,
-        Some("image") => 32_000,
-        Some("stylesheet") | Some("font") => 24_000,
-        Some("xmlhttprequest")
-        | Some("fetch")
-        | Some("youtube-ad-scriptlet")
-        | Some("json-prune")
-        | Some("youtube-shorts") => 28_000,
-        Some("native-tracker") => 25_000,
-        _ => 20_000,
+    let Some(rt) = resource_type else { return 20_000 };
+    if rt.eq_ignore_ascii_case("script") {
+        45_000
+    } else if rt.eq_ignore_ascii_case("sub_frame")
+        || rt.eq_ignore_ascii_case("media")
+        || rt.eq_ignore_ascii_case("youtube-ad-payload")
+    {
+        96_000
+    } else if rt.eq_ignore_ascii_case("image") {
+        32_000
+    } else if rt.eq_ignore_ascii_case("stylesheet") || rt.eq_ignore_ascii_case("font") {
+        24_000
+    } else if rt.eq_ignore_ascii_case("xmlhttprequest")
+        || rt.eq_ignore_ascii_case("fetch")
+        || rt.eq_ignore_ascii_case("youtube-ad-scriptlet")
+        || rt.eq_ignore_ascii_case("json-prune")
+        || rt.eq_ignore_ascii_case("youtube-shorts")
+    {
+        28_000
+    } else if rt.eq_ignore_ascii_case("native-tracker") {
+        25_000
+    } else {
+        20_000
     }
 }
 
@@ -293,14 +306,23 @@ pub fn blocked_event(
 }
 
 pub fn estimate_time_saved_ms(resource_type: Option<&str>) -> i64 {
-    match resource_type.map(|s| s.to_lowercase()).as_deref() {
-        Some("script") | Some("sub_frame") | Some("media") | Some("youtube-ad-payload") => 75,
-        Some("xmlhttprequest")
-        | Some("fetch")
-        | Some("json-prune")
-        | Some("youtube-ad-scriptlet") => 60,
-        Some("fingerprinting") => 25,
-        _ => 45,
+    let Some(rt) = resource_type else { return 45 };
+    if rt.eq_ignore_ascii_case("script")
+        || rt.eq_ignore_ascii_case("sub_frame")
+        || rt.eq_ignore_ascii_case("media")
+        || rt.eq_ignore_ascii_case("youtube-ad-payload")
+    {
+        75
+    } else if rt.eq_ignore_ascii_case("xmlhttprequest")
+        || rt.eq_ignore_ascii_case("fetch")
+        || rt.eq_ignore_ascii_case("json-prune")
+        || rt.eq_ignore_ascii_case("youtube-ad-scriptlet")
+    {
+        60
+    } else if rt.eq_ignore_ascii_case("fingerprinting") {
+        25
+    } else {
+        45
     }
 }
 

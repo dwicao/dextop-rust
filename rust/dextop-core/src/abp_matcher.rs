@@ -6,10 +6,10 @@
 //! contiguous UTF-8 arena referenced by `(start, len)` spans.
 
 use regex_lite::Regex;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::sync::RwLock;
+use std::sync::OnceLock;
 
 // Match action codes returned across JNI (must match background.js).
 pub const MATCH_NONE: u8 = 0;
@@ -43,11 +43,74 @@ const NON_POPUP_MASK: u16 = TYPE_SCRIPT
     | TYPE_DOCUMENT
     | TYPE_OTHER;
 
-const TWO_LEVEL_TLDS: &[&str] = &[
-    "co", "com", "org", "net", "ac", "go", "sch", "or", "my", "edu", "gov", "web", "biz",
-];
-
 const NO_SPAN: Span = Span { start: 0, len: 0 };
+
+#[inline]
+fn fx_hash_bytes(bytes: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = rustc_hash::FxHasher::default();
+    h.write(bytes);
+    h.finish()
+}
+
+/// Compact open-addressed hash index storing indices into an existing sorted
+/// `Vec<Span>` / `Vec<(Span, u32, u32)>`. Eliminates O(log N) double-indirection
+/// cache misses without duplicating any key strings.
+struct HashIdx {
+    slots: Vec<u32>,
+    mask: usize,
+}
+
+impl HashIdx {
+    fn empty() -> Self {
+        Self {
+            slots: Vec::new(),
+            mask: 0,
+        }
+    }
+
+    fn build<'a, F>(len: usize, key_at: F) -> Self
+    where
+        F: Fn(usize) -> &'a [u8],
+    {
+        if len == 0 {
+            return Self::empty();
+        }
+        let cap = (len * 2).next_power_of_two().max(8);
+        let mask = cap - 1;
+        let mut slots = vec![u32::MAX; cap];
+        for i in 0..len {
+            let mut pos = (fx_hash_bytes(key_at(i)) as usize) & mask;
+            while slots[pos] != u32::MAX {
+                pos = (pos + 1) & mask;
+            }
+            slots[pos] = i as u32;
+        }
+        Self { slots, mask }
+    }
+
+    #[inline]
+    fn get<'a, F>(&self, target: &[u8], key_at: F) -> Option<usize>
+    where
+        F: Fn(usize) -> &'a [u8],
+    {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mut pos = (fx_hash_bytes(target) as usize) & self.mask;
+        loop {
+            let slot = self.slots[pos];
+            if slot == u32::MAX {
+                return None;
+            }
+            let idx = slot as usize;
+            if key_at(idx) == target {
+                return Some(idx);
+            }
+            pos = (pos + 1) & self.mask;
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Span {
@@ -102,7 +165,8 @@ struct ByteAc {
     nodes: Vec<AcNode>,
     trans: Vec<(u8, u32)>,
     outs: Vec<u32>,
-    plain_count: usize,
+    /// O(1) lookup table for AC root (node 0); 0 means no transition (root is never a child).
+    root_lut: [u32; 256],
 }
 
 impl ByteAc {
@@ -128,7 +192,9 @@ impl ByteAc {
 
         let mut fail: Vec<u32> = vec![0; raw_next.len()];
         let mut queue: VecDeque<usize> = VecDeque::new();
-        for &(_, child) in &raw_next[0] {
+        let mut root_lut = [0u32; 256];
+        for &(b, child) in &raw_next[0] {
+            root_lut[b as usize] = child;
             fail[child as usize] = 0;
             queue.push_back(child as usize);
         }
@@ -138,18 +204,21 @@ impl ByteAc {
                 let (b, v) = raw_next[u][ei];
                 let mut f = fail[u];
                 let target = loop {
+                    if f == 0 {
+                        break root_lut[b as usize];
+                    }
                     if let Some(&(_, nxt)) = raw_next[f as usize].iter().find(|&&(k, _)| k == b) {
                         break nxt;
-                    }
-                    if f == 0 {
-                        break 0;
                     }
                     f = fail[f as usize];
                 };
                 fail[v as usize] = target;
-                if !raw_out[target as usize].is_empty() {
-                    let extra: Vec<u32> = raw_out[target as usize].clone();
-                    raw_out[v as usize].extend(extra);
+                let t_len = raw_out[target as usize].len();
+                if t_len > 0 {
+                    for oi in 0..t_len {
+                        let r = raw_out[target as usize][oi];
+                        raw_out[v as usize].push(r);
+                    }
                 }
                 queue.push_back(v as usize);
             }
@@ -184,12 +253,16 @@ impl ByteAc {
             nodes,
             trans,
             outs,
-            plain_count: patterns.len(),
+            root_lut,
         }
     }
 
     #[inline]
     fn step(&self, node_idx: u32, b: u8) -> Option<u32> {
+        if node_idx == 0 {
+            let nxt = self.root_lut[b as usize];
+            return if nxt != 0 { Some(nxt) } else { None };
+        }
         let node = &self.nodes[node_idx as usize];
         let s = node.trans_start as usize;
         let e = s + node.trans_len as usize;
@@ -201,16 +274,19 @@ impl ByteAc {
         }
     }
 
-    fn scan(&self, text: &[u8]) -> FxHashSet<u32> {
-        let mut matched: FxHashSet<u32> = FxHashSet::default();
+    /// Zero-allocation Aho-Corasick scan. Calls `on_hit(rule_idx)` for each match;
+    /// stops immediately if `on_hit` returns `true` (early exit).
+    #[inline]
+    fn scan_each<F: FnMut(u32) -> bool>(&self, text: &[u8], mut on_hit: F) -> bool {
         let mut node = 0u32;
         for &b in text {
             loop {
-                if let Some(nxt) = self.step(node, b) {
-                    node = nxt;
+                if node == 0 {
+                    node = self.root_lut[b as usize];
                     break;
                 }
-                if node == 0 {
+                if let Some(nxt) = self.step(node, b) {
+                    node = nxt;
                     break;
                 }
                 node = self.nodes[node as usize].fail;
@@ -220,30 +296,37 @@ impl ByteAc {
                 let s = n.out_start as usize;
                 let e = s + n.out_len as usize;
                 for &rule_idx in &self.outs[s..e] {
-                    matched.insert(rule_idx);
-                }
-                if matched.len() >= self.plain_count {
-                    break;
+                    if on_hit(rule_idx) {
+                        return true;
+                    }
                 }
             }
         }
-        matched
+        false
     }
 }
 
 pub struct NetMatcher {
     arena: String,
     h1_hosts: Vec<Span>,
+    h1_idx: HashIdx,
     h3_hosts: Vec<Span>,
+    h3_idx: HashIdx,
     hx_hosts: Vec<Span>,
+    hx_idx: HashIdx,
     ho_map: Vec<(Span, u32, u32)>,
+    ho_idx: HashIdx,
     hp_map: Vec<(Span, u32, u32)>,
+    hp_idx: HashIdx,
     tk_map: Vec<(Span, u32, u32)>,
+    tk_idx: HashIdx,
+    min_tk_len: usize,
+    max_tk_len: usize,
     rule_indices: Vec<u32>,
     fallback_rules: Vec<u32>,
     rules: Vec<CompactRule>,
     opts: Vec<RuleOpts>,
-    regex_cache: RwLock<Vec<Option<Option<Regex>>>>,
+    regex_cache: Box<[OnceLock<Option<Regex>>]>,
     fallback_ac: Option<ByteAc>,
     has_token_exceptions: bool,
     has_token_important: bool,
@@ -316,26 +399,24 @@ fn sort_dedup_hosts(arena: &str, mut hosts: Vec<Span>) -> Vec<Span> {
 }
 
 #[inline]
-fn host_in_sorted(arena: &str, hosts: &[Span], target: &str) -> bool {
-    hosts
-        .binary_search_by(|&sp| span_slice(arena, sp).cmp(target))
-        .is_ok()
+fn host_in_idx(arena: &str, hosts: &[Span], idx: &HashIdx, target: &str) -> bool {
+    idx.get(target.as_bytes(), |i| span_slice(arena, hosts[i]).as_bytes())
+        .is_some()
 }
 
 #[inline]
-fn lookup_sorted_rules<'a>(
+fn lookup_idx_rules<'a>(
     arena: &str,
     map: &[(Span, u32, u32)],
+    idx: &HashIdx,
     rule_indices: &'a [u32],
     target: &str,
-) -> Option<&'a [u32]> {
-    let idx = map
-        .binary_search_by(|entry| span_slice(arena, entry.0).cmp(target))
-        .ok()?;
-    let (_, start, len) = map[idx];
+) -> Option<(usize, &'a [u32])> {
+    let pos = idx.get(target.as_bytes(), |i| span_slice(arena, map[i].0).as_bytes())?;
+    let (_, start, len) = map[pos];
     let s = start as usize;
     let e = s + len as usize;
-    Some(&rule_indices[s..e])
+    Some((pos, &rule_indices[s..e]))
 }
 
 #[inline]
@@ -370,7 +451,11 @@ fn base_domain(host: &str) -> &str {
     };
     let sld_start = prev_dot + 1;
     let tld = &host[last_dot + 1..];
-    if tld.len() == 2 && TWO_LEVEL_TLDS.contains(&&host[sld_start..last_dot]) {
+    let is_two_level = matches!(
+        &host[sld_start..last_dot],
+        "co" | "com" | "org" | "net" | "ac" | "go" | "sch" | "or" | "my" | "edu" | "gov" | "web" | "biz"
+    );
+    if tld.len() == 2 && is_two_level {
         match host[..prev_dot].rfind('.') {
             Some(prev2_dot) => &host[prev2_dot + 1..],
             None => host,
@@ -559,16 +644,24 @@ impl NetMatcher {
         Self {
             arena: String::new(),
             h1_hosts: Vec::new(),
+            h1_idx: HashIdx::empty(),
             h3_hosts: Vec::new(),
+            h3_idx: HashIdx::empty(),
             hx_hosts: Vec::new(),
+            hx_idx: HashIdx::empty(),
             ho_map: Vec::new(),
+            ho_idx: HashIdx::empty(),
             hp_map: Vec::new(),
+            hp_idx: HashIdx::empty(),
             tk_map: Vec::new(),
+            tk_idx: HashIdx::empty(),
+            min_tk_len: usize::MAX,
+            max_tk_len: 0,
             rule_indices: Vec::new(),
             fallback_rules: Vec::new(),
             rules: Vec::new(),
             opts: Vec::new(),
-            regex_cache: RwLock::new(Vec::new()),
+            regex_cache: Vec::new().into_boxed_slice(),
             fallback_ac: None,
             has_token_exceptions: false,
             has_token_important: false,
@@ -786,8 +879,24 @@ impl NetMatcher {
         let ho_map = pack_sorted_map(&arena, ho_map, &mut rule_indices);
         let hp_map = pack_sorted_map(&arena, hp_map, &mut rule_indices);
         let tk_map = pack_sorted_map(&arena, tk_map, &mut rule_indices);
+        let h1_idx = HashIdx::build(h1_hosts.len(), |i| span_slice(&arena, h1_hosts[i]).as_bytes());
+        let h3_idx = HashIdx::build(h3_hosts.len(), |i| span_slice(&arena, h3_hosts[i]).as_bytes());
+        let hx_idx = HashIdx::build(hx_hosts.len(), |i| span_slice(&arena, hx_hosts[i]).as_bytes());
+        let ho_idx = HashIdx::build(ho_map.len(), |i| span_slice(&arena, ho_map[i].0).as_bytes());
+        let hp_idx = HashIdx::build(hp_map.len(), |i| span_slice(&arena, hp_map[i].0).as_bytes());
+        let tk_idx = HashIdx::build(tk_map.len(), |i| span_slice(&arena, tk_map[i].0).as_bytes());
+        let mut min_tk_len = usize::MAX;
+        let mut max_tk_len = 0usize;
+        for &(sp, _, _) in &tk_map {
+            let l = sp.len as usize;
+            if l < min_tk_len {
+                min_tk_len = l;
+            }
+            if l > max_tk_len {
+                max_tk_len = l;
+            }
+        }
         rule_indices.shrink_to_fit();
-        fallback_rules.shrink_to_fit();
         rules.shrink_to_fit();
         opts_vec.shrink_to_fit();
 
@@ -803,21 +912,37 @@ impl NetMatcher {
             })
             .collect();
         let fallback_ac = if plain_fallbacks.len() >= 32 {
+            // AC covers all non-empty PlainSubstr fallbacks; retain only non-AC rules in fallback_rules.
+            fallback_rules.retain(|&ridx| {
+                let r = &rules[ridx as usize];
+                !(r.kind == RuleKind::PlainSubstr && r.pat.len > 0)
+            });
             Some(ByteAc::build(&plain_fallbacks))
         } else {
             None
         };
+        fallback_rules.shrink_to_fit();
 
-        let regex_cache = RwLock::new(vec![None; regex_count as usize]);
+        let regex_cache: Box<[OnceLock<Option<Regex>>]> = (0..regex_count as usize)
+            .map(|_| OnceLock::new())
+            .collect();
 
         Self {
             arena,
             h1_hosts,
+            h1_idx,
             h3_hosts,
+            h3_idx,
             hx_hosts,
+            hx_idx,
             ho_map,
+            ho_idx,
             hp_map,
+            hp_idx,
             tk_map,
+            tk_idx,
+            min_tk_len,
+            max_tk_len,
             rule_indices,
             fallback_rules,
             rules,
@@ -879,23 +1004,17 @@ impl NetMatcher {
 
     fn matches_regex(&self, rule: &CompactRule, lower_url: &str) -> bool {
         let slot = rule.regex_slot as usize;
-        if let Ok(guard) = self.regex_cache.read() {
-            if let Some(cached) = guard.get(slot).and_then(|c| c.as_ref()) {
-                return cached.as_ref().is_some_and(|re| re.is_match(lower_url));
-            }
-        }
-        let pat = span_slice(&self.arena, rule.pat);
-        let mut expr = String::with_capacity(pat.len() + 4);
-        expr.push_str("(?i)");
-        expr.push_str(pat);
-        let compiled = Regex::new(&expr).ok();
-        let matched = compiled.as_ref().is_some_and(|re| re.is_match(lower_url));
-        if let Ok(mut guard) = self.regex_cache.write() {
-            if let Some(entry) = guard.get_mut(slot) {
-                *entry = Some(compiled);
-            }
-        }
-        matched
+        let Some(cell) = self.regex_cache.get(slot) else {
+            return false;
+        };
+        let compiled = cell.get_or_init(|| {
+            let pat = span_slice(&self.arena, rule.pat);
+            let mut expr = String::with_capacity(pat.len() + 4);
+            expr.push_str("(?i)");
+            expr.push_str(pat);
+            Regex::new(&expr).ok()
+        });
+        compiled.as_ref().is_some_and(|re| re.is_match(lower_url))
     }
 
     #[inline]
@@ -932,7 +1051,6 @@ impl NetMatcher {
             !origin_host_s.is_empty() && base_domain(req_host_s) != base_domain(origin_host_s);
 
         let mut matched_block = false;
-        let mut matched_important_block = false;
         let mut matched_exception = false;
         let mut lower_url: Option<Cow<'_, str>> = None;
 
@@ -940,22 +1058,33 @@ impl NetMatcher {
         let mut candidate = req_host_s;
         while !candidate.is_empty() {
             if !is_main_frame {
-                if host_in_sorted(&self.arena, &self.hx_hosts, candidate) {
+                if !matched_exception && host_in_idx(&self.arena, &self.hx_hosts, &self.hx_idx, candidate) {
                     matched_exception = true;
                 }
-                if host_in_sorted(&self.arena, &self.h1_hosts, candidate) {
-                    matched_block = true;
-                } else if is_third_party && host_in_sorted(&self.arena, &self.h3_hosts, candidate) {
-                    matched_block = true;
+                if !matched_block {
+                    if host_in_idx(&self.arena, &self.h1_hosts, &self.h1_idx, candidate) {
+                        matched_block = true;
+                    } else if is_third_party
+                        && host_in_idx(&self.arena, &self.h3_hosts, &self.h3_idx, candidate)
+                    {
+                        matched_block = true;
+                    }
                 }
             }
 
-            if let Some(indices) =
-                lookup_sorted_rules(&self.arena, &self.ho_map, &self.rule_indices, candidate)
-            {
+            if let Some((_, indices)) = lookup_idx_rules(
+                &self.arena,
+                &self.ho_map,
+                &self.ho_idx,
+                &self.rule_indices,
+                candidate,
+            ) {
                 for &ridx in indices {
                     let r = &self.rules[ridx as usize];
                     let o = &self.opts[r.opts_id as usize];
+                    if (o.exc && matched_exception) || (!o.exc && !o.imp && matched_block) {
+                        continue;
+                    }
                     if !self.matches_rule_options(
                         o,
                         req_type_bit,
@@ -967,23 +1096,29 @@ impl NetMatcher {
                     }
                     if o.exc {
                         matched_exception = true;
+                    } else if o.imp {
+                        return MATCH_BLOCK_IMPORTANT;
                     } else {
                         matched_block = true;
-                        if o.imp {
-                            matched_important_block = true;
-                        }
                     }
                 }
             }
 
-            if let Some(indices) =
-                lookup_sorted_rules(&self.arena, &self.hp_map, &self.rule_indices, candidate)
-            {
+            if let Some((_, indices)) = lookup_idx_rules(
+                &self.arena,
+                &self.hp_map,
+                &self.hp_idx,
+                &self.rule_indices,
+                candidate,
+            ) {
                 let lu = lower_url.get_or_insert_with(|| to_lower_cow(raw_url));
                 let lu_s = lu.as_ref();
                 for &ridx in indices {
                     let r = &self.rules[ridx as usize];
                     let o = &self.opts[r.opts_id as usize];
+                    if (o.exc && matched_exception) || (!o.exc && !o.imp && matched_block) {
+                        continue;
+                    }
                     if !self.matches_rule_options(
                         o,
                         req_type_bit,
@@ -996,11 +1131,10 @@ impl NetMatcher {
                     if self.matches_rule_pattern(r, lu_s) {
                         if o.exc {
                             matched_exception = true;
+                        } else if o.imp {
+                            return MATCH_BLOCK_IMPORTANT;
                         } else {
                             matched_block = true;
-                            if o.imp {
-                                matched_important_block = true;
-                            }
                         }
                     }
                 }
@@ -1012,9 +1146,6 @@ impl NetMatcher {
             }
         }
 
-        if matched_important_block {
-            return MATCH_BLOCK_IMPORTANT;
-        }
         if matched_block && !matched_exception && !self.has_token_exceptions {
             return MATCH_BLOCK;
         }
@@ -1022,12 +1153,14 @@ impl NetMatcher {
             return MATCH_ALLOW;
         }
 
-        // 2. Token-indexed general rules + fallback rules
-        if !self.tk_map.is_empty() || !self.fallback_rules.is_empty() {
+        // 2. Token-indexed general rules (zero-alloc stack dedup on hitting buckets)
+        if !self.tk_map.is_empty() {
             let lu = lower_url.get_or_insert_with(|| to_lower_cow(raw_url));
             let lu_s = lu.as_ref();
             let bytes = lu_s.as_bytes();
-            let mut seen_tokens: FxHashSet<&str> = FxHashSet::default();
+            let mut seen_stack = [u32::MAX; 8];
+            let mut seen_stack_len = 0usize;
+            let mut seen_overflow: Option<Vec<u32>> = None;
             let mut i = 0usize;
             while i < bytes.len() {
                 if bytes[i].is_ascii_lowercase() || bytes[i].is_ascii_digit() {
@@ -1037,18 +1170,34 @@ impl NetMatcher {
                     {
                         i += 1;
                     }
-                    if i - start >= 3 {
+                    let tlen = i - start;
+                    if tlen >= self.min_tk_len && tlen <= self.max_tk_len {
                         let tok = &lu_s[start..i];
-                        if seen_tokens.insert(tok) {
-                            if let Some(indices) = lookup_sorted_rules(
-                                &self.arena,
-                                &self.tk_map,
-                                &self.rule_indices,
-                                tok,
-                            ) {
+                        if let Some((bidx, indices)) = lookup_idx_rules(
+                            &self.arena,
+                            &self.tk_map,
+                            &self.tk_idx,
+                            &self.rule_indices,
+                            tok,
+                        ) {
+                            let bidx_u32 = bidx as u32;
+                            let already = seen_stack[..seen_stack_len].contains(&bidx_u32)
+                                || seen_overflow.as_ref().is_some_and(|v| v.contains(&bidx_u32));
+                            if !already {
+                                if seen_stack_len < seen_stack.len() {
+                                    seen_stack[seen_stack_len] = bidx_u32;
+                                    seen_stack_len += 1;
+                                } else {
+                                    seen_overflow.get_or_insert_with(Vec::new).push(bidx_u32);
+                                }
                                 for &ridx in indices {
                                     let r = &self.rules[ridx as usize];
                                     let o = &self.opts[r.opts_id as usize];
+                                    if (o.exc && matched_exception)
+                                        || (!o.exc && !o.imp && matched_block)
+                                    {
+                                        continue;
+                                    }
                                     if !self.matches_rule_options(
                                         o,
                                         req_type_bit,
@@ -1060,12 +1209,14 @@ impl NetMatcher {
                                     }
                                     if self.matches_rule_pattern(r, lu_s) {
                                         if o.exc {
+                                            if !self.has_token_important {
+                                                return MATCH_ALLOW;
+                                            }
                                             matched_exception = true;
+                                        } else if o.imp {
+                                            return MATCH_BLOCK_IMPORTANT;
                                         } else {
                                             matched_block = true;
-                                            if o.imp {
-                                                return MATCH_BLOCK_IMPORTANT;
-                                            }
                                         }
                                     }
                                 }
@@ -1076,11 +1227,56 @@ impl NetMatcher {
                     i += 1;
                 }
             }
+        }
 
-            let ac_matched = self.fallback_ac.as_ref().map(|ac| ac.scan(bytes));
+        // 3. Fallback rules (zero-alloc Aho-Corasick for plain substrings + non-AC rules)
+        if self.fallback_ac.is_some() || !self.fallback_rules.is_empty() {
+            let lu = lower_url.get_or_insert_with(|| to_lower_cow(raw_url));
+            let lu_s = lu.as_ref();
+            let bytes = lu_s.as_bytes();
+            if let Some(ref ac) = self.fallback_ac {
+                let mut early_result: Option<u8> = None;
+                let exited = ac.scan_each(bytes, |ridx| {
+                    let r = &self.rules[ridx as usize];
+                    let o = &self.opts[r.opts_id as usize];
+                    if (o.exc && matched_exception) || (!o.exc && !o.imp && matched_block) {
+                        return false;
+                    }
+                    if !self.matches_rule_options(
+                        o,
+                        req_type_bit,
+                        is_main_frame,
+                        is_third_party,
+                        origin_host_s,
+                    ) {
+                        return false;
+                    }
+                    if o.exc {
+                        if !self.has_token_important {
+                            early_result = Some(MATCH_ALLOW);
+                            return true;
+                        }
+                        matched_exception = true;
+                    } else if o.imp {
+                        early_result = Some(MATCH_BLOCK_IMPORTANT);
+                        return true;
+                    } else {
+                        matched_block = true;
+                    }
+                    false
+                });
+                if exited {
+                    if let Some(code) = early_result {
+                        return code;
+                    }
+                }
+            }
             for &ridx in &self.fallback_rules {
                 let r = &self.rules[ridx as usize];
                 let o = &self.opts[r.opts_id as usize];
+                if (o.exc && matched_exception) || (!o.exc && !o.imp && matched_block) {
+                    continue;
+                }
                 if !self.matches_rule_options(
                     o,
                     req_type_bit,
@@ -1090,23 +1286,16 @@ impl NetMatcher {
                 ) {
                     continue;
                 }
-                let pat_hit = if let (Some(ref m), RuleKind::PlainSubstr) = (&ac_matched, r.kind) {
-                    if r.pat.len > 0 {
-                        m.contains(&ridx)
-                    } else {
-                        true
-                    }
-                } else {
-                    self.matches_rule_pattern(r, lu_s)
-                };
-                if pat_hit {
+                if self.matches_rule_pattern(r, lu_s) {
                     if o.exc {
+                        if !self.has_token_important {
+                            return MATCH_ALLOW;
+                        }
                         matched_exception = true;
+                    } else if o.imp {
+                        return MATCH_BLOCK_IMPORTANT;
                     } else {
                         matched_block = true;
-                        if o.imp {
-                            return MATCH_BLOCK_IMPORTANT;
-                        }
                     }
                 }
             }

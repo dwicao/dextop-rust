@@ -222,6 +222,12 @@ object RustCore {
     fun callArray(method: String, args: JSONObject, key: String): JSONArray =
         call(method, args).optJSONArray(key) ?: JSONArray()
 
+    /** Typed raw-byte store write (skips JSON envelope + Rust DOM parse/clone). */
+    external fun nativeWriteDocRaw(name: String, jsonUtf8: ByteArray): Boolean
+
+    /** Typed raw-byte store read (skips JSON envelope + tag-byte copy). */
+    external fun nativeReadDocRaw(name: String): ByteArray?
+
     /** Core version string from Rust, or null when unavailable. */
     fun coreVersion(): String? =
         if (!available) null else callOrNull("core.version")?.optString("version")

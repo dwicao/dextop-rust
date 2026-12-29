@@ -12,12 +12,12 @@
 
 use crate::adblock;
 use crate::profile;
-use crate::http_io::{http_request, LineRead, LineReader};
+use crate::http_io::{dial_http_stream, http_request, http_request_on_stream, AnyStream, LineRead, LineReader};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_HEADER_LINE: usize = 16_384;
 const MAX_HEADERS: usize = 64;
@@ -37,6 +37,11 @@ pub struct RelayCfg {
 }
 
 static CONFIG: Mutex<Option<RelayCfg>> = Mutex::new(None);
+/// Scoped single-upstream HTTP/1.1 keep-alive socket for OHTTP relay requests.
+/// Keeps `rustls::client::Resumption::disabled()` globally intact while letting
+/// warmup + subsequent DNS queries share one warm TLS socket (1 RTT steady state).
+static IDLE_UPSTREAM: Mutex<Option<(String, AnyStream, Instant)>> = Mutex::new(None);
+const KEEPALIVE_MAX_IDLE: Duration = Duration::from_secs(25);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static BOUND_PORT: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -59,8 +64,18 @@ pub fn start(cfg: RelayCfg) -> u16 {
     } else {
         None
     };
-    let ua = profile::relay_user_agent(&cfg.firefox_version, &cfg.android_version);
-    *CONFIG.lock().expect("config lock") = Some(cfg);
+    {
+        let mut g = CONFIG.lock().expect("config lock");
+        let changed = g
+            .as_ref()
+            .is_some_and(|prev| prev.upstream_url != cfg.upstream_url);
+        *g = Some(cfg);
+        if changed {
+            if let Ok(mut idle) = IDLE_UPSTREAM.lock() {
+                *idle = None;
+            }
+        }
+    }
     if !RUNNING.swap(true, Ordering::SeqCst) {
         let listener = match std::net::TcpListener::bind(("127.0.0.1", 0)) {
             Ok(l) => l,
@@ -91,16 +106,13 @@ pub fn start(cfg: RelayCfg) -> u16 {
             let _ = std::thread::Builder::new()
                 .name("dextop-ohttp-warmup".to_string())
                 .spawn(move || {
-                    let _ = http_request(
-                        "HEAD",
-                        &url,
-                        &[("User-Agent".to_string(), ua)],
-                        &[],
-                        CONNECT_TIMEOUT,
-                        READ_TIMEOUT,
-                        false,
-                        MAX_RESPONSE_BYTES,
-                    );
+                    if let Ok(stream) = dial_http_stream(&url, CONNECT_TIMEOUT, READ_TIMEOUT) {
+                        if let Ok(mut idle) = IDLE_UPSTREAM.lock() {
+                            if RUNNING.load(Ordering::SeqCst) {
+                                *idle = Some((url, stream, Instant::now()));
+                            }
+                        }
+                    }
                 });
         }
     }
@@ -114,6 +126,9 @@ pub fn stop() {
     BOUND_PORT.store(0, Ordering::SeqCst);
     if let Ok(mut g) = CONFIG.lock() {
         *g = None;
+    }
+    if let Ok(mut idle) = IDLE_UPSTREAM.lock() {
+        *idle = None;
     }
     if p != 0 {
         let _ = TcpStream::connect(("127.0.0.1", p));
@@ -311,22 +326,68 @@ fn handle_client(stream: TcpStream) {
                 &body,
             )
         } else {
-            http_request(
-                &head.method,
-                &cfg.upstream_url,
-                &[
-                    ("Content-Type".to_string(), content_type.clone()),
-                    ("Accept".to_string(), accept.clone()),
-                    ("User-Agent".to_string(), user_agent.clone()),
-                ],
-                &body,
-                CONNECT_TIMEOUT,
-                READ_TIMEOUT,
-                false,
-                MAX_RESPONSE_BYTES,
-            )
-            .ok()
-            .map(|r| {
+            let req_headers = [
+                ("Content-Type".to_string(), content_type.clone()),
+                ("Accept".to_string(), accept.clone()),
+                ("User-Agent".to_string(), user_agent.clone()),
+            ];
+            let reused = IDLE_UPSTREAM.lock().ok().and_then(|mut slot| {
+                let matches = slot.as_ref().is_some_and(|(u, _, ts)| {
+                    u == &cfg.upstream_url && ts.elapsed() < KEEPALIVE_MAX_IDLE
+                });
+                if matches {
+                    slot.take().map(|(_, s, _)| s)
+                } else {
+                    *slot = None;
+                    None
+                }
+            });
+            let mut result = reused.and_then(|stream| {
+                http_request_on_stream(
+                    stream,
+                    &head.method,
+                    &cfg.upstream_url,
+                    &req_headers,
+                    &body,
+                    MAX_RESPONSE_BYTES,
+                )
+                .ok()
+            });
+            if result.is_none() {
+                if let Ok(fresh) = dial_http_stream(&cfg.upstream_url, CONNECT_TIMEOUT, READ_TIMEOUT)
+                {
+                    result = http_request_on_stream(
+                        fresh,
+                        &head.method,
+                        &cfg.upstream_url,
+                        &req_headers,
+                        &body,
+                        MAX_RESPONSE_BYTES,
+                    )
+                    .ok();
+                } else {
+                    result = http_request(
+                        &head.method,
+                        &cfg.upstream_url,
+                        &req_headers,
+                        &body,
+                        CONNECT_TIMEOUT,
+                        READ_TIMEOUT,
+                        false,
+                        MAX_RESPONSE_BYTES,
+                    )
+                    .ok()
+                    .map(|r| (r, None));
+                }
+            }
+            result.map(|(r, keep)| {
+                if let Some(s) = keep {
+                    if let Ok(mut slot) = IDLE_UPSTREAM.lock() {
+                        if RUNNING.load(Ordering::SeqCst) {
+                            *slot = Some((cfg.upstream_url.clone(), s, Instant::now()));
+                        }
+                    }
+                }
                 let ct = r.header("content-type").unwrap_or_else(|| "message/ohttp-res".to_string());
                 let reason = if r.reason.is_empty() {
                     if r.status == 200 { "OK".to_string() } else { "Error".to_string() }

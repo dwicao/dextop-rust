@@ -1,11 +1,11 @@
 {
-  "versionName": "1.18.0",
-  "versionCode": 40,
-  "tag": "v1.18.0",
+  "versionName": "1.19.0",
+  "versionCode": 41,
+  "tag": "v1.19.0",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.18.0/DextopRust-v1.18.0-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.18.0/DextopRust-v1.18.0-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.18.0/DextopRust-v1.18.0-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.18.0 — Waves 1–3 Rust performance & memory migration. (1) Wave 1: zero-JSON typed JNI for AdblockRuleMatcher (nativeEstimateBytesSaved, nativeEstimateTimeSavedMs, Rust-cached allowlist nativeIsSiteProtected) and TabManager (nativeShouldAutoSyncTab, nativeResolveEffectiveDesktopMode); Rust ws.searchFiles grep; JS YouTube InnerTube ad-key pre-gate skipping JSON.parse on clean payloads. (2) Wave 2: pure-Rust flate2 filter-list decompression via abp.compileFromGzAndHold; native filterrepo.downloadToStore streaming directly to store; split bookmarks/history/downloads/tabs out of double-escaped dextop_browser_data into dedicated coalesced Rust store docs with automatic one-time migration. (3) Wave 3: unified ProxyChecker, TrackerClient, UpdateChecker, GeckoEngineUpdater, and FaviconLoader HTTP fetches onto Rust's rustls-backed http_io.rs (Direct, HTTP, HTTPS, SOCKS5, SOCKS4a proxy support). Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.19.0/DextopRust-v1.19.0-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.19.0/DextopRust-v1.19.0-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.19.0/DextopRust-v1.19.0-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.19.0 — 4-wave non-breaking Rust performance optimization pass. (1) Wave 1: 16KB ELF PT_LOAD alignment (-Wl,-z,max-page-size=16384) + safe ICF + CI readelf check; ProGuard keeps for JNI reverse-upcalls; hardware-accelerated ring SHA-256; minimal postcard features; mimalloc purge delay tuning (100 ms); SUGGESTION_CACHE poison recovery. (2) Wave 2: zero-alloc token scan + ByteAc scan_each/root LUT + O(1) open-addressed HashIdx + lock-free OnceLock regex cache + monotonic early exits in abp_matcher.rs; zero-clone badfilter/H1/HO/HP compile passes, cached generic CSS, and held_chunk cursor in abp_engine.rs; zero-alloc ASCII checks in adblock.rs. (3) Wave 3: OHTTP single-upstream HTTP/1.1 keep-alive pool; fixed 100ms TLS splice stall & 8->32 KiB buffers; bulk LineReader::read_line; torrent BufReader + reused scratch buffer + Arc<File>/pread/pwrite + partition_point + byte-level bitset scan + single-lock pick_set_acquire + O(F+P) completed_wanted_bytes; 128 KiB coalesced downloader writes & single fdatasync; single-fstat store reads; zero-seek workspace search_files. (4) Wave 4: raw-byte nativeWriteDocRaw/nativeReadDocRaw killing triple JSON round-trips; ShortcutDispatcher plain-key fast exit; memoized isBlankNewTabUrl; inlined ProxyConfig.isEnabled & shouldSkipPrefSync; JS LRU decisionCache, in-flight abpMatch dedupe, dynamic onCompleted, http(s)-only onBeforeRequest, lazy header cloning, upfront excludedGenericDomainSet anti-FOUC check, and cosmetic/yt_scriptlets micro-opts. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-30"
 }

@@ -825,7 +825,17 @@ impl PiecePicker {
     pub fn on_peer_bitset(&self, bits: &[u8]) {
         let mut g = self.inner.lock().unwrap();
         let n = (bits.len().saturating_mul(8)).min(g.piece_count);
-        for i in 0..n {
+        let full_bytes = n / 8;
+        for byte_idx in 0..full_bytes {
+            let mut b = bits[byte_idx];
+            let base = byte_idx * 8;
+            while b != 0 {
+                let off = b.leading_zeros() as usize;
+                g.availability[base + off] = g.availability[base + off].saturating_add(1);
+                b &= !(0x80u8 >> off);
+            }
+        }
+        for i in (full_bytes * 8)..n {
             if bit_get(bits, i) {
                 g.availability[i] = g.availability[i].saturating_add(1);
             }
@@ -835,7 +845,17 @@ impl PiecePicker {
     pub fn on_peer_bitset_gone(&self, bits: &[u8]) {
         let mut g = self.inner.lock().unwrap();
         let n = (bits.len().saturating_mul(8)).min(g.piece_count);
-        for i in 0..n {
+        let full_bytes = n / 8;
+        for byte_idx in 0..full_bytes {
+            let mut b = bits[byte_idx];
+            let base = byte_idx * 8;
+            while b != 0 {
+                let off = b.leading_zeros() as usize;
+                g.availability[base + off] = g.availability[base + off].saturating_sub(1);
+                b &= !(0x80u8 >> off);
+            }
+        }
+        for i in (full_bytes * 8)..n {
             if bit_get(bits, i) {
                 g.availability[i] = g.availability[i].saturating_sub(1);
             }
@@ -911,7 +931,29 @@ impl PiecePicker {
         let mut best_fresh_avail = u16::MAX;
         let mut best_any: i64 = -1;
         let mut best_any_avail = u16::MAX;
-        for i in 0..n {
+        let full_bytes = n / 8;
+        for byte_idx in 0..full_bytes {
+            let mut cand = have_bits[byte_idx] & g.wanted[byte_idx] & !g.completed[byte_idx];
+            if cand == 0 {
+                continue;
+            }
+            let base = byte_idx * 8;
+            while cand != 0 {
+                let off = cand.leading_zeros() as usize;
+                let i = base + off;
+                let avail = g.availability[i];
+                if avail < best_any_avail {
+                    best_any_avail = avail;
+                    best_any = i as i64;
+                }
+                if g.in_flight[i] == 0 && avail < best_fresh_avail {
+                    best_fresh_avail = avail;
+                    best_fresh = i as i64;
+                }
+                cand &= !(0x80u8 >> off);
+            }
+        }
+        for i in (full_bytes * 8)..n {
             if !bit_get(have_bits, i) || !bit_get(&g.wanted, i) || bit_get(&g.completed, i) {
                 continue;
             }
@@ -971,8 +1013,37 @@ impl PiecePicker {
 
     /// Pick + acquire atomically under one lock.
     pub fn pick_set_acquire(&self, have_pieces: &HashSet<i64>) -> Option<i64> {
-        let picked = self.pick_set(have_pieces)?;
-        self.acquire_in_flight(picked);
+        let mut g = self.inner.lock().unwrap();
+        let mut best_fresh: i64 = -1;
+        let mut best_fresh_avail = u16::MAX;
+        let mut best_any: i64 = -1;
+        let mut best_any_avail = u16::MAX;
+        for i in 0..g.piece_count {
+            if !have_pieces.contains(&(i as i64))
+                || !bit_get(&g.wanted, i)
+                || bit_get(&g.completed, i)
+            {
+                continue;
+            }
+            let avail = g.availability[i];
+            if avail < best_any_avail {
+                best_any_avail = avail;
+                best_any = i as i64;
+            }
+            if g.in_flight[i] == 0 && avail < best_fresh_avail {
+                best_fresh_avail = avail;
+                best_fresh = i as i64;
+            }
+        }
+        let picked = if best_fresh >= 0 {
+            best_fresh
+        } else if best_any >= 0 {
+            best_any
+        } else {
+            return None;
+        };
+        let p = picked as usize;
+        g.in_flight[p] = g.in_flight[p].saturating_add(1);
         Some(picked)
     }
 
@@ -1048,10 +1119,27 @@ impl PiecePicker {
 
     pub fn completed_wanted_bytes(&self, meta: &TorrentMetainfo) -> i64 {
         let g = self.inner.lock().unwrap();
+        let total_len = meta.total_length();
+        let piece_len = meta.piece_length;
+        let full_bytes = g.piece_count / 8;
         let mut total = 0i64;
-        for i in 0..g.piece_count {
+        for byte_idx in 0..full_bytes {
+            let mut both = g.completed[byte_idx] & g.wanted[byte_idx];
+            if both == 0 {
+                continue;
+            }
+            let base = byte_idx * 8;
+            while both != 0 {
+                let off = both.leading_zeros() as usize;
+                let start = (base + off) as i64 * piece_len;
+                total += piece_len.min(total_len - start).max(0);
+                both &= !(0x80u8 >> off);
+            }
+        }
+        for i in (full_bytes * 8)..g.piece_count {
             if bit_get(&g.completed, i) && bit_get(&g.wanted, i) {
-                total += meta.piece_byte_count(i as i64);
+                let start = i as i64 * piece_len;
+                total += piece_len.min(total_len - start).max(0);
             }
         }
         total

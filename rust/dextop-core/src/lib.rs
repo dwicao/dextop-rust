@@ -57,7 +57,7 @@ fn configure_allocator_for_android() {
     static CONFIGURED: std::sync::Once = std::sync::Once::new();
     CONFIGURED.call_once(|| unsafe {
         libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DECOMMITS, 1);
-        libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, 0);
+        libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, 100);
         libmimalloc_sys::mi_option_set(MI_OPTION_ARENA_PURGE_MULT, 1);
     });
 }
@@ -3506,13 +3506,13 @@ fn set_suggestion_cache_from_packed(payload: &[u8]) -> bool {
         bookmarks: to_input(bookmark_pairs),
         open_tabs,
     };
-    *SUGGESTION_CACHE.lock().unwrap() = Some(cache);
+    *SUGGESTION_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(cache);
     true
 }
 
 /// Packed reply: [u32 count] then per suggestion [str title][str url][str source].
 fn build_suggestions_cached(query: &str, max_results: usize) -> Option<Vec<u8>> {
-    let guard = SUGGESTION_CACHE.lock().unwrap();
+    let guard = SUGGESTION_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let cache = guard.as_ref()?;
     let suggestions = url_resolver::build_address_suggestions(
         query,
@@ -3864,6 +3864,70 @@ mod jni_bridge {
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
     }
 
+    /// `external fun nativeWriteDocRaw(name: String, jsonUtf8: ByteArray): Boolean`
+    /// Writes raw UTF-8 JSON bytes straight to the Rust store with zero
+    /// `serde_json` parse / `Value::clone` / re-serialize round-trip.
+    #[allow(deprecated)]
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeWriteDocRaw(
+        mut env: JNIEnv,
+        _this: JObject,
+        name: JString,
+        json_utf8: jni::objects::JByteArray,
+    ) -> jni::sys::jboolean {
+        env.with_env(|env| -> Result<jni::sys::jboolean, jni::errors::Error> {
+            let name_s: String = env.get_string(&name)?.into();
+            if json_utf8.is_null() {
+                return Ok(jni::sys::JNI_FALSE);
+            }
+            let len = env.get_array_length(&json_utf8)?;
+            if len <= 0 || len as usize > crate::MAX_BINARY_PAYLOAD {
+                return Ok(jni::sys::JNI_FALSE);
+            }
+            let mut bytes = vec![0u8; len as usize];
+            let buf_i8: &mut [i8] = unsafe {
+                std::slice::from_raw_parts_mut(bytes.as_mut_ptr() as *mut i8, len as usize)
+            };
+            env.get_byte_array_region(&json_utf8, 0, buf_i8)?;
+            let ok = crate::store::bytes_write(&name_s, &bytes).unwrap_or(false);
+            Ok(if ok {
+                jni::sys::JNI_TRUE
+            } else {
+                jni::sys::JNI_FALSE
+            })
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+
+    /// `external fun nativeReadDocRaw(name: String): ByteArray?`
+    /// Reads raw UTF-8 JSON bytes straight from the Rust store (no tag byte / no `copyOfRange`).
+    #[allow(deprecated)]
+    #[no_mangle]
+    pub extern "system" fn Java_com_dextop_rust_RustCore_nativeReadDocRaw(
+        mut env: JNIEnv,
+        _this: JObject,
+        name: JString,
+    ) -> jni::sys::jbyteArray {
+        env.with_env(|env| -> Result<jni::sys::jbyteArray, jni::errors::Error> {
+            let name_s: String = env.get_string(&name)?.into();
+            let Some(bytes) = crate::store::bytes_read_capped(&name_s, 16 * 1024 * 1024)
+                .ok()
+                .flatten()
+            else {
+                return Ok(std::ptr::null_mut());
+            };
+            let arr = env.new_byte_array(bytes.len())?;
+            if !bytes.is_empty() {
+                let out_i8: &[i8] = unsafe {
+                    std::slice::from_raw_parts(bytes.as_ptr() as *const i8, bytes.len())
+                };
+                env.set_byte_array_region(&arr, 0, out_i8)?;
+            }
+            Ok(arr.into_raw() as jni::sys::jbyteArray)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    }
+
     /// `external fun nativeIsSiteProtected(url: String, globalEnabled: Boolean): Boolean`
     #[allow(deprecated)]
     #[no_mangle]
@@ -4137,10 +4201,11 @@ mod jni_bridge {
         env.with_env(|env| -> Result<jni::sys::jbyteArray, jni::errors::Error> {
             let method_text: String = env.get_string(&method)?.into();
             let args_text: String = env.get_string(&args_json)?.into();
-            let args: serde_json::Value = if args_text.trim().is_empty() {
-                serde_json::json!({})
+            let args: serde_json::Value = if args_text.trim().is_empty() || args_text == "{}" {
+                serde_json::Value::Object(serde_json::Map::new())
             } else {
-                serde_json::from_str(&args_text).unwrap_or_else(|_| serde_json::json!({}))
+                serde_json::from_str(&args_text)
+                    .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()))
             };
             let mut payload_bytes: Vec<u8> = Vec::new();
             if !payload.is_null() {

@@ -210,7 +210,7 @@ impl RateLimiter {
 // --- positional piece storage (port of TorrentStorage) ---------------------
 
 struct HandleCache {
-    map: FxHashMap<usize, std::fs::File>,
+    map: FxHashMap<usize, Arc<std::fs::File>>,
     order: VecDeque<usize>,
 }
 
@@ -221,15 +221,15 @@ impl HandleCache {
             order: VecDeque::new(),
         }
     }
-    fn get_clone(&mut self, index: usize) -> Option<std::fs::File> {
-        let cloned = self.map.get(&index)?.try_clone().ok()?;
+    fn get_arc(&mut self, index: usize) -> Option<Arc<std::fs::File>> {
+        let cloned = Arc::clone(self.map.get(&index)?);
         if let Some(pos) = self.order.iter().position(|&k| k == index) {
             self.order.remove(pos);
         }
         self.order.push_back(index);
         Some(cloned)
     }
-    fn insert(&mut self, index: usize, file: std::fs::File) {
+    fn insert(&mut self, index: usize, file: Arc<std::fs::File>) {
         if let Some(pos) = self.order.iter().position(|&k| k == index) {
             self.order.remove(pos);
         }
@@ -311,11 +311,11 @@ impl FileStorage {
         }
     }
 
-    fn handle_for(&self, index: usize) -> Option<std::fs::File> {
+    fn handle_for(&self, index: usize) -> Option<Arc<std::fs::File>> {
         {
             let mut cache = self.handles.lock().unwrap();
-            if let Some(cloned) = cache.get_clone(index) {
-                return Some(cloned);
+            if let Some(arc) = cache.get_arc(index) {
+                return Some(arc);
             }
         }
         let file = self.file_for_index(index);
@@ -328,14 +328,15 @@ impl FileStorage {
             .create(true)
             .open(&file)
             .ok()?;
-        let cloned = f.try_clone().ok()?;
-        self.handles.lock().unwrap().insert(index, f);
-        Some(cloned)
+        let arc = Arc::new(f);
+        self.handles.lock().unwrap().insert(index, Arc::clone(&arc));
+        Some(arc)
     }
 
     pub fn write_piece(&self, piece_index: i64, data: &[u8]) -> Result<(), String> {
-        use std::io::{Seek, SeekFrom};
+        use std::os::unix::fs::FileExt;
         let piece_start = piece_index * self.metainfo.piece_length;
+        let piece_end = piece_start + data.len() as i64;
         let expected = self.metainfo.piece_byte_count(piece_index);
         if data.len() as i64 != expected {
             return Err(format!(
@@ -343,36 +344,47 @@ impl FileStorage {
                 data.len()
             ));
         }
+        let first_idx = self
+            .metainfo
+            .files
+            .partition_point(|e| e.offset + e.length <= piece_start);
         let mut written: i64 = 0;
-        let mut touched: Vec<usize> = Vec::with_capacity(2);
-        for (index, entry) in self.metainfo.files.iter().enumerate() {
+        let mut touched: Vec<Arc<std::fs::File>> = Vec::with_capacity(2);
+        for (rel, entry) in self.metainfo.files[first_idx..].iter().enumerate() {
+            let index = first_idx + rel;
             let file_start = entry.offset;
+            if file_start >= piece_end {
+                break;
+            }
             let file_end = entry.offset + entry.length;
             let overlap_start = piece_start.max(file_start);
-            let overlap_end = (piece_start + data.len() as i64).min(file_end);
+            let overlap_end = piece_end.min(file_end);
             if overlap_end <= overlap_start {
                 continue;
             }
             let src_offset = (overlap_start - piece_start) as usize;
             let length = (overlap_end - overlap_start) as usize;
-            let mut handle = self
+            let handle = self
                 .handle_for(index)
                 .ok_or_else(|| format!("cannot open file {index}"))?;
-            handle
-                .seek(SeekFrom::Start((overlap_start - file_start) as u64))
-                .map_err(|e| format!("seek failed: {e}"))?;
-            handle
-                .write_all(&data[src_offset..src_offset + length])
-                .map_err(|e| format!("write failed: {e}"))?;
+            let mut slice = &data[src_offset..src_offset + length];
+            let mut pos = (overlap_start - file_start) as u64;
+            while !slice.is_empty() {
+                let w = handle
+                    .write_at(slice, pos)
+                    .map_err(|e| format!("write failed: {e}"))?;
+                if w == 0 {
+                    return Err("write returned 0 bytes".to_string());
+                }
+                pos += w as u64;
+                slice = &slice[w..];
+            }
             written += length as i64;
-            touched.push(index);
+            touched.push(handle);
         }
         if written != data.len() as i64 {
             return Err(format!("Piece write covered {written} bytes"));
         }
-        // Throttled sync of only the touched files. Previously every
-        // completed piece fsynced every open handle, which stalled the
-        // receiving peer thread for the duration of each sync.
         let due = {
             let mut last = self.last_sync.lock().unwrap();
             if throttle_elapsed(&last, SYNC_INTERVAL) {
@@ -383,43 +395,51 @@ impl FileStorage {
             }
         };
         if due {
-            for index in touched {
-                if let Some(h) = self.handle_for(index) {
-                    let _ = h.sync_data();
-                }
+            for h in touched {
+                let _ = h.sync_data();
             }
         }
         Ok(())
     }
 
     pub fn read_range(&self, offset: i64, length: usize) -> Result<Vec<u8>, String> {
-        use std::io::{Seek, SeekFrom};
+        use std::os::unix::fs::FileExt;
+        let range_end = offset + length as i64;
+        let first_idx = self
+            .metainfo
+            .files
+            .partition_point(|e| e.offset + e.length <= offset);
         let mut out = vec![0u8; length];
         let mut copied: usize = 0;
-        for (index, entry) in self.metainfo.files.iter().enumerate() {
+        for (rel, entry) in self.metainfo.files[first_idx..].iter().enumerate() {
+            let index = first_idx + rel;
             if copied >= length {
                 break;
             }
             let file_start = entry.offset;
+            if file_start >= range_end {
+                break;
+            }
             let file_end = entry.offset + entry.length;
             let overlap_start = offset.max(file_start);
-            let overlap_end = (offset + length as i64).min(file_end);
+            let overlap_end = range_end.min(file_end);
             if overlap_end <= overlap_start {
                 continue;
             }
-            let file_pos = (overlap_start - file_start) as u64;
+            let mut file_pos = (overlap_start - file_start) as u64;
             let count = (overlap_end - overlap_start) as usize;
-            let mut handle = self
+            let handle = self
                 .handle_for(index)
                 .ok_or_else(|| format!("cannot open file {index}"))?;
-            handle
-                .seek(SeekFrom::Start(file_pos))
-                .map_err(|e| format!("seek failed: {e}"))?;
             let mut read_total = 0;
             while read_total < count {
-                match handle.read(&mut out[copied + read_total..copied + count]) {
+                match handle.read_at(&mut out[copied + read_total..copied + count], file_pos) {
                     Ok(0) => break,
-                    Ok(n) => read_total += n,
+                    Ok(n) => {
+                        read_total += n;
+                        file_pos += n as u64;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(e) => return Err(format!("read failed: {e}")),
                 }
             }
@@ -1547,7 +1567,7 @@ struct PeerState {
     piece_reserved: u64,
 }
 
-fn read_exact_from(stream: &mut TcpStream, buf: &mut [u8]) -> Result<(), String> {
+fn read_exact_from<R: Read>(stream: &mut R, buf: &mut [u8]) -> Result<(), String> {
     let mut filled = 0usize;
     while filled < buf.len() {
         match stream.read(&mut buf[filled..]) {
@@ -1561,8 +1581,12 @@ fn read_exact_from(stream: &mut TcpStream, buf: &mut [u8]) -> Result<(), String>
 }
 
 /// Ok(None) = poll timeout before the length prefix or a keep-alive frame;
-/// Err = disconnect.
-fn read_message_poll(stream: &mut TcpStream) -> Result<Option<(u8, Vec<u8>)>, String> {
+/// Err = disconnect. Uses a buffered reader + reused scratch buffer to avoid
+/// 1-byte/3-byte syscalls and 16 KiB zero-fill heap allocs per `MSG_PIECE`.
+fn read_message_poll<R: Read>(
+    stream: &mut R,
+    scratch: &mut Vec<u8>,
+) -> Result<Option<u8>, String> {
     let mut first = [0u8; 1];
     loop {
         match stream.read(&mut first) {
@@ -1583,18 +1607,20 @@ fn read_message_poll(stream: &mut TcpStream) -> Result<Option<(u8, Vec<u8>)>, St
     read_exact_from(stream, &mut len_buf[1..])?;
     let len = u32::from_be_bytes(len_buf) as usize;
     if len == 0 {
+        scratch.clear();
         return Ok(None);
     }
     if len > MAX_MESSAGE_SIZE {
         return Err(format!("Invalid peer message length: {len}"));
     }
-    let mut body = vec![0u8; len - 1];
     let mut id_buf = [0u8; 1];
     read_exact_from(stream, &mut id_buf)?;
-    if !body.is_empty() {
-        read_exact_from(stream, &mut body)?;
+    let body_len = len - 1;
+    scratch.resize(body_len, 0);
+    if body_len > 0 {
+        read_exact_from(stream, &mut scratch[..body_len])?;
     }
-    Ok(Some((id_buf[0], body)))
+    Ok(Some(id_buf[0]))
 }
 
 fn run_peer_connection(
@@ -1667,15 +1693,17 @@ fn run_peer_connection(
         conn.send_frame(&extended_handshake_frame());
     }
     conn.send_frame(&frame_peer_message(MSG_INTERESTED, &[]));
+    let mut read_buf = std::io::BufReader::with_capacity(64 * 1024, stream);
+    let mut msg_scratch = Vec::with_capacity(16 * 1024 + 16);
     while session.is_generation_active(gen) && !conn.closed.load(Ordering::SeqCst) {
         if drive_requests(session, &conn, &mut st) {
             break;
         }
         drive_metadata_request(session, &conn, &mut st);
-        match read_message_poll(&mut stream) {
-            Ok(Some((id, payload))) => {
+        match read_message_poll(&mut read_buf, &mut msg_scratch) {
+            Ok(Some(id)) => {
                 st.last_recv_at = Instant::now();
-                handle_peer_message(session, &conn, &mut st, id, &payload)
+                handle_peer_message(session, &conn, &mut st, id, &msg_scratch)
             }
             Ok(None) => {
                 // Silent peer (not even keepalives): free its slot and

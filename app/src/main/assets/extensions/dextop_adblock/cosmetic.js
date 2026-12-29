@@ -211,9 +211,12 @@
         "yt-tab-shape.ytTabShapeHostClickable.ytTabShapeHost > .ytTabShapeTab"
       );
       for (const label of tabLabels) {
-        if (!label || !/\bShorts\b/i.test((label.textContent || "").trim())) continue;
+        if (!label) continue;
         const tabHost = label.closest("yt-tab-shape") || label;
+        if (tabHost.dataset.dextopShortsHidden === "1") continue;
+        if (!/\bShorts\b/i.test((label.textContent || "").trim())) continue;
         tabHost.style.setProperty("display", "none", "important");
+        tabHost.dataset.dextopShortsHidden = "1";
       }
     } catch (e) {}
   }

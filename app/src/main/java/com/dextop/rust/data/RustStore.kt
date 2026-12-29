@@ -112,8 +112,9 @@ object RustStore {
             docCache[name]?.let { return it }
         }
         if (!isReady()) return null
-        val result = RustCore.callOrNull("store.read", JSONObject().put("name", name)) ?: return null
-        val json = result.opt("json") as? JSONObject ?: return null
+        val bytes = runCatching { RustCore.nativeReadDocRaw(name) }.getOrNull() ?: return null
+        if (bytes.isEmpty()) return null
+        val json = runCatching { JSONObject(String(bytes, Charsets.UTF_8)) }.getOrNull() ?: return null
         if (!prefInstances.containsKey(name)) {
             docCache[name] = json
         }
@@ -121,6 +122,7 @@ object RustStore {
     }
 
     /** Persists [doc]; async unless [sync], which waits for the write.
+     *  Uses raw UTF-8 byte JNI to skip triple JSON serialize/parse/clone.
      *  Skips retaining a duplicate JSONObject copy once a SharedPreferences
      *  instance already owns the in-memory map. */
     fun writeDoc(name: String, doc: JSONObject, sync: Boolean = false): Boolean {
@@ -136,11 +138,8 @@ object RustStore {
             synchronized(pendingLock) { pendingDocs.remove(name) }
             val task = writer.submit<Boolean> {
                 runCatching {
-                    val result = RustCore.callOrNull(
-                        "store.write",
-                        JSONObject().put("name", name).put("json", doc)
-                    )
-                    result?.optBoolean("result") ?: false
+                    val bytes = doc.toString().toByteArray(Charsets.UTF_8)
+                    RustCore.nativeWriteDocRaw(name, bytes)
                 }.getOrDefault(false)
             }
             return runCatching { task.get() }.getOrDefault(false)
@@ -160,13 +159,34 @@ object RustStore {
                     }
                     if (next == null) break
                     runCatching {
-                        RustCore.callOrNull(
-                            "store.write",
-                            JSONObject().put("name", name).put("json", next)
-                        )
+                        val bytes = next.toString().toByteArray(Charsets.UTF_8)
+                        RustCore.nativeWriteDocRaw(name, bytes)
                     }
                 }
             }
+        }
+        return true
+    }
+
+    /** Persists an already-serialized JSON string directly as raw UTF-8 bytes. */
+    fun writeDocJsonString(name: String, json: String, doc: JSONObject? = null, sync: Boolean = false): Boolean {
+        if (doc != null && !prefInstances.containsKey(name)) {
+            docCache[name] = doc
+        } else {
+            docCache.remove(name)
+        }
+        if (!isReady()) return false
+        val bytes = json.toByteArray(Charsets.UTF_8)
+        if (sync) {
+            synchronized(pendingLock) { pendingDocs.remove(name) }
+            val task = writer.submit<Boolean> {
+                runCatching { RustCore.nativeWriteDocRaw(name, bytes) }.getOrDefault(false)
+            }
+            return runCatching { task.get() }.getOrDefault(false)
+        }
+        synchronized(pendingLock) { pendingDocs.remove(name) }
+        writer.submit {
+            runCatching { RustCore.nativeWriteDocRaw(name, bytes) }
         }
         return true
     }

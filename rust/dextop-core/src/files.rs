@@ -90,12 +90,17 @@ pub fn rank_entries(
     limit: usize,
 ) -> (Vec<FileEntry>, usize) {
     let q = query.trim().to_lowercase();
+    // Pre-normalize mime filters once instead of O(entries * filters) lowercasing.
+    let norm_filters: Vec<String> = mime_types
+        .iter()
+        .map(|f| f.trim().to_ascii_lowercase())
+        .collect();
     // Precompute lowercase name once per surviving entry (avoids O(N log N) allocations).
     let mut keyed: Vec<(String, FileEntry)> = entries
         .into_iter()
         .filter_map(|e| {
             let eff_mime = effective_entry_mime(&e.name, &e.mime);
-            if !mime_matches(&eff_mime, mime_types) {
+            if !mime_matches(&eff_mime, &norm_filters) {
                 return None;
             }
             let lower_name = e.name.to_lowercase();
@@ -106,7 +111,15 @@ pub fn rank_entries(
         })
         .collect();
     let total = keyed.len();
-    keyed.sort_by(|a, b| {
+    if offset >= total {
+        return (Vec::new(), total);
+    }
+    let end = if limit == 0 {
+        total
+    } else {
+        (offset + limit).min(total)
+    };
+    let cmp_entry = |a: &(String, FileEntry), b: &(String, FileEntry)| {
         let by_name = a
             .0
             .cmp(&b.0)
@@ -117,15 +130,8 @@ pub fn rank_entries(
             SortMode::SizeDesc => b.1.size.cmp(&a.1.size).then(by_name),
             SortMode::SizeAsc => a.1.size.cmp(&b.1.size).then(by_name),
         }
-    });
-    if offset >= total {
-        return (Vec::new(), total);
-    }
-    let end = if limit == 0 {
-        total
-    } else {
-        (offset + limit).min(total)
     };
+    keyed.sort_unstable_by(cmp_entry);
     let page = keyed
         .into_iter()
         .skip(offset)

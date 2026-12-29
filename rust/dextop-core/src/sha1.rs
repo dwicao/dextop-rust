@@ -24,7 +24,7 @@ pub fn to_hex(bytes: &[u8]) -> String {
 }
 
 pub fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
-    let clean = hex.trim().to_lowercase();
+    let clean = hex.trim();
     if clean.len() % 2 != 0
         || !clean.bytes().all(|b| b.is_ascii_hexdigit())
     {

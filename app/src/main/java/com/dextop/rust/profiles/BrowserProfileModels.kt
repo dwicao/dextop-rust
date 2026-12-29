@@ -46,14 +46,7 @@ data class ProxyConfig(
     val lastCheckedLatencyMs: Long = -1L
 ) {
     val isEnabled: Boolean
-        get() = if (RustCore.available) {
-            RustCore.callBool(
-                "proxy.isEnabled",
-                JSONObject().put("type", type.name).put("host", host).put("port", port)
-            )
-        } else {
-            false
-        }
+        get() = type != ProxyType.DIRECT && host.isNotBlank() && port in 1..65535
 
     val hasAuth: Boolean
         get() = username.isNotEmpty() || password.isNotEmpty()

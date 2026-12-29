@@ -299,17 +299,8 @@ class AdblockManager(context: Context) {
         private const val MAX_RECENT_DOMAINS = 25
         private const val MAX_TOP_DOMAINS = 40
 
-        internal fun shouldSkipPrefSync(hasAttachedRuntime: Boolean, specsUnchanged: Boolean): Boolean {
-            if (com.dextop.rust.RustCore.available) {
-                val args = org.json.JSONObject().apply {
-                    put("hasRuntime", hasAttachedRuntime)
-                    put("unchanged", specsUnchanged)
-                }
-                val result = com.dextop.rust.RustCore.callOrNull("adblock.shouldSkipPrefSync", args)
-                if (result != null) return result.optBoolean("result")
-            }
-            return false
-        }
+        internal fun shouldSkipPrefSync(hasAttachedRuntime: Boolean, specsUnchanged: Boolean): Boolean =
+            hasAttachedRuntime && specsUnchanged
 
         internal fun scopedPrefKey(profileId: String, baseKey: String): String {
             if (com.dextop.rust.RustCore.available) {

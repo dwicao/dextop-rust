@@ -26,8 +26,8 @@ configure<ApplicationExtension> {
         targetSdk {
             version = release(37)
         }
-        versionCode = 40
-        versionName = "1.18.0"
+        versionCode = 41
+        versionName = "1.19.0"
 
         val geckoVersion = libs.versions.geckoview.get()
         val firefoxVersion = "${geckoVersion.substringBefore('.')}.0"
@@ -204,10 +204,17 @@ val buildRustAndroid = if (hasAndroidRustToolchain) {
             "AR_aarch64_linux_android",
             rootProject.file("rust/android-ar.sh").absolutePath
         )
+        // 16KB ELF PT_LOAD alignment for Android 15/16 mmap + safe ICF.
+        environment(
+            "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS",
+            "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--icf=safe"
+        )
         commandLine("cargo", "build", "--target", "aarch64-linux-android", "--release")
         inputs.dir(rustCoreDir.resolve("src"))
         inputs.file(rustCoreDir.resolve("Cargo.toml"))
+        inputs.file(rustCoreDir.resolve("Cargo.lock"))
         inputs.file(rootProject.file("rust/android-clang.sh"))
+        inputs.file(rootProject.file("rust/android-ar.sh"))
         outputs.file(rustAndroidTargetDir.resolve("aarch64-linux-android/release/libdextop_core.so"))
     }
 } else {

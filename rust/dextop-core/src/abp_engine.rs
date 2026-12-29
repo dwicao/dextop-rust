@@ -12,7 +12,7 @@ use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::hash::Hasher;
-use std::sync::RwLock;
+use std::sync::{Mutex, OnceLock, RwLock};
 
 pub const TYPE_SCRIPT: i64 = 1 << 0;
 pub const TYPE_IMAGE: i64 = 1 << 1;
@@ -480,79 +480,88 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
 
     // Pass 3: $badfilter resolution (in-place retain; skipped entirely if no carriers exist).
     if has_badfilter {
-        let badfilter_keys: FxHashSet<(bool, u32, String)> = entries
-            .iter()
-            .filter(|e| e.badfilter)
-            .map(|e| {
-                let key_pat = if e.kind == NetKind::PureHost {
-                    format!("||{}", e.host)
-                } else {
-                    e.pattern.clone()
-                };
-                (e.exc, e.suffix_id, key_pat)
-            })
-            .collect();
+        let mut badfilter_keys: FxHashMap<(bool, u32), FxHashSet<String>> = FxHashMap::default();
+        let mut key_buf = String::new();
+        for e in &entries {
+            if !e.badfilter {
+                continue;
+            }
+            let pat = if e.kind == NetKind::PureHost {
+                key_buf.clear();
+                key_buf.push_str("||");
+                key_buf.push_str(&e.host);
+                key_buf.as_str()
+            } else {
+                e.pattern.as_str()
+            };
+            badfilter_keys
+                .entry((e.exc, e.suffix_id))
+                .or_default()
+                .insert(pat.to_string());
+        }
         entries.retain(|e| {
             if e.badfilter {
                 return false;
             }
-            let key_pat = if e.kind == NetKind::PureHost {
-                Cow::Owned(format!("||{}", e.host))
-            } else {
-                Cow::Borrowed(e.pattern.as_str())
+            let Some(pats) = badfilter_keys.get(&(e.exc, e.suffix_id)) else {
+                return true;
             };
-            !badfilter_keys.contains(&(e.exc, e.suffix_id, key_pat.into_owned()))
+            let pat = if e.kind == NetKind::PureHost {
+                key_buf.clear();
+                key_buf.push_str("||");
+                key_buf.push_str(&e.host);
+                key_buf.as_str()
+            } else {
+                e.pattern.as_str()
+            };
+            !pats.contains(pat)
         });
     }
 
     // Pass 6 (narrow): drop host-path entries covered by an unconditional pure-host block.
-    // Hash only into an arena-free FxHashSet of &str? Build String keys only for pure H1,
-    // filter in-place via retain(), and immediately drop h1_set.
-    {
-        let h1_set: FxHashSet<String> = entries
-            .iter()
-            .filter(|e| {
-                e.kind == NetKind::PureHost
-                    && !e.exc
-                    && e.third_party == -1
-                    && !e.imp
-                    && e.type_inc == 0
-                    && e.type_exc == 0
-                    && !e.has_domains
-            })
-            .map(|e| e.host.clone())
-            .collect();
-        if !h1_set.is_empty() {
-            entries.retain(|e| {
-                if !(e.kind == NetKind::HostPath
-                    && !e.exc
-                    && !e.imp
-                    && e.third_party == -1
-                    && e.type_inc == 0
-                    && e.type_exc == 0
-                    && !e.has_domains)
-                {
-                    return true;
-                }
-                let mut cand = e.host.as_str();
-                loop {
-                    if h1_set.contains(cand) {
-                        return false;
-                    }
-                    match cand.find('.') {
-                        Some(i) => cand = &cand[i + 1..],
-                        None => return true,
-                    }
-                }
-            });
+    // Populate `h1_hosts` (arena-backed OrderedSet) before `retain` so we zero-clone host Strings.
+    for e in &entries {
+        if e.kind == NetKind::PureHost
+            && !e.exc
+            && e.third_party == -1
+            && !e.imp
+            && e.type_inc == 0
+            && e.type_exc == 0
+            && !e.has_domains
+        {
+            h1_hosts.insert(&e.host);
         }
+    }
+    if !h1_hosts.is_empty() {
+        entries.retain(|e| {
+            if !(e.kind == NetKind::HostPath
+                && !e.exc
+                && !e.imp
+                && e.third_party == -1
+                && e.type_inc == 0
+                && e.type_exc == 0
+                && !e.has_domains)
+            {
+                return true;
+            }
+            let mut cand = e.host.as_str();
+            loop {
+                if h1_hosts.contains(cand) {
+                    return false;
+                }
+                match cand.find('.') {
+                    Some(i) => cand = &cand[i + 1..],
+                    None => return true,
+                }
+            }
+        });
     }
 
     // Consume `entries` by value so NetEntry heap memory frees as we emit into buckets.
-    let mut ho_lines: Vec<String> = Vec::new();
-    let mut hp_lines: Vec<String> = Vec::new();
+    let mut ho_lines = OrderedSet::default();
+    let mut hp_lines = OrderedSet::default();
+    let mut line_buf = String::new();
     let mut tk_entries: Vec<TkEntry> = Vec::new();
-    let mut seen_lines: FxHashSet<String> = FxHashSet::default();
     let mut seen_tk: FxHashSet<(String, bool, u32)> = FxHashSet::default();
     for e in entries {
         let suffix = suffix_arena.get(e.suffix_id);
@@ -560,24 +569,28 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
             NetKind::PureHost => {
                 let complex = e.imp || e.type_inc != 0 || e.type_exc != 0 || e.has_domains;
                 if !complex && e.third_party == -1 && !e.exc {
-                    h1_hosts.insert(&e.host);
+                    // Already inserted into h1_hosts in Pass 6.
                 } else if !complex && e.third_party == -1 && e.exc {
                     hx_hosts.insert(&e.host);
                 } else if !complex && !e.exc && e.third_party == 1 {
                     h3_hosts.insert(&e.host);
                 } else {
-                    let line = format!("{}\t{suffix}", e.host);
-                    if seen_lines.insert(line.clone()) {
-                        ho_lines.push(line);
-                    }
+                    line_buf.clear();
+                    line_buf.push_str(&e.host);
+                    line_buf.push('\t');
+                    line_buf.push_str(suffix);
+                    ho_lines.insert(&line_buf);
                 }
             }
             NetKind::HostPath => {
                 let pat = sanitize_tsv(&e.pattern);
-                let line = format!("{}\t{pat}\t{suffix}", e.host);
-                if seen_lines.insert(line.clone()) {
-                    hp_lines.push(line);
-                }
+                line_buf.clear();
+                line_buf.push_str(&e.host);
+                line_buf.push('\t');
+                line_buf.push_str(pat.as_ref());
+                line_buf.push('\t');
+                line_buf.push_str(suffix);
+                hp_lines.insert(&line_buf);
             }
             NetKind::General => {
                 // Pass 4: exact dedup inline while consuming entries.
@@ -593,7 +606,6 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
             }
         }
     }
-    drop(seen_lines);
     drop(seen_tk);
 
     // Rarest-token bucket keys for @TK.
@@ -637,11 +649,19 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
     drop(tk_entries);
     drop(suffix_arena);
 
-    let generic_vec = generic_cosmetic.into_vec_excluding(&global_cosmetic_exc);
-    let generic_cosmetic_count = generic_vec.len() as i64;
-    let mut generic_selectors_text = generic_vec.join("\n");
+    let mut generic_cosmetic_count: i64 = 0;
+    let mut generic_selectors_text = String::with_capacity(generic_cosmetic.arena.buf.len());
+    for sel in generic_cosmetic.iter() {
+        if global_cosmetic_exc.contains(sel) {
+            continue;
+        }
+        if generic_cosmetic_count > 0 {
+            generic_selectors_text.push('\n');
+        }
+        generic_selectors_text.push_str(sel);
+        generic_cosmetic_count += 1;
+    }
     generic_selectors_text.shrink_to_fit();
-    drop(generic_vec);
 
     let h1_count = h1_hosts.len() as i64;
     let hx_count = hx_hosts.len() as i64;
@@ -650,8 +670,8 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
     let est_net_bytes = h1_hosts.arena.buf.len()
         + h3_hosts.arena.buf.len()
         + hx_hosts.arena.buf.len()
-        + ho_lines.iter().map(|s| s.len() + 1).sum::<usize>()
-        + hp_lines.iter().map(|s| s.len() + 1).sum::<usize>()
+        + ho_lines.arena.buf.len()
+        + hp_lines.arena.buf.len()
         + tk_lines.iter().map(|s| s.len() + 1).sum::<usize>()
         + 64;
     let mut network = String::with_capacity(est_net_bytes);
@@ -678,15 +698,17 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
     }
     drop(hx_hosts);
     network.push_str("@HO\n");
-    for l in ho_lines {
-        network.push_str(&l);
+    for l in ho_lines.iter() {
+        network.push_str(l);
         network.push('\n');
     }
+    drop(ho_lines);
     network.push_str("@HP\n");
-    for l in hp_lines {
-        network.push_str(&l);
+    for l in hp_lines.iter() {
+        network.push_str(l);
         network.push('\n');
     }
+    drop(hp_lines);
     network.push_str("@TK\n");
     for l in tk_lines {
         network.push_str(&l);
@@ -735,7 +757,7 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
 }
 
 fn is_valid_standard_css_selector(selector: &str) -> bool {
-    if selector.is_empty() || selector.chars().count() > 512 {
+    if selector.is_empty() || (selector.len() > 512 && selector.chars().count() > 512) {
         return false;
     }
     if selector.contains('\n') || selector.contains('\r') {
@@ -767,6 +789,9 @@ fn is_non_standard_cosmetic(selector: &str) -> bool {
     let bytes = selector.as_bytes();
     if bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"+js(") {
         return true;
+    }
+    if !bytes.contains(&b':') {
+        return false;
     }
     NEEDLES.iter().any(|needle| {
         bytes.len() >= needle.len()
@@ -1085,7 +1110,6 @@ pub fn load_snapshot_cache(revision: &str) -> Option<CompiledSnapshot> {
     if snapshot.format_version != SNAPSHOT_FORMAT_VERSION {
         return None;
     }
-    snapshot.compiled_network_tsv.shrink_to_fit();
     snapshot.generic_selectors_text.shrink_to_fit();
     snapshot.specific_rules_by_domain.shrink_to_fit();
     snapshot.specific_exceptions_by_domain.shrink_to_fit();
@@ -1200,6 +1224,9 @@ struct HeldSnapshot {
     revision: String,
     net_matcher: crate::abp_matcher::NetMatcher,
     generic_selectors_text: String,
+    generic_is_ascii: bool,
+    cached_generic_css: OnceLock<String>,
+    chunk_cursor: Mutex<(usize, usize)>,
     rejected_generic: FxHashSet<String>,
     css_validated: bool,
     network_rule_count: i64,
@@ -1220,17 +1247,27 @@ impl HeldSnapshot {
     fn from_compiled(revision: String, mut s: CompiledSnapshot) -> Self {
         let net_matcher = crate::abp_matcher::NetMatcher::from_tsv(&s.compiled_network_tsv);
         drop(s.compiled_network_tsv);
+        let generic_is_ascii = s.generic_selectors_text.is_ascii();
         let (rejected_generic, css_validated) = match load_rejected_generic(&revision) {
             Some(set) => (set, true),
             None => (FxHashSet::default(), false),
         };
-        s.specific_rules_by_domain.sort_by(|a, b| a.0.cmp(&b.0));
-        s.specific_exceptions_by_domain.sort_by(|a, b| a.0.cmp(&b.0));
-        s.excluded_rules_by_domain.sort_by(|a, b| a.0.cmp(&b.0));
+        if !s.specific_rules_by_domain.windows(2).all(|w| w[0].0 <= w[1].0) {
+            s.specific_rules_by_domain.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        if !s.specific_exceptions_by_domain.windows(2).all(|w| w[0].0 <= w[1].0) {
+            s.specific_exceptions_by_domain.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        if !s.excluded_rules_by_domain.windows(2).all(|w| w[0].0 <= w[1].0) {
+            s.excluded_rules_by_domain.sort_by(|a, b| a.0.cmp(&b.0));
+        }
         Self {
             revision,
             net_matcher,
             generic_selectors_text: s.generic_selectors_text,
+            generic_is_ascii,
+            cached_generic_css: OnceLock::new(),
+            chunk_cursor: Mutex::new((0, 0)),
             rejected_generic,
             css_validated,
             network_rule_count: s.network_rule_count,
@@ -1387,18 +1424,28 @@ pub fn held_chunk(kind: &str, offset: usize, max_chars: usize) -> Option<(String
     let h = g.as_ref()?;
     let source = h.generic_selectors_text.as_str();
     let step = max_chars.max(1024);
-    let (data, safe_offset, total_units, done) = if source.is_ascii() {
+    let (data, safe_offset, total_units, done) = if h.generic_is_ascii {
         let total = source.len();
         let start = offset.min(total);
         let end = start.saturating_add(step).min(total);
         (source[start..end].to_string(), start, total, end >= total)
     } else {
-        let mut total = 0usize;
+        let (mut cur_off, mut cur_byte) = h
+            .chunk_cursor
+            .lock()
+            .map(|g| *g)
+            .unwrap_or((0, 0));
+        if offset < cur_off || cur_byte > source.len() {
+            cur_off = 0;
+            cur_byte = 0;
+        }
+        let mut total = cur_off;
         let mut start_byte = source.len();
         let mut end_byte = source.len();
         let mut found_start = false;
         let mut found_end = false;
-        for (byte_idx, ch) in source.char_indices() {
+        for (rel_idx, ch) in source[cur_byte..].char_indices() {
+            let byte_idx = cur_byte + rel_idx;
             if !found_start && total >= offset {
                 start_byte = byte_idx;
                 found_start = true;
@@ -1406,6 +1453,9 @@ pub fn held_chunk(kind: &str, offset: usize, max_chars: usize) -> Option<(String
             if found_start && !found_end && total >= offset.saturating_add(step) {
                 end_byte = byte_idx;
                 found_end = true;
+                if let Ok(mut g) = h.chunk_cursor.lock() {
+                    *g = (total, byte_idx);
+                }
             }
             total += ch.len_utf16();
         }
@@ -1437,13 +1487,15 @@ pub fn held_match_request(
 pub fn held_generic_css() -> Option<(String, String)> {
     let g = HELD_SNAPSHOT.read().ok()?;
     let h = g.as_ref()?;
-    let css = build_generic_css_filtered(
-        &h.generic_selectors_text,
-        &h.rejected_generic,
-        &FxHashSet::default(),
-        200,
-    );
-    Some((h.revision.clone(), css))
+    let css = h.cached_generic_css.get_or_init(|| {
+        build_generic_css_filtered(
+            &h.generic_selectors_text,
+            &h.rejected_generic,
+            &FxHashSet::default(),
+            200,
+        )
+    });
+    Some((h.revision.clone(), css.clone()))
 }
 
 pub fn held_set_rejected_generic(revision: &str, rejected: Vec<String>) -> bool {
@@ -1459,6 +1511,7 @@ pub fn held_set_rejected_generic(revision: &str, rejected: Vec<String>) -> bool 
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
+                h.cached_generic_css = OnceLock::new();
                 h.css_validated = true;
                 return true;
             }
@@ -1524,7 +1577,8 @@ pub fn compile_from_store_and_gz_and_hold(
         }
         let text = if bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B {
             let decoder = flate2::read::GzDecoder::new(*bytes);
-            let mut out = String::new();
+            let est = bytes.len().saturating_mul(4).min(MAX_LIST_BYTES as usize);
+            let mut out = String::with_capacity(est);
             match decoder.take(MAX_LIST_BYTES).read_to_string(&mut out) {
                 Ok(_) => out,
                 Err(_) => continue,

@@ -166,9 +166,11 @@ let nativePort = null;
 const MAX_DECISION_CACHE = 1024;
 const MAX_CACHE_URL_LEN = 384;
 const decisionCache = new Map();
+const inFlightAbpMatch = new Map();
 let filterRevision = "empty";
 let genericCssValidatedRev = "";
 let excludedGenericDomains = [];
+let excludedGenericDomainSet = new Set();
 let sharedGenericCssHandle = null;
 let sharedGenericCssSignature = "";
 let sharedGenericCssActive = false;
@@ -482,7 +484,7 @@ function resolveHeavyPagePolicy(host, pathname) {
 // leaves the user stranded on the Google login page, so these hosts are
 // never blocked. Lookalike hosts (accounts.google.com.evil.com) excluded.
 function isGoogleSignInHost(host) {
-  if (!host) return false;
+  if (!host || host.indexOf("google") === -1) return false;
   if (host === "apis.google.com") return true;
   const parts = host.split(".");
   if (parts.length < 3 || parts[0] !== "accounts" || parts[1] !== "google") return false;
@@ -826,6 +828,9 @@ function evaluateRequestBlocking(details, knownReqHost) {
   if (cacheable) {
     const cached = decisionCache.get(cacheKey);
     if (cached !== undefined) {
+      // LRU promotion: move hot entry to the most-recent end of the Map.
+      decisionCache.delete(cacheKey);
+      decisionCache.set(cacheKey, cached);
       if (cached === 2 || cached === 3) {
         notifyBlocked(details, reqHost);
         sendWebDebugLog(
@@ -842,19 +847,34 @@ function evaluateRequestBlocking(details, knownReqHost) {
   }
 
   const reqRev = filterRevision;
-  return browser.runtime
-    .sendNativeMessage("dextopAdblock", {
-      type: "abpMatch",
-      u: url,
-      h: reqHost,
-      o: originHost || "",
-      t: reqType
-    })
-    .then((code) => {
-      const act = Number(code) || 0;
-      if (cacheable && reqRev === filterRevision && act !== 4) {
-        cacheDecision(cacheKey, act);
-      }
+  let matchPromise = cacheable ? inFlightAbpMatch.get(cacheKey) : undefined;
+  if (!matchPromise) {
+    matchPromise = browser.runtime
+      .sendNativeMessage("dextopAdblock", {
+        type: "abpMatch",
+        u: url,
+        h: reqHost,
+        o: originHost || "",
+        t: reqType
+      })
+      .then((code) => {
+        const act = Number(code) || 0;
+        if (cacheable && reqRev === filterRevision && act !== 4) {
+          cacheDecision(cacheKey, act);
+        }
+        return act;
+      });
+    if (cacheable) {
+      inFlightAbpMatch.set(cacheKey, matchPromise);
+      matchPromise.finally(() => {
+        if (inFlightAbpMatch.get(cacheKey) === matchPromise) {
+          inFlightAbpMatch.delete(cacheKey);
+        }
+      });
+    }
+  }
+  return matchPromise
+    .then((act) => {
       if (act === 2 || act === 3) {
         notifyBlocked(details, reqHost);
         sendWebDebugLog(
@@ -953,12 +973,14 @@ function connectNativeBridge() {
         if (typeof msg.debugLoggingEnabled === "boolean") {
           state.debugLoggingEnabled = msg.debugLoggingEnabled;
           syncDebugErrorListener();
+          syncCompletedListener();
         }
         if (typeof msg.ohttpDnsActive === "boolean") {
           if (!msg.ohttpDnsActive && state.ohttpDnsActive) {
             notifiedOhttpBypassHosts.clear();
           }
           state.ohttpDnsActive = msg.ohttpDnsActive;
+          syncCompletedListener();
         }
         if (msg.perfConfig && typeof msg.perfConfig === "object") {
           state.perfConfig = msg.perfConfig;
@@ -989,12 +1011,14 @@ function connectNativeBridge() {
       } else if (msg.type === "filterSyncMeta") {
         if (Array.isArray(msg.excludedGenericDomains)) {
           excludedGenericDomains = msg.excludedGenericDomains.map((h) => String(h).toLowerCase());
+          excludedGenericDomainSet = new Set(excludedGenericDomains);
         }
         const rev = String(msg.revision || "empty");
         const cssValidated = Boolean(msg.cssValidated);
         if (rev !== filterRevision) {
           filterRevision = rev;
           decisionCache.clear();
+          inFlightAbpMatch.clear();
           siteCosmeticCache.clear();
         }
         if (rev === "empty") {
@@ -1443,7 +1467,7 @@ browser.webRequest.onBeforeRequest.addListener(
 
     return evaluateRequestBlocking(details, reqHost);
   },
-  { urls: ["<all_urls>"] },
+  { urls: ["http://*/*", "https://*/*"] },
   ["blocking"]
 );
 
@@ -1559,23 +1583,31 @@ browser.webRequest.onBeforeSendHeaders.addListener(
     let modified = false;
 
     if (isDesktopRequest || reduceLang) {
-      const filtered = [];
+      let filtered = null;
+      const ensureFiltered = (upToIndex) => {
+        if (filtered === null) {
+          filtered = headers.slice(0, upToIndex);
+        }
+        return filtered;
+      };
       let sawAcceptLanguage = false;
 
-      for (const h of headers) {
+      for (let i = 0; i < headers.length; i++) {
+        const h = headers[i];
         const lower = (h.name || "").toLowerCase();
         if (reduceLang && lower === "accept-language") {
           sawAcceptLanguage = true;
           const nextLang = reduceAcceptLanguageValue(h.value);
-          if (nextLang !== h.value) modified = true;
-          filtered.push({
-            name: h.name,
-            value: nextLang
-          });
+          if (nextLang !== h.value) {
+            modified = true;
+            ensureFiltered(i).push({ name: h.name, value: nextLang });
+            continue;
+          }
+          if (filtered !== null) filtered.push(h);
           continue;
         }
         if (!isDesktopRequest) {
-          filtered.push(h);
+          if (filtered !== null) filtered.push(h);
           continue;
         }
         if (lower === "x-requested-with") {
@@ -1583,32 +1615,36 @@ browser.webRequest.onBeforeSendHeaders.addListener(
           // Never strip "X-Requested-With: XMLHttpRequest" (required by GitHub include-fragment, Rails, HTMX, etc.).
           if (!val || /^com\.dextop\.browser$/i.test(val)) {
             modified = true;
+            ensureFiltered(i);
             continue;
           }
         }
         // Never emit Chromium Sec-CH-UA-* headers from a Firefox browser (triggers anti-detect tampering).
         if (lower.startsWith("sec-ch-ua")) {
           modified = true;
+          ensureFiltered(i);
           continue;
         }
         if (lower === "user-agent" && state.desktopUserAgent) {
           const nextUa = buildDesktopUaHeader(h.value);
-          if (nextUa !== h.value) modified = true;
-          filtered.push({ name: h.name, value: nextUa });
-        } else {
-          filtered.push(h);
+          if (nextUa !== h.value) {
+            modified = true;
+            ensureFiltered(i).push({ name: h.name, value: nextUa });
+            continue;
+          }
         }
+        if (filtered !== null) filtered.push(h);
       }
 
       if (reduceLang && !sawAcceptLanguage) {
         modified = true;
-        filtered.push({
+        ensureFiltered(headers.length).push({
           name: "Accept-Language",
           value: reduceAcceptLanguageValue("")
         });
       }
 
-      if (modified) {
+      if (modified && filtered !== null) {
         finalHeaders = filtered;
       }
     }
@@ -1638,39 +1674,53 @@ browser.webRequest.onBeforeSendHeaders.addListener(
 
 const notifiedOhttpBypassHosts = new Set();
 
-browser.webRequest.onCompleted.addListener(
-  (details) => {
-    // Hot-path exit: when neither OHTTP bypass nor debug logging is active,
-    // do zero work on completed requests.
-    if (!state.ohttpDnsActive && !state.debugLoggingEnabled) return;
-    if (isDetailsPrivate(details, null)) return;
-    const url = details.url || "";
-    const status = details.statusCode || 0;
-    // OHTTP 403 bypass runs regardless of debug logging (deduped per host);
-    // only the human-readable logging below is gated on the debug flag.
-    if (status === 403 && nativePort && state.ohttpDnsActive) {
-      try {
-        const host = extractHost(url);
-        if (host && !notifiedOhttpBypassHosts.has(host) && notifiedOhttpBypassHosts.size < 256) {
-          notifiedOhttpBypassHosts.add(host);
-          nativePort.postMessage({ type: "ohttpBypass", isPrivate: false, host: host });
-        }
-      } catch (e) {}
-    }
-    if (!state.debugLoggingEnabled) return;
-    const interesting =
-      details.type === "main_frame" ||
-      /(aisandbox|recaptcha|clients6|flow\.google\.com|labs\.google|apis\.google|accounts\.google|fingerprint\.com|fpjs\.io|fpcdn\.io)/i.test(url);
-    if (status >= 400 || interesting) {
-      sendWebDebugLog(
-        status >= 400 ? "NET_HTTP_ERR" : "NET",
-        `${status} ${details.method || "GET"} ${details.type || ""} ${url} (cached=${Boolean(details.fromCache)})`,
-        false
-      );
-    }
-  },
-  { urls: ["<all_urls>"] }
-);
+function onWebRequestCompleted(details) {
+  // Hot-path exit: when neither OHTTP bypass nor debug logging is active,
+  // do zero work on completed requests.
+  if (!state.ohttpDnsActive && !state.debugLoggingEnabled) return;
+  if (isDetailsPrivate(details, null)) return;
+  const url = details.url || "";
+  const status = details.statusCode || 0;
+  // OHTTP 403 bypass runs regardless of debug logging (deduped per host);
+  // only the human-readable logging below is gated on the debug flag.
+  if (status === 403 && nativePort && state.ohttpDnsActive) {
+    try {
+      const host = extractHost(url);
+      if (host && !notifiedOhttpBypassHosts.has(host) && notifiedOhttpBypassHosts.size < 256) {
+        notifiedOhttpBypassHosts.add(host);
+        nativePort.postMessage({ type: "ohttpBypass", isPrivate: false, host: host });
+      }
+    } catch (e) {}
+  }
+  if (!state.debugLoggingEnabled) return;
+  const interesting =
+    details.type === "main_frame" ||
+    /(aisandbox|recaptcha|clients6|flow\.google\.com|labs\.google|apis\.google|accounts\.google|fingerprint\.com|fpjs\.io|fpcdn\.io)/i.test(url);
+  if (status >= 400 || interesting) {
+    sendWebDebugLog(
+      status >= 400 ? "NET_HTTP_ERR" : "NET",
+      `${status} ${details.method || "GET"} ${details.type || ""} ${url} (cached=${Boolean(details.fromCache)})`,
+      false
+    );
+  }
+}
+
+let webRequestCompletedListenerRegistered = false;
+function syncCompletedListener() {
+  const want = Boolean(state.ohttpDnsActive || state.debugLoggingEnabled);
+  if (want && !webRequestCompletedListenerRegistered) {
+    try {
+      browser.webRequest.onCompleted.addListener(onWebRequestCompleted, { urls: ["http://*/*", "https://*/*"] });
+      webRequestCompletedListenerRegistered = true;
+    } catch (e) {}
+  } else if (!want && webRequestCompletedListenerRegistered) {
+    try {
+      browser.webRequest.onCompleted.removeListener(onWebRequestCompleted);
+    } catch (e) {}
+    webRequestCompletedListenerRegistered = false;
+  }
+}
+syncCompletedListener();
 
 function onWebRequestErrorOccurred(details) {
   if (!state.debugLoggingEnabled || isDetailsPrivate(details, null)) return;
@@ -1738,7 +1788,13 @@ browser.runtime.onMessage.addListener((message, sender) => {
       return Promise.resolve(buildPayload("", ""));
     }
 
-    const wantGenericInline = !perfPolicy.skipGeneric && !sharedGenericCssActive;
+    // Predict upfront via excludedGenericDomainSet so sites with cosmetic
+    // exclusions fetch filtered generic CSS in a single round-trip under anti-FOUC.
+    const predictedExcluded =
+      sharedGenericCssActive &&
+      excludedGenericDomainSet.size > 0 &&
+      matchesDomainSet(targetCosmeticHost, excludedGenericDomainSet);
+    const wantGenericInline = !perfPolicy.skipGeneric && (!sharedGenericCssActive || predictedExcluded);
     return fetchSiteCosmeticFromNative(targetCosmeticHost, wantGenericInline).then((siteRes) => {
       if (perfPolicy.skipGeneric) {
         return buildPayload((siteRes && siteRes.siteCss) || "", "");

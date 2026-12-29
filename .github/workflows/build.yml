@@ -144,6 +144,14 @@ jobs:
           APK=app/build/outputs/apk/release/app-release.apk
           unzip -l "$APK" | grep "libdextop_core.so"
           unzip -l "$APK" | grep -q "lib/arm64-v8a/libdextop_core.so"
+          TMP_SO=$(mktemp)
+          unzip -p "$APK" "lib/arm64-v8a/libdextop_core.so" > "$TMP_SO"
+          READELF=$(find "$ANDROID_HOME/ndk" -name llvm-readelf | sort -V | tail -1)
+          if [ -n "$READELF" ]; then
+            "$READELF" -lW "$TMP_SO" | grep " LOAD "
+            "$READELF" -lW "$TMP_SO" | python3 -c 'import sys; ls=[l.split() for l in sys.stdin if " LOAD " in l]; assert ls; assert all(int(t[-1],16)>=16384 for t in ls), ls; print("OK: 16KB aligned", len(ls))'
+          fi
+          rm -f "$TMP_SO"
 
       - name: Upload release APK artifact
         if: steps.meta.outputs.release != 'true'

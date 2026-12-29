@@ -21,7 +21,7 @@ pub enum LineRead {
 pub struct LineReader<R: Read> {
     inner: BufReader<R>,
     cap: usize,
-    pushback: std::collections::VecDeque<u8>,
+    pushback: Option<u8>,
 }
 
 impl<R: Read> LineReader<R> {
@@ -29,26 +29,14 @@ impl<R: Read> LineReader<R> {
         LineReader {
             inner: BufReader::with_capacity(16 * 1024, inner),
             cap,
-            pushback: std::collections::VecDeque::new(),
+            pushback: None,
         }
     }
 
     /// Pushes one byte back so the next reads see it first (used to peek
     /// the first byte of a connection without consuming buffered input).
     pub fn unread(&mut self, b: u8) {
-        self.pushback.push_back(b);
-    }
-
-    fn next_byte(&mut self) -> std::io::Result<Option<u8>> {
-        if let Some(b) = self.pushback.pop_front() {
-            return Ok(Some(b));
-        }
-        let mut byte = [0u8; 1];
-        match self.inner.read(&mut byte) {
-            Ok(0) => Ok(None),
-            Ok(_) => Ok(Some(byte[0])),
-            Err(e) => Err(e),
-        }
+        self.pushback = Some(b);
     }
 
     /// Mirrors the Kotlin readAsciiLine: skips '\r', stops at '\n', flags
@@ -57,28 +45,60 @@ impl<R: Read> LineReader<R> {
     pub fn read_line(&mut self) -> LineRead {
         let mut out: Vec<u8> = Vec::new();
         let mut first = true;
-        loop {
-            match self.next_byte() {
-                Ok(None) => {
-                    return if first {
-                        LineRead::Eof
-                    } else {
-                        LineRead::Line(lossy(&out))
-                    }
+        if let Some(b) = self.pushback.take() {
+            first = false;
+            if b == b'\n' {
+                return LineRead::Line(String::new());
+            }
+            if b != b'\r' {
+                if self.cap == 0 {
+                    return LineRead::Oversize;
                 }
-                Ok(Some(b)) => {
-                    first = false;
-                    if b == b'\n' {
-                        return LineRead::Line(lossy(&out));
-                    }
+                out.push(b);
+            }
+        }
+        loop {
+            let avail = match self.inner.fill_buf() {
+                Ok(buf) => buf,
+                Err(_) => return LineRead::IoError,
+            };
+            if avail.is_empty() {
+                return if first {
+                    LineRead::Eof
+                } else {
+                    LineRead::Line(lossy(&out))
+                };
+            }
+            first = false;
+            let mut consume_len = avail.len();
+            let mut done = false;
+            if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+                consume_len = nl + 1;
+                done = true;
+            }
+            let slice = if done { &avail[..consume_len - 1] } else { avail };
+            // Fast path: no '\r' in slice.
+            if !slice.contains(&b'\r') {
+                if out.len().saturating_add(slice.len()) > self.cap {
+                    let rem = self.cap.saturating_sub(out.len());
+                    self.inner.consume(rem + 1);
+                    return LineRead::Oversize;
+                }
+                out.extend_from_slice(slice);
+            } else {
+                for (i, &b) in slice.iter().enumerate() {
                     if b != b'\r' {
                         if out.len() >= self.cap {
+                            self.inner.consume(i + 1);
                             return LineRead::Oversize;
                         }
                         out.push(b);
                     }
                 }
-                Err(_) => return LineRead::IoError,
+            }
+            self.inner.consume(consume_len);
+            if done {
+                return LineRead::Line(lossy(&out));
             }
         }
     }
@@ -98,12 +118,11 @@ impl<R: Read> LineReader<R> {
 
 impl<R: Read> Read for LineReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if !self.pushback.is_empty() {
-            let n = buf.len().min(self.pushback.len());
-            for slot in buf.iter_mut().take(n) {
-                *slot = self.pushback.pop_front().unwrap();
+        if !buf.is_empty() {
+            if let Some(b) = self.pushback.take() {
+                buf[0] = b;
+                return Ok(1);
             }
-            return Ok(n);
         }
         self.inner.read(buf)
     }
@@ -227,7 +246,22 @@ impl Read for SharedStream {
 
 impl Write for SharedStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.with(|s| s.write(buf))
+        self.with(|s| {
+            let n = s.write(buf)?;
+            if !matches!(s, AnyStream::Plain(_)) {
+                let _ = s.flush();
+            }
+            Ok(n)
+        })
+    }
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.with(|s| {
+            s.write_all(buf)?;
+            if !matches!(s, AnyStream::Plain(_)) {
+                s.flush()?;
+            }
+            Ok(())
+        })
     }
     fn flush(&mut self) -> std::io::Result<()> {
         self.with(|s| s.flush())
@@ -283,7 +317,7 @@ fn copy_stream_polling(
     dst: &mut dyn Write,
     idle_limit: std::time::Duration,
 ) {
-    let mut buf = [0u8; 8 * 1024];
+    let mut buf = [0u8; 32 * 1024];
     let mut last_progress = std::time::Instant::now();
     loop {
         match src.read(&mut buf) {
@@ -292,7 +326,6 @@ fn copy_stream_polling(
                 if dst.write_all(&buf[..n]).is_err() {
                     break;
                 }
-                let _ = dst.flush();
                 last_progress = std::time::Instant::now();
             }
             Err(e)
@@ -304,7 +337,6 @@ fn copy_stream_polling(
                 if last_progress.elapsed() > idle_limit {
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5));
             }
             Err(_) => break,
         }
@@ -312,7 +344,7 @@ fn copy_stream_polling(
 }
 
 fn copy_stream(src: &mut dyn Read, dst: &mut dyn Write) {
-    let mut buf = [0u8; 8 * 1024];
+    let mut buf = [0u8; 32 * 1024];
     loop {
         match src.read(&mut buf) {
             Ok(0) => break,
@@ -320,7 +352,6 @@ fn copy_stream(src: &mut dyn Read, dst: &mut dyn Write) {
                 if dst.write_all(&buf[..n]).is_err() {
                     break;
                 }
-                let _ = dst.flush();
             }
             Err(_) => break,
         }
@@ -330,14 +361,12 @@ fn copy_stream(src: &mut dyn Read, dst: &mut dyn Write) {
 // --- connect / TLS ------------------------------------------------------------
 
 pub fn resolve_first(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
-    let addrs: Vec<std::net::SocketAddr> = (host, port)
+    let addr = (host, port)
         .to_socket_addrs()
         .map_err(|e| format!("resolve {host}:{port}: {e}"))?
-        .collect();
-    let addr = addrs
-        .first()
+        .next()
         .ok_or_else(|| format!("no address for {host}:{port}"))?;
-    let stream = TcpStream::connect_timeout(addr, timeout)
+    let stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| format!("connect {host}:{port}: {e}"))?;
     let _ = stream.set_nodelay(true);
     Ok(stream)
@@ -461,6 +490,115 @@ impl HttpResponseData {
 /// Minimal HTTP/1.1 client mirroring the HttpURLConnection behaviours the
 /// shell relied on: status line + headers parse, Content-Length/chunked/
 /// close-delimited bodies, optional redirect following (301/302/303 → GET).
+/// Opens a TCP (and optional rustls TLS) connection suitable for HTTP/1.1
+/// keep-alive reuse by a single scoped caller (e.g. `relay_listener`).
+pub fn dial_http_stream(
+    url: &str,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<AnyStream, String> {
+    let parsed = parse_url(url)?;
+    let tcp = resolve_first(&parsed.host, parsed.port, connect_timeout)?;
+    let _ = tcp.set_read_timeout(Some(read_timeout));
+    let _ = tcp.set_write_timeout(Some(read_timeout));
+    if parsed.https {
+        wrap_tls(tcp, &parsed.host)
+    } else {
+        Ok(AnyStream::Plain(tcp))
+    }
+}
+
+/// Executes one HTTP/1.1 request over an existing `AnyStream` requesting
+/// `Connection: keep-alive`. Returns `(response, Some(stream))` when the
+/// socket is cleanly positioned for reuse (explicit Content-Length or chunked
+/// body and no `Connection: close` header).
+pub fn http_request_on_stream(
+    mut stream: AnyStream,
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    max_body: usize,
+) -> Result<(HttpResponseData, Option<AnyStream>), String> {
+    use std::fmt::Write as _;
+    let parsed = parse_url(url)?;
+    let mut head = String::with_capacity(192);
+    let _ = write!(head, "{method} {} HTTP/1.1\r\nHost: ", parsed.path_query);
+    if parsed.port == default_port(parsed.https) {
+        head.push_str(&parsed.host);
+    } else {
+        let _ = write!(head, "{}:{}", parsed.host, parsed.port);
+    }
+    head.push_str("\r\n");
+    for (k, v) in headers {
+        let _ = write!(head, "{k}: {v}\r\n");
+    }
+    if !body.is_empty() || matches!(method, "POST" | "PUT") {
+        let _ = write!(head, "Content-Length: {}\r\n", body.len());
+    }
+    head.push_str("Connection: keep-alive\r\n\r\n");
+    stream
+        .write_all(head.as_bytes())
+        .map_err(|e| format!("write request: {e}"))?;
+    if !body.is_empty() {
+        stream
+            .write_all(body)
+            .map_err(|e| format!("write body: {e}"))?;
+    }
+    let _ = stream.flush();
+
+    let (status, reason, resp_headers, resp_body, has_framing) = {
+        let mut reader = LineReader::new(&mut stream, 16 * 1024);
+        let status_line = match reader.read_line() {
+            LineRead::Line(l) => l,
+            _ => return Err("empty response".to_string()),
+        };
+        let (status, reason) = parse_status_line(&status_line)?;
+        let mut resp_headers: Vec<(String, String)> = Vec::new();
+        loop {
+            match reader.read_line() {
+                LineRead::Line(l) => {
+                    if l.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = l.split_once(':') {
+                        resp_headers.push((k.trim().to_string(), v.trim().to_string()));
+                    }
+                    if resp_headers.len() > 100 {
+                        return Err("too many response headers".to_string());
+                    }
+                }
+                _ => return Err("truncated response headers".to_string()),
+            }
+        }
+        let has_framing = header_value(&resp_headers, "content-length").is_some()
+            || header_value(&resp_headers, "transfer-encoding")
+                .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+        let resp_body = if method == "HEAD" || matches!(status, 204 | 304) {
+            Vec::new()
+        } else {
+            read_response_body(&mut reader, &resp_headers, max_body)?
+        };
+        (status, reason, resp_headers, resp_body, has_framing)
+    };
+    let wants_close = header_value(&resp_headers, "connection")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
+    let reusable = if has_framing && !wants_close {
+        Some(stream)
+    } else {
+        None
+    };
+    Ok((
+        HttpResponseData {
+            status,
+            reason,
+            headers: resp_headers,
+            body: resp_body,
+        },
+        reusable,
+    ))
+}
+
 pub fn http_request(
     method: &str,
     url: &str,

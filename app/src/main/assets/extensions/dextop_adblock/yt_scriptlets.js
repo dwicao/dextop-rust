@@ -207,8 +207,10 @@
 
   // 2) JSON.parse hook (uBO json-prune equivalent for embedded & XHR JSON payloads)
   const origJsonParse = JSON.parse;
-  JSON.parse = function (...args) {
-    const parsed = origJsonParse.apply(this, args);
+  JSON.parse = function (text, reviver) {
+    const parsed = arguments.length > 1
+      ? origJsonParse.call(this, text, reviver)
+      : origJsonParse.call(this, text);
     if (shieldActive && shouldPrunePayload(parsed)) {
       if (pruneAds(parsed) > 0) reportBlocked("youtube-json-parse");
     }

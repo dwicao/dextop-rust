@@ -835,8 +835,36 @@ fn stream_to_file(
     chunk_index: i64,
 ) -> Result<(), DlError> {
     use std::os::unix::fs::FileExt;
+    const STAGE_CAP: usize = 128 * 1024;
     let mut buf = vec![0u8; BUFFER_SIZE];
+    let mut stage = Vec::with_capacity(STAGE_CAP);
+    let mut stage_start_offset: i64 = start_offset;
     let mut written_total: i64 = 0;
+    let mut last_progress_sync: i64 = 0;
+
+    let flush_stage = |file: &mut std::fs::File,
+                       stage: &mut Vec<u8>,
+                       base_offset: &mut i64,
+                       written_total: i64|
+     -> Result<(), DlError> {
+        if stage.is_empty() {
+            return Ok(());
+        }
+        let mut slice = stage.as_slice();
+        let mut offset = *base_offset as u64;
+        while !slice.is_empty() {
+            let w = file.write_at(slice, offset).map_err(|e| DlError::io(&e))?;
+            if w == 0 {
+                return Err(DlError::new("file write returned 0", "socket"));
+            }
+            offset += w as u64;
+            slice = &slice[w..];
+        }
+        stage.clear();
+        *base_offset = start_offset + written_total;
+        Ok(())
+    };
+
     loop {
         if !job.is_running() {
             break;
@@ -845,27 +873,30 @@ fn stream_to_file(
         if n == 0 {
             break;
         }
-        let mut slice = &buf[..n];
-        let mut offset = (start_offset + written_total) as u64;
-        while !slice.is_empty() {
-            let w = file
-                .write_at(slice, offset)
-                .map_err(|e| DlError::io(&e))?;
-            if w == 0 {
-                return Err(DlError::new("file write returned 0", "socket"));
-            }
-            offset += w as u64;
-            slice = &slice[w..];
+        if stage.len() + n > STAGE_CAP {
+            flush_stage(file, &mut stage, &mut stage_start_offset, written_total)?;
         }
+        stage.extend_from_slice(&buf[..n]);
         written_total += n as i64;
         job.session_bytes.fetch_add(n as i64, Ordering::Relaxed);
-        {
-            let mut chunks = job.chunks.lock().unwrap();
-            if let Some(c) = chunks.iter_mut().find(|c| c.index == chunk_index) {
-                c.current_byte = start_offset + written_total;
+        if stage.len() >= STAGE_CAP || written_total - last_progress_sync >= STAGE_CAP as i64 {
+            flush_stage(file, &mut stage, &mut stage_start_offset, written_total)?;
+            last_progress_sync = written_total;
+            {
+                let mut chunks = job.chunks.lock().unwrap();
+                if let Some(c) = chunks.iter_mut().find(|c| c.index == chunk_index) {
+                    c.current_byte = start_offset + written_total;
+                }
             }
+            job.maybe_save_meta();
         }
-        job.maybe_save_meta();
+    }
+    flush_stage(file, &mut stage, &mut stage_start_offset, written_total)?;
+    {
+        let mut chunks = job.chunks.lock().unwrap();
+        if let Some(c) = chunks.iter_mut().find(|c| c.index == chunk_index) {
+            c.current_byte = start_offset + written_total;
+        }
     }
     Ok(())
 }
@@ -1167,7 +1198,6 @@ fn run_chunk(job: &Arc<Job>, seed: &DownloadChunk) -> Result<(), DlError> {
     let mut file = open_part_file(&job.part_path)?;
     let mut reader = BodyReader::new(opened);
     stream_to_file(job, &mut reader, &mut file, seed.current_byte, seed.index)?;
-    let _ = file.sync_data();
     Ok(())
 }
 
@@ -1218,6 +1248,10 @@ fn run_job(job: Arc<Job>) {
                 }
                 for h in handles {
                     let _ = h.join();
+                }
+                // Single fdatasync barrier after all chunk workers exit instead of 4 parallel syncs.
+                if let Ok(f) = open_part_file(&job.part_path) {
+                    let _ = f.sync_data();
                 }
             }
         }

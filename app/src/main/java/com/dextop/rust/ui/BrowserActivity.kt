@@ -176,6 +176,8 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     )
 
     private var lastChromeBind: ChromeBindKey? = null
+    private var lastBlankCheckUrl: String? = null
+    private var lastBlankCheckResult: Boolean = false
 
 
 
@@ -1937,7 +1939,15 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
         tabManager.ensureActiveSessionNotified(tab.session)
 
-        val showBlankShieldDashboard = !tab.hasCrashed && UrlResolver.isBlankNewTabUrl(tab.url)
+        val isBlankNewTab = if (tab.url == lastBlankCheckUrl) {
+            lastBlankCheckResult
+        } else {
+            UrlResolver.isBlankNewTabUrl(tab.url).also {
+                lastBlankCheckUrl = tab.url
+                lastBlankCheckResult = it
+            }
+        }
+        val showBlankShieldDashboard = !tab.hasCrashed && isBlankNewTab
         val isProtected = AdblockRuleMatcher.isSiteProtected(
             tab.url, globalAdblockEnabled, allowlistedHosts
         )

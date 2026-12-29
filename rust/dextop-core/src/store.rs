@@ -71,11 +71,15 @@ fn atomic_write(path: &PathBuf, bytes: &[u8]) -> bool {
 }
 
 fn read_capped(path: &PathBuf, max_bytes: u64) -> Option<Vec<u8>> {
-    let meta = std::fs::metadata(path).ok()?;
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let meta = f.metadata().ok()?;
     if !meta.is_file() || meta.len() > max_bytes {
         return None;
     }
-    std::fs::read(path).ok()
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    f.read_to_end(&mut buf).ok()?;
+    Some(buf)
 }
 
 pub fn doc_write(name: &str, value: &Value) -> Result<bool, String> {

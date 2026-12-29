@@ -94,35 +94,42 @@ pub fn search_files(root_dir: &str, target_dir: &str, query: &str) -> String {
         if !meta.is_file() || meta.len() > 512_000 {
             return;
         }
-        let mut f = match std::fs::File::open(target) {
+        let f = match std::fs::File::open(target) {
             Ok(f) => f,
             Err(_) => return,
         };
-        let mut head = [0u8; 512];
-        let n = f.read(&mut head).unwrap_or(0);
-        if is_binary_bytes(&head[..n]) {
-            return;
+        let mut reader = BufReader::with_capacity(32 * 1024, f);
+        {
+            let Ok(avail) = reader.fill_buf() else {
+                return;
+            };
+            let n = avail.len().min(512);
+            if is_binary_bytes(&avail[..n]) {
+                return;
+            }
         }
         *files_scanned += 1;
-        // Re-open or seek to 0 for buffered line scan.
-        let _ = std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(0));
         let rel = target
             .strip_prefix(root)
             .ok()
             .and_then(|p| p.to_str())
             .unwrap_or_else(|| target.to_str().unwrap_or(""));
-        let reader = BufReader::new(f);
-        for (idx, line_res) in reader.lines().enumerate() {
-            let line = match line_res {
-                Ok(l) => l,
-                Err(_) => break,
-            };
-            if contains_ci(&line, q_lower, q_bytes, q_ascii) {
-                let trimmed = line.trim();
-                let preview: String = trimmed.chars().take(160).collect();
-                matches.push(format!("{rel}:{}: {preview}", idx + 1));
-                if matches.len() >= 80 {
-                    return;
+        let mut line = String::with_capacity(256);
+        let mut idx = 0usize;
+        loop {
+            line.clear();
+            match std::io::BufRead::read_line(&mut reader, &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if contains_ci(&line, q_lower, q_bytes, q_ascii) {
+                        let trimmed = line.trim();
+                        let preview: String = trimmed.chars().take(160).collect();
+                        matches.push(format!("{rel}:{}: {preview}", idx + 1));
+                        if matches.len() >= 80 {
+                            return;
+                        }
+                    }
+                    idx += 1;
                 }
             }
         }

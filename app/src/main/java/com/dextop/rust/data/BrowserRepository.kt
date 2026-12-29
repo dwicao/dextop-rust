@@ -545,7 +545,7 @@ class BrowserRepository(
             val cacheKey = "$docName|$json"
             if (cacheKey != lastSavedTabsPayload) {
                 lastSavedTabsPayload = cacheKey
-                if (!RustStore.writeDoc(docName, root)) {
+                if (!RustStore.writeDocJsonString(docName, json, root)) {
                     prefs.edit().putString(savedTabsKey(), json).apply()
                 }
             }
@@ -557,7 +557,7 @@ class BrowserRepository(
         val root = serializeOpenTabsSnapshotObject(snapshot)
         val json = root.toString()
         lastSavedTabsPayload = "$docName|$json"
-        if (!RustStore.writeDoc(docName, root, sync = true)) {
+        if (!RustStore.writeDocJsonString(docName, json, root, sync = true)) {
             prefs.edit().putString(savedTabsKey(), json).commit()
         }
     }
