@@ -625,7 +625,7 @@ pub fn build_native_gecko_prefs(
     ));
     prefs.push(spec(
         "dom.security.https_only_mode_pbm",
-        if is_off { None } else { b(true) },
+        None,
     ));
 
     prefs

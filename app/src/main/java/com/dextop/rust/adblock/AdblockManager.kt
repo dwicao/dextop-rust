@@ -521,6 +521,7 @@ class AdblockManager(context: Context) {
             target.setCookiePurging(spec.cookiePurging)
             target.setQueryParameterStrippingEnabled(spec.queryParameterStrippingEnabled)
             target.setQueryParameterStrippingPrivateBrowsingEnabled(true)
+            target.setEmailTrackerBlockingPrivateBrowsing(true)
         }
 
         /**
@@ -587,6 +588,9 @@ class AdblockManager(context: Context) {
 
     /** One-shot hook fired on the next extension connect, after the desktop config is pushed. */
     var onExtensionReady: (() -> Unit)? = null
+
+    /** Fired when a site is added to or removed from the per-profile allowlist. */
+    var onAllowlistChanged: ((host: String) -> Unit)? = null
 
     private var attachedRuntime: GeckoRuntime? = null
     private var proxyBridge: LocalProxyBridge? = null
@@ -2190,6 +2194,7 @@ class AdblockManager(context: Context) {
         AdblockRuleMatcher.syncAllowlistedHosts(updatedSet)
         _status.value = _status.value.copy(allowlistedHosts = updatedSet)
         pushConfigToExtension()
+        onAllowlistChanged?.invoke(host)
         return nowProtected
     }
 

@@ -281,6 +281,17 @@ class TabManager(
         }
     }
 
+    /** Immediately updates Gecko Tracking Protection for open tabs on [host] after allowlist toggle. */
+    fun refreshTrackingProtectionForHost(host: String) {
+        val norm = com.dextop.rust.adblock.AdblockRuleMatcher.normalizeHost(host) ?: return
+        _tabs.value.forEach { tab ->
+            val tabHost = com.dextop.rust.adblock.AdblockRuleMatcher.normalizeHost(tab.url)
+            if (tabHost != null && (tabHost == norm || tabHost.endsWith(".$norm"))) {
+                tab.session.settings.useTrackingProtection = adblockManager.isProtectedForUrl(tab.url)
+            }
+        }
+    }
+
     /**
      * Called when the host activity returns to the foreground after being
      * stopped (long AFK, app switch, DeX window unfocused for a while).

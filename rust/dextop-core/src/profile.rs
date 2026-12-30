@@ -724,6 +724,7 @@ pub fn build_proxy_gecko_prefs(
             "network.http.http3.enabled",
             "network.dns.disablePrefetch",
             "network.prefetch-next",
+            "network.trr.mode",
         ] {
             prefs.push(spec_pub(name, None));
         }
@@ -1093,6 +1094,7 @@ mod tests {
             direct.iter().find(|p| p.name == "network.proxy.type").unwrap().value,
             Some(PrefValue::Int(0))
         );
+        assert!(direct.iter().any(|p| p.name == "network.trr.mode" && p.value.is_none()));
         assert_eq!(basic_auth_header("u1", "p1"), "Basic dTE6cDE=");
         assert_eq!(format_authority("::1", 1080), "[::1]:1080");
         assert!(is_numeric_ip_literal("192.168.0.1"));

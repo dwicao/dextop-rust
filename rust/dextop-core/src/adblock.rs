@@ -449,7 +449,11 @@ pub fn build_oblivious_dns_prefs(
         .filter(|s| !s.is_empty())
         .unwrap_or(status_relay_uri);
     if is_ohttp_active && !effective_relay.trim().is_empty() {
-        let excluded = bypass_domains.join(",");
+        let excluded = if bypass_domains.is_empty() {
+            None
+        } else {
+            Some(PrefValue::Str(bypass_domains.join(",")))
+        };
         vec![
             spec_pub("network.trr.useGET", Some(PrefValue::Bool(false))),
             spec_pub(
@@ -464,10 +468,7 @@ pub fn build_oblivious_dns_prefs(
                 "network.trr.ohttp.uri",
                 Some(PrefValue::Str(target_uri.to_string())),
             ),
-            spec_pub(
-                "network.trr.excluded-domains",
-                Some(PrefValue::Str(excluded)),
-            ),
+            spec_pub("network.trr.excluded-domains", excluded),
             spec_pub("network.trr.use_ohttp", Some(PrefValue::Bool(true))),
         ]
     } else {
@@ -606,6 +607,9 @@ mod tests {
         );
         assert_eq!(on[1].value, Some(PrefValue::Str("https://override".to_string())));
         assert_eq!(on[4].value, Some(PrefValue::Str("a.com,b.com".to_string())));
+        let on_empty = super::build_oblivious_dns_prefs(true, None, "https://relay", "cfg", "tgt", &[]);
+        assert_eq!(on_empty[4].name, "network.trr.excluded-domains");
+        assert_eq!(on_empty[4].value, None);
         assert!(super::should_skip_pref_sync(true, true));
         assert!(!super::should_skip_pref_sync(true, false));
     }

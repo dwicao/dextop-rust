@@ -124,6 +124,7 @@ function createDarkModeHarness({
       observers.push(this);
     }
     observe(target, opts) { this.observed.push({ target, opts }); }
+    takeRecords() { this.tookRecords = (this.tookRecords || 0) + 1; return []; }
     disconnect() { this.disconnected = true; }
   }
 
@@ -269,4 +270,32 @@ test("pageshow persisted bfcache restore re-queries getDarkModeConfig", async ()
   for (const fn of h.winListeners.get("pageshow") || []) fn({ persisted: true });
   const after = h.sentMessages.filter((m) => m.type === "getDarkModeConfig").length;
   assert.equal(after, before + 1);
+});
+
+test("detectSiteTheme drains MutationObserver records and avoids self-triggered rAF loop", async () => {
+  const h = createDarkModeHarness({
+    initialHint: "1",
+    readyState: "complete",
+    body: "create",
+    computedBg: "rgb(255, 255, 255)",
+    computedFg: "rgb(17, 17, 17)",
+    cfg: { globalPolicy: "ALWAYS_ON", systemIsDark: true, siteOverride: "AUTO", cachedNativeDark: false }
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.ok(h.observers.length >= 1);
+  assert.ok((h.observers[0].tookRecords || 0) >= 1, "must drain MutationRecords after self class toggle");
+});
+
+test("deactivateDark(NATIVE_DARK) stops root theme observer", async () => {
+  const h = createDarkModeHarness({
+    readyState: "complete",
+    body: "create",
+    computedBg: "rgb(18, 18, 18)",
+    computedFg: "rgb(240, 240, 240)",
+    metaColorScheme: "dark",
+    cfg: { globalPolicy: "ALWAYS_ON", systemIsDark: true, siteOverride: "AUTO", cachedNativeDark: false }
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.classes.has("dextop-dm-off"), true);
+  assert.ok(h.observers.length === 0 || h.observers[0].disconnected === true);
 });

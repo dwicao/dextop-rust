@@ -436,9 +436,13 @@ pub fn resolve_content_blocking_spec(
     fingerprinting_off: bool,
     c: &ContentBlockingConstants,
 ) -> ContentBlockingSpec {
-    let fp_flag = if !fingerprinting_off { c.at_fingerprinting } else { 0 };
     let strict_anti_tracking = (c.at_strict & !c.at_content) | c.at_stp;
-    let anti_tracking = (if strict_etp { strict_anti_tracking } else { c.at_default }) | fp_flag;
+    let base_anti_tracking = if strict_etp { strict_anti_tracking } else { c.at_default };
+    let anti_tracking = if fingerprinting_off {
+        base_anti_tracking & !c.at_fingerprinting
+    } else {
+        base_anti_tracking | c.at_fingerprinting
+    };
     ContentBlockingSpec {
         anti_tracking,
         etp_level: if strict_etp { c.etp_strict } else { c.etp_default },
@@ -489,8 +493,8 @@ pub fn build_load_error_html(
             "The security certificate for this site could not be verified. Check your network connection or device clock.".to_string(),
         ),
         "UNKNOWN_HOST" => (
-            "You Appear to Be Offline",
-            "Could not resolve or reach this host. Check your Wi-Fi or mobile data connection.".to_string(),
+            "Domain Lookup Failed",
+            "Could not resolve or reach this host. Check your Wi-Fi, mobile data, VPN, or Secure DNS / OHTTP settings.".to_string(),
         ),
         "TIMEOUT" => (
             "Connection Timed Out",
@@ -834,5 +838,28 @@ mod tests {
         let pinned_short = vec![true];
         let out = reorder_by_ids(&ids, &pinned_short, &["c".to_string(), "a".to_string()]);
         assert_eq!(out, vec![0]);
+    }
+
+    #[test]
+    fn fingerprinting_off_clears_at_fingerprinting_bit_and_unknown_host_message_mentions_dns() {
+        let c = ContentBlockingConstants {
+            at_default: 1 | 64,
+            at_strict: 1 | 2 | 4 | 64,
+            at_content: 4,
+            at_fingerprinting: 64,
+            at_stp: 32,
+            etp_default: 1,
+            etp_strict: 2,
+            cat_custom: 3,
+            cat_standard: 1,
+        };
+        let off = resolve_content_blocking_spec(false, true, &c);
+        assert_eq!(off.anti_tracking & c.at_fingerprinting, 0);
+        let strict_off = resolve_content_blocking_spec(true, true, &c);
+        assert_eq!(strict_off.anti_tracking & c.at_fingerprinting, 0);
+
+        let html = build_load_error_html(Some("https://example.com"), "UNKNOWN_HOST", "NETWORK", -2, false, 0);
+        assert!(html.contains("Domain Lookup Failed"));
+        assert!(html.contains("Secure DNS / OHTTP"));
     }
 }

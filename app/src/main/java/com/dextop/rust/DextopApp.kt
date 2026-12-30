@@ -332,6 +332,8 @@ class DextopApp : Application() {
                 }
             }.getOrDefault(8192L)
             if (RustCore.available) {
+                val proxyActive = ::profileManager.isInitialized &&
+                    profileManager.activeProfile.value.proxy.isEnabled
                 val arr = RustCore.callOrNull(
                     "perf.geckoPrefs",
                     org.json.JSONObject().put("totalMemMb", totalMemMb)
@@ -340,6 +342,13 @@ class DextopApp : Application() {
                     for (i in 0 until arr.length()) {
                         val obj = arr.optJSONObject(i) ?: continue
                         val name = obj.optString("name").takeIf { it.isNotBlank() } ?: continue
+                        // Never clobber proxy DNS-leak guards when a profile proxy is active.
+                        if (proxyActive && (name == "network.dns.disablePrefetch" ||
+                                name == "network.prefetch-next" ||
+                                name == "network.predictor.enabled")
+                        ) {
+                            continue
+                        }
                         when (obj.optString("kind")) {
                             "bool" -> prefsToSet.add(
                                 org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(

@@ -195,3 +195,42 @@ test("extractHost, isGoogleSignInHost, reduceAcceptLanguageValue, and pruneYoutu
   assert.equal(payload.playbackTracking.atrUrl, undefined);
   assert.equal(payload.playbackTracking.videostatsPlaybackUrl, "keep");
 });
+
+test("sendAbpMatchWithTimeout fails open (code 4) on hang and sync throw", async () => {
+  const h = loadBackgroundHarness();
+  h.setNativeReplyImpl(() => new Promise(() => {}));
+  const timedOut = await h.ctx.sendAbpMatchWithTimeout({ type: "abpMatch", u: "https://example.com" }, 25);
+  assert.equal(timedOut, 4);
+  assert.equal(h.getActiveTimers(), 0);
+
+  h.setNativeReplyImpl(() => { throw new Error("boom"); });
+  const thrown = await h.ctx.sendAbpMatchWithTimeout({ type: "abpMatch", u: "https://example.com" }, 200);
+  assert.equal(thrown, 4);
+  assert.equal(h.getActiveTimers(), 0);
+});
+
+test("attachDarkModeCssFilter writes merged stylesheet once even when transform throws", () => {
+  const h = loadBackgroundHarness();
+  const writes = [];
+  let closed = false;
+  const filterObj = {
+    ondata: null,
+    onstop: null,
+    onerror: null,
+    write(buf) { writes.push(buf); },
+    close() { closed = true; },
+    disconnect() {}
+  };
+  vm.runInContext(`
+    state.globalDarkMode = "ALWAYS_ON";
+    state.darkModeOverrides.clear();
+    nativeDarkHosts.clear();
+    browser.webRequest.filterResponseData = () => __testFilter;
+    DextopDarkEngine = { transformStylesheet: () => { throw new Error("bad css"); } };
+  `, Object.assign(h.ctx, { __testFilter: filterObj }));
+  h.ctx.attachDarkModeCssFilter({ requestId: "1", type: "stylesheet" }, "example.com");
+  filterObj.ondata({ data: new Uint8Array([97, 98, 99]).buffer });
+  filterObj.onstop();
+  assert.equal(writes.length, 1, "merged stylesheet must never be written twice on transform error");
+  assert.equal(closed, true);
+});

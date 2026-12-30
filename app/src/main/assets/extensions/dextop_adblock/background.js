@@ -281,10 +281,7 @@ function attachDarkModeCssFilter(details, pageHost) {
     let bypassed = false;
 
     filter.ondata = (event) => {
-      if (bypassed) {
-        try { filter.write(event.data); } catch (e) {}
-        return;
-      }
+      if (bypassed) return;
       bufferedBytes += event.data.byteLength;
       if (bufferedBytes > MAX_DARK_CSS_BYTES) {
         bypassed = true;
@@ -293,40 +290,40 @@ function attachDarkModeCssFilter(details, pageHost) {
         }
         chunks.length = 0;
         try { filter.write(event.data); } catch (e) {}
+        try { filter.disconnect(); } catch (e) {}
         return;
       }
       chunks.push(event.data);
     };
 
     filter.onstop = () => {
-      let merged = null;
       try {
         if (bypassed) return;
         let totalLen = 0;
         for (let i = 0; i < chunks.length; i++) totalLen += chunks[i].byteLength;
-        merged = new Uint8Array(totalLen);
+        const merged = new Uint8Array(totalLen);
         let offset = 0;
         for (let i = 0; i < chunks.length; i++) {
           merged.set(new Uint8Array(chunks[i]), offset);
           offset += chunks[i].byteLength;
         }
         chunks.length = 0;
-        // Write original stylesheet intact so toggling OFF or detecting native dark works in 0ms.
+        // Write original stylesheet intact exactly once so toggling OFF or
+        // detecting native dark works in 0ms and transform errors never duplicate CSS.
         filter.write(merged);
         if (totalLen > 0) {
-          const text = new TextDecoder("utf-8").decode(merged);
-          // Skip HTML error pages returned with wrong request type
-          if (!/^\s*<(!doctype|html)/i.test(text)) {
-            const scoped = DextopDarkEngine.transformStylesheet(text);
-            if (scoped) {
-              filter.write(new TextEncoder().encode(`\n${scoped}\n`));
+          try {
+            const text = new TextDecoder("utf-8").decode(merged);
+            // Skip HTML error pages returned with wrong request type
+            if (!/^\s*<(!doctype|html)/i.test(text)) {
+              const scoped = DextopDarkEngine.transformStylesheet(text);
+              if (scoped) {
+                filter.write(new TextEncoder().encode(`\n${scoped}\n`));
+              }
             }
-          }
+          } catch (transformErr) {}
         }
       } catch (e) {
-        if (merged) {
-          try { filter.write(merged); } catch (ignored) {}
-        }
       } finally {
         try { filter.close(); } catch (e) {}
       }
@@ -535,6 +532,29 @@ function buildGenericExcludeMatches() {
     for (const h of excludedGenericDomains) add(h);
   }
   return out;
+}
+
+const ABP_MATCH_TIMEOUT_MS = 1500;
+
+function sendAbpMatchWithTimeout(payload, timeoutMs = ABP_MATCH_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(Number(code) || 0);
+    };
+    const timer = setTimeout(() => finish(4), timeoutMs);
+    try {
+      browser.runtime.sendNativeMessage("dextopAdblock", payload).then(
+        (code) => finish(code),
+        () => finish(4)
+      );
+    } catch (e) {
+      finish(4);
+    }
+  });
 }
 
 function parseNativeJsonReply(res) {
@@ -1223,21 +1243,18 @@ function evaluateRequestBlocking(details, knownReqHost) {
   const reqRev = filterRevision;
   let matchPromise = cacheable ? inFlightAbpMatch.get(cacheKey) : undefined;
   if (!matchPromise) {
-    matchPromise = browser.runtime
-      .sendNativeMessage("dextopAdblock", {
-        type: "abpMatch",
-        u: url,
-        h: reqHost,
-        o: originHost || "",
-        t: reqType
-      })
-      .then((code) => {
-        const act = Number(code) || 0;
-        if (cacheable && reqRev === filterRevision && act !== 4) {
-          cacheDecision(cacheKey, act);
-        }
-        return act;
-      });
+    matchPromise = sendAbpMatchWithTimeout({
+      type: "abpMatch",
+      u: url,
+      h: reqHost,
+      o: originHost || "",
+      t: reqType
+    }).then((act) => {
+      if (cacheable && reqRev === filterRevision && act !== 4) {
+        cacheDecision(cacheKey, act);
+      }
+      return act;
+    });
     if (cacheable) {
       inFlightAbpMatch.set(cacheKey, matchPromise);
       matchPromise.finally(() => {
@@ -2035,7 +2052,7 @@ browser.webRequest.onBeforeSendHeaders.addListener(
         if (lower === "x-requested-with") {
           const val = (h.value || "").trim();
           // Never strip "X-Requested-With: XMLHttpRequest" (required by GitHub include-fragment, Rails, HTMX, etc.).
-          if (!val || /^com\.dextop\.browser$/i.test(val)) {
+          if (!val || /^com\.dextop\.(rust|browser)$/i.test(val)) {
             modified = true;
             ensureFiltered(i);
             continue;

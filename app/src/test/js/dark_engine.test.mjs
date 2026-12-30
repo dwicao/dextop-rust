@@ -139,3 +139,9 @@ test("transformStylesheet handles 200KB synthetic CSS quickly", () => {
   assert.ok(out.length > 0);
   assert.ok(dt < 1000, `200KB CSS transform took ${dt}ms (budget 1000ms)`);
 });
+
+test("stripComments ignores comment-like sequences inside quoted strings", () => {
+  const css = `.icon::before { content: "/* keep"; } .card { background: #ffffff; color: #111111; }`;
+  const out = engine.transformStylesheet(css);
+  assert.ok(out.includes(".card"), "quoted /* must not truncate subsequent stylesheet rules");
+});

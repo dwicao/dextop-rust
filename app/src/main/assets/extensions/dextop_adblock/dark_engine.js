@@ -610,14 +610,29 @@
   function stripComments(css) {
     let out = "";
     let i = 0;
+    let quote = "";
     const n = css.length;
     while (i < n) {
-      if (css[i] === "/" && i + 1 < n && css[i + 1] === "*") {
+      const ch = css[i];
+      if (quote) {
+        out += ch;
+        if (ch === "\\" && i + 1 < n) {
+          out += css[i + 1];
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = "";
+        i++;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+        out += ch;
+        i++;
+      } else if (ch === "/" && i + 1 < n && css[i + 1] === "*") {
         const end = css.indexOf("*/", i + 2);
         if (end < 0) break;
         i = end + 2;
       } else {
-        out += css[i];
+        out += ch;
         i++;
       }
     }

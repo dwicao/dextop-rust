@@ -161,6 +161,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     private lateinit var bookmarksBarAdapter: BookmarksBarAdapter
     private var lastObservedProfileId: String = ""
     private var pendingExtensionReadyCallback: (() -> Unit)? = null
+    private var pendingAllowlistChangedCallback: ((String) -> Unit)? = null
 
     /**
      * Everything renderActiveTab() touches except progress. Progress ticks are frequent; when
@@ -533,6 +534,15 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             persistSessionEnabled = isPrimaryTaskWindow
             activeContextId = app.profileManager.activeProfile.value.geckoContextId
         }
+        val allowlistHook: (String) -> Unit = { host ->
+            runOnUiThread {
+                if (!isDestroyed && ::tabManager.isInitialized) {
+                    tabManager.refreshTrackingProtectionForHost(host)
+                }
+            }
+        }
+        pendingAllowlistChangedCallback = allowlistHook
+        app.adblockManager.onAllowlistChanged = allowlistHook
         profileUiController = ProfileUiController(
             activity = this,
             app = app,
@@ -1348,6 +1358,10 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 app.adblockManager.onExtensionReady = null
             }
             pendingExtensionReadyCallback = null
+            if (app.adblockManager.onAllowlistChanged === pendingAllowlistChangedCallback) {
+                app.adblockManager.onAllowlistChanged = null
+            }
+            pendingAllowlistChangedCallback = null
             if (app.adblockManager.onVideoDimensionsChanged === attachedVideoDimsListener) {
                 app.adblockManager.onVideoDimensionsChanged = null
             }
