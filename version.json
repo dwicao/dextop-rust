@@ -1,11 +1,11 @@
 {
-  "versionName": "1.24.6",
-  "versionCode": 57,
-  "tag": "v1.24.6",
+  "versionName": "1.24.7",
+  "versionCode": 58,
+  "tag": "v1.24.7",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.6/DextopRust-v1.24.6-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.6/DextopRust-v1.24.6-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.6/DextopRust-v1.24.6-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.24.6 — Hotfix for two v1.24.5 fatal crashes + Smart Dark OFF hardening. (1) Fixed BadTokenException on Settings and all 98 MaterialAlertDialogBuilder calls by passing the Activity context (valid window token) instead of createConfigurationContext(), while keeping LayoutInflater live-theme inflation and adding ResponsiveDialog.applyLiveTheme() for live DeX dark/light dialog chrome. (2) Fixed ForegroundServiceDidNotStartInTimeException on MediaPlaybackService (and hardened DextopMcpService & TorrentDownloadService) via FgsStartCoordinator, deferring stopService() when startForegroundService() is still in flight, calling startForeground() immediately in onStartCommand(), and logging any startForeground() failures via CrashLogger. (3) Hardened Smart Dark OFF paths: lowered DARK_PREPAINT_CSS specificity to zero via :where(...), retained darkPrepaintHandle on unregister() failure to retry cleanly, normalized color/whitespace comparison in restoreInlineStyles() when reverting JS-normalized styles, cancelled pending contrastTimer/reevalRaf on deactivateDark(), added dextop-dm-off on bootstrap getDarkModeConfig rejection, and updated resolveViewportBackdropColor() to return Color.WHITE when Smart Dark is OFF (even on dark-mode phones). (4) Added regression tests for dialog builder contexts, FgsStartCoordinator, viewport backdrop colors, prepaint CSS specificity/unregister retry, and inline style restoration. AdShield 1.0.92. Signed with standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.7/DextopRust-v1.24.7-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.7/DextopRust-v1.24.7-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.7/DextopRust-v1.24.7-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.24.7 — Fix greyish focus highlight overlay over web pages in Samsung DeX / non-touch mode. (1) Moved viewport backdrop color updates from binding.geckoView.setBackgroundColor() to its parent FrameLayout (geckoViewportContainer) so GeckoView's internal state_focused StateListDrawable is never overwritten with a plain ColorDrawable. (2) Explicitly disabled android:defaultFocusHighlightEnabled on the main GeckoView and on programmatically created extension-popup GeckoViews (keeping web viewports focusable for keyboard input and preserving focus rings on toolbar controls). (3) Added a static regression guard in DialogAndBackdropGuardTest. AdShield 1.0.93. Signed with standard AOSP testkey.",
   "publishedAt": "2026-12-31"
 }

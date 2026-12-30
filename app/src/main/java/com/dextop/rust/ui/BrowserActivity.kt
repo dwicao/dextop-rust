@@ -516,7 +516,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             createConfigurationContext(resources.configuration),
             R.style.Theme_Dextop
         )
-        binding.geckoView.setBackgroundColor(resolveViewportBackdropColor(resources.configuration))
+        applyViewportBackdropColor(resolveViewportBackdropColor(resources.configuration))
         isPrimaryTaskWindow = !intent.getBooleanExtra(EXTRA_SKIP_SESSION_RESTORE, false)
         app.extensionManager.setUiHost(this)
         app.mcpBridge.attachHost(this)
@@ -917,6 +917,14 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         )
     }
 
+    private fun applyViewportBackdropColor(color: Int) {
+        // Apply the backdrop on the parent container instead of GeckoView itself so we
+        // never replace GeckoView's internal state_focused StateListDrawable (which
+        // suppresses Android's grey default focus highlight overlay in DeX / keyboard mode).
+        binding.geckoViewportContainer.setBackgroundColor(color)
+        binding.geckoView.defaultFocusHighlightEnabled = false
+    }
+
     @Suppress("DEPRECATION")
     private fun applyLiveThemeColors(config: Configuration, force: Boolean = false) {
         if (!::binding.isInitialized) return
@@ -1037,7 +1045,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         binding.tvTabCrashTitle.setTextColor(textPrimary)
         binding.tvTabCrashSubtitle.setTextColor(textSecondary)
 
-        binding.geckoView.setBackgroundColor(resolveViewportBackdropColor(mergedConfig))
+        applyViewportBackdropColor(resolveViewportBackdropColor(mergedConfig))
 
         if (::pinnedTabStripAdapter.isInitialized) {
             pinnedTabStripAdapter.setThemeContext(themeCtx)
@@ -2357,13 +2365,13 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 launch {
                     app.repository.darkModeOverrides.collect { overrides ->
                         app.adblockManager.updateDarkModeOverrides(overrides.mapValues { it.value.name })
-                        binding.geckoView.setBackgroundColor(resolveViewportBackdropColor())
+                        applyViewportBackdropColor(resolveViewportBackdropColor())
                         updateDarkModeToggleButton(tabManager.activeTab()?.url.orEmpty())
                     }
                 }
                 launch {
                     app.adblockManager.siteDarkStates.collect {
-                        binding.geckoView.setBackgroundColor(resolveViewportBackdropColor())
+                        applyViewportBackdropColor(resolveViewportBackdropColor())
                         updateDarkModeToggleButton(tabManager.activeTab()?.url.orEmpty())
                     }
                 }
@@ -2541,7 +2549,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         binding.mobileBottomBar.setBackgroundColor(surfaceColor)
         @Suppress("DEPRECATION")
         window.navigationBarColor = surfaceColor
-        binding.geckoView.setBackgroundColor(resolveViewportBackdropColor())
+        applyViewportBackdropColor(resolveViewportBackdropColor())
         binding.progressBar.visibility = if (tab.isLoading) View.VISIBLE else View.GONE
         binding.progressBar.progress = tab.progress
 
@@ -5263,6 +5271,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         val geckoView = GeckoView(this).apply {
             // Use TextureView backend so extension popups composite reliably above the main SurfaceView on DeX.
             setViewBackend(GeckoView.BACKEND_TEXTURE_VIEW)
+            defaultFocusHighlightEnabled = false
         }
         promptHelper.attachToSession(session)
         geckoView.setSession(session)

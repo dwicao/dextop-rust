@@ -382,6 +382,7 @@
 
     <!-- Web Content Viewport + Floating Find Bar -->
     <FrameLayout
+        android:id="@+id/geckoViewportContainer"
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1">
@@ -389,7 +390,8 @@
         <org.mozilla.geckoview.GeckoView
             android:id="@+id/geckoView"
             android:layout_width="match_parent"
-            android:layout_height="match_parent" />
+            android:layout_height="match_parent"
+            android:defaultFocusHighlightEnabled="false" />
 
         <!-- Floating page-load progress: overlays web content so show/hide never re-lays out the viewport -->
         <ProgressBar
