@@ -9,6 +9,7 @@
 pub mod abp_engine;
 pub mod abp_matcher;
 pub mod adblock;
+pub mod dark_mode;
 pub mod dex;
 pub mod download_planner;
 pub mod downloader;
@@ -805,6 +806,32 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 arg_bool(args, "strictEnglishOnly")
             )
         })),
+
+        // Smart Dark Mode policy
+        "darkmode.resolve" => {
+            let opt = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("");
+            let policy = dark_mode::GlobalDarkModePolicy::from_str_lossy(opt("globalPolicy"));
+            let system_is_dark = arg_bool(args, "systemIsDark");
+            let site_override = dark_mode::SiteDarkOverride::from_str_lossy(opt("siteOverride"));
+            let detected = dark_mode::DetectedSiteTheme::from_str_lossy(opt("detectedTheme"));
+            let cached_native = arg_bool(args, "cachedNativeDark");
+            let state = dark_mode::resolve_effective_dark_mode(
+                policy,
+                system_is_dark,
+                site_override,
+                detected,
+            );
+            Ok(json!({
+                "state": state.as_str(),
+                "active": state.is_force_dark_active(),
+                "rewriteStylesheet": dark_mode::should_rewrite_stylesheet(
+                    policy,
+                    system_is_dark,
+                    site_override,
+                    cached_native,
+                ),
+            }))
+        }
 
         // SponsorBlock
         "sponsor.sha256Prefix4" => Ok(json!({

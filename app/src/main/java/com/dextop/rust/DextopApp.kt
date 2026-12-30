@@ -10,6 +10,7 @@ import com.dextop.rust.adblock.ColorSchemeOverride
 import com.dextop.rust.adblock.DesktopFontInstaller
 import com.dextop.rust.adblock.FingerprintProfileEngine
 import com.dextop.rust.adblock.FingerprintingMode
+import com.dextop.rust.adblock.GlobalDarkModePolicy
 import com.dextop.rust.adblock.ScreenProfilePreset
 import com.dextop.rust.agent.McpCallResponse
 import com.dextop.rust.agent.McpProtocol
@@ -155,10 +156,11 @@ class DextopApp : Application() {
         val effectiveTz = status.timezoneOverride
         val effectiveLocale = FingerprintProfileEngine.resolveEffectiveLocaleTag(initialShieldConfig)
         profileManager.recordRuntimeBootFingerprint(effectiveTz, status.screenPreset)
-        val colorScheme = when (status.colorSchemeOverride) {
-            ColorSchemeOverride.DARK -> GeckoRuntimeSettings.COLOR_SCHEME_DARK
-            ColorSchemeOverride.LIGHT -> GeckoRuntimeSettings.COLOR_SCHEME_LIGHT
-            ColorSchemeOverride.SYSTEM -> GeckoRuntimeSettings.COLOR_SCHEME_SYSTEM
+        val colorScheme = when {
+            status.colorSchemeOverride == ColorSchemeOverride.DARK -> GeckoRuntimeSettings.COLOR_SCHEME_DARK
+            status.colorSchemeOverride == ColorSchemeOverride.LIGHT -> GeckoRuntimeSettings.COLOR_SCHEME_LIGHT
+            status.globalDarkModePolicy == GlobalDarkModePolicy.ALWAYS_ON -> GeckoRuntimeSettings.COLOR_SCHEME_DARK
+            else -> GeckoRuntimeSettings.COLOR_SCHEME_SYSTEM
         }
 
         val initialTrrMode = if (activeProfile.proxy.isEnabled) {

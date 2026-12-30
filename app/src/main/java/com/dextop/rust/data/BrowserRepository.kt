@@ -15,6 +15,20 @@ import java.util.concurrent.Executors
 /**
  * Lightweight local persistence for bookmarks, browsing history, downloads, and DeX preferences.
  */
+enum class SiteDarkOverride(val label: String) {
+    AUTO("Auto (Smart)"),
+    ON("Force On"),
+    OFF("Off for Site");
+
+    companion object {
+        fun fromStored(raw: String?): SiteDarkOverride = when (raw?.trim()?.uppercase()) {
+            "ON", "FORCE_ON", "TRUE" -> ON
+            "OFF", "FORCE_OFF", "FALSE" -> OFF
+            else -> AUTO
+        }
+    }
+}
+
 class BrowserRepository(
     context: Context,
     initialProfileId: String = com.dextop.rust.profiles.BrowserProfile.DEFAULT_PROFILE_ID
@@ -137,8 +151,8 @@ class BrowserRepository(
     private val _readingList = MutableStateFlow(loadReadingList())
     val readingList: StateFlow<List<ReadingListItem>> = _readingList.asStateFlow()
 
-    private val _darkModeSites = MutableStateFlow(loadDarkModeSites())
-    val darkModeSites: StateFlow<Set<String>> = _darkModeSites.asStateFlow()
+    private val _darkModeOverrides = MutableStateFlow(loadDarkModeOverrides())
+    val darkModeOverrides: StateFlow<Map<String, SiteDarkOverride>> = _darkModeOverrides.asStateFlow()
 
     var searchEngine: SearchEngine
         get() = runCatching {
@@ -293,7 +307,7 @@ class BrowserRepository(
             _readingList.value = loadReadingList(nextId)
         }
         synchronized(darkSitesLock) {
-            _darkModeSites.value = loadDarkModeSites(nextId)
+            _darkModeOverrides.value = loadDarkModeOverrides(nextId)
         }
         synchronized(sitePermissionsLock) {
             sitePermissionsCache.clear()
@@ -1064,59 +1078,77 @@ class BrowserRepository(
         }.getOrDefault(emptyList())
     }
 
-    // --- Per-Site Dark Mode (coalesced RustStore doc per profile) ---
+    // --- Per-Site Smart Dark Mode Overrides (tri-state, coalesced RustStore doc per profile) ---
 
-    fun isDarkModeSite(rawHostOrUrl: String?): Boolean {
-        val host = normalizeHost(rawHostOrUrl) ?: return false
-        val sites = _darkModeSites.value
+    fun getSiteDarkOverride(rawHostOrUrl: String?): SiteDarkOverride {
+        val host = normalizeHost(rawHostOrUrl) ?: return SiteDarkOverride.AUTO
+        val map = _darkModeOverrides.value
         var candidate = host
         while (candidate.isNotEmpty()) {
-            if (sites.contains(candidate)) return true
+            map[candidate]?.let { return it }
             val dot = candidate.indexOf('.')
             if (dot < 0) break
             candidate = candidate.substring(dot + 1)
         }
-        return false
+        return SiteDarkOverride.AUTO
     }
 
-    fun toggleDarkModeSite(rawHostOrUrl: String?): Boolean {
-        val host = normalizeHost(rawHostOrUrl) ?: return false
+    fun setSiteDarkOverride(rawHostOrUrl: String?, override: SiteDarkOverride): SiteDarkOverride {
+        val host = normalizeHost(rawHostOrUrl) ?: return SiteDarkOverride.AUTO
         synchronized(darkSitesLock) {
-            val next = _darkModeSites.value.toMutableSet()
-            val enabled = if (next.contains(host)) {
+            val next = _darkModeOverrides.value.toMutableMap()
+            if (override == SiteDarkOverride.AUTO) {
                 next.remove(host)
-                false
             } else {
-                next.add(host)
-                true
+                next[host] = override
             }
-            saveDarkModeSites(next)
-            return enabled
+            saveDarkModeOverrides(next)
+            return override
         }
     }
 
-    private fun saveDarkModeSites(sites: Set<String>) {
+    private fun saveDarkModeOverrides(overrides: Map<String, SiteDarkOverride>) {
         val docName = repoDocName("dark_sites")
-        val immutable = sites.toSet()
-        _darkModeSites.value = immutable
+        val immutable = overrides.toMap()
+        _darkModeOverrides.value = immutable
         persistExecutor.execute {
-            val arr = JSONArray()
-            immutable.sorted().forEach { arr.put(it) }
-            RustStore.writeDoc(docName, JSONObject().put("hosts", arr))
-        }
-    }
-
-    private fun loadDarkModeSites(profileId: String = activeProfileId): Set<String> {
-        val docName = repoDocName("dark_sites", profileId)
-        val arr = RustStore.readDoc(docName)?.optJSONArray("hosts") ?: return emptySet()
-        return runCatching {
-            buildSet {
-                for (i in 0 until arr.length()) {
-                    val h = normalizeHost(arr.optString(i, ""))
-                    if (h != null) add(h)
+            val obj = JSONObject()
+            immutable.toSortedMap().forEach { (host, mode) ->
+                if (mode != SiteDarkOverride.AUTO) {
+                    obj.put(host, mode.name)
                 }
             }
-        }.getOrDefault(emptySet())
+            RustStore.writeDoc(docName, JSONObject().put("overrides", obj))
+        }
+    }
+
+    private fun loadDarkModeOverrides(profileId: String = activeProfileId): Map<String, SiteDarkOverride> {
+        val docName = repoDocName("dark_sites", profileId)
+        val doc = RustStore.readDoc(docName) ?: return emptyMap()
+        return runCatching {
+            buildMap {
+                // Current tri-state schema: {"overrides": {"example.com": "ON"|"OFF"}}
+                val obj = doc.optJSONObject("overrides")
+                if (obj != null) {
+                    val keys = obj.keys()
+                    while (keys.hasNext()) {
+                        val rawKey = keys.next()
+                        val h = normalizeHost(rawKey) ?: continue
+                        val mode = SiteDarkOverride.fromStored(obj.optString(rawKey, ""))
+                        if (mode != SiteDarkOverride.AUTO) put(h, mode)
+                    }
+                } else {
+                    // Legacy migration: {"hosts": ["example.com"]} -> ON
+                    val arr = doc.optJSONArray("hosts")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val h = normalizeHost(arr.optString(i, ""))
+                            if (h != null) put(h, SiteDarkOverride.ON)
+                        }
+                    }
+                }
+            }
+        }.getOrDefault(emptyMap())
     }
 
     private fun normalizeOrigin(rawUrl: String?): String? {

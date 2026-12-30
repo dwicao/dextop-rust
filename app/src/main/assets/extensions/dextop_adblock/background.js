@@ -1,4 +1,4 @@
-/* global DextopPrivacyBuilder */
+/* global DextopPrivacyBuilder, DextopDarkEngine */
 
 const state = {
   enabled: true,
@@ -55,70 +55,76 @@ const state = {
   allowlistedHosts: new Set(),
   customBlockedDomains: new Set(),
   siteDesktopMobileHosts: new Set(),
-  darkModeHosts: new Set(),
-  globalForceDarkMode: false
+  globalDarkMode: "AUTO",
+  systemIsDark: false,
+  darkModeOverrides: new Map()
 };
 
-// Smart Invert v2 for GeckoView/Firefox:
-// 1. background-color: #ffffff on inverted html maps cleanly to #141414 dark charcoal
-//    (fixing the v1.21.0 bug where #111318 self-inverted to #EAE8E4 near-white!).
-// 2. color-scheme: dark keeps native scrollbars, form controls, and canvas dark.
-// 3. html.dextop-dark-native disables inversion automatically on already-dark sites.
-// 4. Only leaf media, known video/map iframes, and non-gradient url() backgrounds are
-//    re-inverted, with nested duplicates excluded to prevent photo negatives.
-const SMART_DARK_MODE_CSS = `
-:root, html {
-  color-scheme: dark !important;
-  background-color: #ffffff !important;
-  min-height: 100% !important;
-  filter: invert(0.92) hue-rotate(180deg) !important;
-}
-html.dextop-dark-native, :root.dextop-dark-native {
-  color-scheme: dark !important;
-  background-color: #141414 !important;
-  filter: none !important;
-}
-html.dextop-dark-fill-body body {
-  background-color: #ffffff !important;
-  min-height: 100vh !important;
-}
-html:not(.dextop-dark-native) body {
-  min-height: 100vh !important;
-}
-html:not(.dextop-dark-native) img:not(picture img),
-html:not(.dextop-dark-native) picture,
-html:not(.dextop-dark-native) video,
-html:not(.dextop-dark-native) canvas,
-html:not(.dextop-dark-native) embed,
-html:not(.dextop-dark-native) object,
-html:not(.dextop-dark-native) iframe[src*="youtube.com"],
-html:not(.dextop-dark-native) iframe[src*="youtube-nocookie.com"],
-html:not(.dextop-dark-native) iframe[src*="youtu.be"],
-html:not(.dextop-dark-native) iframe[src*="vimeo.com"],
-html:not(.dextop-dark-native) iframe[src*="dailymotion.com"],
-html:not(.dextop-dark-native) iframe[src*="maps.google"],
-html:not(.dextop-dark-native) iframe[src*="openstreetmap"],
-html:not(.dextop-dark-native) [style*="background-image"][style*="url("]:not([style*="gradient"]) {
-  filter: invert(1) hue-rotate(180deg) brightness(1.06) contrast(1.05) !important;
-}
-html:not(.dextop-dark-native) picture img,
-html:not(.dextop-dark-native) [style*="background-image"][style*="url("]:not([style*="gradient"]) img,
-html:not(.dextop-dark-native) [style*="background-image"][style*="url("]:not([style*="gradient"]) video,
-html:not(.dextop-dark-native) [style*="background-image"][style*="url("]:not([style*="gradient"]) svg {
-  filter: none !important;
-}
-`;
+const MAX_NATIVE_DARK_CACHE = 200;
+const NATIVE_DARK_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_DARK_CSS_BYTES = 2 * 1024 * 1024;
+const nativeDarkHosts = new Map(); // host -> expiresAtMs (non-private tabs only)
 
-function shouldForceDarkForHost(host) {
-  if (state.globalForceDarkMode) return true;
-  return Boolean(
-    state.darkModeHosts &&
-    state.darkModeHosts.size > 0 &&
-    matchesDomainSet(host, state.darkModeHosts)
-  );
+function getSiteDarkOverride(rawHost) {
+  let candidate = String(rawHost || "").trim().toLowerCase();
+  while (candidate) {
+    if (state.darkModeOverrides.has(candidate)) {
+      return state.darkModeOverrides.get(candidate);
+    }
+    const dot = candidate.indexOf(".");
+    if (dot < 0) break;
+    candidate = candidate.slice(dot + 1);
+  }
+  return "AUTO";
 }
 
-function broadcastDarkModeToOpenTabs() {
+function isNativeDarkCached(rawHost) {
+  const h = String(rawHost || "").trim().toLowerCase();
+  if (!h) return false;
+  const exp = nativeDarkHosts.get(h);
+  if (exp === undefined) return false;
+  if (Date.now() < exp) return true;
+  nativeDarkHosts.delete(h);
+  return false;
+}
+
+function updateNativeDarkCache(rawHost, isDark, isPrivate) {
+  if (isPrivate) return;
+  const h = String(rawHost || "").trim().toLowerCase();
+  if (!h) return;
+  if (isDark) {
+    if (nativeDarkHosts.size >= MAX_NATIVE_DARK_CACHE && !nativeDarkHosts.has(h)) {
+      const oldest = nativeDarkHosts.keys().next().value;
+      if (oldest !== undefined) nativeDarkHosts.delete(oldest);
+    }
+    nativeDarkHosts.set(h, Date.now() + NATIVE_DARK_TTL_MS);
+  } else {
+    nativeDarkHosts.delete(h);
+  }
+}
+
+function shouldRewriteDarkStylesheet(pageHost) {
+  if (!pageHost || typeof DextopDarkEngine === "undefined") return false;
+  const ov = getSiteDarkOverride(pageHost);
+  if (ov === "OFF") return false;
+  if (isNativeDarkCached(pageHost)) return false;
+  if (ov === "ON") return true;
+  if (state.globalDarkMode === "ALWAYS_ON") return true;
+  if (state.globalDarkMode === "OFF") return false;
+  return Boolean(state.systemIsDark);
+}
+
+function buildDarkModeTabConfig(host) {
+  const h = String(host || "").trim().toLowerCase();
+  return {
+    globalPolicy: state.globalDarkMode,
+    systemIsDark: Boolean(state.systemIsDark),
+    siteOverride: getSiteDarkOverride(h),
+    cachedNativeDark: isNativeDarkCached(h)
+  };
+}
+
+function broadcastDarkModeToOpenTabs(forceFallbackFetch = true) {
   if (typeof browser === "undefined" || !browser.tabs || typeof browser.tabs.query !== "function") return;
   browser.tabs.query({}).then((tabs) => {
     if (!Array.isArray(tabs)) return;
@@ -127,14 +133,112 @@ function broadcastDarkModeToOpenTabs() {
       if (!/^https?:\/\//i.test(t.url)) continue;
       const host = extractHost(t.url);
       if (!host) continue;
-      const wantDark = shouldForceDarkForHost(host);
+      const cfg = buildDarkModeTabConfig(host);
       browser.tabs.sendMessage(t.id, {
-        type: "dextopDarkModeToggle",
-        enabled: wantDark,
-        css: wantDark ? SMART_DARK_MODE_CSS : ""
+        type: "dextopDarkModeConfig",
+        ...cfg,
+        forceFallbackFetch: Boolean(forceFallbackFetch)
       }).catch(() => {});
     }
   }).catch(() => {});
+}
+
+// UltimaDark-style stream rewriting for external CSS: appends compact
+// html.dextop-dm-scoped OKLab overrides BEFORE Gecko parses the stylesheet
+// (zero CORS errors, zero white flash, zero extra requests).
+function attachDarkModeCssFilter(details, pageHost) {
+  if (details.type !== "stylesheet") return;
+  if (typeof browser.webRequest.filterResponseData !== "function") return;
+  if (!shouldRewriteDarkStylesheet(pageHost)) return;
+  try {
+    const filter = browser.webRequest.filterResponseData(details.requestId);
+    const chunks = [];
+    let bufferedBytes = 0;
+    let bypassed = false;
+
+    filter.ondata = (event) => {
+      if (bypassed) {
+        try { filter.write(event.data); } catch (e) {}
+        return;
+      }
+      bufferedBytes += event.data.byteLength;
+      if (bufferedBytes > MAX_DARK_CSS_BYTES) {
+        bypassed = true;
+        for (let i = 0; i < chunks.length; i++) {
+          try { filter.write(chunks[i]); } catch (e) {}
+        }
+        chunks.length = 0;
+        try { filter.write(event.data); } catch (e) {}
+        return;
+      }
+      chunks.push(event.data);
+    };
+
+    filter.onstop = () => {
+      let merged = null;
+      try {
+        if (bypassed) return;
+        let totalLen = 0;
+        for (let i = 0; i < chunks.length; i++) totalLen += chunks[i].byteLength;
+        merged = new Uint8Array(totalLen);
+        let offset = 0;
+        for (let i = 0; i < chunks.length; i++) {
+          merged.set(new Uint8Array(chunks[i]), offset);
+          offset += chunks[i].byteLength;
+        }
+        chunks.length = 0;
+        // Write original stylesheet intact so toggling OFF or detecting native dark works in 0ms.
+        filter.write(merged);
+        if (totalLen > 0) {
+          const text = new TextDecoder("utf-8").decode(merged);
+          // Skip HTML error pages returned with wrong request type
+          if (!/^\s*<(!doctype|html)/i.test(text)) {
+            const scoped = DextopDarkEngine.transformStylesheet(text);
+            if (scoped) {
+              filter.write(new TextEncoder().encode(`\n${scoped}\n`));
+            }
+          }
+        }
+      } catch (e) {
+        if (merged) {
+          try { filter.write(merged); } catch (ignored) {}
+        }
+      } finally {
+        try { filter.close(); } catch (e) {}
+      }
+    };
+
+    filter.onerror = () => {
+      try { filter.disconnect(); } catch (e) {}
+    };
+  } catch (e) {}
+}
+
+async function transformExternalCssUrls(urls) {
+  if (!Array.isArray(urls) || urls.length === 0 || typeof DextopDarkEngine === "undefined") {
+    return "";
+  }
+  const out = [];
+  let totalBytes = 0;
+  const maxTotal = 2 * 1024 * 1024;
+  for (let i = 0; i < Math.min(urls.length, 10); i++) {
+    const raw = String(urls[i] || "");
+    if (!/^https?:\/\//i.test(raw)) continue;
+    try {
+      const resp = await fetch(raw, {
+        method: "GET",
+        cache: "force-cache",
+        credentials: "omit"
+      });
+      if (!resp.ok) continue;
+      const text = await resp.text();
+      if (!text || text.length + totalBytes > maxTotal) continue;
+      totalBytes += text.length;
+      const scoped = DextopDarkEngine.transformStylesheet(text);
+      if (scoped) out.push(scoped);
+    } catch (e) {}
+  }
+  return out.join("\n");
 }
 
 let dynamicPrivacyScriptHandle = null;
@@ -860,6 +964,13 @@ function maybeAttachPostMatchFilters(details, originHost) {
       attachYoutubeJsonFilter(details);
     }
   }
+  if (details.type === "stylesheet") {
+    const tabHost =
+      (details.tabId >= 0 ? tabOriginHosts.get(details.tabId) : "") ||
+      originHost ||
+      extractHost(details.url || "");
+    attachDarkModeCssFilter(details, tabHost);
+  }
   if (
     state.debugLoggingEnabled &&
     /(content-firebaseappcheck\.googleapis\.com|identitytoolkit\.googleapis\.com)/i.test(
@@ -883,6 +994,11 @@ function evaluateRequestBlocking(details, knownReqHost) {
     if (details.type === "main_frame" && details.tabId >= 0) {
       const host = extractHost(url);
       if (host) tabOriginHosts.set(details.tabId, host);
+    } else if (details.type === "stylesheet") {
+      const tabHost =
+        (details.tabId >= 0 ? tabOriginHosts.get(details.tabId) : "") ||
+        extractHost(details.documentUrl || details.originUrl || url);
+      attachDarkModeCssFilter(details, tabHost);
     }
     return {};
   }
@@ -1129,19 +1245,55 @@ function connectNativeBridge() {
           );
         }
         let darkChanged = false;
-        if (typeof msg.globalForceDarkMode === "boolean" && msg.globalForceDarkMode !== state.globalForceDarkMode) {
-          state.globalForceDarkMode = msg.globalForceDarkMode;
+        if (typeof msg.globalDarkMode === "string") {
+          const nextPolicy = msg.globalDarkMode.toUpperCase();
+          if (nextPolicy !== state.globalDarkMode) {
+            state.globalDarkMode = nextPolicy;
+            darkChanged = true;
+          }
+        } else if (typeof msg.globalForceDarkMode === "boolean") {
+          const nextPolicy = msg.globalForceDarkMode ? "ALWAYS_ON" : "AUTO";
+          if (nextPolicy !== state.globalDarkMode) {
+            state.globalDarkMode = nextPolicy;
+            darkChanged = true;
+          }
+        }
+        if (typeof msg.systemIsDark === "boolean" && msg.systemIsDark !== state.systemIsDark) {
+          state.systemIsDark = msg.systemIsDark;
           darkChanged = true;
         }
-        if (Array.isArray(msg.darkModeHosts)) {
-          const nextDark = new Set(msg.darkModeHosts.map((h) => String(h).toLowerCase()));
-          if (nextDark.size !== state.darkModeHosts.size || [...nextDark].some((h) => !state.darkModeHosts.has(h))) {
-            state.darkModeHosts = nextDark;
+        if (msg.darkModeOverrides && typeof msg.darkModeOverrides === "object") {
+          const nextMap = new Map();
+          for (const [k, v] of Object.entries(msg.darkModeOverrides)) {
+            const h = String(k || "").trim().toLowerCase();
+            const mode = String(v || "").toUpperCase();
+            if (h && (mode === "ON" || mode === "OFF")) {
+              nextMap.set(h, mode);
+            }
+          }
+          if (
+            nextMap.size !== state.darkModeOverrides.size ||
+            [...nextMap.entries()].some(([k, v]) => state.darkModeOverrides.get(k) !== v)
+          ) {
+            state.darkModeOverrides = nextMap;
+            darkChanged = true;
+          }
+        } else if (Array.isArray(msg.darkModeHosts)) {
+          const nextMap = new Map();
+          for (const h of msg.darkModeHosts) {
+            const norm = String(h || "").trim().toLowerCase();
+            if (norm) nextMap.set(norm, "ON");
+          }
+          if (
+            nextMap.size !== state.darkModeOverrides.size ||
+            [...nextMap.entries()].some(([k, v]) => state.darkModeOverrides.get(k) !== v)
+          ) {
+            state.darkModeOverrides = nextMap;
             darkChanged = true;
           }
         }
         if (darkChanged) {
-          broadcastDarkModeToOpenTabs();
+          broadcastDarkModeToOpenTabs(true);
         }
       } else if (msg.type === "filterSyncMeta") {
         if (Array.isArray(msg.excludedGenericDomains)) {
@@ -1913,8 +2065,7 @@ browser.runtime.onMessage.addListener((message, sender) => {
       debugLoggingEnabled: state.debugLoggingEnabled && !isDetailsPrivate(null, sender),
       siteCss: active ? siteCss : "",
       genericCss: active && !perfPolicy.skipGeneric ? genericCss : "",
-      containmentCss: perfPolicy.containmentCss || "",
-      darkModeCss: shouldForceDarkForHost(topHost || host) ? SMART_DARK_MODE_CSS : ""
+      containmentCss: perfPolicy.containmentCss || ""
     });
 
     if (!active || !targetCosmeticHost || filterRevision === "empty") {
@@ -1955,6 +2106,37 @@ browser.runtime.onMessage.addListener((message, sender) => {
         )
       );
     });
+  }
+
+  if (message.type === "getDarkModeConfig") {
+    const host = (message.host || extractHost(sender.url || "")).toLowerCase();
+    return Promise.resolve(buildDarkModeTabConfig(host));
+  }
+
+  if (message.type === "reportDarkModeState") {
+    const isPriv = Boolean(sender && sender.tab && sender.tab.incognito);
+    const host = (message.host || extractHost(sender.url || "")).toLowerCase();
+    const detectedTheme = String(message.detectedTheme || "unknown");
+    const effectiveState = String(message.state || "AUTO_OFF");
+    if (host && (detectedTheme === "dark" || detectedTheme === "light")) {
+      updateNativeDarkCache(host, detectedTheme === "dark", isPriv);
+    }
+    if (host && nativePort) {
+      try {
+        nativePort.postMessage({
+          type: "darkModeState",
+          isPrivate: isPriv,
+          host,
+          state: effectiveState,
+          detectedTheme
+        });
+      } catch (e) {}
+    }
+    return Promise.resolve({ ok: true });
+  }
+
+  if (message.type === "transformExternalCss") {
+    return transformExternalCssUrls(message.urls).then((css) => ({ css }));
   }
 
   if (message.type === "webDebugEvent") {

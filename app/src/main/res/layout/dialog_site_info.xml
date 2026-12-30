@@ -69,12 +69,14 @@
             android:minHeight="48dp"
             android:text="AdShield protection for this site" />
 
-        <com.google.android.material.materialswitch.MaterialSwitch
-            android:id="@+id/switchSiteInfoDarkMode"
+        <Button
+            android:id="@+id/btnSiteInfoDarkMode"
+            style="@style/Widget.Material3.Button.TonalButton"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
             android:minHeight="48dp"
-            android:text="Force Dark Mode on this site" />
+            android:text="Dark Mode: Auto (Smart)" />
 
         <Button
             android:id="@+id/btnSiteInfoDesktopOverride"

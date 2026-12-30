@@ -265,6 +265,16 @@
                     android:tooltipText="Reset zoom (Ctrl+0)" />
 
                 <ImageButton
+                    android:id="@+id/btnDarkModeToggle"
+                    android:layout_width="28dp"
+                    android:layout_height="28dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/dark_mode_toggle"
+                    android:padding="4dp"
+                    android:src="@drawable/ic_dark_mode_auto"
+                    android:tooltipText="@string/dark_mode_toggle" />
+
+                <ImageButton
                     android:id="@+id/btnDesktopToggle"
                     android:layout_width="28dp"
                     android:layout_height="28dp"

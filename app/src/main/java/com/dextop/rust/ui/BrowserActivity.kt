@@ -71,6 +71,7 @@ import com.dextop.rust.adblock.FilterListSummaryState
 import com.dextop.rust.adblock.ColorSchemeOverride
 import com.dextop.rust.adblock.FingerprintProfileEngine
 import com.dextop.rust.adblock.FingerprintingMode
+import com.dextop.rust.adblock.GlobalDarkModePolicy
 import com.dextop.rust.adblock.IdentityProfilePreset
 import com.dextop.rust.adblock.ObliviousDnsPreset
 import com.dextop.rust.adblock.ScreenProfilePreset
@@ -85,6 +86,7 @@ import com.dextop.rust.data.DownloadHelper
 import com.dextop.rust.data.DownloadRecord
 import com.dextop.rust.data.DownloadStatus
 import com.dextop.rust.data.SearchEngine
+import com.dextop.rust.data.SiteDarkOverride
 import com.dextop.rust.data.UrlResolver
 import java.io.File
 import com.dextop.rust.databinding.ActivityBrowserBinding
@@ -642,9 +644,12 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         configureCaptionBarAppearance(newConfig)
+        val systemIsDark = (newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        app.adblockManager.updateSystemIsDark(systemIsDark)
         refreshDexEnvironment(newConfig)
         ViewCompat.requestApplyInsets(binding.rootContainer)
         updatePictureInPictureParams()
+        updateDarkModeToggleButton(tabManager.activeTab()?.url.orEmpty())
     }
 
     override fun onUserLeaveHint() {
@@ -1299,6 +1304,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         applyBottomBarCellWidths(useBottomOmnibox)
         // Reclaim omnibox width in the bottom bar; the toggle stays
         // reachable via the overflow menu's Desktop Site item.
+        binding.btnDarkModeToggle.visibility = if (useBottomOmnibox) View.GONE else View.VISIBLE
         binding.btnDesktopToggle.visibility = if (useBottomOmnibox) View.GONE else View.VISIBLE
         binding.btnBookmarkStar.visibility = if (useBottomOmnibox) View.GONE else View.VISIBLE
         binding.etOmnibox.setHint(
@@ -1874,6 +1880,14 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
 
         binding.ivSecurityIcon.setOnClickListener { showPageSecurityDialog() }
 
+        binding.btnDarkModeToggle.setOnClickListener {
+            toggleSmartDarkForActiveTab()
+        }
+        binding.btnDarkModeToggle.setOnLongClickListener {
+            showSiteDarkModeDialog(tabManager.activeTab()?.url.orEmpty())
+            true
+        }
+
         binding.btnDesktopToggle.setOnClickListener {
             dexUiController.toggleDesktopModeFromUi()
         }
@@ -2059,8 +2073,14 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                     }
                 }
                 launch {
-                    app.repository.darkModeSites.collect { sites ->
-                        app.adblockManager.updateDarkModeHosts(sites)
+                    app.repository.darkModeOverrides.collect { overrides ->
+                        app.adblockManager.updateDarkModeOverrides(overrides.mapValues { it.value.name })
+                        updateDarkModeToggleButton(tabManager.activeTab()?.url.orEmpty())
+                    }
+                }
+                launch {
+                    app.adblockManager.siteDarkStates.collect {
+                        updateDarkModeToggleButton(tabManager.activeTab()?.url.orEmpty())
                     }
                 }
                 launch {
@@ -2256,6 +2276,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         binding.btnDesktopToggle.setImageResource(
             if (tab.isDesktopMode) R.drawable.ic_desktop else R.drawable.ic_phone
         )
+        updateDarkModeToggleButton(tab.url)
 
         binding.tvAdShieldCount.text = totalOnPage.toString()
 
@@ -2661,6 +2682,119 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         binding.btnZoomBadge.visibility = if (pct == 100) View.GONE else View.VISIBLE
     }
 
+    private fun updateDarkModeToggleButton(url: String) {
+        if (!::binding.isInitialized) return
+        val host = AdblockRuleMatcher.normalizeHost(url)
+        val override = app.repository.getSiteDarkOverride(url)
+        val reported = host?.let { app.adblockManager.siteDarkStates.value[it] }
+        val policy = app.adblockManager.status.value.globalDarkModePolicy
+        val sysDark = app.adblockManager.systemIsDark
+
+        val effectiveState = when {
+            override == SiteDarkOverride.OFF -> "USER_OFF"
+            reported != null -> reported.state
+            override == SiteDarkOverride.ON -> "FORCE_DARK_ACTIVE"
+            policy == GlobalDarkModePolicy.ALWAYS_ON -> "FORCE_DARK_ACTIVE"
+            policy == GlobalDarkModePolicy.AUTO && sysDark -> "FORCE_DARK_ACTIVE"
+            else -> "AUTO_OFF"
+        }
+
+        val (iconRes, tintRes, tip) = when (effectiveState) {
+            "FORCE_DARK_ACTIVE" -> Triple(
+                R.drawable.ic_dark_mode_on,
+                R.color.dextop_accent,
+                "Smart Dark: ON (tap to disable for site, hold for options)"
+            )
+            "NATIVE_DARK" -> Triple(
+                R.drawable.ic_dark_mode_auto,
+                R.color.dextop_shield_active,
+                "Native dark site detected (auto-off, hold for options)"
+            )
+            "USER_OFF" -> Triple(
+                R.drawable.ic_dark_mode_off,
+                R.color.dextop_text_secondary,
+                "Smart Dark: OFF for this site (tap to enable)"
+            )
+            else -> Triple(
+                R.drawable.ic_dark_mode_auto,
+                R.color.dextop_text_secondary,
+                "Smart Dark: Auto (tap to force dark, hold for options)"
+            )
+        }
+        binding.btnDarkModeToggle.setImageResource(iconRes)
+        binding.btnDarkModeToggle.imageTintList =
+            ColorStateList.valueOf(ContextCompat.getColor(this, tintRes))
+        binding.btnDarkModeToggle.tooltipText = tip
+        binding.btnDarkModeToggle.contentDescription = tip
+        binding.btnDarkModeToggle.isEnabled = host != null
+        binding.btnDarkModeToggle.alpha = if (host != null) 1f else 0.45f
+    }
+
+    private fun toggleSmartDarkForActiveTab() {
+        val url = tabManager.activeTab()?.url.orEmpty()
+        val host = AdblockRuleMatcher.normalizeHost(url)
+        if (host == null) {
+            Toast.makeText(this, "Open a web page first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val override = app.repository.getSiteDarkOverride(url)
+        val reported = app.adblockManager.siteDarkStates.value[host]
+        val policy = app.adblockManager.status.value.globalDarkModePolicy
+        val sysDark = app.adblockManager.systemIsDark
+
+        if (override == SiteDarkOverride.AUTO && reported?.state == "NATIVE_DARK") {
+            Toast.makeText(this, "$host already uses a native dark theme", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val currentlyForcedOn = when {
+            override == SiteDarkOverride.ON -> true
+            override == SiteDarkOverride.OFF -> false
+            reported != null -> reported.state == "FORCE_DARK_ACTIVE"
+            else -> policy == GlobalDarkModePolicy.ALWAYS_ON || (policy == GlobalDarkModePolicy.AUTO && sysDark)
+        }
+        val next = if (currentlyForcedOn) SiteDarkOverride.OFF else SiteDarkOverride.ON
+        app.repository.setSiteDarkOverride(url, next)
+        app.adblockManager.updateDarkModeOverrides(
+            app.repository.darkModeOverrides.value.mapValues { it.value.name }
+        )
+        updateDarkModeToggleButton(url)
+        Toast.makeText(
+            this,
+            if (next == SiteDarkOverride.ON) "Smart Dark enabled for $host" else "Smart Dark disabled for $host",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun showSiteDarkModeDialog(url: String, onUpdated: (() -> Unit)? = null) {
+        val host = AdblockRuleMatcher.normalizeHost(url)
+        if (host == null) {
+            Toast.makeText(this, "Open a web page first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val options = SiteDarkOverride.entries
+        val labels = arrayOf(
+            "Auto (Smart: Phone + Site Theme)",
+            "Force Dark on $host",
+            "Off on $host"
+        )
+        val currentIdx = options.indexOf(app.repository.getSiteDarkOverride(url)).coerceAtLeast(0)
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Dark Mode — $host")
+            .setSingleChoiceItems(labels, currentIdx) { dlg, which ->
+                val chosen = options[which]
+                app.repository.setSiteDarkOverride(url, chosen)
+                app.adblockManager.updateDarkModeOverrides(
+                    app.repository.darkModeOverrides.value.mapValues { it.value.name }
+                )
+                updateDarkModeToggleButton(url)
+                onUpdated?.invoke()
+                dlg.dismiss()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun showSiteDesktopOverrideDialog(host: String) {
         val current = app.repository.getSiteDesktopOverride(host)
         val labels = arrayOf(
@@ -2968,8 +3102,14 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
 
         infoBinding.switchSiteInfoAdShield.isEnabled = normalizedHost != null
         infoBinding.switchSiteInfoAdShield.isChecked = app.adblockManager.isProtectedForUrl(tab.url)
-        infoBinding.switchSiteInfoDarkMode.isEnabled = normalizedHost != null
-        infoBinding.switchSiteInfoDarkMode.isChecked = app.repository.isDarkModeSite(tab.url)
+        infoBinding.btnSiteInfoDarkMode.isEnabled = normalizedHost != null
+        fun updateSiteDarkLabel() {
+            val ov = app.repository.getSiteDarkOverride(tab.url)
+            val status = normalizedHost?.let { app.adblockManager.siteDarkStates.value[it] }
+            val extra = if (ov == SiteDarkOverride.AUTO && status?.state == "NATIVE_DARK") " · Native Dark" else ""
+            infoBinding.btnSiteInfoDarkMode.text = "Dark Mode: ${ov.label}$extra"
+        }
+        updateSiteDarkLabel()
 
         fun updateViewModeLabel() {
             val ov = app.repository.getSiteDesktopOverride(tab.url)
@@ -3006,14 +3146,10 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             tabManager.refreshTrackingProtectionForUrl(tab.url)
             reloadNeeded = true
         }
-        infoBinding.switchSiteInfoDarkMode.setOnCheckedChangeListener { _, _ ->
-            val enabled = app.repository.toggleDarkModeSite(tab.url)
-            app.adblockManager.updateDarkModeHosts(app.repository.darkModeSites.value)
-            Toast.makeText(
-                this,
-                if (enabled) "Dark mode enabled for $host" else "Dark mode disabled for $host",
-                Toast.LENGTH_SHORT
-            ).show()
+        infoBinding.btnSiteInfoDarkMode.setOnClickListener {
+            showSiteDarkModeDialog(tab.url) {
+                updateSiteDarkLabel()
+            }
         }
         infoBinding.btnSiteInfoDesktopOverride.setOnClickListener {
             normalizedHost?.let { h ->
@@ -3502,11 +3638,12 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         val activeTab = tabManager.activeTab()
         val activeUrl = activeTab?.url.orEmpty()
         val activeHost = AdblockRuleMatcher.normalizeHost(activeUrl)
-        val isDark = app.repository.isDarkModeSite(activeUrl)
+        val darkOv = app.repository.getSiteDarkOverride(activeUrl)
+        val darkLabel = "Smart Dark Mode: ${darkOv.label}…"
         val items = mutableListOf(
             "Reader Mode",
             "Save to Reading List",
-            if (isDark) "Force Dark Mode: ON (Turn Off)" else "Force Dark Mode for This Site",
+            darkLabel,
             "Video Playback Speed…",
             "Translate Page",
             "Copy Clean Link",
@@ -3545,13 +3682,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                     }
                     2 -> {
                         if (activeHost != null) {
-                            val enabled = app.repository.toggleDarkModeSite(activeUrl)
-                            app.adblockManager.updateDarkModeHosts(app.repository.darkModeSites.value)
-                            Toast.makeText(
-                                this,
-                                if (enabled) "Dark mode enabled for $activeHost" else "Dark mode disabled for $activeHost",
-                                Toast.LENGTH_SHORT
-                            ).show()
+                            showSiteDarkModeDialog(activeUrl)
                         } else {
                             Toast.makeText(this, "Open a web page first", Toast.LENGTH_SHORT).show()
                         }
@@ -3604,7 +3735,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         val sBinding = DialogSettingsBinding.inflate(layoutInflater)
         fun refreshLabels() {
             val st = app.adblockManager.status.value
-            sBinding.switchSettingGlobalDark.isChecked = st.globalForceDarkMode
+            sBinding.btnSettingDarkMode.text = "Smart Dark Mode  ·  ${st.globalDarkModePolicy.label}"
             sBinding.switchSettingBottomNav.isChecked = app.repository.bottomNavigationForced
             sBinding.switchSettingBookmarksBar.isChecked = app.repository.showBookmarksBar
             sBinding.switchSettingPrivateLock.isChecked = st.privateLockEnabled
@@ -3639,13 +3770,26 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             .show()
         ResponsiveDialog.apply(dialog)
 
-        sBinding.switchSettingGlobalDark.setOnCheckedChangeListener { _, isChecked ->
-            app.adblockManager.setGlobalForceDarkMode(isChecked)
-            Toast.makeText(
-                this,
-                if (isChecked) "Force Dark Mode enabled for all light sites" else "Switched back to per-site Dark Mode",
-                Toast.LENGTH_SHORT
-            ).show()
+        sBinding.btnSettingDarkMode.setOnClickListener {
+            val policies = GlobalDarkModePolicy.entries
+            val labels = arrayOf(
+                "Auto (Follow Phone Theme)",
+                "Always On (All Light Sites)",
+                "Off (Manual Per-Site Only)"
+            )
+            val currentIdx = policies.indexOf(app.adblockManager.status.value.globalDarkModePolicy)
+                .coerceAtLeast(0)
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Smart Dark Mode")
+                .setSingleChoiceItems(labels, currentIdx) { dlg, which ->
+                    val chosen = policies[which]
+                    app.adblockManager.setGlobalDarkModePolicy(chosen)
+                    refreshLabels()
+                    updateDarkModeToggleButton(tabManager.activeTab()?.url.orEmpty())
+                    dlg.dismiss()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
         }
         sBinding.switchSettingBottomNav.setOnCheckedChangeListener { _, isChecked ->
             app.repository.bottomNavigationForced = isChecked

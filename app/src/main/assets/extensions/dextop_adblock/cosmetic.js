@@ -5,85 +5,6 @@
   const SELECTION_STYLE_ID = "dextop-selection-highlight";
   const PERF_CONTAINMENT_STYLE_ID = "dextop-perf-containment";
 
-  const DARK_MODE_STYLE_ID = "dextop-per-site-dark-css";
-  const DARK_NATIVE_CLASS = "dextop-dark-native";
-  const DARK_FILL_BODY_CLASS = "dextop-dark-fill-body";
-  let darkModeActive = false;
-
-  function parseCssLuminance(colorStr) {
-    if (!colorStr || colorStr === "transparent") return null;
-    const m = colorStr.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?/i);
-    if (!m) return null;
-    const a = m[4] !== undefined ? parseFloat(m[4]) : 1;
-    if (a < 0.15) return null;
-    const r = parseFloat(m[1]) / 255;
-    const g = parseFloat(m[2]) / 255;
-    const b = parseFloat(m[3]) / 255;
-    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-  }
-
-  function evaluateDarkModeBackdrop() {
-    if (!darkModeActive || !isTopFrame) return;
-    const root = document.documentElement;
-    const body = document.body;
-    const styleEl = document.getElementById(DARK_MODE_STYLE_ID);
-    if (!root || !styleEl) return;
-    // Temporarily disable our stylesheet (never touches the site's own inline/CSS rules)
-    // to read the real computed background colors accurately.
-    let rootLum = null;
-    let bodyLum = null;
-    styleEl.disabled = true;
-    try {
-      const rootStyle = getComputedStyle(root);
-      const bodyStyle = body ? getComputedStyle(body) : null;
-      rootLum = rootStyle ? parseCssLuminance(rootStyle.backgroundColor) : null;
-      bodyLum = bodyStyle ? parseCssLuminance(bodyStyle.backgroundColor) : null;
-    } catch (e) {
-      return;
-    } finally {
-      styleEl.disabled = false;
-    }
-
-    const effectiveLum = bodyLum !== null ? bodyLum : rootLum;
-    if (effectiveLum !== null && effectiveLum < 0.28) {
-      root.classList.add(DARK_NATIVE_CLASS);
-      root.classList.remove(DARK_FILL_BODY_CLASS);
-    } else {
-      root.classList.remove(DARK_NATIVE_CLASS);
-      // If body is transparent, fill it with #ffffff (inverts cleanly to #141414) to kill blank gaps.
-      if (bodyLum === null) {
-        root.classList.add(DARK_FILL_BODY_CLASS);
-      } else {
-        root.classList.remove(DARK_FILL_BODY_CLASS);
-      }
-    }
-  }
-
-  function applySmartDarkMode(css) {
-    if (!isTopFrame || !css) return;
-    darkModeActive = true;
-    injectStyle(DARK_MODE_STYLE_ID, css);
-    if (document.readyState === "loading") {
-      document.addEventListener("DOMContentLoaded", () => {
-        evaluateDarkModeBackdrop();
-        setTimeout(evaluateDarkModeBackdrop, 350);
-      }, { once: true });
-    } else {
-      evaluateDarkModeBackdrop();
-    }
-  }
-
-  function removeSmartDarkMode() {
-    darkModeActive = false;
-    const existing = document.getElementById(DARK_MODE_STYLE_ID);
-    if (existing) existing.remove();
-    const root = document.documentElement;
-    if (root) {
-      root.classList.remove(DARK_NATIVE_CLASS);
-      root.classList.remove(DARK_FILL_BODY_CLASS);
-    }
-  }
-
   const isTopFrame = (() => {
     try {
       return window === window.top;
@@ -91,19 +12,6 @@
       return false;
     }
   })();
-
-  if (isTopFrame && typeof browser !== "undefined" && browser.runtime && browser.runtime.onMessage) {
-    try {
-      browser.runtime.onMessage.addListener((msg) => {
-        if (!msg || typeof msg !== "object" || msg.type !== "dextopDarkModeToggle") return;
-        if (msg.enabled && msg.css) {
-          applySmartDarkMode(msg.css);
-        } else {
-          removeSmartDarkMode();
-        }
-      });
-    } catch (e) {}
-  }
 
   function isLiveChatPath() {
     const p = (window.location.pathname || "").toLowerCase();
@@ -538,9 +446,6 @@
           if (res.siteCss) {
             injectStyle(ABP_SITE_STYLE_ID, res.siteCss);
           }
-        }
-        if (res && res.darkModeCss && isTopFrame) {
-          applySmartDarkMode(res.darkModeCss);
         }
         // Cosmetic CSS is now in place (or none was needed): reveal in the
         // same task so the first visible paint is already filtered/styled.

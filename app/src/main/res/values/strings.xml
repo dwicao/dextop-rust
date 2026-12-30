@@ -30,6 +30,7 @@
     <string name="profile_menu">Profile options</string>
     <string name="close_tab">Close tab (Ctrl+W)</string>
     <string name="desktop_mode">Toggle Desktop / Mobile site (Ctrl+Shift+M)</string>
+    <string name="dark_mode_toggle">Smart Dark Mode (tap to toggle, hold for options)</string>
     <string name="dex_badge_active">DeX</string>
     <string name="dex_badge_desktop">Desktop</string>
     <string name="dex_badge_mobile">Mobile</string>

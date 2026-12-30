@@ -116,6 +116,28 @@ enum class ObliviousDnsPreset(
     }
 }
 
+enum class GlobalDarkModePolicy(val label: String) {
+    AUTO("Auto (Phone)"),
+    ALWAYS_ON("Always On"),
+    OFF("Off");
+
+    companion object {
+        fun fromStored(raw: String?, legacyForceDark: Boolean = false): GlobalDarkModePolicy =
+            when (raw?.trim()?.uppercase()) {
+                "AUTO" -> AUTO
+                "ALWAYS_ON", "ON" -> ALWAYS_ON
+                "OFF" -> OFF
+                else -> if (legacyForceDark) ALWAYS_ON else AUTO
+            }
+    }
+}
+
+data class SiteDarkStatus(
+    val host: String,
+    val state: String,
+    val detectedTheme: String
+)
+
 data class AdblockStatus(
     val globalEnabled: Boolean = true,
     val cosmeticEnabled: Boolean = true,
@@ -125,7 +147,7 @@ data class AdblockStatus(
     val strictEtpEnabled: Boolean = false,
     val httpsOnlyMode: HttpsOnlyMode = HttpsOnlyMode.PRIVATE_ONLY,
     val privateLockEnabled: Boolean = false,
-    val globalForceDarkMode: Boolean = false,
+    val globalDarkModePolicy: GlobalDarkModePolicy = GlobalDarkModePolicy.AUTO,
     val fingerprintingMode: FingerprintingMode = FingerprintingMode.STANDARD,
     val stealthModeEnabled: Boolean = true,
     val preventLanguageFingerprinting: Boolean = true,
@@ -280,6 +302,7 @@ class AdblockManager(context: Context) {
         private const val KEY_HTTPS_ONLY_MODE = "https_only_mode"
         private const val KEY_PRIVATE_LOCK_ENABLED = "private_lock_enabled"
         private const val KEY_GLOBAL_FORCE_DARK_MODE = "global_force_dark_mode"
+        private const val KEY_GLOBAL_DARK_MODE_POLICY = "global_dark_mode_policy"
         private const val KEY_FINGERPRINTING_MODE = "fingerprinting_mode"
         private const val KEY_STEALTH_MODE = "stealth_mode_enabled"
         private const val KEY_PREVENT_LANG_FP = "prevent_lang_fp"
@@ -602,11 +625,27 @@ class AdblockManager(context: Context) {
     }
 
     @Volatile
-    var darkModeHosts: Set<String> = emptySet()
+    var darkModeOverrides: Map<String, String> = emptyMap()
 
-    fun updateDarkModeHosts(hosts: Set<String>) {
-        if (darkModeHosts != hosts) {
-            darkModeHosts = hosts
+    @Volatile
+    var systemIsDark: Boolean = (
+        appContext.resources.configuration.uiMode and
+            android.content.res.Configuration.UI_MODE_NIGHT_MASK
+        ) == android.content.res.Configuration.UI_MODE_NIGHT_YES
+
+    private val _siteDarkStates = MutableStateFlow<Map<String, SiteDarkStatus>>(emptyMap())
+    val siteDarkStates: StateFlow<Map<String, SiteDarkStatus>> = _siteDarkStates.asStateFlow()
+
+    fun updateDarkModeOverrides(overrides: Map<String, String>) {
+        if (darkModeOverrides != overrides) {
+            darkModeOverrides = overrides.toMap()
+            pushConfigToExtension()
+        }
+    }
+
+    fun updateSystemIsDark(isDark: Boolean) {
+        if (systemIsDark != isDark) {
+            systemIsDark = isDark
             pushConfigToExtension()
         }
     }
@@ -935,7 +974,10 @@ class AdblockManager(context: Context) {
             strictEtpEnabled = prefs.getBoolean(KEY_STRICT_ETP, false),
             httpsOnlyMode = HttpsOnlyMode.fromStored(prefs.getString(KEY_HTTPS_ONLY_MODE, null)),
             privateLockEnabled = prefs.getBoolean(KEY_PRIVATE_LOCK_ENABLED, false),
-            globalForceDarkMode = prefs.getBoolean(KEY_GLOBAL_FORCE_DARK_MODE, false),
+            globalDarkModePolicy = GlobalDarkModePolicy.fromStored(
+                prefs.getString(KEY_GLOBAL_DARK_MODE_POLICY, null),
+                legacyForceDark = prefs.getBoolean(KEY_GLOBAL_FORCE_DARK_MODE, false)
+            ),
             fingerprintingMode = FingerprintingMode.fromStored(prefs.getString(KEY_FINGERPRINTING_MODE, null)),
             stealthModeEnabled = prefs.getBoolean(KEY_STEALTH_MODE, true),
             preventLanguageFingerprinting = prefs.getBoolean(KEY_PREVENT_LANG_FP, true),
@@ -1026,10 +1068,11 @@ class AdblockManager(context: Context) {
             }
         }
 
-        val colorScheme = when (snap.colorSchemeOverride) {
-            ColorSchemeOverride.DARK -> GeckoRuntimeSettings.COLOR_SCHEME_DARK
-            ColorSchemeOverride.LIGHT -> GeckoRuntimeSettings.COLOR_SCHEME_LIGHT
-            ColorSchemeOverride.SYSTEM -> GeckoRuntimeSettings.COLOR_SCHEME_SYSTEM
+        val colorScheme = when {
+            snap.colorSchemeOverride == ColorSchemeOverride.DARK -> GeckoRuntimeSettings.COLOR_SCHEME_DARK
+            snap.colorSchemeOverride == ColorSchemeOverride.LIGHT -> GeckoRuntimeSettings.COLOR_SCHEME_LIGHT
+            snap.globalDarkModePolicy == GlobalDarkModePolicy.ALWAYS_ON -> GeckoRuntimeSettings.COLOR_SCHEME_DARK
+            else -> GeckoRuntimeSettings.COLOR_SCHEME_SYSTEM
         }
         settings.setPreferredColorScheme(colorScheme)
 
@@ -1473,6 +1516,18 @@ class AdblockManager(context: Context) {
                 if (msg.isNotBlank()) {
                     WebDebugLogger.log(cat, msg)
                 }
+            }
+            "darkModeState" -> {
+                val host = AdblockRuleMatcher.normalizeHost(json.optString("host", "")) ?: return
+                val st = json.optString("state", "AUTO_OFF")
+                val detected = json.optString("detectedTheme", "unknown")
+                val prev = _siteDarkStates.value
+                val next = prev.toMutableMap()
+                if (next.size >= 100 && !next.containsKey(host)) {
+                    next.keys.firstOrNull()?.let { next.remove(it) }
+                }
+                next[host] = SiteDarkStatus(host = host, state = st, detectedTheme = detected)
+                _siteDarkStates.value = next
             }
             "ohttpBypass" -> {
                 if (json.optBoolean("isPrivate", false)) return
@@ -1935,9 +1990,13 @@ class AdblockManager(context: Context) {
         _status.value = _status.value.copy(privateLockEnabled = enabled)
     }
 
-    fun setGlobalForceDarkMode(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_GLOBAL_FORCE_DARK_MODE, enabled).apply()
-        _status.value = _status.value.copy(globalForceDarkMode = enabled)
+    fun setGlobalDarkModePolicy(policy: GlobalDarkModePolicy) {
+        prefs.edit()
+            .putString(KEY_GLOBAL_DARK_MODE_POLICY, policy.name)
+            .putBoolean(KEY_GLOBAL_FORCE_DARK_MODE, policy == GlobalDarkModePolicy.ALWAYS_ON)
+            .apply()
+        _status.value = _status.value.copy(globalDarkModePolicy = policy)
+        attachedRuntime?.let { applyRuntimePrivacySettings(it) }
         pushConfigToExtension()
     }
 
@@ -2334,8 +2393,11 @@ class AdblockManager(context: Context) {
             put("allowlistedHosts", JSONArray(snap.allowlistedHosts.toList()))
             put("customBlockedDomains", JSONArray(snap.customBlockedDomains.toList()))
             put("siteDesktopMobileHosts", JSONArray(siteDesktopMobileHosts.toList()))
-            put("darkModeHosts", JSONArray(darkModeHosts.toList()))
-            put("globalForceDarkMode", snap.globalForceDarkMode)
+            put("darkModeOverrides", JSONObject().apply {
+                darkModeOverrides.forEach { (h, mode) -> put(h, mode) }
+            })
+            put("globalDarkMode", snap.globalDarkModePolicy.name)
+            put("systemIsDark", systemIsDark)
         }
         runCatching { port.postMessage(payload) }
     }
