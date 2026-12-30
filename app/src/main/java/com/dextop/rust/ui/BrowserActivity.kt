@@ -574,7 +574,11 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             // First start after an APK update: skip restoring stale serialized zoom/resolution
             // matrices, reset fontSizeFactor to 1.0, re-assert desktop settings, and load the
             // active tab URL cleanly once after layout + global prefs + extension are ready.
-            val activeDesktop = tabManager.activeTab()?.isDesktopMode ?: newTabDesktopMode
+            val healTab = tabManager.activeTab()
+            val healTabId = healTab?.id
+            val healTargetUrl = healTab?.url
+                ?.takeIf { it.isNotBlank() && !it.equals("about:blank", ignoreCase = true) }
+            val activeDesktop = healTab?.isDesktopMode ?: newTabDesktopMode
             WebDebugLogger.log(
                 "DESKTOP_MODE",
                 "update-heal pref=${app.repository.desktopModePreference} isDesktopEnv=$isDesktopEnvNow activeDesktop=$activeDesktop " +
@@ -593,9 +597,17 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                         if (!isFinishing && !isDestroyed) {
                             tabManager.syncGlobalDesktopPrefs(activeDesktop) {
                                 val tab = tabManager.activeTab()
-                                val url = tab?.url?.takeIf { it.isNotBlank() }
-                                if (tab != null && url != null) {
-                                    tab.session.loadUri(url)
+                                if (tab != null && (healTabId == null || tab.id == healTabId)) {
+                                    val url = healTargetUrl
+                                        ?: tab.url.takeIf {
+                                            it.isNotBlank() && !it.equals("about:blank", ignoreCase = true)
+                                        }
+                                    tabManager.clearUpdateHealBlankGuard()
+                                    if (url != null) {
+                                        tab.session.loadUri(url)
+                                    }
+                                } else {
+                                    tabManager.clearUpdateHealBlankGuard()
                                 }
                             }
                         }
@@ -1590,8 +1602,9 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         override fun clearView(recyclerView: RecyclerView, viewHolder: RecyclerView.ViewHolder) {
             super.clearView(recyclerView, viewHolder)
             val orderedIds = adapter.endDragSession()
-            if (orderedIds.size > 1) {
-                tabManager.reorderTabsByIds(orderedIds)
+            val reordered = orderedIds.size > 1 && tabManager.reorderTabsByIds(orderedIds)
+            if (!reordered) {
+                adapter.flushPendingAfterDrag()
             }
             // Stationary long-press released without ever moving: that was a
             // context-menu request, not a reorder.

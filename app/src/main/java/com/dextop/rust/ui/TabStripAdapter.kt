@@ -6,13 +6,11 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import androidx.recyclerview.widget.DiffUtil
-import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import com.dextop.rust.R
 import com.dextop.rust.data.TabGroup
 import com.dextop.rust.databinding.ItemTabBinding
 import com.dextop.rust.tabs.BrowserTab
-import java.util.Collections
 import kotlin.math.roundToInt
 
 class TabStripAdapter(
@@ -20,15 +18,16 @@ class TabStripAdapter(
     private val onCloseTab: (String) -> Unit,
     private val onTabContextMenu: (tabId: String, anchor: View) -> Unit,
     private val onToggleMuteTab: ((String) -> Unit)? = null
-) : ListAdapter<TabStripAdapter.TabUiItem, TabStripAdapter.TabViewHolder>(DIFF_CALLBACK) {
+) : RecyclerView.Adapter<TabStripAdapter.TabViewHolder>() {
 
-    // --- Drag-to-reorder state -------------------------------------------------
-    // While a drag is active the adapter renders a local shadow list that
-    // ItemTouchHelper mutates directly (swap + notifyItemMoved). Incoming
-    // submitList calls (StateFlow emissions from page loads etc.) are buffered
-    // so the AsyncListDiffer cannot fight the drag, then flushed on drop;
-    // TabManager then applies the dropped order as the source of truth.
-    private var dragList: MutableList<TabUiItem>? = null
+    // Single source of truth for both normal diff updates and drag-to-reorder.
+    // Previously ListAdapter kept a separate AsyncListDiffer snapshot while
+    // drags mutated a shadow list via notifyItemMoved; on drop AsyncListDiffer
+    // fired notifyItemMoved a second time against the stale snapshot, snapping
+    // the dragged tab straight back to its original position.
+    private val items: MutableList<TabUiItem> = mutableListOf()
+    val currentList: List<TabUiItem> get() = items
+
     private var pendingSubmitDuringDrag: List<TabUiItem>? = null
     private var pendingCommitCallbackDuringDrag: Runnable? = null
 
@@ -77,42 +76,51 @@ class TabStripAdapter(
         return if (!hadSwap) candidate else null
     }
 
-    private fun itemAt(position: Int): TabUiItem? =
-        dragList?.getOrNull(position) ?: runCatching { getItem(position) }.getOrNull()
+    private fun itemAt(position: Int): TabUiItem? = items.getOrNull(position)
 
-    override fun getItemCount(): Int = dragList?.size ?: super.getItemCount()
+    override fun getItemCount(): Int = items.size
 
-    override fun submitList(list: List<TabUiItem>?) {
-        if (dragList != null) {
-            pendingSubmitDuringDrag = list
-            return
-        }
-        super.submitList(list)
+    fun submitList(list: List<TabUiItem>?) {
+        submitList(list, null)
     }
 
-    override fun submitList(list: List<TabUiItem>?, commitCallback: Runnable?) {
-        if (dragList != null) {
+    fun submitList(list: List<TabUiItem>?, commitCallback: Runnable?) {
+        if (isDragging) {
             pendingSubmitDuringDrag = list
             pendingCommitCallbackDuringDrag = commitCallback
             return
         }
-        super.submitList(list, commitCallback)
+        applyListWithDiff(list.orEmpty(), commitCallback)
+    }
+
+    private fun applyListWithDiff(next: List<TabUiItem>, commitCallback: Runnable?) {
+        val oldSnapshot = items.toList()
+        val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+            override fun getOldListSize(): Int = oldSnapshot.size
+            override fun getNewListSize(): Int = next.size
+            override fun areItemsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean =
+                DIFF_CALLBACK.areItemsTheSame(oldSnapshot[oldItemPosition], next[newItemPosition])
+            override fun areContentsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean =
+                DIFF_CALLBACK.areContentsTheSame(oldSnapshot[oldItemPosition], next[newItemPosition])
+        }, true)
+        items.clear()
+        items.addAll(next)
+        diff.dispatchUpdatesTo(this)
+        commitCallback?.run()
     }
 
     fun beginDragSession() {
-        if (dragList == null) {
-            dragList = currentList.toMutableList()
-        }
         dragHadSwap = false
         isDragging = true
     }
 
     fun swapDuringDrag(fromPosition: Int, toPosition: Int): Boolean {
-        val list = dragList ?: return false
-        if (fromPosition !in list.indices || toPosition !in list.indices || fromPosition == toPosition) {
+        if (fromPosition !in items.indices || toPosition !in items.indices || fromPosition == toPosition) {
             return false
         }
-        Collections.swap(list, fromPosition, toPosition)
+        // Shift (removeAt + add) so backing order matches notifyItemMoved even when |from - to| > 1.
+        val moved = items.removeAt(fromPosition)
+        items.add(toPosition, moved)
         dragHadSwap = true
         notifyItemMoved(fromPosition, toPosition)
         return true
@@ -120,17 +128,24 @@ class TabStripAdapter(
 
     /** Ends the drag session and returns the dropped tab-id order. */
     fun endDragSession(): List<String> {
-        val ids = dragList?.map { it.id }.orEmpty()
-        val pending = pendingSubmitDuringDrag
-        val pendingCallback = pendingCommitCallbackDuringDrag
-        dragList = null
-        pendingSubmitDuringDrag = null
-        pendingCommitCallbackDuringDrag = null
+        val ids = items.map { it.id }
+        val hadSwap = dragHadSwap
         isDragging = false
-        if (pending != null) {
-            super.submitList(pending, pendingCallback)
+        if (!hadSwap) {
+            flushPendingAfterDrag()
         }
         return ids
+    }
+
+    /** Applies any list buffered during a drag when no TabManager reorder emission follows. */
+    fun flushPendingAfterDrag() {
+        val pending = pendingSubmitDuringDrag
+        val pendingCallback = pendingCommitCallbackDuringDrag
+        pendingSubmitDuringDrag = null
+        pendingCommitCallbackDuringDrag = null
+        if (pending != null) {
+            applyListWithDiff(pending, pendingCallback)
+        }
     }
 
     data class TabUiItem(

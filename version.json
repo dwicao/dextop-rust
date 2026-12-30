@@ -1,11 +1,11 @@
 {
-  "versionName": "1.23.3",
-  "versionCode": 49,
-  "tag": "v1.23.3",
+  "versionName": "1.23.4",
+  "versionCode": 50,
+  "tag": "v1.23.4",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.23.3/DextopRust-v1.23.3-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.23.3/DextopRust-v1.23.3-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.23.3/DextopRust-v1.23.3-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.23.3 — Fix SponsorBlock seek-bar markers shrinking on YouTube playback. Anchored #dextop-sb-previewbar directly on the full-width .ytp-progress-bar (instead of .ytp-progress-list, which sits inside per-chapter containers and gets shrunk/rebuilt when YouTube initializes playback), vertically centered a crisp 5px strip on padded hit-target containers, added min-height:3px / min-width:3px safeguards, verified parentNode ownership on every sweep, and refreshed markers on loadeddata, play, playing, and seeked events (AdShield 1.0.85). Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.23.4/DextopRust-v1.23.4-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.23.4/DextopRust-v1.23.4-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.23.4/DextopRust-v1.23.4-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.23.4 — Fix post-update about:blank tab URL overwrite & hold+drag tab reorder snap-back. (1) Guarded TabManager.onLocationChange against GeckoView's initial about:blank event during APK update-heal (when session.open runs before healLoad) and captured the saved active tab URL synchronously in BrowserActivity before any async callback can overwrite it. (2) Replaced TabStripAdapter's ListAdapter/shadow-dragList split with a single-source-of-truth RecyclerView.Adapter + DiffUtil, switched drag moves from swap to removeAt+add (matching notifyItemMoved for multi-slot moves), and only flushed buffered drag emissions when no TabManager reorder occurred so dragged tabs stay where dropped. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-30"
 }

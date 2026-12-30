@@ -517,6 +517,13 @@ class TabManager(
         }
     }
 
+    @Volatile
+    private var suppressBlankLocationTabId: String? = null
+
+    fun clearUpdateHealBlankGuard() {
+        suppressBlankLocationTabId = null
+    }
+
     fun restoreSavedTabs(
         isDesktopEnv: Boolean = false,
         skipActiveStateRestore: Boolean = false
@@ -575,6 +582,14 @@ class TabManager(
                 // first HTTP request after force-close/update carries the right UA!
                 syncGlobalDesktopPrefs(effectiveDesktop)
                 applyDesktopSettings(session, effectiveDesktop)
+                if (skipActiveStateRestore && record.url.isNotBlank() &&
+                    !record.url.equals("about:blank", ignoreCase = true)
+                ) {
+                    // Opening a session without loading its URI causes GeckoView to emit an
+                    // initial onLocationChange("about:blank"); guard the tab's saved URL until
+                    // update-heal dispatches the real load.
+                    suppressBlankLocationTabId = tab.id
+                }
                 session.open(runtime)
                 if (!skipActiveStateRestore) {
                     if (parsedState != null) {
@@ -2251,6 +2266,12 @@ class TabManager(
                 // load is an about:blank / JS-driven navigation.
                 selectPendingPopupTab(tabId)
                 val cleanUrl = url.orEmpty()
+                if (tabId == suppressBlankLocationTabId) {
+                    if (cleanUrl.isBlank() || cleanUrl.equals("about:blank", ignoreCase = true)) {
+                        return
+                    }
+                    suppressBlankLocationTabId = null
+                }
                 session.settings.useTrackingProtection = adblockManager.isProtectedForUrl(cleanUrl)
                 val tabSnapshot = findTab(tabId)
                 val isPriv = tabSnapshot?.isPrivate == true
