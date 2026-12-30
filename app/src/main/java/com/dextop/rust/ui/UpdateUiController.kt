@@ -137,7 +137,7 @@ class UpdateUiController(
             )
         }
 
-        dialog = MaterialAlertDialogBuilder(themeCtx)
+        dialog = MaterialAlertDialogBuilder(activity)
             .setTitle("GeckoEngine & Browser Updater")
             .setView(updBinding.root)
             .setPositiveButton("Close", null)
@@ -163,7 +163,7 @@ class UpdateUiController(
                 append("A new Dextop APK release is available.")
             }
         }
-        val dlg = MaterialAlertDialogBuilder(activity.themeContext())
+        val dlg = MaterialAlertDialogBuilder(activity)
             .setTitle("Update Available (${info.tag})")
             .setMessage(message)
             .setNegativeButton("Later", null)

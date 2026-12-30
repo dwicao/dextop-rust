@@ -110,7 +110,7 @@ function updateNativeDarkCache(rawHost, isDark, isPrivate) {
 }
 
 const DARK_PREPAINT_CSS =
-  "html:not(.dextop-dm-off),html:not(.dextop-dm-off) body{background-color:#14171d;color:#e6e8ec;}";
+  ":where(html:not(.dextop-dm-off)),:where(html:not(.dextop-dm-off) body){background-color:#14171d;color:#e6e8ec;}";
 let darkPrepaintHandle = null;
 let darkPrepaintSyncQueue = Promise.resolve();
 let lastDarkPrepaintSignature = "";
@@ -217,12 +217,14 @@ function syncDarkModePrepaintScript() {
       if (sig === lastDarkPrepaintSignature) return;
       lastDarkPrepaintSignature = sig;
 
-      const prev = darkPrepaintHandle;
-      darkPrepaintHandle = null;
-      if (prev) {
+      if (darkPrepaintHandle) {
         try {
-          await prev.unregister();
-        } catch (e) {}
+          await darkPrepaintHandle.unregister();
+          darkPrepaintHandle = null;
+        } catch (e) {
+          lastDarkPrepaintSignature = "";
+          return;
+        }
       }
 
       if (matches.length === 0) return;

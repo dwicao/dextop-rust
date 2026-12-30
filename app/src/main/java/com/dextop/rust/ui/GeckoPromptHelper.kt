@@ -392,7 +392,7 @@ class GeckoPromptHelper(
                 } else {
                     null
                 }
-                MaterialAlertDialogBuilder(dialogContext())
+                MaterialAlertDialogBuilder(activity)
                     .setTitle(prompt.title ?: "Page Alert")
                     .setMessage(prompt.message.orEmpty())
                     .apply { if (container != null) setView(container) }
@@ -433,7 +433,7 @@ class GeckoPromptHelper(
                 } else {
                     null
                 }
-                MaterialAlertDialogBuilder(dialogContext())
+                MaterialAlertDialogBuilder(activity)
                     .setTitle(prompt.title ?: "Confirm")
                     .setMessage(prompt.message.orEmpty())
                     .apply { if (container != null) setView(container) }
@@ -479,7 +479,7 @@ class GeckoPromptHelper(
                         addView(cb)
                     }
                 }
-                MaterialAlertDialogBuilder(dialogContext())
+                MaterialAlertDialogBuilder(activity)
                     .setTitle(prompt.title ?: "Prompt")
                     .setMessage(prompt.message.orEmpty())
                     .setView(container)
@@ -526,7 +526,7 @@ class GeckoPromptHelper(
                     }
                     addView(passField)
                 }
-                MaterialAlertDialogBuilder(dialogContext())
+                MaterialAlertDialogBuilder(activity)
                     .setTitle(prompt.title ?: "Authentication Required")
                     .setMessage(prompt.message.orEmpty())
                     .setView(container)
@@ -609,7 +609,7 @@ class GeckoPromptHelper(
                             }
                         }
                     }
-                    MaterialAlertDialogBuilder(themeCtx)
+                    MaterialAlertDialogBuilder(activity)
                         .setTitle(prompt.title ?: "Select options")
                         .setView(listView)
                         .setPositiveButton("OK") { _, _ ->
@@ -649,7 +649,7 @@ class GeckoPromptHelper(
                             return v
                         }
                     }
-                    val dlg = MaterialAlertDialogBuilder(themeCtx)
+                    val dlg = MaterialAlertDialogBuilder(activity)
                         .setTitle(prompt.title ?: "Select")
                         .setSingleChoiceItems(adapter, selectedIdx) { dialog, which ->
                             val entry = flattened.getOrNull(which) ?: return@setSingleChoiceItems
@@ -675,7 +675,7 @@ class GeckoPromptHelper(
                     res.complete(prompt.confirm(AllowOrDeny.ALLOW))
                     return res
                 }
-                MaterialAlertDialogBuilder(dialogContext())
+                MaterialAlertDialogBuilder(activity)
                     .setTitle("Leave site?")
                     .setMessage("Changes you made may not be saved.")
                     .setPositiveButton("Leave") { _, _ -> res.complete(prompt.confirm(AllowOrDeny.ALLOW)) }
@@ -697,7 +697,7 @@ class GeckoPromptHelper(
                 val targetHost = prompt.targetUri?.let { raw ->
                     runCatching { Uri.parse(raw).host }.getOrNull()
                 }?.takeIf { it.isNotBlank() } ?: prompt.targetUri.orEmpty()
-                MaterialAlertDialogBuilder(dialogContext())
+                MaterialAlertDialogBuilder(activity)
                     .setTitle("Popup Blocked")
                     .setMessage("Allow this site to open popup window:\n$targetHost")
                     .setPositiveButton("Allow") { _, _ -> res.complete(prompt.confirm(AllowOrDeny.ALLOW)) }
@@ -1392,7 +1392,7 @@ class GeckoPromptHelper(
         var handingOff = false
         val labels = options.map { it.first }.toTypedArray()
         suppressPip()
-        val dialog = MaterialAlertDialogBuilder(dialogContext())
+        val dialog = MaterialAlertDialogBuilder(activity)
             .setTitle(if (plan.isMultiple) "Upload files" else "Upload file")
             .setItems(labels) { _, which ->
                 handingOff = true
@@ -1630,7 +1630,7 @@ class GeckoPromptHelper(
             }
         }
 
-        val built = MaterialAlertDialogBuilder(dialogContext())
+        val built = MaterialAlertDialogBuilder(activity)
             .setTitle(if (multiple) "Choose files" else "Choose a file")
             .setView(container)
             .setNegativeButton("Cancel") { _, _ -> completeWith(emptyList()) }
@@ -1731,7 +1731,7 @@ class GeckoPromptHelper(
                     }
                 }
                 val hostLabel = runCatching { Uri.parse(uri).host }.getOrNull().orEmpty().ifBlank { uri }
-                MaterialAlertDialogBuilder(dialogContext())
+                MaterialAlertDialogBuilder(activity)
                     .setTitle("Camera / Microphone Access")
                     .setMessage("$hostLabel wants to $requestText.")
                     .apply { if (container != null) setView(container) }
@@ -1840,7 +1840,7 @@ class GeckoPromptHelper(
                     }
                 }
                 val hostLabel = runCatching { Uri.parse(perm.uri).host }.getOrNull().orEmpty().ifBlank { perm.uri }
-                MaterialAlertDialogBuilder(dialogContext())
+                MaterialAlertDialogBuilder(activity)
                     .setTitle("Site Permission")
                     .setMessage("$hostLabel wants to $label.")
                     .apply { if (container != null) setView(container) }

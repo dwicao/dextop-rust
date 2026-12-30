@@ -36,7 +36,7 @@ class DexUiController(
             }
         }.toTypedArray()
         val currentIdx = prefEntries.indexOf(app.repository.desktopModePreference)
-        MaterialAlertDialogBuilder(activity.themeContext())
+        MaterialAlertDialogBuilder(activity)
             .setTitle("DeX & Viewport Mode")
             .setSingleChoiceItems(options, currentIdx) { dialog, which ->
                 val chosen = prefEntries[which]

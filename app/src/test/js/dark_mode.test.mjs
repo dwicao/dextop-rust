@@ -25,7 +25,8 @@ function createDarkModeHarness({
   throwOnQuery = false,
   prefersDark = null,
   inlineNodes = null,
-  bodyStyle = null
+  bodyStyle = null,
+  sendMessage = null
 } = {}) {
   const classes = new Set();
   const styles = new Map();
@@ -161,6 +162,7 @@ function createDarkModeHarness({
         sendMessage: (msg) => {
           sendMessageCalled = true;
           sentMessages.push(msg);
+          if (typeof sendMessage === "function") return sendMessage(msg);
           if (msg.type === "getDarkModeConfig" && cfg) {
             return Promise.resolve(cfg);
           }
@@ -389,4 +391,34 @@ test("tightened luminance threshold does not treat #888888 mid-gray as NATIVE_DA
   const restored = h.bodyEl.getAttribute("style");
   assert.ok(restored.includes("display:none"), "restoreInlineStyles must preserve unrelated JS style mutations");
   assert.ok(restored.includes("#ffffff"), "restoreInlineStyles must restore original background");
+});
+
+test("restoreInlineStyles reverts JS-normalized rgb() color back to original hex on OFF", async () => {
+  const h = createDarkModeHarness({
+    readyState: "complete",
+    body: "create",
+    bodyStyle: "background:#ffffff;color:#111111;",
+    computedBg: "rgb(255, 255, 255)",
+    computedFg: "rgb(17, 17, 17)",
+    cfg: { globalPolicy: "ALWAYS_ON", systemIsDark: true, siteOverride: "AUTO", cachedNativeDark: false }
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.classes.has("dextop-dm"), true);
+
+  // Page JS re-serializes #151515 as rgb(21, 21, 21) and appends display:block.
+  h.bodyEl.setAttribute("style", "background: rgb(21, 21, 21); color: rgb(213, 213, 213); display: block");
+  h.runtimeOnMessage({ type: "dextopDarkModeConfig", globalPolicy: "OFF", systemIsDark: false, siteOverride: "OFF" });
+  const restored = h.bodyEl.getAttribute("style");
+  assert.ok(restored.includes("#ffffff"), `expected #ffffff restored, got: ${restored}`);
+  assert.ok(restored.includes("display: block") || restored.includes("display:block"), "must preserve unrelated JS edits");
+});
+
+test("bootstrap getDarkModeConfig rejection adds dextop-dm-off so prepaint cannot strand page dark", async () => {
+  const h = createDarkModeHarness({
+    readyState: "loading",
+    sendMessage: () => Promise.reject(new Error("bridge unavailable"))
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.classes.has("dextop-dm"), false);
+  assert.equal(h.classes.has("dextop-dm-off"), true);
 });

@@ -159,7 +159,7 @@ class ProfileUiController(
 
         refreshManagerUi()
 
-        dialogRef = MaterialAlertDialogBuilder(activity.themeContext())
+        dialogRef = MaterialAlertDialogBuilder(activity)
             .setTitle("Stealth Profiles & Proxies")
             .setView(binding.root)
             .setPositiveButton("Done", null)
@@ -336,7 +336,7 @@ class ProfileUiController(
 
         binding.btnProfileColor.setOnClickListener {
             val colors = ProfileColorTag.entries
-            MaterialAlertDialogBuilder(activity.themeContext())
+            MaterialAlertDialogBuilder(activity)
                 .setTitle("Profile Color Tag")
                 .setSingleChoiceItems(colors.map { it.label }.toTypedArray(), colors.indexOf(draft.colorTag).coerceAtLeast(0)) { dlg, which ->
                     draft = draft.copy(colorTag = colors[which])
@@ -376,7 +376,7 @@ class ProfileUiController(
 
         binding.btnProxyType.setOnClickListener {
             val types = ProxyType.entries
-            MaterialAlertDialogBuilder(activity.themeContext())
+            MaterialAlertDialogBuilder(activity)
                 .setTitle("Select Proxy Protocol")
                 .setSingleChoiceItems(types.map { it.label }.toTypedArray(), types.indexOf(draft.proxy.type).coerceAtLeast(0)) { dlg, which ->
                     val nextProxy = readProxyFieldsIntoDraft().copy(type = types[which])
@@ -461,7 +461,7 @@ class ProfileUiController(
 
         binding.btnEditorOsPreset.setOnClickListener {
             val presets = IdentityProfilePreset.entries
-            MaterialAlertDialogBuilder(activity.themeContext())
+            MaterialAlertDialogBuilder(activity)
                 .setTitle("OS / Browser Identity Preset")
                 .setSingleChoiceItems(presets.map { it.label }.toTypedArray(), presets.indexOf(draft.identityPreset).coerceAtLeast(0)) { dlg, which ->
                     val nextOs = presets[which]
@@ -476,7 +476,7 @@ class ProfileUiController(
         binding.btnEditorGpu.setOnClickListener {
             val gpus = DesktopGpuCatalog.optionsForPreset(draft.identityPreset)
             val currentIdx = gpus.indexOfFirst { it.renderer == draft.webglRendererOverride }.coerceAtLeast(0)
-            MaterialAlertDialogBuilder(activity.themeContext())
+            MaterialAlertDialogBuilder(activity)
                 .setTitle("Select OS-Matched WebGL GPU")
                 .setSingleChoiceItems(gpus.map { "${it.shortLabel}\n${it.renderer}" }.toTypedArray(), currentIdx) { dlg, which ->
                     draft = draft.copy(spoofWebGlEnabled = true, webglRendererOverride = gpus[which].renderer)
@@ -489,7 +489,7 @@ class ProfileUiController(
         binding.btnEditorCores.setOnClickListener {
             val opts = DesktopGpuCatalog.CPU_CORE_OPTIONS
             val curIdx = opts.indexOf(draft.effectiveHardwareConcurrency).coerceAtLeast(2)
-            MaterialAlertDialogBuilder(activity.themeContext())
+            MaterialAlertDialogBuilder(activity)
                 .setTitle("Hardware Concurrency (CPU Cores)")
                 .setSingleChoiceItems(opts.map { "$it logical cores" }.toTypedArray(), curIdx) { dlg, which ->
                     draft = draft.copy(spoofDeviceSpecsEnabled = true, hardwareConcurrencyOverride = opts[which])
@@ -501,7 +501,7 @@ class ProfileUiController(
 
         binding.btnEditorScreen.setOnClickListener {
             val presets = ScreenProfilePreset.entries
-            MaterialAlertDialogBuilder(activity.themeContext())
+            MaterialAlertDialogBuilder(activity)
                 .setTitle("Native Screen Resolution")
                 .setSingleChoiceItems(presets.map { it.label }.toTypedArray(), presets.indexOf(draft.screenPreset).coerceAtLeast(0)) { dlg, which ->
                     draft = draft.copy(screenPreset = presets[which])
@@ -514,7 +514,7 @@ class ProfileUiController(
         binding.btnEditorTimezone.setOnClickListener {
             val zones = FingerprintProfileEngine.COMMON_TIMEZONES
             val curIdx = zones.indexOfFirst { it.first.equals(draft.timezoneOverride, ignoreCase = true) }.coerceAtLeast(0)
-            MaterialAlertDialogBuilder(activity.themeContext())
+            MaterialAlertDialogBuilder(activity)
                 .setTitle("Profile Timezone (Native C++ TZ)")
                 .setSingleChoiceItems(zones.map { it.second }.toTypedArray(), curIdx) { dlg, which ->
                     draft = draft.copy(timezoneOverride = zones[which].first)
@@ -528,7 +528,7 @@ class ProfileUiController(
                         setText(draft.timezoneOverride)
                         setSingleLine(true)
                     }
-                    MaterialAlertDialogBuilder(activity.themeContext())
+                    MaterialAlertDialogBuilder(activity)
                         .setTitle("Custom IANA Timezone")
                         .setView(input)
                         .setPositiveButton("Apply") { _, _ ->
@@ -549,7 +549,7 @@ class ProfileUiController(
         binding.btnEditorLocale.setOnClickListener {
             val locales = FingerprintProfileEngine.COMMON_LOCALES
             val curIdx = locales.indexOfFirst { it.first.equals(draft.localeOverride, ignoreCase = true) }.coerceAtLeast(0)
-            MaterialAlertDialogBuilder(activity.themeContext())
+            MaterialAlertDialogBuilder(activity)
                 .setTitle("Profile Locale & Accept-Language")
                 .setSingleChoiceItems(locales.map { it.second }.toTypedArray(), curIdx) { dlg, which ->
                     draft = draft.copy(localeOverride = locales[which].first)
@@ -563,7 +563,7 @@ class ProfileUiController(
                         setText(draft.localeOverride)
                         setSingleLine(true)
                     }
-                    MaterialAlertDialogBuilder(activity.themeContext())
+                    MaterialAlertDialogBuilder(activity)
                         .setTitle("Custom Locale Tag")
                         .setView(input)
                         .setPositiveButton("Apply") { _, _ ->
@@ -583,7 +583,7 @@ class ProfileUiController(
 
         binding.btnEditorFpTier.setOnClickListener {
             val tiers = FingerprintingMode.entries
-            MaterialAlertDialogBuilder(activity.themeContext())
+            MaterialAlertDialogBuilder(activity)
                 .setTitle("Fingerprint Protection Tier")
                 .setSingleChoiceItems(tiers.map { it.label }.toTypedArray(), tiers.indexOf(draft.fingerprintingMode).coerceAtLeast(0)) { dlg, which ->
                     draft = draft.copy(fingerprintingMode = tiers[which])
@@ -595,7 +595,7 @@ class ProfileUiController(
 
         binding.btnEditorWebRtc.setOnClickListener {
             val policies = WebRtcPolicy.entries
-            MaterialAlertDialogBuilder(activity.themeContext())
+            MaterialAlertDialogBuilder(activity)
                 .setTitle("WebRTC IP Leak Policy")
                 .setSingleChoiceItems(policies.map { it.label }.toTypedArray(), policies.indexOf(draft.webRtcPolicy).coerceAtLeast(0)) { dlg, which ->
                     draft = draft.copy(webRtcPolicy = policies[which])
@@ -607,7 +607,7 @@ class ProfileUiController(
 
         binding.btnEditorColorScheme.setOnClickListener {
             val schemes = ColorSchemeOverride.entries
-            MaterialAlertDialogBuilder(activity.themeContext())
+            MaterialAlertDialogBuilder(activity)
                 .setTitle("Color Scheme Override")
                 .setSingleChoiceItems(schemes.map { it.label }.toTypedArray(), schemes.indexOf(draft.colorSchemeOverride).coerceAtLeast(0)) { dlg, which ->
                     draft = draft.copy(colorSchemeOverride = schemes[which])
@@ -638,7 +638,7 @@ class ProfileUiController(
                 }
                 setSingleLine(true)
             }
-            MaterialAlertDialogBuilder(activity.themeContext())
+            MaterialAlertDialogBuilder(activity)
                 .setTitle("Custom Native Geolocation")
                 .setView(input)
                 .setPositiveButton("Apply") { _, _ ->
@@ -687,7 +687,7 @@ class ProfileUiController(
         }
 
         val dialogTitle = if (isNew) "New Stealth Profile" else "Edit Profile · ${draft.name}"
-        val builder = MaterialAlertDialogBuilder(activity.themeContext())
+        val builder = MaterialAlertDialogBuilder(activity)
             .setTitle(dialogTitle)
             .setView(binding.root)
             .setNegativeButton("Cancel", null)
@@ -803,14 +803,14 @@ class ProfileUiController(
             val authFlag = if (item.proxy.hasAuth) " [auth]" else ""
             "${item.displayTitle()}$authFlag\n${item.proxy.host}:${item.proxy.port}"
         }.toTypedArray()
-        MaterialAlertDialogBuilder(activity.themeContext())
+        MaterialAlertDialogBuilder(activity)
             .setTitle("Saved Proxy Pool (${pool.size})")
             .setItems(labels) { _, which ->
                 onPicked(pool[which])
             }
             .setNeutralButton("Manage / Delete") { _, _ ->
                 val selected = BooleanArray(pool.size)
-                MaterialAlertDialogBuilder(activity.themeContext())
+                MaterialAlertDialogBuilder(activity)
                     .setTitle("Remove Saved Proxies")
                     .setMultiChoiceItems(labels, selected) { _, idx, isChecked ->
                         selected[idx] = isChecked
@@ -847,7 +847,7 @@ class ProfileUiController(
             text = "Default Protocol (when no scheme): ${defaultType.shortLabel}"
             setOnClickListener {
                 val choices = arrayOf(ProxyType.SOCKS5, ProxyType.HTTP, ProxyType.HTTPS, ProxyType.SOCKS4A)
-                MaterialAlertDialogBuilder(activity.themeContext())
+                MaterialAlertDialogBuilder(activity)
                     .setTitle("Default Protocol")
                     .setSingleChoiceItems(choices.map { it.label }.toTypedArray(), choices.indexOf(defaultType).coerceAtLeast(0)) { dlg, w ->
                         defaultType = choices[w]
@@ -871,7 +871,7 @@ class ProfileUiController(
         container.addView(cbCreateProfiles)
         container.addView(input)
 
-        MaterialAlertDialogBuilder(activity.themeContext())
+        MaterialAlertDialogBuilder(activity)
             .setTitle("Bulk Import Proxies")
             .setView(container)
             .setNegativeButton("Cancel", null)
@@ -913,7 +913,7 @@ class ProfileUiController(
                 maxLines = 12
                 textSize = 11f
             }
-            MaterialAlertDialogBuilder(activity.themeContext())
+            MaterialAlertDialogBuilder(activity)
                 .setTitle("Export Profile · ${profile.name}")
                 .setView(preview)
                 .setPositiveButton("Copy JSON") { _, _ ->
@@ -941,7 +941,7 @@ class ProfileUiController(
             maxLines = 12
             textSize = 11.5f
         }
-        MaterialAlertDialogBuilder(activity.themeContext())
+        MaterialAlertDialogBuilder(activity)
             .setTitle("Import Profile Bundle")
             .setView(input)
             .setNegativeButton("Cancel", null)
@@ -959,7 +959,7 @@ class ProfileUiController(
                 Toast.makeText(activity, "Imported profile: ${created.name}", Toast.LENGTH_SHORT).show()
                 val hasCookies = bundle.cookiesJson.trim().let { it.startsWith("[") && it.length > 4 }
                 if (hasCookies) {
-                    MaterialAlertDialogBuilder(activity.themeContext())
+                    MaterialAlertDialogBuilder(activity)
                         .setTitle("Launch & Restore Cookies?")
                         .setMessage("This profile bundle contains cookies. Switch to ${created.name} now to import them into its isolated storage?")
                         .setNegativeButton("Later", null)
@@ -1009,7 +1009,7 @@ class ProfileUiController(
                 maxLines = 12
                 textSize = 11f
             }
-            MaterialAlertDialogBuilder(activity.themeContext())
+            MaterialAlertDialogBuilder(activity)
                 .setTitle("Exported $count Cookies (${profile.name})")
                 .setView(preview)
                 .setPositiveButton("Copy JSON") { _, _ ->
@@ -1029,7 +1029,7 @@ class ProfileUiController(
             maxLines = 12
             textSize = 11.5f
         }
-        MaterialAlertDialogBuilder(activity.themeContext())
+        MaterialAlertDialogBuilder(activity)
             .setTitle("Import Cookies into ${profile.name}")
             .setView(input)
             .setPositiveButton("Import") { _, _ ->
@@ -1060,7 +1060,7 @@ class ProfileUiController(
     }
 
     private fun confirmWipeStorage(profile: BrowserProfile, isActive: Boolean) {
-        MaterialAlertDialogBuilder(activity.themeContext())
+        MaterialAlertDialogBuilder(activity)
             .setTitle("Wipe Storage for ${profile.name}?")
             .setMessage("Clears all cookies, localStorage, IndexedDB, and cache isolated to this profile. Other profiles are untouched.")
             .setPositiveButton("Wipe Storage") { _, _ ->
@@ -1087,7 +1087,7 @@ class ProfileUiController(
         onChanged: () -> Unit,
         dismissParent: () -> Unit
     ) {
-        MaterialAlertDialogBuilder(activity.themeContext())
+        MaterialAlertDialogBuilder(activity)
             .setTitle("Delete ${profile.name}?")
             .setMessage("Permanently removes this profile, its proxy configuration, saved tabs, bookmarks, history, and isolated Gecko cookies/storage.")
             .setPositiveButton("Delete") { _, _ ->

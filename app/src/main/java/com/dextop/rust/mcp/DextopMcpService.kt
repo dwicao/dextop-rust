@@ -14,7 +14,9 @@ import android.os.Looper
 import androidx.core.app.NotificationCompat
 import com.dextop.rust.DextopApp
 import com.dextop.rust.R
+import com.dextop.rust.crash.CrashLogger
 import com.dextop.rust.crash.WebDebugLogger
+import com.dextop.rust.media.FgsStartCoordinator
 import com.dextop.rust.ui.BrowserActivity
 
 /**
@@ -27,21 +29,30 @@ class DextopMcpService : Service() {
         private const val CHANNEL_ID = "dextop_mcp_server"
         private const val NOTIF_ID = 4401
 
+        internal val fgsCoordinator = FgsStartCoordinator()
+
         fun syncServiceState(context: Context, state: McpServerState) {
             val appCtx = context.applicationContext
             if (state.enabled && state.keepAliveBackground) {
                 val intent = Intent(appCtx, DextopMcpService::class.java)
-                runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        appCtx.startForegroundService(intent)
-                    } else {
-                        appCtx.startService(intent)
-                    }
-                }.onFailure { err ->
-                    WebDebugLogger.log("MCP", "Foreground service start blocked: ${err.message}")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    fgsCoordinator.markForegroundStartRequested()
+                    runCatching { appCtx.startForegroundService(intent) }
+                        .onFailure { err ->
+                            fgsCoordinator.onForegroundStartDispatchFailed()
+                            WebDebugLogger.log("MCP", "Foreground service start blocked: ${err.message}")
+                        }
+                } else {
+                    runCatching { appCtx.startService(intent) }
                 }
             } else {
-                runCatching { appCtx.stopService(Intent(appCtx, DextopMcpService::class.java)) }
+                when (fgsCoordinator.requestStop()) {
+                    FgsStartCoordinator.StopAction.DEFER_STOP -> Unit
+                    FgsStartCoordinator.StopAction.STOP_NOW -> {
+                        runCatching { appCtx.stopService(Intent(appCtx, DextopMcpService::class.java)) }
+                    }
+                    FgsStartCoordinator.StopAction.NONE -> Unit
+                }
             }
         }
     }
@@ -63,9 +74,16 @@ class DextopMcpService : Service() {
                 startForeground(NOTIF_ID, initialNotif)
             }
         }.onFailure { err ->
+            fgsCoordinator.onForegroundStartFailed()
+            CrashLogger.logNonFatal(applicationContext, "DextopMcpStartForeground", err)
             WebDebugLogger.log("MCP", "startForeground failed: ${err.message}")
         }.isSuccess
-        if (!startedFg || !shouldRun) {
+        if (!startedFg) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        val deferredStop = fgsCoordinator.onForegroundStarted()
+        if (deferredStop || !shouldRun) {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -81,6 +99,11 @@ class DextopMcpService : Service() {
             }
         }, "DextopMcpStart").apply { isDaemon = true }.start()
         return START_STICKY
+    }
+
+    override fun onDestroy() {
+        fgsCoordinator.onDestroyed()
+        super.onDestroy()
     }
 
     private fun buildNotification(port: Int?, starting: Boolean): android.app.Notification {

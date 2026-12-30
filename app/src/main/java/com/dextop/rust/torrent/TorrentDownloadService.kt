@@ -16,8 +16,10 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.dextop.rust.DextopApp
 import com.dextop.rust.R
+import com.dextop.rust.crash.CrashLogger
 import com.dextop.rust.crash.WebDebugLogger
 import com.dextop.rust.data.DownloadRangePlanner
+import com.dextop.rust.media.FgsStartCoordinator
 import com.dextop.rust.ui.BrowserActivity
 
 /**
@@ -31,21 +33,30 @@ class TorrentDownloadService : Service() {
         private const val NOTIF_ID = 4402
         private const val WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L
 
+        internal val fgsCoordinator = FgsStartCoordinator()
+
         fun sync(context: Context, anyActive: Boolean) {
             val appCtx = context.applicationContext
             if (anyActive) {
                 val intent = Intent(appCtx, TorrentDownloadService::class.java)
-                runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        appCtx.startForegroundService(intent)
-                    } else {
-                        appCtx.startService(intent)
-                    }
-                }.onFailure { err ->
-                    WebDebugLogger.log("TORRENT", "Foreground service start blocked: ${err.message}")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    fgsCoordinator.markForegroundStartRequested()
+                    runCatching { appCtx.startForegroundService(intent) }
+                        .onFailure { err ->
+                            fgsCoordinator.onForegroundStartDispatchFailed()
+                            WebDebugLogger.log("TORRENT", "Foreground service start blocked: ${err.message}")
+                        }
+                } else {
+                    runCatching { appCtx.startService(intent) }
                 }
             } else {
-                runCatching { appCtx.stopService(Intent(appCtx, TorrentDownloadService::class.java)) }
+                when (fgsCoordinator.requestStop()) {
+                    FgsStartCoordinator.StopAction.DEFER_STOP -> Unit
+                    FgsStartCoordinator.StopAction.STOP_NOW -> {
+                        runCatching { appCtx.stopService(Intent(appCtx, TorrentDownloadService::class.java)) }
+                    }
+                    FgsStartCoordinator.StopAction.NONE -> Unit
+                }
             }
         }
     }
@@ -145,8 +156,16 @@ class TorrentDownloadService : Service() {
             } else {
                 startForeground(NOTIF_ID, notification)
             }
+        }.onFailure { err ->
+            fgsCoordinator.onForegroundStartFailed()
+            CrashLogger.logNonFatal(applicationContext, "TorrentStartForeground", err)
         }.isSuccess
-        if (!startedFg || active == null) {
+        if (!startedFg) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        val deferredStop = fgsCoordinator.onForegroundStarted()
+        if (deferredStop || active == null) {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -157,6 +176,7 @@ class TorrentDownloadService : Service() {
     }
 
     override fun onDestroy() {
+        fgsCoordinator.onDestroyed()
         handler.removeCallbacks(refreshRunnable)
         releasePowerLocks()
         super.onDestroy()

@@ -424,6 +424,28 @@
     }
   }
 
+  function styleValuesEqual(curVal, appliedVal) {
+    if (curVal === appliedVal) return true;
+    if (curVal === undefined || appliedVal === undefined) return false;
+    const normA = String(curVal).replace(/\s+/g, " ").trim().toLowerCase();
+    const normB = String(appliedVal).replace(/\s+/g, " ").trim().toLowerCase();
+    if (normA === normB) return true;
+    const cleanA = normA.replace(/\s*!\s*important$/, "").trim();
+    const cleanB = normB.replace(/\s*!\s*important$/, "").trim();
+    const impA = normA !== cleanA;
+    const impB = normB !== cleanB;
+    if (impA !== impB) return false;
+    const colA = engine.parseColor(cleanA);
+    const colB = engine.parseColor(cleanB);
+    if (!colA || !colB) return false;
+    return (
+      colA.r === colB.r &&
+      colA.g === colB.g &&
+      colA.b === colB.b &&
+      Math.abs((colA.a === undefined ? 1 : colA.a) - (colB.a === undefined ? 1 : colB.a)) < 0.01
+    );
+  }
+
   function restoreInlineStyles() {
     const nodes = document.querySelectorAll(`[${ORIG_STYLE_ATTR}]`);
     for (let i = 0; i < nodes.length; i++) {
@@ -439,7 +461,7 @@
         const appliedMap = parseStyleMap(applied);
         const curMap = parseStyleMap(current);
         for (const [prop, appliedVal] of appliedMap.entries()) {
-          if (curMap.get(prop) === appliedVal) {
+          if (styleValuesEqual(curMap.get(prop), appliedVal)) {
             if (origMap.has(prop)) {
               curMap.set(prop, origMap.get(prop));
             } else {
@@ -641,6 +663,14 @@
   function deactivateDark(reasonState) {
     state.active = false;
     state.effectiveState = reasonState;
+    if (contrastTimer) {
+      clearTimeout(contrastTimer);
+      contrastTimer = 0;
+    }
+    if (reevalRaf && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(reevalRaf);
+      reevalRaf = 0;
+    }
     writeHint("0");
     const root = document.documentElement;
     if (root) {
@@ -809,7 +839,12 @@
           }, { once: true });
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!state.active && document.documentElement) {
+          document.documentElement.classList.remove(DM_CLASS);
+          document.documentElement.classList.add(DM_OFF_CLASS);
+        }
+      });
   }
 
   // Track bfcache Back/Forward restores and prefers-color-scheme changes

@@ -21,6 +21,7 @@ import androidx.media.app.NotificationCompat.MediaStyle
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.PlaybackStateCompat
+import com.dextop.rust.crash.CrashLogger
 import com.dextop.rust.crash.WebDebugLogger
 import com.dextop.rust.ui.BrowserActivity
 import org.mozilla.geckoview.MediaSession
@@ -59,6 +60,48 @@ class MediaPlaybackService : Service() {
 
         @Volatile
         var onExternalPauseRequested: (() -> Unit)? = null
+
+        internal val fgsCoordinator = FgsStartCoordinator()
+
+        fun requestStart(
+            context: Context,
+            action: String = ACTION_SYNC,
+            title: String = "",
+            playing: Boolean = true,
+            allowColdStart: Boolean = true
+        ) {
+            if (!allowColdStart && !fgsCoordinator.isRunning()) return
+            val appCtx = context.applicationContext
+            val intent = Intent(appCtx, MediaPlaybackService::class.java).setAction(action).apply {
+                if (action == ACTION_SYNC) {
+                    putExtra(EXTRA_TITLE, title)
+                    putExtra(EXTRA_PLAYING, playing)
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                fgsCoordinator.markForegroundStartRequested()
+                runCatching { appCtx.startForegroundService(intent) }
+                    .onFailure { err ->
+                        fgsCoordinator.onForegroundStartDispatchFailed()
+                        CrashLogger.logNonFatal(appCtx, "MediaPlaybackFgsStart", err)
+                    }
+            } else {
+                runCatching { appCtx.startService(intent) }
+            }
+        }
+
+        fun requestStop(context: Context) {
+            when (fgsCoordinator.requestStop()) {
+                FgsStartCoordinator.StopAction.DEFER_STOP -> {
+                    WebDebugLogger.log("MEDIA_DEBUG", "sync: deferring stop until startForeground completes", force = true)
+                }
+                FgsStartCoordinator.StopAction.STOP_NOW -> {
+                    val appCtx = context.applicationContext
+                    runCatching { appCtx.stopService(Intent(appCtx, MediaPlaybackService::class.java)) }
+                }
+                FgsStartCoordinator.StopAction.NONE -> Unit
+            }
+        }
     }
 
     private var mediaSession: MediaSessionCompat? = null
@@ -149,13 +192,25 @@ class MediaPlaybackService : Service() {
             "service action=${intent?.action} playing=$currentPlaying title=$currentTitle",
             force = true,
         )
+        // Satisfy Android 12+ startForegroundService() contract immediately before any
+        // audio-focus or transport callbacks can delay or throw.
+        if (!isForegroundStarted) {
+            updatePlaybackState()
+            if (!startForegroundWithNotification()) {
+                fgsCoordinator.onForegroundStartFailed()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            if (fgsCoordinator.onForegroundStarted() || intent?.action == ACTION_STOP) {
+                if (intent?.action == ACTION_STOP) transport?.stop()
+                shutdown()
+                return START_NOT_STICKY
+            }
+        }
+
         when (intent?.action) {
             ACTION_STOP -> {
                 transport?.stop()
-                if (!isForegroundStarted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    // Satisfy startForegroundService() contract on cold ACTION_STOP before stopping.
-                    startForegroundWithNotification()
-                }
                 shutdown()
                 return START_NOT_STICKY
             }
@@ -198,7 +253,12 @@ class MediaPlaybackService : Service() {
         }
         updatePlaybackState()
         if (currentPlaying || !isForegroundStarted) {
-            startForegroundWithNotification()
+            if (!startForegroundWithNotification()) {
+                fgsCoordinator.onForegroundStartFailed()
+                stopSelf()
+            } else {
+                fgsCoordinator.onForegroundStarted()
+            }
         } else {
             refreshNotification()
         }
@@ -217,6 +277,7 @@ class MediaPlaybackService : Service() {
         }
         mediaSession = null
         isForegroundStarted = false
+        fgsCoordinator.onDestroyed()
         abandonAudioFocus()
         audioManager = null
         super.onDestroy()
@@ -314,9 +375,9 @@ class MediaPlaybackService : Service() {
         }
     }
 
-    private fun startForegroundWithNotification() {
+    private fun startForegroundWithNotification(): Boolean {
         val notification = buildNotification()
-        runCatching {
+        return runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     NOTIFICATION_ID,
@@ -327,9 +388,11 @@ class MediaPlaybackService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
             isForegroundStarted = true
-        }.onFailure { err ->
+            true
+        }.getOrElse { err ->
+            CrashLogger.logNonFatal(applicationContext, "MediaPlaybackStartForeground", err)
             WebDebugLogger.log("MEDIA_DEBUG", "startForeground failed: ${err.message}", force = true)
-            stopSelf()
+            false
         }
     }
 

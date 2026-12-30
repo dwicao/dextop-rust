@@ -248,12 +248,11 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 } else {
                     app.adblockManager.sendPipCommand("play")
                     tabManager.playActiveMedia()
-                    runCatching {
-                        startForegroundService(
-                            Intent(this@BrowserActivity, MediaPlaybackService::class.java)
-                                .setAction(MediaPlaybackService.ACTION_PLAY)
-                        )
-                    }
+                    MediaPlaybackService.requestStart(
+                        context = this@BrowserActivity,
+                        action = MediaPlaybackService.ACTION_PLAY,
+                        allowColdStart = true
+                    )
                 }
                 updatePictureInPictureParams()
             }
@@ -280,6 +279,21 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     private var menuBtnHomeParams: android.widget.LinearLayout.LayoutParams? = null
 
     companion object {
+        internal fun chooseViewportBackdropColor(
+            reportedState: String?,
+            override: SiteDarkOverride,
+            policy: GlobalDarkModePolicy,
+            systemIsDark: Boolean,
+            nativeDarkBackdrop: Int
+        ): Int = when {
+            reportedState == "NATIVE_DARK" -> nativeDarkBackdrop
+            reportedState == "USER_OFF" || override == SiteDarkOverride.OFF -> android.graphics.Color.WHITE
+            reportedState == "FORCE_DARK_ACTIVE" ||
+                override == SiteDarkOverride.ON ||
+                policy == GlobalDarkModePolicy.ALWAYS_ON ||
+                (policy == GlobalDarkModePolicy.AUTO && systemIsDark) -> 0xFF14171D.toInt()
+            else -> android.graphics.Color.WHITE
+        }
         const val EXTRA_SKIP_SESSION_RESTORE = "dextop.extra.SKIP_SESSION_RESTORE"
 
         /** Touch hold time after which a horizontal move arms tab drag (mouse/stylus: instant). */
@@ -885,23 +899,22 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
         val sysDark = nightMask == Configuration.UI_MODE_NIGHT_YES
         val themeCtx = currentThemeContext(config)
-        val lightOrThemeBg = ContextCompat.getColor(themeCtx, R.color.dextop_bg)
+        val themeBg = ContextCompat.getColor(themeCtx, R.color.dextop_bg)
         if (!::app.isInitialized || !::tabManager.isInitialized) {
-            return if (sysDark) 0xFF14171D.toInt() else lightOrThemeBg
+            return if (sysDark) 0xFF14171D.toInt() else android.graphics.Color.WHITE
         }
         val url = tabManager.activeTab()?.url.orEmpty()
         val host = AdblockRuleMatcher.normalizeHost(url)
         val override = app.repository.getSiteDarkOverride(url)
         val policy = app.adblockManager.status.value.globalDarkModePolicy
         val reported = host?.let { app.adblockManager.siteDarkStates.value[it]?.state }
-        return when {
-            reported == "NATIVE_DARK" || reported == "USER_OFF" || override == SiteDarkOverride.OFF -> lightOrThemeBg
-            reported == "FORCE_DARK_ACTIVE" ||
-                override == SiteDarkOverride.ON ||
-                policy == GlobalDarkModePolicy.ALWAYS_ON ||
-                (policy == GlobalDarkModePolicy.AUTO && sysDark) -> 0xFF14171D.toInt()
-            else -> lightOrThemeBg
-        }
+        return chooseViewportBackdropColor(
+            reportedState = reported,
+            override = override,
+            policy = policy,
+            systemIsDark = sysDark,
+            nativeDarkBackdrop = themeBg
+        )
     }
 
     @Suppress("DEPRECATION")
@@ -1671,21 +1684,25 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         if (syncState == lastMediaSyncState) return
         lastMediaSyncState = syncState
 
-        val serviceIntent = Intent(this, MediaPlaybackService::class.java)
         when {
             playingTab != null -> {
-                serviceIntent.action = MediaPlaybackService.ACTION_SYNC
-                serviceIntent.putExtra(MediaPlaybackService.EXTRA_TITLE, title)
-                serviceIntent.putExtra(MediaPlaybackService.EXTRA_PLAYING, true)
-                runCatching { startForegroundService(serviceIntent) }
+                MediaPlaybackService.requestStart(
+                    context = this,
+                    action = MediaPlaybackService.ACTION_SYNC,
+                    title = title,
+                    playing = true,
+                    allowColdStart = started || isInPipMode
+                )
                 updatePictureInPictureParams()
             }
             hasSession -> {
-                serviceIntent.action = MediaPlaybackService.ACTION_SYNC
-                serviceIntent.putExtra(MediaPlaybackService.EXTRA_TITLE, title)
-                serviceIntent.putExtra(MediaPlaybackService.EXTRA_PLAYING, false)
+                val serviceIntent = Intent(this, MediaPlaybackService::class.java).apply {
+                    action = MediaPlaybackService.ACTION_SYNC
+                    putExtra(MediaPlaybackService.EXTRA_TITLE, title)
+                    putExtra(MediaPlaybackService.EXTRA_PLAYING, false)
+                }
                 // Avoid Android 8+ IllegalStateException from calling startService() in background.
-                if (started) {
+                if (started && MediaPlaybackService.fgsCoordinator.isRunning()) {
                     runCatching { startService(serviceIntent) }.onFailure { err ->
                         WebDebugLogger.log("MEDIA_DEBUG", "sync paused startService failed: ${err.message}", force = true)
                     }
@@ -1703,7 +1720,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                         "sync: stopping service (no active session)",
                         force = true,
                     )
-                    stopService(serviceIntent)
+                    MediaPlaybackService.requestStop(this)
                 } else {
                     WebDebugLogger.log(
                         "MEDIA_DEBUG",
@@ -3058,7 +3075,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             "Off on $host"
         )
         val currentIdx = options.indexOf(app.repository.getSiteDarkOverride(url)).coerceAtLeast(0)
-        MaterialAlertDialogBuilder(currentThemeContext())
+        MaterialAlertDialogBuilder(this)
             .setTitle("Dark Mode — $host")
             .setSingleChoiceItems(labels, currentIdx) { dlg, which ->
                 val chosen = options[which]
@@ -3086,7 +3103,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             true -> 1
             false -> 2
         }
-        MaterialAlertDialogBuilder(currentThemeContext())
+        MaterialAlertDialogBuilder(this)
             .setTitle("Site View Override")
             .setSingleChoiceItems(labels, checkedIdx) { dialog, which ->
                 val target: Boolean? = when (which) {
@@ -3220,7 +3237,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             qrBinding.tvQrError.visibility = View.VISIBLE
             qrBinding.tvQrError.text = "URL is too long for a compact QR code (max 192 UTF-8 bytes)."
         }
-        val dialog = MaterialAlertDialogBuilder(currentThemeContext())
+        val dialog = MaterialAlertDialogBuilder(this)
             .setTitle("Share as QR Code")
             .setView(qrBinding.root)
             .setNeutralButton("Copy Clean Link") { _, _ ->
@@ -3304,7 +3321,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 applyTypography()
             }
 
-            val dlg = MaterialAlertDialogBuilder(currentThemeContext())
+            val dlg = MaterialAlertDialogBuilder(this@BrowserActivity)
                 .setView(rBinding.root)
                 .setNegativeButton("Save to Reading List") { _, _ ->
                     val added = app.repository.addToReadingList(title, url, estMinutes)
@@ -3327,7 +3344,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         val tab = tabManager.activeTab() ?: return
         val speeds = doubleArrayOf(0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0)
         val labels = speeds.map { "${it}×" }.toTypedArray()
-        MaterialAlertDialogBuilder(currentThemeContext())
+        MaterialAlertDialogBuilder(this)
             .setTitle("Video Playback Speed")
             .setItems(labels) { _, which ->
                 val speed = speeds[which]
@@ -3414,7 +3431,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
 
         var reloadNeeded = false
-        val dialog = MaterialAlertDialogBuilder(currentThemeContext())
+        val dialog = MaterialAlertDialogBuilder(this)
             .setTitle("Site Info & Permissions")
             .setView(infoBinding.root)
             .setNegativeButton("AdShield") { _, _ -> shieldUiController.showAdShieldDialog() }
@@ -3953,7 +3970,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             }
             items.add(label)
         }
-        MaterialAlertDialogBuilder(currentThemeContext())
+        MaterialAlertDialogBuilder(this)
             .setTitle("Page Tools")
             .setItems(items.toTypedArray()) { _, which ->
                 when (which) {
@@ -4000,7 +4017,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             "New DeX Window",
             "Put Inactive Tabs to Sleep"
         )
-        MaterialAlertDialogBuilder(currentThemeContext())
+        MaterialAlertDialogBuilder(this)
             .setTitle("Tabs & Windows")
             .setItems(items) { _, which ->
                 when (which) {
@@ -4053,7 +4070,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
         refreshLabels()
 
-        val dialog = MaterialAlertDialogBuilder(currentThemeContext())
+        val dialog = MaterialAlertDialogBuilder(this)
             .setTitle("Settings")
             .setView(sBinding.root)
             .setPositiveButton("Done", null)
@@ -4069,7 +4086,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             )
             val currentIdx = policies.indexOf(app.adblockManager.status.value.globalDarkModePolicy)
                 .coerceAtLeast(0)
-            MaterialAlertDialogBuilder(currentThemeContext())
+            MaterialAlertDialogBuilder(this)
                 .setTitle("Smart Dark Mode")
                 .setSingleChoiceItems(labels, currentIdx) { dlg, which ->
                     val chosen = policies[which]
@@ -4156,7 +4173,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             "Web Debug Log",
             "Crash & Diagnostic Logs"
         )
-        MaterialAlertDialogBuilder(currentThemeContext())
+        MaterialAlertDialogBuilder(this)
             .setTitle("Developer & Diagnostics")
             .setItems(items) { _, which ->
                 when (which) {
@@ -4174,7 +4191,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         val engines = SearchEngine.entries
         val labels = engines.map { it.label }.toTypedArray()
         val currentIdx = engines.indexOf(app.repository.searchEngine)
-        MaterialAlertDialogBuilder(currentThemeContext())
+        MaterialAlertDialogBuilder(this)
             .setTitle("Default Search Engine")
             .setSingleChoiceItems(labels, currentIdx) { dialog, which ->
                 app.repository.searchEngine = engines[which]
@@ -4236,7 +4253,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             }
         })
 
-        MaterialAlertDialogBuilder(currentThemeContext())
+        MaterialAlertDialogBuilder(this)
             .setTitle("New Tab & Home Page")
             .setView(dialogBinding.root)
             .setNeutralButton("Reset Default") { _, _ ->
@@ -4284,7 +4301,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             • F11 : Fullscreen  |  Esc : Exit / Dismiss
         """.trimIndent()
 
-        MaterialAlertDialogBuilder(currentThemeContext())
+        MaterialAlertDialogBuilder(this)
             .setTitle("Samsung DeX Keyboard Shortcuts")
             .setMessage(shortcutsText)
             .setPositiveButton("Got it", null)
@@ -4529,7 +4546,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             }
             if (tab.groupId != null) add("Remove from group")
         }
-        MaterialAlertDialogBuilder(currentThemeContext())
+        MaterialAlertDialogBuilder(this)
             .setTitle("Tab Groups")
             .setItems(options.toTypedArray()) { _, which ->
                 when {
@@ -4551,7 +4568,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                         }
                         container.addView(nameInput)
                         container.addView(colorSpinner)
-                        MaterialAlertDialogBuilder(currentThemeContext())
+                        MaterialAlertDialogBuilder(this)
                             .setTitle("New Tab Group")
                             .setView(container)
                             .setNegativeButton("Cancel", null)
@@ -4721,7 +4738,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             }
         })
 
-        dialog = MaterialAlertDialogBuilder(currentThemeContext())
+        dialog = MaterialAlertDialogBuilder(this)
             .setTitle(if (autoFocusSearch) "Search Open Tabs" else "Tabs")
             .setView(searchBinding.root)
             .setPositiveButton("Close", null)
@@ -4749,7 +4766,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
 
     private fun promptDefaultBrowser() {
         if (isDefaultBrowser()) {
-            MaterialAlertDialogBuilder(currentThemeContext())
+            MaterialAlertDialogBuilder(this)
                 .setTitle("Default Browser")
                 .setMessage("Dextop is already set as your default browser.")
                 .setNegativeButton("Open System Settings") { _, _ ->
@@ -4839,7 +4856,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     }
 
     private fun showTorrentProxyWarning() {
-        MaterialAlertDialogBuilder(currentThemeContext())
+        MaterialAlertDialogBuilder(this)
             .setTitle("Torrents disabled with proxy profile")
             .setMessage(
                 "Torrent peers connect directly and would bypass your proxy " +
@@ -5017,7 +5034,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             },
             onUninstall = { ext ->
                 val label = ext.metaData.name?.takeIf { it.isNotBlank() } ?: ext.id
-                MaterialAlertDialogBuilder(currentThemeContext())
+                MaterialAlertDialogBuilder(this)
                     .setTitle("Remove Extension?")
                     .setMessage("Uninstall $label from Dextop?")
                     .setNegativeButton("Cancel", null)
@@ -5087,7 +5104,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             }
         }
 
-        dialog = MaterialAlertDialogBuilder(currentThemeContext())
+        dialog = MaterialAlertDialogBuilder(this)
             .setTitle("Firefox Extensions")
             .setView(extBinding.root)
             .setPositiveButton("Close", null)
@@ -5099,7 +5116,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     private fun showPopularAddonsDialog() {
         val recommendations = ExtensionManager.RECOMMENDED_ADDONS
         val labels = recommendations.map { "${it.title} — ${it.summary}" }.toTypedArray()
-        MaterialAlertDialogBuilder(currentThemeContext())
+        MaterialAlertDialogBuilder(this)
             .setTitle("Popular Firefox Add-ons")
             .setItems(labels) { _, which ->
                 val chosen = recommendations[which]
@@ -5159,7 +5176,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 append("No special site permissions requested.\n")
             }
         }
-        val dialog = MaterialAlertDialogBuilder(currentThemeContext())
+        val dialog = MaterialAlertDialogBuilder(this)
             .setTitle("Add Firefox Extension")
             .setMessage(permLines.trim())
             .setView(container.apply { addView(allowPrivateCheck) })
@@ -5207,7 +5224,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             append("$name requests additional permissions:\n\n")
             combined.forEach { append("• $it\n") }
         }
-        MaterialAlertDialogBuilder(currentThemeContext())
+        MaterialAlertDialogBuilder(this)
             .setTitle(title)
             .setMessage(body.trim())
             .setPositiveButton("Allow") { _, _ -> result.complete(AllowOrDeny.ALLOW) }
@@ -5313,7 +5330,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             addView(geckoviewWrapper)
         }
 
-        val popupDialog = MaterialAlertDialogBuilder(currentThemeContext())
+        val popupDialog = MaterialAlertDialogBuilder(this)
             .setTitle(title)
             .setView(rootContainer)
             .setPositiveButton("Close", null)
@@ -5561,7 +5578,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             Toast.makeText(this, "Generated new Bearer token", Toast.LENGTH_SHORT).show()
         }
 
-        MaterialAlertDialogBuilder(currentThemeContext())
+        MaterialAlertDialogBuilder(this)
             .setTitle("Antigravity Go MCP Server")
             .setView(mcpBinding.root)
             .setPositiveButton("Done", null)
@@ -5648,7 +5665,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         if (actions.isEmpty()) return
 
         val labels = actions.map { it.first }.toTypedArray()
-        MaterialAlertDialogBuilder(currentThemeContext())
+        MaterialAlertDialogBuilder(this)
             .setTitle(linkUri ?: srcUri)
             .setItems(labels) { _, which -> actions[which].second.invoke() }
             .show()
@@ -5719,7 +5736,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             }
             if (isFinishing || isDestroyed) return@runCatching false
             val targetLabel = intent.`package` ?: intent.scheme ?: "external app"
-            MaterialAlertDialogBuilder(currentThemeContext())
+            MaterialAlertDialogBuilder(this)
                 .setTitle("Open in External App?")
                 .setMessage("Allow opening $targetLabel link outside Dextop?")
                 .setPositiveButton("Open") { _, _ ->

@@ -105,7 +105,7 @@ object TorrentDialogs {
         container.addView(seedCheck)
         refreshTotal()
 
-        val dialog = MaterialAlertDialogBuilder(themeCtx)
+        val dialog = MaterialAlertDialogBuilder(activity)
             .setTitle(metainfo.name)
             .setView(container)
             .setNegativeButton("Cancel", null)

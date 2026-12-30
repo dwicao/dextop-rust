@@ -460,3 +460,50 @@ test("attachYoutubeJsonFilter calls disconnect when exceeding MAX_YT_JSON_FILTER
 
   assert.equal(h.ctx.buildDesktopUaHeader("Mozilla/5.0 Firefox/160.0"), "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0");
 });
+
+test("DARK_PREPAINT_CSS uses zero-specificity :where() and unregister failure retains handle for retry", async () => {
+  const h = loadBackgroundHarness();
+  const css = vm.runInContext("DARK_PREPAINT_CSS", h.ctx);
+  assert.ok(css.includes(":where(html:not(.dextop-dm-off))"), "prepaint CSS must use :where() so site CSS always wins");
+
+  let unregisterAttempts = 0;
+  let shouldThrow = true;
+  vm.runInContext(`
+    browser.contentScripts.register = async (opts) => {
+      const rec = {
+        opts,
+        unregistered: false,
+        async unregister() {
+          __unregisterAttempts();
+          if (__shouldThrow()) throw new Error("transient unregister failure");
+          rec.unregistered = true;
+        }
+      };
+      __registered.push(rec);
+      return rec;
+    };
+    state.globalDarkMode = "ALWAYS_ON";
+    state.systemIsDark = true;
+  `, Object.assign(h.ctx, {
+    __unregisterAttempts: () => { unregisterAttempts++; },
+    __shouldThrow: () => shouldThrow,
+    __registered: h.registeredPrepaint
+  }));
+
+  vm.runInContext("syncDarkModePrepaintScript()", h.ctx);
+  await vm.runInContext("darkPrepaintSyncQueue", h.ctx);
+  assert.equal(h.registeredPrepaint.length, 1);
+
+  // Turning OFF while unregister() throws must retain the handle and retry cleanly.
+  vm.runInContext('state.globalDarkMode = "OFF"; state.systemIsDark = false; syncDarkModePrepaintScript();', h.ctx);
+  await vm.runInContext("darkPrepaintSyncQueue", h.ctx);
+  assert.equal(unregisterAttempts, 1);
+  assert.equal(h.registeredPrepaint[0].unregistered, false);
+  assert.equal(h.registeredPrepaint.length, 1);
+
+  shouldThrow = false;
+  vm.runInContext("syncDarkModePrepaintScript()", h.ctx);
+  await vm.runInContext("darkPrepaintSyncQueue", h.ctx);
+  assert.equal(unregisterAttempts, 2);
+  assert.equal(h.registeredPrepaint[0].unregistered, true, "retry must unregister the retained handle");
+});

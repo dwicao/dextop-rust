@@ -95,7 +95,7 @@ class LibraryUiController(
             }
         })
 
-        dialog = MaterialAlertDialogBuilder(activity.themeContext())
+        dialog = MaterialAlertDialogBuilder(activity)
             .setTitle("Bookmarks")
             .setView(panelBinding.root)
             .setNegativeButton("Import HTML") { _, _ ->
@@ -171,7 +171,7 @@ class LibraryUiController(
                         if (item.isRead) "Mark as Unread" else "Mark as Read",
                         "Copy link"
                     )
-                    MaterialAlertDialogBuilder(activity.themeContext())
+                    MaterialAlertDialogBuilder(activity)
                         .setTitle(item.title)
                         .setItems(actions) { _, which ->
                             when (which) {
@@ -220,7 +220,7 @@ class LibraryUiController(
             }
         })
 
-        dialog = MaterialAlertDialogBuilder(activity.themeContext())
+        dialog = MaterialAlertDialogBuilder(activity)
             .setTitle("Reading List (${app.repository.readingList.value.size})")
             .setView(panelBinding.root)
             .setNeutralButton("Filter: All", null)
@@ -302,11 +302,11 @@ class LibraryUiController(
             }
         })
 
-        dialog = MaterialAlertDialogBuilder(activity.themeContext())
+        dialog = MaterialAlertDialogBuilder(activity)
             .setTitle("History (Ctrl+H)")
             .setView(panelBinding.root)
             .setNeutralButton("Clear History") { _, _ ->
-                MaterialAlertDialogBuilder(activity.themeContext())
+                MaterialAlertDialogBuilder(activity)
                     .setTitle("Clear browsing history?")
                     .setMessage("This removes all saved history entries and cannot be undone.")
                     .setNegativeButton("Cancel", null)
@@ -410,7 +410,7 @@ class LibraryUiController(
             },
             onRemove = { record ->
                 val kindLabel = if (record.torrentKind) "torrent" else "download"
-                MaterialAlertDialogBuilder(activity.themeContext())
+                MaterialAlertDialogBuilder(activity)
                     .setTitle("Remove $kindLabel?")
                     .setMessage("Remove \"${record.filename}\" from the list?")
                     .setNegativeButton("Cancel", null)
@@ -448,7 +448,7 @@ class LibraryUiController(
             }
         }
 
-        val downloadsDialog = MaterialAlertDialogBuilder(activity.themeContext())
+        val downloadsDialog = MaterialAlertDialogBuilder(activity)
             .setTitle("Downloads (Multi-Connection • Ctrl+J)")
             .setView(panelBinding.root)
             .setNeutralButton("System Downloads") { _, _ ->
@@ -556,7 +556,7 @@ class LibraryUiController(
         )
         val checked = booleanArrayOf(true, true, true, false)
         val isIsolated = !activeContextId.isNullOrBlank()
-        val builder = MaterialAlertDialogBuilder(activity.themeContext())
+        val builder = MaterialAlertDialogBuilder(activity)
             .setTitle("Clear Data (${activeProfile.name})")
         if (isIsolated) {
             builder.setMessage(
