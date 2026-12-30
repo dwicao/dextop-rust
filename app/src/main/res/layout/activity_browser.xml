@@ -465,10 +465,37 @@
                         android:id="@+id/blankShieldImpactSection"
                         layout="@layout/include_shield_impact_stats" />
 
+                    <!-- Quick Access / Speed-Dial NTP -->
+                    <Button
+                        android:id="@+id/btnBlankQuickSearch"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="14dp"
+                        android:gravity="start|center_vertical"
+                        android:minHeight="44dp"
+                        android:text="Search or enter website address…"
+                        android:textColor="@color/dextop_text_secondary"
+                        android:textSize="13sp" />
+
+                    <HorizontalScrollView
+                        android:id="@+id/speedDialScroll"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:scrollbars="none">
+
+                        <LinearLayout
+                            android:id="@+id/speedDialContainer"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:orientation="horizontal" />
+                    </HorizontalScrollView>
+
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="16dp"
+                        android:layout_marginTop="14dp"
                         android:orientation="horizontal">
 
                         <Button
@@ -479,10 +506,24 @@
                             android:layout_weight="1"
                             android:ellipsize="end"
                             android:maxLines="1"
-                            android:paddingStart="8dp"
-                            android:paddingEnd="8dp"
+                            android:paddingStart="6dp"
+                            android:paddingEnd="6dp"
                             android:text="Profiles"
-                            android:textSize="12sp" />
+                            android:textSize="11.5sp" />
+
+                        <Button
+                            android:id="@+id/btnBlankReadingList"
+                            style="@style/Widget.Material3.Button.TonalButton"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="6dp"
+                            android:layout_weight="1"
+                            android:ellipsize="end"
+                            android:maxLines="1"
+                            android:paddingStart="6dp"
+                            android:paddingEnd="6dp"
+                            android:text="Reading"
+                            android:textSize="11.5sp" />
 
                         <Button
                             android:id="@+id/btnBlankShieldSettings"
@@ -493,10 +534,10 @@
                             android:layout_weight="1"
                             android:ellipsize="end"
                             android:maxLines="1"
-                            android:paddingStart="8dp"
-                            android:paddingEnd="8dp"
+                            android:paddingStart="6dp"
+                            android:paddingEnd="6dp"
                             android:text="Shield"
-                            android:textSize="12sp" />
+                            android:textSize="11.5sp" />
 
                         <Button
                             android:id="@+id/btnBlankFullStats"
@@ -506,10 +547,10 @@
                             android:layout_marginStart="6dp"
                             android:ellipsize="end"
                             android:maxLines="1"
-                            android:paddingStart="12dp"
-                            android:paddingEnd="12dp"
+                            android:paddingStart="10dp"
+                            android:paddingEnd="10dp"
                             android:text="Stats"
-                            android:textSize="12sp" />
+                            android:textSize="11.5sp" />
                     </LinearLayout>
                 </LinearLayout>
             </androidx.constraintlayout.widget.ConstraintLayout>

@@ -443,6 +443,9 @@
             injectStyle(ABP_SITE_STYLE_ID, res.siteCss);
           }
         }
+        if (res && res.darkModeCss) {
+          injectStyle("dextop-per-site-dark-css", res.darkModeCss);
+        }
         // Cosmetic CSS is now in place (or none was needed): reveal in the
         // same task so the first visible paint is already filtered/styled.
         revealPage();

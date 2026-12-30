@@ -63,6 +63,17 @@ enum class SecureDnsMode(val label: String, val trrMode: Int) {
     }
 }
 
+enum class HttpsOnlyMode(val label: String, val shortLabel: String, val geckoValue: Int) {
+    OFF("Off (Allow HTTP)", "Off", GeckoRuntimeSettings.ALLOW_ALL),
+    PRIVATE_ONLY("Private Tabs Only (Recommended)", "Private Only", GeckoRuntimeSettings.HTTPS_ONLY_PRIVATE),
+    ALL_SITES("All Sites (Strict HTTPS-Only)", "All Sites", GeckoRuntimeSettings.HTTPS_ONLY);
+
+    companion object {
+        fun fromStored(raw: String?): HttpsOnlyMode =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: PRIVATE_ONLY
+    }
+}
+
 enum class SecureDnsProvider(val label: String, val dohUri: String) {
     CLOUDFLARE("Cloudflare", "https://mozilla.cloudflare-dns.com/dns-query"),
     QUAD9("Quad9", "https://dns.quad9.net/dns-query"),
@@ -112,6 +123,8 @@ data class AdblockStatus(
     val sponsorBlockEnabled: Boolean = true,
     val blockYoutubeShortsEnabled: Boolean = false,
     val strictEtpEnabled: Boolean = false,
+    val httpsOnlyMode: HttpsOnlyMode = HttpsOnlyMode.PRIVATE_ONLY,
+    val privateLockEnabled: Boolean = false,
     val fingerprintingMode: FingerprintingMode = FingerprintingMode.STANDARD,
     val stealthModeEnabled: Boolean = true,
     val preventLanguageFingerprinting: Boolean = true,
@@ -263,6 +276,8 @@ class AdblockManager(context: Context) {
         private const val KEY_SPONSORBLOCK_ENABLED = "sponsorblock_enabled"
         private const val KEY_BLOCK_YOUTUBE_SHORTS = "block_youtube_shorts"
         private const val KEY_STRICT_ETP = "strict_etp"
+        private const val KEY_HTTPS_ONLY_MODE = "https_only_mode"
+        private const val KEY_PRIVATE_LOCK_ENABLED = "private_lock_enabled"
         private const val KEY_FINGERPRINTING_MODE = "fingerprinting_mode"
         private const val KEY_STEALTH_MODE = "stealth_mode_enabled"
         private const val KEY_PREVENT_LANG_FP = "prevent_lang_fp"
@@ -576,6 +591,91 @@ class AdblockManager(context: Context) {
         }
     }
 
+    @Volatile
+    var darkModeHosts: Set<String> = emptySet()
+
+    fun updateDarkModeHosts(hosts: Set<String>) {
+        if (darkModeHosts != hosts) {
+            darkModeHosts = hosts
+            pushConfigToExtension()
+        }
+    }
+
+    suspend fun extractReaderArticle(targetUrl: String?, timeoutMs: Long = 8_000L): JSONObject {
+        val code = """
+            (function() {
+              try {
+                var clone = document.body ? document.body.cloneNode(true) : null;
+                if (!clone) return JSON.stringify({ ok: false, error: "Empty document" });
+                var removeSel = "script,style,noscript,iframe,svg,canvas,nav,header,footer,aside,form,button,input,select,textarea,[role='navigation'],[role='banner'],[role='complementary'],[aria-hidden='true'],.ad,.ads,.advert,.sidebar,.comments,.related,.share,.newsletter,.cookie,.popup,.modal";
+                var garbage = clone.querySelectorAll(removeSel);
+                for (var i = 0; i < garbage.length; i++) { garbage[i].remove(); }
+                var root = clone.querySelector("article") || clone.querySelector("main") || clone.querySelector("[role='main']") || clone;
+                var blocks = [];
+                var nodes = root.querySelectorAll("h1,h2,h3,h4,p,li,blockquote,pre");
+                var totalWords = 0;
+                for (var j = 0; j < nodes.length; j++) {
+                  var el = nodes[j];
+                  var txt = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+                  if (!txt || (el.tagName === "P" && txt.length < 24)) continue;
+                  var tag = el.tagName.toLowerCase();
+                  if (tag === "h1" || tag === "h2" || tag === "h3" || tag === "h4") {
+                    blocks.push("\n" + txt + "\n");
+                  } else if (tag === "li") {
+                    blocks.push("• " + txt);
+                  } else if (tag === "blockquote") {
+                    blocks.push("“" + txt + "”");
+                  } else if (tag === "pre") {
+                    blocks.push(el.textContent.trim().slice(0, 4000));
+                  } else {
+                    blocks.push(txt);
+                  }
+                  totalWords += txt.split(/\s+/).length;
+                  if (blocks.length >= 250) break;
+                }
+                if (blocks.length === 0) {
+                  var fallback = (root.innerText || "").replace(/\n{3,}/g, "\n\n").trim();
+                  if (!fallback) return JSON.stringify({ ok: false, error: "No readable article text found" });
+                  blocks.push(fallback.slice(0, 20000));
+                  totalWords = fallback.split(/\s+/).length;
+                }
+                var bylineEl = document.querySelector("meta[name='author'],[rel='author'],.author,.byline");
+                var byline = bylineEl ? (bylineEl.content || bylineEl.textContent || "").trim() : "";
+                return JSON.stringify({
+                  ok: true,
+                  title: document.title || "",
+                  byline: byline.slice(0, 120),
+                  wordCount: totalWords,
+                  estMinutes: Math.max(1, Math.round(totalWords / 220)),
+                  text: blocks.join("\n\n").slice(0, 40000)
+                });
+              } catch (e) {
+                return JSON.stringify({ ok: false, error: String(e && e.message || e) });
+              }
+            })();
+        """.trimIndent()
+        return executeScriptInTab(targetUrl, code, timeoutMs, allowPrivate = true)
+    }
+
+    suspend fun setVideoPlaybackSpeed(targetUrl: String?, speed: Double, timeoutMs: Long = 5_000L): JSONObject {
+        val clamped = speed.coerceIn(0.25, 4.0)
+        val code = """
+            (function() {
+              var vids = document.querySelectorAll("video");
+              var count = 0;
+              for (var i = 0; i < vids.length; i++) {
+                try {
+                  vids[i].preservesPitch = true;
+                  vids[i].playbackRate = $clamped;
+                  count++;
+                } catch (e) {}
+              }
+              return JSON.stringify({ ok: true, count: count, speed: $clamped });
+            })();
+        """.trimIndent()
+        return executeScriptInTab(targetUrl, code, timeoutMs, allowPrivate = true)
+    }
+
     // Cached bridge state: avoids reopening the local proxy / OHTTP relay (socket + threads +
     // warm-up request) on every tab switch when nothing relevant actually changed.
     private var lastAppliedProxy: com.dextop.rust.profiles.ProxyConfig? = null
@@ -754,7 +854,12 @@ class AdblockManager(context: Context) {
         }
     }
 
-    suspend fun executeScriptInTab(targetUrl: String?, code: String, timeoutMs: Long = 10_000L): JSONObject {
+    suspend fun executeScriptInTab(
+        targetUrl: String?,
+        code: String,
+        timeoutMs: Long = 10_000L,
+        allowPrivate: Boolean = false
+    ): JSONObject {
         val port = activePort ?: return JSONObject()
             .put("ok", false)
             .put("error", "WebExtension bridge not connected yet")
@@ -767,6 +872,7 @@ class AdblockManager(context: Context) {
                 .put("requestId", requestId)
                 .put("targetUrl", targetUrl.orEmpty())
                 .put("code", code)
+                .put("allowPrivate", allowPrivate)
             port.postMessage(payload)
             withTimeoutOrNull(timeoutMs) { deferred.await() }
                 ?: JSONObject().put("ok", false).put("error", "Script execution timed out")
@@ -817,6 +923,8 @@ class AdblockManager(context: Context) {
             sponsorBlockEnabled = prefs.getBoolean(KEY_SPONSORBLOCK_ENABLED, true),
             blockYoutubeShortsEnabled = prefs.getBoolean(KEY_BLOCK_YOUTUBE_SHORTS, false),
             strictEtpEnabled = prefs.getBoolean(KEY_STRICT_ETP, false),
+            httpsOnlyMode = HttpsOnlyMode.fromStored(prefs.getString(KEY_HTTPS_ONLY_MODE, null)),
+            privateLockEnabled = prefs.getBoolean(KEY_PRIVATE_LOCK_ENABLED, false),
             fingerprintingMode = FingerprintingMode.fromStored(prefs.getString(KEY_FINGERPRINTING_MODE, null)),
             stealthModeEnabled = prefs.getBoolean(KEY_STEALTH_MODE, true),
             preventLanguageFingerprinting = prefs.getBoolean(KEY_PREVENT_LANG_FP, true),
@@ -926,6 +1034,7 @@ class AdblockManager(context: Context) {
         }
 
         runCatching { applyContentBlockingSettings(settings.contentBlocking, snap) }
+        runCatching { settings.setAllowInsecureConnections(snap.httpsOnlyMode.geckoValue) }
 
         syncNativeFingerprintPrefs(lastDesktopModeForSync)
 
@@ -1732,6 +1841,17 @@ class AdblockManager(context: Context) {
         attachedRuntime?.let { applyRuntimePrivacySettings(it) }
     }
 
+    fun setHttpsOnlyMode(mode: HttpsOnlyMode) {
+        prefs.edit().putString(KEY_HTTPS_ONLY_MODE, mode.name).apply()
+        _status.value = _status.value.copy(httpsOnlyMode = mode)
+        attachedRuntime?.let { applyRuntimePrivacySettings(it) }
+    }
+
+    fun setPrivateLockEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_PRIVATE_LOCK_ENABLED, enabled).apply()
+        _status.value = _status.value.copy(privateLockEnabled = enabled)
+    }
+
     fun setWebDebugEnabled(enabled: Boolean) {
         WebDebugLogger.setEnabled(appContext, enabled)
         pushConfigToExtension()
@@ -2125,6 +2245,7 @@ class AdblockManager(context: Context) {
             put("allowlistedHosts", JSONArray(snap.allowlistedHosts.toList()))
             put("customBlockedDomains", JSONArray(snap.customBlockedDomains.toList()))
             put("siteDesktopMobileHosts", JSONArray(siteDesktopMobileHosts.toList()))
+            put("darkModeHosts", JSONArray(darkModeHosts.toList()))
         }
         runCatching { port.postMessage(payload) }
     }

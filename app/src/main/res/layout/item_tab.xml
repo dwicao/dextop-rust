@@ -16,6 +16,13 @@
     android:paddingEnd="4dp"
     android:pointerIcon="hand">
 
+    <View
+        android:id="@+id/viewGroupAccent"
+        android:layout_width="3dp"
+        android:layout_height="18dp"
+        android:layout_marginEnd="5dp"
+        android:visibility="gone" />
+
     <ImageView
         android:id="@+id/ivTabPin"
         android:layout_width="12dp"

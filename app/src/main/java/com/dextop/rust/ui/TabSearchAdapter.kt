@@ -9,12 +9,14 @@ import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import com.dextop.rust.R
+import com.dextop.rust.data.TabGroup
 import com.dextop.rust.databinding.ItemTabSearchRowBinding
 import com.dextop.rust.tabs.BrowserTab
 
 class TabSearchAdapter(
     items: List<BrowserTab>,
     activeTabId: String?,
+    private val groupsProvider: () -> List<TabGroup> = { emptyList() },
     private val onSelectTab: (BrowserTab) -> Unit,
     private val onTogglePin: (BrowserTab) -> Unit,
     private val onCloseTab: (BrowserTab) -> Unit,
@@ -90,7 +92,14 @@ class TabSearchAdapter(
             val isActive = row.isActive
             val ctx = binding.root.context
 
-            binding.tvSearchTabTitle.text = if (isActive) "• ${tab.title}" else tab.title
+            val groupName = tab.groupId?.let { gid ->
+                groupsProvider().firstOrNull { it.id == gid }?.name
+            }
+            binding.tvSearchTabTitle.text = buildString {
+                if (isActive) append("• ")
+                if (!groupName.isNullOrBlank()) append("[$groupName] ")
+                append(tab.title)
+            }
             binding.tvSearchTabUrl.text = tab.url.ifBlank { "about:blank" }
             binding.tvSearchTabTitle.setTextColor(
                 ContextCompat.getColor(

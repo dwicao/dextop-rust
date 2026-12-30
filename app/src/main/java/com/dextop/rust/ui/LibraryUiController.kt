@@ -17,10 +17,12 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import com.dextop.rust.DextopApp
 import com.dextop.rust.data.DownloadRecord
 import com.dextop.rust.data.DownloadStatus
+import com.dextop.rust.data.ReadingListItem
 import com.dextop.rust.databinding.DialogListPanelBinding
 import com.dextop.rust.tabs.TabManager
 import com.dextop.rust.update.UpdateChecker
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.snackbar.Snackbar
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import org.mozilla.geckoview.StorageController
@@ -96,6 +98,9 @@ class LibraryUiController(
         dialog = MaterialAlertDialogBuilder(activity)
             .setTitle("Bookmarks")
             .setView(panelBinding.root)
+            .setNegativeButton("Import HTML") { _, _ ->
+                activity.launchImportBookmarksPicker()
+            }
             .setNeutralButton("Export HTML") { _, _ ->
                 val html = app.repository.exportBookmarksAsNetscapeHtml()
                 val exportIntent = Intent(Intent.ACTION_SEND).apply {
@@ -111,6 +116,137 @@ class LibraryUiController(
             }
             .setPositiveButton("Close", null)
             .show()
+        ResponsiveDialog.apply(dialog)
+    }
+
+    fun showReadingListDialog() {
+        val panelBinding = DialogListPanelBinding.inflate(layoutInflater)
+        panelBinding.etPanelSearch.visibility = View.VISIBLE
+        panelBinding.etPanelSearch.hint = "Filter reading list…"
+        var filterMode = 0 // 0=All, 1=Unread, 2=Read
+        var query = ""
+        lateinit var dialog: AlertDialog
+
+        fun filteredItems(): List<ReadingListItem> {
+            return app.repository.readingList.value.filter { item ->
+                val matchesFilter = when (filterMode) {
+                    1 -> !item.isRead
+                    2 -> item.isRead
+                    else -> true
+                }
+                val matchesQuery = query.isBlank() ||
+                    item.title.contains(query, ignoreCase = true) ||
+                    item.url.contains(query, ignoreCase = true)
+                matchesFilter && matchesQuery
+            }
+        }
+
+        fun toRows(items: List<ReadingListItem>): List<PanelRow> = items.map { item ->
+            val badge = if (item.isRead) "✓ Read" else "Unread"
+            val subtitle = "$badge · ~${item.estMinutes} min · ${item.host.ifBlank { item.url }}"
+            PanelRow(item.id, item.title, subtitle, item.url, deletable = true)
+        }
+
+        lateinit var adapter: SimplePanelAdapter
+        fun refreshList() {
+            val rows = toRows(filteredItems())
+            adapter.updateRows(rows)
+            panelBinding.tvEmptyList.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
+            dialog.setTitle(
+                when (filterMode) {
+                    1 -> "Reading List (Unread)"
+                    2 -> "Reading List (Read)"
+                    else -> "Reading List (${app.repository.readingList.value.size})"
+                }
+            )
+        }
+
+        adapter = SimplePanelAdapter(
+            rows = toRows(filteredItems()),
+            onClick = { row ->
+                val item = app.repository.readingList.value.firstOrNull { it.id == row.id }
+                if (item != null) {
+                    val actions = arrayOf(
+                        "Open article",
+                        if (item.isRead) "Mark as Unread" else "Mark as Read",
+                        "Copy link"
+                    )
+                    MaterialAlertDialogBuilder(activity)
+                        .setTitle(item.title)
+                        .setItems(actions) { _, which ->
+                            when (which) {
+                                0 -> {
+                                    dialog.dismiss()
+                                    tabManager.loadInActiveTab(item.url)
+                                }
+                                1 -> {
+                                    app.repository.toggleReadingListRead(item.id)
+                                    refreshList()
+                                }
+                                2 -> copyToClipboard("URL", item.url)
+                            }
+                        }
+                        .show()
+                }
+            },
+            onDelete = { row ->
+                val removed = app.repository.removeFromReadingList(row.id)
+                refreshList()
+                if (removed != null) {
+                    Snackbar.make(activity.findViewById(android.R.id.content), "Removed from Reading List", Snackbar.LENGTH_LONG)
+                        .setAction("UNDO") {
+                            app.repository.restoreReadingListItem(removed)
+                            if (dialog.isShowing) refreshList()
+                        }
+                        .show()
+                }
+            }
+        )
+        panelBinding.panelRecyclerView.layoutManager = LinearLayoutManager(activity)
+        panelBinding.panelRecyclerView.setHasFixedSize(true)
+        panelBinding.panelRecyclerView.itemAnimator = null
+        panelBinding.panelRecyclerView.adapter = adapter
+        panelBinding.tvEmptyList.visibility =
+            if (app.repository.readingList.value.isEmpty()) View.VISIBLE else View.GONE
+
+        panelBinding.etPanelSearch.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                query = s?.toString()?.trim().orEmpty()
+                refreshList()
+            }
+        })
+
+        dialog = MaterialAlertDialogBuilder(activity)
+            .setTitle("Reading List (${app.repository.readingList.value.size})")
+            .setView(panelBinding.root)
+            .setNeutralButton("Filter: All", null)
+            .setNegativeButton("Save Current") { _, _ ->
+                val tab = tabManager.activeTab()
+                if (tab != null && tab.url.startsWith("http", ignoreCase = true)) {
+                    val added = app.repository.addToReadingList(tab.title, tab.url)
+                    Toast.makeText(
+                        activity,
+                        if (added) "Saved to Reading List" else "Already in Reading List",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    Toast.makeText(activity, "Open a web page first", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setPositiveButton("Close", null)
+            .show()
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener { btn ->
+            filterMode = (filterMode + 1) % 3
+            (btn as? android.widget.Button)?.text = when (filterMode) {
+                1 -> "Filter: Unread"
+                2 -> "Filter: Read"
+                else -> "Filter: All"
+            }
+            refreshList()
+        }
+        ResponsiveDialog.apply(dialog)
     }
 
     fun showHistoryDialog() {

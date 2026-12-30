@@ -9,6 +9,7 @@ import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import com.dextop.rust.R
+import com.dextop.rust.data.TabGroup
 import com.dextop.rust.databinding.ItemTabBinding
 import com.dextop.rust.tabs.BrowserTab
 import java.util.Collections
@@ -144,7 +145,9 @@ class TabStripAdapter(
         val isMediaPlaying: Boolean = false,
         val isMuted: Boolean = false,
         val hasCrashed: Boolean = false,
-        val url: String = ""
+        val url: String = "",
+        val groupColorHex: String? = null,
+        val groupName: String? = null
     )
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): TabViewHolder {
@@ -295,6 +298,17 @@ class TabStripAdapter(
             }
             binding.tvTabTitle.visibility = if (item.isPinned) View.GONE else View.VISIBLE
             binding.tvTabTitle.text = item.title.ifBlank { "Untitled" }
+            if (!item.groupColorHex.isNullOrBlank()) {
+                val parsedColor = runCatching { android.graphics.Color.parseColor(item.groupColorHex) }.getOrNull()
+                if (parsedColor != null) {
+                    binding.viewGroupAccent.setBackgroundColor(parsedColor)
+                    binding.viewGroupAccent.visibility = View.VISIBLE
+                } else {
+                    binding.viewGroupAccent.visibility = View.GONE
+                }
+            } else {
+                binding.viewGroupAccent.visibility = View.GONE
+            }
             binding.ivTabPin.visibility = if (item.isPinned) View.VISIBLE else View.GONE
             binding.btnCloseTab.visibility = if (item.isPinned) View.GONE else View.VISIBLE
 
@@ -368,6 +382,7 @@ class TabStripAdapter(
                 if (item.isPrivate) append("Private tab. ") else append("Tab. ")
                 append(titleText)
                 if (item.isPinned) append(", pinned")
+                if (!item.groupName.isNullOrBlank()) append(", group ${item.groupName}")
                 if (item.isActive) append(", active")
                 if (item.isHibernated) append(", sleeping")
                 if (item.isMediaPlaying) append(", playing media")
@@ -394,29 +409,42 @@ class TabStripAdapter(
             binding.ivTabPin.contentDescription = if (item.isPinned) {
                 "Unpin tab"
             } else {
-                "Sematkan tab"
+                "Pin tab"
             }
             binding.ivTabPin.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES)
         }
     }
 
     companion object {
-        fun fromTabs(tabs: List<BrowserTab>, activeTabId: String?): List<TabUiItem> =
-            tabs.map {
-                TabUiItem(
-                    id = it.id,
-                    title = it.title,
-                    favicon = it.favicon,
-                    isPrivate = it.isPrivate,
-                    isPinned = it.isPinned,
-                    isActive = it.id == activeTabId,
-                    isHibernated = it.isHibernated,
-                    isMediaPlaying = it.isMediaPlaying,
-                    isMuted = it.isMuted,
-                    hasCrashed = it.hasCrashed,
-                    url = it.url
-                )
-            }
+        fun fromTabs(
+            tabs: List<BrowserTab>,
+            activeTabId: String?,
+            groups: List<TabGroup> = emptyList()
+        ): List<TabUiItem> {
+            val groupMap = if (groups.isEmpty()) emptyMap() else groups.associateBy { it.id }
+            return tabs
+                .filter { tab ->
+                    tab.id == activeTabId || tab.groupId == null || groupMap[tab.groupId]?.collapsed != true
+                }
+                .map {
+                    val grp = it.groupId?.let { gid -> groupMap[gid] }
+                    TabUiItem(
+                        id = it.id,
+                        title = it.title,
+                        favicon = it.favicon,
+                        isPrivate = it.isPrivate,
+                        isPinned = it.isPinned,
+                        isActive = it.id == activeTabId,
+                        isHibernated = it.isHibernated,
+                        isMediaPlaying = it.isMediaPlaying,
+                        isMuted = it.isMuted,
+                        hasCrashed = it.hasCrashed,
+                        url = it.url,
+                        groupColorHex = grp?.colorHex,
+                        groupName = grp?.name
+                    )
+                }
+        }
 
         private val DIFF_CALLBACK = object : DiffUtil.ItemCallback<TabUiItem>() {
             override fun areItemsTheSame(oldItem: TabUiItem, newItem: TabUiItem): Boolean =

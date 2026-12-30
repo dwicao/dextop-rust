@@ -38,5 +38,6 @@ data class BrowserTab(
     val isMediaPlaying: Boolean = false,
     val mediaTitle: String = "",
     val isMuted: Boolean = false,
+    val groupId: String? = null,
     val sessionState: GeckoSession.SessionState? = null
 )

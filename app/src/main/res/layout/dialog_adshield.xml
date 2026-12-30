@@ -67,6 +67,13 @@
             android:layout_marginTop="6dp"
             android:text="Strict Gecko Tracking Protection (may break Google/login sites)" />
 
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchPrivateTabLock"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Lock Private tabs with device PIN/biometric" />
+
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -92,6 +99,15 @@
                 android:text="Secure DNS: Auto"
                 android:textSize="11.5sp" />
         </LinearLayout>
+
+        <Button
+            android:id="@+id/btnHttpsOnlyMode"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="HTTPS-Only Mode: Private Tabs Only"
+            android:textSize="12sp" />
 
         <Button
             android:id="@+id/btnFilterLists"

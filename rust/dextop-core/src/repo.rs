@@ -210,6 +210,99 @@ pub fn export_bookmarks_netscape(items: &[(&str, &str, i64)]) -> String {
     out
 }
 
+fn unescape_html(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        if let Some(semi) = rest.find(';').filter(|&i| i <= 8) {
+            let ent = &rest[..=semi];
+            let repl = match ent {
+                "&amp;" => Some("&"),
+                "&lt;" => Some("<"),
+                "&gt;" => Some(">"),
+                "&quot;" => Some("\""),
+                "&#39;" | "&apos;" => Some("'"),
+                "&nbsp;" => Some(" "),
+                _ => None,
+            };
+            if let Some(r) = repl {
+                out.push_str(r);
+                rest = &rest[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &rest[1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Parses a Netscape bookmark HTML export (Chrome, Firefox, Brave, Edge, Dextop)
+/// into `(url, title, created_at_ms)` tuples. Accepts only `http://` and `https://`,
+/// deduplicates case-insensitively, and caps at `max_items`.
+pub fn import_bookmarks_netscape(html: &str, max_items: usize) -> Vec<(String, String, i64)> {
+    let limit = max_items.clamp(1, 2000);
+    let mut out: Vec<(String, String, i64)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while out.len() < limit {
+        let Some(rel_a) = lower[pos..].find("<a ") else {
+            break;
+        };
+        let a_start = pos + rel_a;
+        let Some(rel_gt) = html[a_start..].find('>') else {
+            break;
+        };
+        let attrs_end = a_start + rel_gt;
+        let attrs = &html[a_start + 3..attrs_end];
+        let attrs_l = &lower[a_start + 3..attrs_end];
+        pos = attrs_end + 1;
+
+        let href = attrs_l.find("href=\"").and_then(|i| {
+            let s = i + 6;
+            let e = attrs[s..].find('"')?;
+            Some(&attrs[s..s + e])
+        });
+        let Some(raw_href) = href else {
+            continue;
+        };
+        let url = unescape_html(raw_href).trim().to_string();
+        let url_l = url.to_ascii_lowercase();
+        if !(url_l.starts_with("http://") || url_l.starts_with("https://")) {
+            continue;
+        }
+        let add_date_ms = attrs_l
+            .find("add_date=\"")
+            .and_then(|i| {
+                let s = i + 10;
+                let e = attrs[s..].find('"')?;
+                attrs[s..s + e].trim().parse::<i64>().ok()
+            })
+            .map(|sec| sec.max(0).saturating_mul(1000))
+            .unwrap_or(0);
+
+        let title = if let Some(rel_end) = lower[pos..].find("</a>") {
+            let raw_title = html[pos..pos + rel_end].trim();
+            pos += rel_end + 4;
+            unescape_html(raw_title)
+        } else {
+            String::new()
+        };
+        if seen.insert(url_l) {
+            let final_title = if title.is_empty() { url.clone() } else { title };
+            out.push((url, final_title, add_date_ms));
+        }
+    }
+    out
+}
+
 // --- ExtensionManager ------------------------------------------------------------
 
 pub fn is_xpi_download(url: &str, mime_type: Option<&str>) -> bool {
@@ -648,5 +741,24 @@ mod tests {
         assert_eq!(due, vec![0, 1]);
         let (_, due) = refresh_due(&items, true, 500, 1000);
         assert_eq!(due, vec![0, 1]);
+    }
+
+    #[test]
+    fn import_bookmarks_parses_escapes_dedups_and_filters() {
+        let html = r#"
+        <!DOCTYPE NETSCAPE-Bookmark-file-1>
+        <DL><p>
+          <DT><A HREF="https://example.com/?a=1&amp;b=2" ADD_DATE="1700000000">Example &amp; Co</A>
+          <DT><A HREF="https://EXAMPLE.com/?a=1&amp;b=2">Duplicate</A>
+          <DT><A HREF="javascript:alert(1)">Bad JS</A>
+          <DT><A HREF="http://docs.rs/tokio" ADD_DATE="1700000100">Tokio</A>
+        </DL><p>
+        "#;
+        let parsed = import_bookmarks_netscape(html, 50);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].0, "https://example.com/?a=1&b=2");
+        assert_eq!(parsed[0].1, "Example & Co");
+        assert_eq!(parsed[0].2, 1_700_000_000_000);
+        assert_eq!(parsed[1].0, "http://docs.rs/tokio");
     }
 }

@@ -22,6 +22,12 @@
             android:id="@+id/action_share_page"
             android:icon="@drawable/ic_share"
             android:title="Share Page…" />
+        <item
+            android:id="@+id/action_copy_clean_url"
+            android:title="Copy Clean Link" />
+        <item
+            android:id="@+id/action_share_qr"
+            android:title="Share as QR Code…" />
     </group>
 
     <!-- Tabs & Windows -->
@@ -57,6 +63,12 @@
             android:icon="@drawable/ic_star_filled"
             android:title="Bookmarks" />
         <item
+            android:id="@+id/action_reading_list"
+            android:title="Reading List" />
+        <item
+            android:id="@+id/action_save_reading_list"
+            android:title="Save to Reading List" />
+        <item
             android:id="@+id/action_history"
             android:title="History" />
         <item
@@ -79,6 +91,19 @@
             android:id="@+id/action_find_in_page"
             android:icon="@drawable/ic_search"
             android:title="Find in Page" />
+        <item
+            android:id="@+id/action_reader_mode"
+            android:title="Reader Mode" />
+        <item
+            android:id="@+id/action_video_speed"
+            android:title="Video Speed…" />
+        <item
+            android:id="@+id/action_translate_page"
+            android:title="Translate Page" />
+        <item
+            android:id="@+id/action_site_info"
+            android:icon="@drawable/ic_lock"
+            android:title="Site Info &amp; Permissions…" />
         <item
             android:id="@+id/action_desktop_site"
             android:checkable="true"

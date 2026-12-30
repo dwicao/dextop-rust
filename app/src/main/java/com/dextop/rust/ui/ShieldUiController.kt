@@ -26,6 +26,7 @@ import com.dextop.rust.adblock.FilterListSummaryState
 import com.dextop.rust.adblock.FilterUpdateInterval
 import com.dextop.rust.adblock.FingerprintProfileEngine
 import com.dextop.rust.adblock.FingerprintingMode
+import com.dextop.rust.adblock.HttpsOnlyMode
 import com.dextop.rust.adblock.IdentityProfilePreset
 import com.dextop.rust.adblock.ObliviousDnsPreset
 import com.dextop.rust.adblock.ScreenProfilePreset
@@ -84,6 +85,7 @@ class ShieldUiController(
         dialogBinding.switchPreventLangFp.isChecked = status.preventLanguageFingerprinting
         dialogBinding.switchStealthMode.isChecked = status.stealthModeEnabled
         dialogBinding.switchStrictEtp.isChecked = status.strictEtpEnabled
+        dialogBinding.switchPrivateTabLock.isChecked = status.privateLockEnabled
 
         fun refreshShieldActionLabels() {
             val latest = app.adblockManager.status.value
@@ -108,6 +110,7 @@ class ShieldUiController(
             }
             dialogBinding.btnFingerprintingMode.text = "Fingerprinting: $fpLabel"
             dialogBinding.btnSecureDns.text = "Secure DNS: $dnsLabel"
+            dialogBinding.btnHttpsOnlyMode.text = "HTTPS-Only Mode: ${latest.httpsOnlyMode.shortLabel}"
             val flState = app.adblockManager.filterListState.value
             val flSummary = if (flState.isUpdating) {
                 "Filter Lists: Updating..."
@@ -159,6 +162,30 @@ class ShieldUiController(
         dialogBinding.switchStrictEtp.setOnCheckedChangeListener { _, isChecked ->
             app.adblockManager.setStrictEtpEnabled(isChecked)
             reloadNeeded = true
+        }
+
+        dialogBinding.switchPrivateTabLock.setOnCheckedChangeListener { _, isChecked ->
+            app.adblockManager.setPrivateLockEnabled(isChecked)
+            Toast.makeText(
+                activity,
+                if (isChecked) "Private tabs will lock when leaving the app" else "Private tab lock disabled",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        dialogBinding.btnHttpsOnlyMode.setOnClickListener {
+            val modes = HttpsOnlyMode.entries
+            val currentIdx = modes.indexOf(app.adblockManager.status.value.httpsOnlyMode).coerceAtLeast(0)
+            MaterialAlertDialogBuilder(activity)
+                .setTitle("HTTPS-Only Mode")
+                .setSingleChoiceItems(modes.map { it.label }.toTypedArray(), currentIdx) { dlg, which ->
+                    app.adblockManager.setHttpsOnlyMode(modes[which])
+                    refreshShieldActionLabels()
+                    reloadNeeded = true
+                    dlg.dismiss()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
         }
 
         dialogBinding.btnFingerprintingMode.setOnClickListener {

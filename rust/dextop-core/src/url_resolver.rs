@@ -360,6 +360,78 @@ pub fn build_address_suggestions(
     out
 }
 
+fn is_tracking_param(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    if k.starts_with("utm_") || k.starts_with("mc_") || k.starts_with("oly_") {
+        return true;
+    }
+    matches!(
+        k.as_str(),
+        "fbclid"
+            | "gclid"
+            | "dclid"
+            | "yclid"
+            | "gbraid"
+            | "wbraid"
+            | "igshid"
+            | "igsh"
+            | "si"
+            | "ref_src"
+            | "ref_url"
+            | "mkt_tok"
+            | "vero_id"
+            | "hsctatracking"
+            | "_hsenc"
+            | "_hsmi"
+            | "s_kwcid"
+            | "msclkid"
+            | "twclid"
+            | "zanpid"
+            | "spm"
+            | "rb_clickid"
+    )
+}
+
+/// Strips well-known marketing/tracking query parameters while preserving
+/// functional params, order, and `#fragment`. Returns the original URL
+/// unchanged (no extra rewrite) when nothing is stripped.
+pub fn strip_tracking_params(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    let Some(q_pos) = trimmed.find('?') else {
+        return trimmed.to_string();
+    };
+    let (base, after_q) = trimmed.split_at(q_pos);
+    let after_q = &after_q[1..];
+    let (query, frag) = match after_q.find('#') {
+        Some(h) => (&after_q[..h], &after_q[h..]),
+        None => (after_q, ""),
+    };
+    if query.is_empty() {
+        return format!("{base}{frag}");
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    let mut removed_any = false;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let key = pair.split('=').next().unwrap_or(pair);
+        if is_tracking_param(key) {
+            removed_any = true;
+        } else {
+            kept.push(pair);
+        }
+    }
+    if !removed_any {
+        return trimmed.to_string();
+    }
+    if kept.is_empty() {
+        format!("{base}{frag}")
+    } else {
+        format!("{base}?{}{frag}", kept.join("&"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,5 +518,25 @@ mod tests {
 
         let empty = build_address_suggestions("", &history, &bookmarks, &open_tabs, 4);
         assert!(!empty.is_empty() && empty.len() <= 4);
+    }
+
+    #[test]
+    fn strip_tracking_params_keeps_functional_and_fragment() {
+        assert_eq!(
+            strip_tracking_params("https://example.com/post?id=7&utm_source=x&fbclid=abc#top"),
+            "https://example.com/post?id=7#top"
+        );
+        assert_eq!(
+            strip_tracking_params("https://youtu.be/abc123?si=track123&t=42"),
+            "https://youtu.be/abc123?t=42"
+        );
+        assert_eq!(
+            strip_tracking_params("https://example.com/?utm_medium=email"),
+            "https://example.com/"
+        );
+        assert_eq!(
+            strip_tracking_params("https://example.com/page?foo=bar"),
+            "https://example.com/page?foo=bar"
+        );
     }
 }

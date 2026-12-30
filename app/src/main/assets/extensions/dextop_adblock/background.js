@@ -51,8 +51,20 @@ const state = {
   ],
   allowlistedHosts: new Set(),
   customBlockedDomains: new Set(),
-  siteDesktopMobileHosts: new Set()
+  siteDesktopMobileHosts: new Set(),
+  darkModeHosts: new Set()
 };
+
+const SMART_DARK_MODE_CSS = `
+html {
+  filter: invert(0.92) hue-rotate(180deg) !important;
+  background-color: #111318 !important;
+}
+img, video, picture, canvas, svg, iframe, embed, object,
+[style*="background-image"] {
+  filter: invert(1) hue-rotate(180deg) !important;
+}
+`;
 
 let dynamicPrivacyScriptHandle = null;
 let dynamicPrivacySyncQueue = Promise.resolve();
@@ -1008,6 +1020,11 @@ function connectNativeBridge() {
             msg.siteDesktopMobileHosts.map((h) => String(h).toLowerCase())
           );
         }
+        if (Array.isArray(msg.darkModeHosts)) {
+          state.darkModeHosts = new Set(
+            msg.darkModeHosts.map((h) => String(h).toLowerCase())
+          );
+        }
       } else if (msg.type === "filterSyncMeta") {
         if (Array.isArray(msg.excludedGenericDomains)) {
           excludedGenericDomains = msg.excludedGenericDomains.map((h) => String(h).toLowerCase());
@@ -1144,7 +1161,7 @@ function connectNativeBridge() {
         const requestId = String(msg.requestId);
         const targetUrl = String(msg.targetUrl || "");
         const code = String(msg.code || "null");
-        runMcpExec(targetUrl, code).then((res) => {
+        runMcpExec(targetUrl, code, Boolean(msg.allowPrivate)).then((res) => {
           if (nativePort) {
             try {
               nativePort.postMessage(Object.assign({ type: "mcpExecResult", requestId }, res));
@@ -1277,24 +1294,24 @@ async function handleImportCookies(rawJson) {
   }
 }
 
-async function runMcpExec(targetUrl, code) {
+async function runMcpExec(targetUrl, code, allowPrivate = false) {
   try {
     const tabs = await browser.tabs.query({});
-    const nonPrivateTabs = tabs.filter((t) => !t.incognito);
+    const candidateTabs = allowPrivate ? tabs : tabs.filter((t) => !t.incognito);
     let target = null;
     if (targetUrl) {
       target =
-        nonPrivateTabs.find((t) => t.url === targetUrl && t.active) ||
-        nonPrivateTabs.find((t) => t.url === targetUrl) ||
+        candidateTabs.find((t) => t.url === targetUrl && t.active) ||
+        candidateTabs.find((t) => t.url === targetUrl) ||
         null;
       if (!target) {
-        return { ok: false, error: "Matching non-private target tab not found" };
+        return { ok: false, error: allowPrivate ? "Matching target tab not found" : "Matching non-private target tab not found" };
       }
     } else {
-      target = nonPrivateTabs.find((t) => t.active) || nonPrivateTabs[0] || null;
+      target = candidateTabs.find((t) => t.active) || candidateTabs[0] || null;
     }
     if (!target || typeof target.id !== "number") {
-      return { ok: false, error: "No active non-private browser tab available" };
+      return { ok: false, error: allowPrivate ? "No active browser tab available" : "No active non-private browser tab available" };
     }
     const results = await browser.tabs.executeScript(target.id, {
       code,
@@ -1781,7 +1798,13 @@ browser.runtime.onMessage.addListener((message, sender) => {
       debugLoggingEnabled: state.debugLoggingEnabled && !isDetailsPrivate(null, sender),
       siteCss: active ? siteCss : "",
       genericCss: active && !perfPolicy.skipGeneric ? genericCss : "",
-      containmentCss: perfPolicy.containmentCss || ""
+      containmentCss: perfPolicy.containmentCss || "",
+      darkModeCss:
+        state.darkModeHosts &&
+        state.darkModeHosts.size > 0 &&
+        matchesDomainSet(topHost || host, state.darkModeHosts)
+          ? SMART_DARK_MODE_CSS
+          : ""
     });
 
     if (!active || !targetCosmeticHost || filterRevision === "empty") {

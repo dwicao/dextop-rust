@@ -19,6 +19,7 @@ import com.dextop.rust.crash.WebDebugLogger
 import com.dextop.rust.data.BrowserRepository
 import com.dextop.rust.data.SavedSessionSnapshot
 import com.dextop.rust.data.SavedTabRecord
+import com.dextop.rust.data.TabGroup
 import com.dextop.rust.data.UrlResolver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -98,6 +99,80 @@ class TabManager(
 
     private val _activeTabId = MutableStateFlow<String?>(null)
     val activeTabId: StateFlow<String?> = _activeTabId.asStateFlow()
+
+    private val _tabGroups = MutableStateFlow<List<TabGroup>>(emptyList())
+    val tabGroups: StateFlow<List<TabGroup>> = _tabGroups.asStateFlow()
+
+    fun groupFor(groupId: String?): TabGroup? =
+        if (groupId.isNullOrBlank()) null else _tabGroups.value.firstOrNull { it.id == groupId }
+
+    fun createTabGroup(name: String, colorHex: String, initialTabId: String? = null): TabGroup {
+        val cleanName = name.trim().ifBlank { "Group ${_tabGroups.value.size + 1}" }.take(24)
+        val group = TabGroup(
+            id = java.util.UUID.randomUUID().toString(),
+            name = cleanName,
+            colorHex = colorHex.ifBlank { "#2563EB" },
+            collapsed = false
+        )
+        _tabGroups.value = _tabGroups.value + group
+        if (initialTabId != null) {
+            updateTab(initialTabId) { it.copy(groupId = group.id) }
+        }
+        schedulePersistOpenTabs()
+        return group
+    }
+
+    fun assignTabToGroup(tabId: String, groupId: String?) {
+        val targetGroup = if (groupId.isNullOrBlank()) null else groupFor(groupId)?.id
+        updateTab(tabId) { it.copy(groupId = targetGroup) }
+        pruneEmptyGroups()
+        schedulePersistOpenTabs()
+    }
+
+    fun toggleGroupCollapsed(groupId: String): Boolean? {
+        val current = _tabGroups.value.toMutableList()
+        val idx = current.indexOfFirst { it.id == groupId }
+        if (idx < 0) return null
+        val updated = current[idx].copy(collapsed = !current[idx].collapsed)
+        current[idx] = updated
+        _tabGroups.value = current
+        schedulePersistOpenTabs()
+        return updated.collapsed
+    }
+
+    fun renameTabGroup(groupId: String, newName: String, newColorHex: String? = null) {
+        val current = _tabGroups.value.toMutableList()
+        val idx = current.indexOfFirst { it.id == groupId }
+        if (idx < 0) return
+        val old = current[idx]
+        current[idx] = old.copy(
+            name = newName.trim().ifBlank { old.name }.take(24),
+            colorHex = newColorHex?.ifBlank { old.colorHex } ?: old.colorHex
+        )
+        _tabGroups.value = current
+        schedulePersistOpenTabs()
+    }
+
+    fun closeTabGroup(groupId: String): Int {
+        val targets = _tabs.value.filter { it.groupId == groupId && !it.isPinned }.map { it.id }
+        var closed = 0
+        targets.forEach { id ->
+            if (closeTab(id, repository.desktopModePreference != com.dextop.rust.dex.DesktopModePreference.MOBILE)) {
+                closed++
+            }
+        }
+        _tabGroups.value = _tabGroups.value.filterNot { it.id == groupId }
+        _tabs.value = _tabs.value.map { if (it.groupId == groupId) it.copy(groupId = null) else it }
+        schedulePersistOpenTabs()
+        return closed
+    }
+
+    private fun pruneEmptyGroups() {
+        val used = _tabs.value.mapNotNull { it.groupId }.toSet()
+        if (_tabGroups.value.any { it.id !in used }) {
+            _tabGroups.value = _tabGroups.value.filter { it.id in used }
+        }
+    }
 
     private val closedTabStack = ArrayDeque<ClosedTabRecord>()
     private val recentDesktopRewrites = mutableMapOf<String, Pair<String, Long>>()
@@ -299,6 +374,7 @@ class TabManager(
             title = tab.title,
             isDesktopMode = tab.isDesktopMode,
             isPinned = tab.isPinned,
+            groupId = tab.groupId,
             sessionStateJson = if (tab.id == activeId) tab.sessionState?.toString() else null
         )
     }
@@ -318,12 +394,14 @@ class TabManager(
         val activeIndex = nonPrivateTabs.indexOfFirst { it.id == activeId }.coerceAtLeast(0)
         // Marshalling SessionState to JSON can be large; do it off the main thread. Only the
         // active tab keeps its state — background tabs are restored from their URL instead.
+        val groupsSnap = _tabGroups.value
         persistExecutor.execute {
             val savedRecords = buildSavedTabRecords(nonPrivateTabs, activeId)
             repository.saveOpenTabsSession(
                 SavedSessionSnapshot(
                     tabs = savedRecords,
-                    activeIndex = activeIndex
+                    activeIndex = activeIndex,
+                    groups = groupsSnap
                 )
             )
         }
@@ -345,7 +423,8 @@ class TabManager(
         repository.saveOpenTabsSessionSync(
             SavedSessionSnapshot(
                 tabs = savedRecords,
-                activeIndex = activeIndex
+                activeIndex = activeIndex,
+                groups = _tabGroups.value
             )
         )
     }
@@ -373,6 +452,7 @@ class TabManager(
         FaviconLoader.clearMemoryCache()
         _tabs.value = emptyList()
         _activeTabId.value = null
+        _tabGroups.value = emptyList()
         lastNotifiedActiveSession = null
         lastNotifiedWasOpen = false
         oldTabs.forEach { tab ->
@@ -432,6 +512,7 @@ class TabManager(
                 isDesktopMode = effectiveDesktop,
                 hasManualDesktopOverride = siteOverride != null || scopedChoice != null,
                 isPinned = record.isPinned,
+                groupId = record.groupId,
                 title = record.title.ifBlank { fallbackTitle },
                 url = record.url,
                 isHibernated = !isInitiallyActive,
@@ -466,6 +547,7 @@ class TabManager(
         val activeRestored = restored[rawActiveIdx]
         syncGlobalDesktopPrefs(activeRestored.isDesktopMode)
         _tabs.value = ordered
+        _tabGroups.value = snapshot.groups
         _activeTabId.value = activeRestored.id
         syncActiveTabForExtensions()
         return true
@@ -1727,6 +1809,7 @@ class TabManager(
         lastNotifiedActiveSession = null
         _tabs.value = emptyList()
         _activeTabId.value = null
+        _tabGroups.value = emptyList()
     }
 
     fun onFaviconDiscovered(pageUrl: String, iconUrl: String) {
@@ -1826,7 +1909,7 @@ class TabManager(
         _tabs.value = updated
     }
 
-    private fun findTab(tabId: String): BrowserTab? = _tabs.value.firstOrNull { it.id == tabId }
+    fun findTab(tabId: String): BrowserTab? = _tabs.value.firstOrNull { it.id == tabId }
 
     private fun wireSessionDelegates(tabId: String, session: GeckoSession) {
         callbacks.attachPromptDelegate(session)

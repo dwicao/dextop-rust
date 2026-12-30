@@ -47,12 +47,31 @@ data class SavedTabRecord(
     val title: String,
     val isDesktopMode: Boolean = true,
     val isPinned: Boolean = false,
+    val groupId: String? = null,
     val sessionStateJson: String? = null
+)
+
+data class TabGroup(
+    val id: String,
+    val name: String,
+    val colorHex: String = "#2563EB",
+    val collapsed: Boolean = false
+)
+
+data class ReadingListItem(
+    val id: String,
+    val url: String,
+    val title: String,
+    val host: String,
+    val addedAtMs: Long = System.currentTimeMillis(),
+    val isRead: Boolean = false,
+    val estMinutes: Int = 1
 )
 
 data class SavedSessionSnapshot(
     val tabs: List<SavedTabRecord>,
-    val activeIndex: Int = 0
+    val activeIndex: Int = 0,
+    val groups: List<TabGroup> = emptyList()
 )
 
 enum class DownloadStatus {
@@ -146,6 +165,15 @@ object UrlResolver {
             JSONObject().put("url", url ?: JSONObject.NULL),
             "host"
         )
+    }
+
+    fun stripTrackingParams(url: String): String {
+        if (url.isBlank() || !RustCore.available) return url
+        return RustCore.callString(
+            "url.stripTrackingParams",
+            JSONObject().put("url", url),
+            "url"
+        ).ifBlank { url }
     }
 
     // Fingerprint of the last history/bookmarks/open-tabs payload pushed

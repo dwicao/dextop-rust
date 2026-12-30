@@ -96,8 +96,14 @@ import com.dextop.rust.databinding.DialogListPanelBinding
 import com.dextop.rust.databinding.DialogMcpBinding
 import com.dextop.rust.databinding.DialogNewTabPageBinding
 import com.dextop.rust.databinding.DialogPrivacyStatsBinding
+import com.dextop.rust.databinding.DialogQrShareBinding
+import com.dextop.rust.databinding.DialogReaderModeBinding
 import com.dextop.rust.databinding.DialogSecureDnsBinding
+import com.dextop.rust.databinding.DialogSiteInfoBinding
 import com.dextop.rust.databinding.DialogTabSearchBinding
+import com.dextop.rust.RustCore
+import com.dextop.rust.data.TabGroup
+import org.json.JSONObject
 import com.dextop.rust.databinding.DialogWebDebugBinding
 import com.dextop.rust.databinding.IncludeShieldImpactStatsBinding
 import com.dextop.rust.databinding.PopupOmniboxSuggestionsBinding
@@ -295,6 +301,82 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             }
             Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
         }
+
+    private var wasBackgroundedForPrivateLock = false
+    private var privateUnlocked = false
+
+    private val privateUnlockLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            restorePipAutoEnter()
+            if (result.resultCode == RESULT_OK) {
+                privateUnlocked = true
+                wasBackgroundedForPrivateLock = false
+                Toast.makeText(this, "Private tabs unlocked", Toast.LENGTH_SHORT).show()
+            } else {
+                // Switch to a non-private tab (or open one) if unlock was cancelled.
+                val nonPriv = tabManager.tabs.value.firstOrNull { !it.isPrivate }
+                if (nonPriv != null) {
+                    tabManager.selectTab(nonPriv.id)
+                } else {
+                    tabManager.openNewTab(
+                        initialUrl = app.repository.homeUrl,
+                        isPrivate = false,
+                        desktopMode = defaultDesktopMode(),
+                        select = true
+                    )
+                }
+            }
+        }
+
+    private val pickBookmarksHtmlLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            restorePipAutoEnter()
+            if (uri == null) return@registerForActivityResult
+            lifecycleScope.launch {
+                val added = withContext(Dispatchers.IO) {
+                    runCatching {
+                        contentResolver.openInputStream(uri)?.use { stream ->
+                            stream.bufferedReader(Charsets.UTF_8).readText()
+                        }?.let { html ->
+                            app.repository.importBookmarksFromNetscapeHtml(html)
+                        } ?: 0
+                    }.getOrDefault(0)
+                }
+                Toast.makeText(
+                    this@BrowserActivity,
+                    if (added > 0) "Imported $added bookmark(s)" else "No new bookmarks found in HTML file",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+
+    fun launchImportBookmarksPicker() {
+        suppressPipAutoEnter()
+        runCatching {
+            pickBookmarksHtmlLauncher.launch(arrayOf("text/html", "application/xhtml+xml", "text/plain"))
+        }.onFailure {
+            restorePipAutoEnter()
+            Toast.makeText(this, "Unable to open file picker", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun ensurePrivateTabUnlockedIfNeeded() {
+        if (!::tabManager.isInitialized) return
+        val active = tabManager.activeTab() ?: return
+        if (!active.isPrivate) return
+        if (!app.adblockManager.status.value.privateLockEnabled) return
+        if (!wasBackgroundedForPrivateLock || privateUnlocked) return
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager ?: return
+        if (!km.isDeviceSecure) return
+        @Suppress("DEPRECATION")
+        val intent = km.createConfirmDeviceCredentialIntent(
+            "Unlock Private Tabs",
+            "Verify your screen lock to view private tabs"
+        ) ?: return
+        suppressPipAutoEnter()
+        runCatching { privateUnlockLauncher.launch(intent) }
+            .onFailure { restorePipAutoEnter() }
+    }
 
     private val pickXpiLauncher =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -897,6 +979,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             tabManager.onHostResumed()
             updatePictureInPictureParams()
             binding.tabStripRow.post { updateCaptionExclusionRects(force = true) }
+            ensurePrivateTabUnlockedIfNeeded()
         }
     }
 
@@ -938,6 +1021,10 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
         // Keep the playing tab's Gecko session active while the
         // foreground playback service carries audio in the background.
+        if (!isChangingConfigurations) {
+            wasBackgroundedForPrivateLock = true
+            privateUnlocked = false
+        }
         val keepPlaying = ::tabManager.isInitialized && tabManager.isAnyMediaPlaying()
         if (keepPlaying) {
             WebDebugLogger.log(
@@ -1704,6 +1791,13 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
         binding.btnCrashDiagnostics.setOnClickListener { openDiagnosticsViewer() }
 
+        binding.btnBlankQuickSearch.setOnClickListener {
+            binding.etOmnibox.requestFocus()
+            binding.etOmnibox.selectAll()
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(binding.etOmnibox, InputMethodManager.SHOW_IMPLICIT)
+        }
+        binding.btnBlankReadingList.setOnClickListener { libraryUiController.showReadingListDialog() }
         binding.btnBlankProfiles.setOnClickListener { profileUiController.showProfilesManagerDialog() }
         binding.btnBlankShieldSettings.setOnClickListener { shieldUiController.showAdShieldDialog() }
         binding.btnBlankFullStats.setOnClickListener { shieldUiController.showPrivacyStatsDialog() }
@@ -1893,14 +1987,21 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 launch {
                     app.repository.bookmarks.collect { bookmarks ->
                         bookmarksBarAdapter.submitList(bookmarks)
+                        renderSpeedDialTiles(bookmarks)
+                    }
+                }
+                launch {
+                    app.repository.darkModeSites.collect { sites ->
+                        app.adblockManager.updateDarkModeHosts(sites)
                     }
                 }
                 launch {
                     combine(
                         tabManager.tabs,
-                        tabManager.activeTabId
-                    ) { tabs, activeId ->
-                        TabStripAdapter.fromTabs(tabs, activeId) to activeId
+                        tabManager.activeTabId,
+                        tabManager.tabGroups
+                    ) { tabs, activeId, groups ->
+                        TabStripAdapter.fromTabs(tabs, activeId, groups) to activeId
                     }.distinctUntilChanged().collect { (stripItems, activeId) ->
                         binding.btnMobileTabs.text = stripItems.size.toString()
                         val pinnedItems = stripItems.filter { it.isPinned }
@@ -2530,6 +2631,231 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             .show()
     }
 
+    private fun renderSpeedDialTiles(bookmarks: List<com.dextop.rust.data.BookmarkItem>) {
+        val container = binding.speedDialContainer
+        container.removeAllViews()
+        val top = bookmarks.take(6)
+        binding.speedDialScroll.visibility = if (top.isEmpty()) View.GONE else View.VISIBLE
+        val marginEnd = dpToPx(8)
+        top.forEach { bm ->
+            val chip = com.google.android.material.button.MaterialButton(
+                this,
+                null,
+                com.google.android.material.R.attr.materialButtonOutlinedStyle
+            ).apply {
+                text = bm.title.ifBlank { UrlResolver.displayHost(bm.url).ifBlank { "Site" } }.take(16)
+                isAllCaps = false
+                textSize = 12f
+                minHeight = dpToPx(40)
+                setPadding(dpToPx(12), dpToPx(4), dpToPx(12), dpToPx(4))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { setMarginEnd(marginEnd) }
+                setOnClickListener { tabManager.loadInActiveTab(bm.url) }
+            }
+            container.addView(chip)
+        }
+    }
+
+    private fun copyCleanCurrentUrl() {
+        val raw = tabManager.activeTab()?.url?.trim().orEmpty()
+        if (raw.isBlank() || raw.startsWith("about:")) {
+            Toast.makeText(this, "No web URL to copy", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val clean = UrlResolver.stripTrackingParams(raw)
+        copyToClipboard("Clean URL", clean)
+        val msg = if (clean != raw) "Copied clean URL (tracking params removed)" else "Copied clean URL"
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun translateCurrentPage() {
+        val raw = tabManager.activeTab()?.url?.trim().orEmpty()
+        if (!raw.startsWith("http://", ignoreCase = true) && !raw.startsWith("https://", ignoreCase = true)) {
+            Toast.makeText(this, "Open an HTTP/HTTPS page to translate", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val targetLang = java.util.Locale.getDefault().language.ifBlank { "en" }
+        val encoded = runCatching { java.net.URLEncoder.encode(raw, "UTF-8") }.getOrDefault(raw)
+        val translateUrl = "https://translate.google.com/translate?sl=auto&tl=$targetLang&u=$encoded"
+        val active = tabManager.activeTab()
+        tabManager.openNewTab(
+            initialUrl = translateUrl,
+            isPrivate = active?.isPrivate ?: false,
+            desktopMode = active?.isDesktopMode ?: defaultDesktopMode(),
+            select = true,
+            openAdjacent = true
+        )
+    }
+
+    private fun showQrShareDialog(rawUrl: String) {
+        val cleanUrl = UrlResolver.stripTrackingParams(rawUrl.trim())
+        if (cleanUrl.isBlank() || cleanUrl.startsWith("about:")) {
+            Toast.makeText(this, "Open a web page to generate a QR code", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val qrBinding = DialogQrShareBinding.inflate(layoutInflater)
+        qrBinding.tvQrUrl.text = cleanUrl
+        val packed = if (RustCore.available) {
+            RustCore.callBinaryOrNull("qr.encode", JSONObject().put("text", cleanUrl))
+        } else null
+        if (packed != null && packed.size > 1) {
+            val size = packed[0].toInt() and 0xFF
+            val quiet = 4
+            val total = size + quiet * 2
+            val scale = (720 / total).coerceAtLeast(4)
+            val pxSize = total * scale
+            val bitmap = Bitmap.createBitmap(pxSize, pxSize, Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(bitmap)
+            canvas.drawColor(android.graphics.Color.WHITE)
+            val paint = android.graphics.Paint().apply {
+                color = android.graphics.Color.BLACK
+                style = android.graphics.Paint.Style.FILL
+            }
+            for (r in 0 until size) {
+                for (c in 0 until size) {
+                    val bitIdx = r * size + c
+                    val byteIdx = 1 + (bitIdx shr 3)
+                    val bitPos = 7 - (bitIdx and 7)
+                    val dark = byteIdx < packed.size && (((packed[byteIdx].toInt() and 0xFF) shr bitPos) and 1) == 1
+                    if (dark) {
+                        val left = (c + quiet) * scale.toFloat()
+                        val top = (r + quiet) * scale.toFloat()
+                        canvas.drawRect(left, top, left + scale, top + scale, paint)
+                    }
+                }
+            }
+            qrBinding.ivQrCode.setImageBitmap(bitmap)
+        } else {
+            qrBinding.ivQrCode.visibility = View.GONE
+            qrBinding.tvQrError.visibility = View.VISIBLE
+            qrBinding.tvQrError.text = "URL is too long for a compact QR code (max 192 UTF-8 bytes)."
+        }
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle("Share as QR Code")
+            .setView(qrBinding.root)
+            .setNeutralButton("Copy Clean Link") { _, _ ->
+                copyToClipboard("Clean URL", cleanUrl)
+            }
+            .setPositiveButton("Close", null)
+            .show()
+        ResponsiveDialog.apply(dialog)
+    }
+
+    private fun showReaderModeDialog() {
+        val tab = tabManager.activeTab() ?: return
+        val url = tab.url.trim()
+        if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {
+            Toast.makeText(this, "Open an article page to use Reader Mode", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Toast.makeText(this, "Extracting article…", Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch {
+            val res = app.adblockManager.extractReaderArticle(url)
+            if (!res.optBoolean("ok", false)) {
+                Toast.makeText(
+                    this@BrowserActivity,
+                    res.optString("error", "Could not extract article text"),
+                    Toast.LENGTH_LONG
+                ).show()
+                return@launch
+            }
+            val title = res.optString("title", tab.title).ifBlank { tab.title }
+            val byline = res.optString("byline", "")
+            val estMinutes = res.optInt("estMinutes", 1).coerceAtLeast(1)
+            val bodyText = res.optString("text", "")
+
+            val rBinding = DialogReaderModeBinding.inflate(layoutInflater)
+            rBinding.tvReaderTitle.text = title
+            rBinding.tvReaderMeta.text = buildString {
+                if (byline.isNotBlank()) append(byline).append(" · ")
+                append("~$estMinutes min read · ").append(UrlResolver.displayHost(url))
+            }
+            rBinding.tvReaderBody.text = bodyText
+
+            var fontSizeSp = 16f
+            var useSerif = true
+            fun applyTheme(bg: Int, fg: Int, sub: Int) {
+                rBinding.readerRoot.setBackgroundColor(bg)
+                rBinding.readerScrollView.setBackgroundColor(bg)
+                rBinding.tvReaderTitle.setTextColor(fg)
+                rBinding.tvReaderBody.setTextColor(fg)
+                rBinding.tvReaderMeta.setTextColor(sub)
+            }
+            fun applyTypography() {
+                rBinding.tvReaderBody.textSize = fontSizeSp
+                rBinding.tvReaderBody.typeface = if (useSerif) android.graphics.Typeface.SERIF else android.graphics.Typeface.SANS_SERIF
+                rBinding.btnReaderFontToggle.text = if (useSerif) "Serif" else "Sans"
+            }
+            applyTypography()
+
+            rBinding.btnReaderThemeLight.setOnClickListener {
+                applyTheme(android.graphics.Color.parseColor("#FFFFFF"), android.graphics.Color.parseColor("#1A1A1A"), android.graphics.Color.parseColor("#555555"))
+            }
+            rBinding.btnReaderThemeSepia.setOnClickListener {
+                applyTheme(android.graphics.Color.parseColor("#F4ECD8"), android.graphics.Color.parseColor("#3B2F2F"), android.graphics.Color.parseColor("#6E5A4F"))
+            }
+            rBinding.btnReaderThemeDark.setOnClickListener {
+                applyTheme(android.graphics.Color.parseColor("#18202C"), android.graphics.Color.parseColor("#E6EAF0"), android.graphics.Color.parseColor("#94A3B8"))
+            }
+            rBinding.btnReaderThemeOled.setOnClickListener {
+                applyTheme(android.graphics.Color.BLACK, android.graphics.Color.parseColor("#E5E7EB"), android.graphics.Color.parseColor("#9CA3AF"))
+            }
+            rBinding.btnReaderFontToggle.setOnClickListener {
+                useSerif = !useSerif
+                applyTypography()
+            }
+            rBinding.btnReaderFontDown.setOnClickListener {
+                fontSizeSp = (fontSizeSp - 1.5f).coerceAtLeast(12f)
+                applyTypography()
+            }
+            rBinding.btnReaderFontUp.setOnClickListener {
+                fontSizeSp = (fontSizeSp + 1.5f).coerceAtMost(28f)
+                applyTypography()
+            }
+
+            val dlg = MaterialAlertDialogBuilder(this@BrowserActivity)
+                .setView(rBinding.root)
+                .setNegativeButton("Save to Reading List") { _, _ ->
+                    val added = app.repository.addToReadingList(title, url, estMinutes)
+                    Toast.makeText(
+                        this@BrowserActivity,
+                        if (added) "Saved to Reading List" else "Already in Reading List",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                .setNeutralButton("Copy Text") { _, _ ->
+                    copyToClipboard(title, "$title\n\n$bodyText")
+                }
+                .setPositiveButton("Close", null)
+                .show()
+            ResponsiveDialog.apply(dlg)
+        }
+    }
+
+    private fun showVideoSpeedDialog() {
+        val tab = tabManager.activeTab() ?: return
+        val speeds = doubleArrayOf(0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0)
+        val labels = speeds.map { "${it}×" }.toTypedArray()
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Video Playback Speed")
+            .setItems(labels) { _, which ->
+                val speed = speeds[which]
+                lifecycleScope.launch {
+                    val res = app.adblockManager.setVideoPlaybackSpeed(tab.url, speed)
+                    val count = res.optInt("count", 0)
+                    Toast.makeText(
+                        this@BrowserActivity,
+                        if (count > 0) "Set $count video(s) to ${speed}×" else "No <video> element found on this page",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun showPageSecurityDialog() {
         val tab = tabManager.activeTab() ?: return
         val isInternal = tab.url.startsWith("about:", ignoreCase = true) ||
@@ -2542,63 +2868,128 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         val normalizedHost = AdblockRuleMatcher.normalizeHost(tab.url)
         val host = tab.securityHost.ifBlank { normalizedHost ?: "—" }
         val status = app.adblockManager.status.value
-        val adShieldLine = when {
-            normalizedHost != null && normalizedHost in status.allowlistedHosts -> "Paused on this site"
-            status.globalEnabled -> "Active"
-            else -> "Globally off"
-        }
+        val stats = app.adblockManager.statsForUrl(tab.url)
+        val blockedCount = maxOf(stats.count, tab.nativeBlockedCount)
         val rules = app.repository.listSitePermissionsForUrl(tab.url)
-        val siteViewOverride = app.repository.getSiteDesktopOverride(tab.url)
-        val viewModeLine = when (siteViewOverride) {
-            true -> "Desktop (Site Override)"
-            false -> "Mobile (Site Override)"
-            null -> if (tab.isDesktopMode) "Desktop (Default)" else "Mobile (Default)"
+
+        val infoBinding = DialogSiteInfoBinding.inflate(layoutInflater)
+        infoBinding.tvSiteInfoTitle.text = connectionLine
+        infoBinding.tvSiteInfoHost.text = host
+        infoBinding.ivSiteInfoStatusIcon.setImageResource(
+            when {
+                tab.isPrivate -> R.drawable.ic_incognito
+                tab.isSecure -> R.drawable.ic_lock
+                else -> R.drawable.ic_globe
+            }
+        )
+        val iconColor = when {
+            isInternal -> R.color.dextop_text_secondary
+            tab.isSecure -> R.color.dextop_shield_active
+            else -> R.color.dextop_shield_paused
         }
-        val details = buildString {
-            append(connectionLine)
-            append("\n\nHost: ").append(host)
-            if (tab.securityOrigin.isNotBlank()) {
-                append("\nOrigin: ").append(tab.securityOrigin)
-            }
-            append("\nPrivate Mode: ").append(if (tab.isPrivate) "Yes (HTTPS-Only enforced)" else "No")
-            append("\nView Mode: ").append(viewModeLine)
-            append("\nAdShield: ").append(adShieldLine)
-            if (rules.isNotEmpty()) {
-                append("\nSaved Permissions: ").append(
-                    rules.joinToString(", ") { "${it.permissionKey}=${if (it.allow) "Allow" else "Block"}" }
-                )
+        infoBinding.ivSiteInfoStatusIcon.imageTintList =
+            ColorStateList.valueOf(ContextCompat.getColor(this, iconColor))
+
+        infoBinding.tvSiteInfoMeta.text = buildString {
+            if (tab.securityOrigin.isNotBlank()) append("Origin: ${tab.securityOrigin}\n")
+            append("HTTPS-Only: ${status.httpsOnlyMode.shortLabel}")
+            append(" · Blocked: $blockedCount on page")
+            if (tab.isPrivate) append("\nPrivate tab (isolated session)")
+        }
+
+        infoBinding.switchSiteInfoAdShield.isEnabled = normalizedHost != null
+        infoBinding.switchSiteInfoAdShield.isChecked = app.adblockManager.isProtectedForUrl(tab.url)
+        infoBinding.switchSiteInfoDarkMode.isEnabled = normalizedHost != null
+        infoBinding.switchSiteInfoDarkMode.isChecked = app.repository.isDarkModeSite(tab.url)
+
+        fun updateViewModeLabel() {
+            val ov = app.repository.getSiteDesktopOverride(tab.url)
+            infoBinding.btnSiteInfoDesktopOverride.text = when (ov) {
+                true -> "View Mode: Always Desktop"
+                false -> "View Mode: Always Mobile"
+                null -> "View Mode: Default (${if (tab.isDesktopMode) "Desktop" else "Mobile"})"
             }
         }
-        MaterialAlertDialogBuilder(this)
-            .setTitle("Page Security")
-            .setMessage(details)
-            .setNeutralButton("Clear Site Data") { _, _ ->
-                if (normalizedHost != null) {
-                    val flags = StorageController.ClearFlags.COOKIES or
-                        StorageController.ClearFlags.DOM_STORAGES or
-                        StorageController.ClearFlags.AUTH_SESSIONS or
-                        StorageController.ClearFlags.NETWORK_CACHE or
-                        StorageController.ClearFlags.IMAGE_CACHE
-                    app.repository.clearSitePermissionsForHost(normalizedHost)
-                    val tabId = tab.id
-                    val started = tabManager.clearSiteDataForTab(tabId, flags) { ok ->
-                        Toast.makeText(
-                            this,
-                            if (ok) "Cleared site data & signed out of $normalizedHost"
-                            else "Could not clear data for $normalizedHost",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                    if (!started) {
-                        Toast.makeText(this, "No active web host to clear", Toast.LENGTH_SHORT).show()
-                    }
-                } else {
-                    Toast.makeText(this, "No active web host to clear", Toast.LENGTH_SHORT).show()
-                }
-            }
+        updateViewModeLabel()
+
+        infoBinding.tvSiteInfoPermissions.text = if (rules.isEmpty()) {
+            "No custom site permissions saved."
+        } else {
+            rules.joinToString("\n") { "• ${it.permissionKey}: ${if (it.allow) "Allow" else "Block"}" }
+        }
+
+        var reloadNeeded = false
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle("Site Info & Permissions")
+            .setView(infoBinding.root)
             .setNegativeButton("AdShield") { _, _ -> shieldUiController.showAdShieldDialog() }
             .setPositiveButton("Close", null)
+            .setOnDismissListener {
+                if (reloadNeeded) {
+                    tab.session.reload(GeckoSession.LOAD_FLAGS_BYPASS_CACHE)
+                }
+            }
             .show()
+        ResponsiveDialog.apply(dialog)
+
+        infoBinding.switchSiteInfoAdShield.setOnCheckedChangeListener { _, _ ->
+            app.adblockManager.toggleSiteAllowlist(tab.url)
+            tabManager.refreshTrackingProtectionForUrl(tab.url)
+            reloadNeeded = true
+        }
+        infoBinding.switchSiteInfoDarkMode.setOnCheckedChangeListener { _, _ ->
+            val enabled = app.repository.toggleDarkModeSite(tab.url)
+            app.adblockManager.updateDarkModeHosts(app.repository.darkModeSites.value)
+            reloadNeeded = true
+            Toast.makeText(
+                this,
+                if (enabled) "Dark mode enabled for $host" else "Dark mode disabled for $host",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        infoBinding.btnSiteInfoDesktopOverride.setOnClickListener {
+            normalizedHost?.let { h ->
+                dialog.dismiss()
+                showSiteDesktopOverrideDialog(h)
+            }
+        }
+        infoBinding.btnSiteInfoCopyClean.setOnClickListener {
+            copyCleanCurrentUrl()
+        }
+        infoBinding.btnSiteInfoQr.setOnClickListener {
+            dialog.dismiss()
+            showQrShareDialog(tab.url)
+        }
+        infoBinding.btnSiteInfoTranslate.setOnClickListener {
+            dialog.dismiss()
+            translateCurrentPage()
+        }
+        infoBinding.btnSiteInfoClearData.setOnClickListener {
+            if (normalizedHost != null) {
+                val flags = StorageController.ClearFlags.COOKIES or
+                    StorageController.ClearFlags.DOM_STORAGES or
+                    StorageController.ClearFlags.AUTH_SESSIONS or
+                    StorageController.ClearFlags.NETWORK_CACHE or
+                    StorageController.ClearFlags.IMAGE_CACHE
+                app.repository.clearSitePermissionsForHost(normalizedHost)
+                val tabId = tab.id
+                val started = tabManager.clearSiteDataForTab(tabId, flags) { ok ->
+                    Toast.makeText(
+                        this,
+                        if (ok) "Cleared site data & signed out of $normalizedHost"
+                        else "Could not clear data for $normalizedHost",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                if (!started) {
+                    Toast.makeText(this, "No active web host to clear", Toast.LENGTH_SHORT).show()
+                } else {
+                    dialog.dismiss()
+                }
+            } else {
+                Toast.makeText(this, "No active web host to clear", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     private fun closeTabWithUndo(tabId: String) {
@@ -3013,6 +3404,48 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                     shareCurrentPage()
                     true
                 }
+                R.id.action_copy_clean_url -> {
+                    copyCleanCurrentUrl()
+                    true
+                }
+                R.id.action_share_qr -> {
+                    tabManager.activeTab()?.url?.let { showQrShareDialog(it) }
+                    true
+                }
+                R.id.action_reader_mode -> {
+                    showReaderModeDialog()
+                    true
+                }
+                R.id.action_video_speed -> {
+                    showVideoSpeedDialog()
+                    true
+                }
+                R.id.action_translate_page -> {
+                    translateCurrentPage()
+                    true
+                }
+                R.id.action_site_info -> {
+                    showPageSecurityDialog()
+                    true
+                }
+                R.id.action_reading_list -> {
+                    libraryUiController.showReadingListDialog()
+                    true
+                }
+                R.id.action_save_reading_list -> {
+                    val tab = tabManager.activeTab()
+                    if (tab != null && tab.url.startsWith("http", ignoreCase = true)) {
+                        val added = app.repository.addToReadingList(tab.title, tab.url)
+                        Toast.makeText(
+                            this,
+                            if (added) "Saved to Reading List" else "Already in Reading List",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        Toast.makeText(this, "Open a web page first", Toast.LENGTH_SHORT).show()
+                    }
+                    true
+                }
                 R.id.action_save_pdf -> {
                     saveActivePageAsPdf()
                     true
@@ -3340,10 +3773,16 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         menu.menu.add(0, 8, 2, if (tab.isMuted) "Unmute tab" else "Mute tab")
         menu.menu.add(0, 9, 3, "Put tab to sleep").isEnabled = !isActiveTab && !tab.isHibernated
         menu.menu.add(0, 1, 4, if (tab.isPinned) "Unpin tab" else "Pin tab")
-        menu.menu.add(0, 2, 5, "Close tab")
-        menu.menu.add(0, 3, 6, "Close tabs to the left").isEnabled = hasLeftTargets
-        menu.menu.add(0, 4, 7, "Close tabs to the right").isEnabled = hasRightTargets
-        menu.menu.add(0, 5, 8, "Close other tabs").isEnabled = hasOtherTargets
+        val currentGroup = tabManager.groupFor(tab.groupId)
+        menu.menu.add(0, 10, 5, if (currentGroup != null) "Group: ${currentGroup.name}…" else "Add to group…")
+        if (currentGroup != null) {
+            menu.menu.add(0, 11, 6, if (currentGroup.collapsed) "Expand group" else "Collapse group")
+            menu.menu.add(0, 12, 7, "Close group (${currentGroup.name})")
+        }
+        menu.menu.add(0, 2, 8, "Close tab")
+        menu.menu.add(0, 3, 9, "Close tabs to the left").isEnabled = hasLeftTargets
+        menu.menu.add(0, 4, 10, "Close tabs to the right").isEnabled = hasRightTargets
+        menu.menu.add(0, 5, 11, "Close other tabs").isEnabled = hasOtherTargets
 
         menu.setOnMenuItemClickListener { item ->
             when (item.itemId) {
@@ -3388,6 +3827,24 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                     onMutated()
                     true
                 }
+                10 -> {
+                    showAssignTabGroupDialog(tabId, onMutated)
+                    true
+                }
+                11 -> {
+                    tab.groupId?.let { tabManager.toggleGroupCollapsed(it) }
+                    onMutated()
+                    true
+                }
+                12 -> {
+                    tab.groupId?.let { gid ->
+                        val gName = tabManager.groupFor(gid)?.name ?: "group"
+                        val closed = tabManager.closeTabGroup(gid)
+                        showBulkCloseUndoSnackbar(closed, "\"$gName\"")
+                    }
+                    onMutated()
+                    true
+                }
                 2 -> {
                     closeTabWithUndo(tabId)
                     onMutated()
@@ -3415,6 +3872,76 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             }
         }
         menu.show()
+    }
+
+    private fun showAssignTabGroupDialog(tabId: String, onMutated: () -> Unit) {
+        val tab = tabManager.findTab(tabId) ?: return
+        val groups = tabManager.tabGroups.value
+        val palette = listOf(
+            "Blue" to "#2563EB",
+            "Green" to "#16A34A",
+            "Amber" to "#D97706",
+            "Rose" to "#E11D48",
+            "Purple" to "#7E22CE",
+            "Teal" to "#0D9488"
+        )
+        val options = buildList {
+            add("+ Create new group…")
+            groups.forEach { g ->
+                val mark = if (tab.groupId == g.id) " ✓" else ""
+                add("Group: ${g.name}$mark")
+            }
+            if (tab.groupId != null) add("Remove from group")
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Tab Groups")
+            .setItems(options.toTypedArray()) { _, which ->
+                when {
+                    which == 0 -> {
+                        val container = LinearLayout(this).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setPadding(dpToPx(20), dpToPx(12), dpToPx(20), dpToPx(4))
+                        }
+                        val nameInput = EditText(this).apply {
+                            hint = "Group name (e.g. Work, Reading)"
+                            isSingleLine = true
+                        }
+                        val colorSpinner = android.widget.Spinner(this).apply {
+                            adapter = ArrayAdapter(
+                                this@BrowserActivity,
+                                android.R.layout.simple_spinner_dropdown_item,
+                                palette.map { it.first }
+                            )
+                        }
+                        container.addView(nameInput)
+                        container.addView(colorSpinner)
+                        MaterialAlertDialogBuilder(this)
+                            .setTitle("New Tab Group")
+                            .setView(container)
+                            .setNegativeButton("Cancel", null)
+                            .setPositiveButton("Create") { _, _ ->
+                                val colorHex = palette.getOrNull(colorSpinner.selectedItemPosition)?.second ?: "#2563EB"
+                                val grp = tabManager.createTabGroup(nameInput.text?.toString().orEmpty(), colorHex, tabId)
+                                Toast.makeText(this, "Added to group \"${grp.name}\"", Toast.LENGTH_SHORT).show()
+                                onMutated()
+                            }
+                            .show()
+                    }
+                    which <= groups.size -> {
+                        val target = groups[which - 1]
+                        tabManager.assignTabToGroup(tabId, target.id)
+                        Toast.makeText(this, "Added to group \"${target.name}\"", Toast.LENGTH_SHORT).show()
+                        onMutated()
+                    }
+                    else -> {
+                        tabManager.assignTabToGroup(tabId, null)
+                        Toast.makeText(this, "Removed from group", Toast.LENGTH_SHORT).show()
+                        onMutated()
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun setupMobileBottomBarSwipeGestures() {
@@ -3485,6 +4012,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         adapter = TabSearchAdapter(
             items = tabManager.tabs.value,
             activeTabId = tabManager.activeTabId.value,
+            groupsProvider = { tabManager.tabGroups.value },
             onSelectTab = { tab ->
                 tabManager.selectTab(tab.id)
                 // Position within the regular (unpinned) strip; pinned tabs

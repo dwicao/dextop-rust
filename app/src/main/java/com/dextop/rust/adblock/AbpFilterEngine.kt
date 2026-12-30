@@ -49,6 +49,13 @@ enum class BuiltinFilterList(
         description = "Brave yt-shorts rules (hide Shorts shelves, tabs & feeds)",
         url = "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/yt-shorts.txt",
         defaultEnabled = false
+    ),
+    EASYLIST_COOKIE(
+        id = "easylist_cookie",
+        label = "EasyList Cookie Notices",
+        description = "Opt-in: hide cookie consent banners (may break scroll-locked sites)",
+        url = "https://secure.fanboy.co.nz/fanboy-cookiemonster.txt",
+        defaultEnabled = false
     );
 
     companion object {

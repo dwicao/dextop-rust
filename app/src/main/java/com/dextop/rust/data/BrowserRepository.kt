@@ -128,6 +128,12 @@ class BrowserRepository(
     private val _downloads = MutableStateFlow(loadDownloads())
     val downloads: StateFlow<List<DownloadRecord>> = _downloads.asStateFlow()
 
+    private val _readingList = MutableStateFlow(loadReadingList())
+    val readingList: StateFlow<List<ReadingListItem>> = _readingList.asStateFlow()
+
+    private val _darkModeSites = MutableStateFlow(loadDarkModeSites())
+    val darkModeSites: StateFlow<Set<String>> = _darkModeSites.asStateFlow()
+
     var searchEngine: SearchEngine
         get() = runCatching {
             SearchEngine.valueOf(prefs.getString(KEY_SEARCH_ENGINE, SearchEngine.DUCKDUCKGO.name)!!)
@@ -272,6 +278,8 @@ class BrowserRepository(
         synchronized(downloadsLock) {
             _downloads.value = loadDownloads(nextId)
         }
+        _readingList.value = loadReadingList(nextId)
+        _darkModeSites.value = loadDarkModeSites(nextId)
         synchronized(sitePermissionsLock) {
             sitePermissionsCache.clear()
             sitePermissionsCache.putAll(loadSitePermissions(nextId))
@@ -296,6 +304,8 @@ class BrowserRepository(
         RustStore.delete(repoDocName("history", profileId))
         RustStore.delete(repoDocName("downloads", profileId))
         RustStore.delete(repoDocName("tabs", profileId))
+        RustStore.delete(repoDocName("reading_list", profileId))
+        RustStore.delete(repoDocName("dark_sites", profileId))
         synchronized(siteDesktopOverridesLock) {
             if (siteDesktopOverridesCacheProfile == profileId) {
                 siteDesktopOverridesCache.clear()
@@ -525,15 +535,30 @@ class BrowserRepository(
                 put("title", tab.title)
                 put("isDesktopMode", tab.isDesktopMode)
                 put("isPinned", tab.isPinned)
+                if (!tab.groupId.isNullOrBlank()) {
+                    put("groupId", tab.groupId)
+                }
                 val safeState = tab.sessionStateJson?.takeIf { it.length <= MAX_SESSION_STATE_CHARS }
                 if (!safeState.isNullOrBlank()) {
                     put("sessionStateJson", safeState)
                 }
             })
         }
+        val groupsArr = JSONArray()
+        snapshot.groups.forEach { g ->
+            groupsArr.put(JSONObject().apply {
+                put("id", g.id)
+                put("name", g.name)
+                put("colorHex", g.colorHex)
+                put("collapsed", g.collapsed)
+            })
+        }
         return JSONObject().apply {
             put("activeIndex", snapshot.activeIndex.coerceIn(0, (trimmed.size - 1).coerceAtLeast(0)))
             put("tabs", arr)
+            if (groupsArr.length() > 0) {
+                put("groups", groupsArr)
+            }
         }
     }
 
@@ -586,15 +611,34 @@ class BrowserRepository(
                             title = obj.optString("title", ""),
                             isDesktopMode = obj.optBoolean("isDesktopMode", true),
                             isPinned = obj.optBoolean("isPinned", false),
+                            groupId = obj.optString("groupId", "").takeIf { it.isNotBlank() },
                             sessionStateJson = stateJson
                         )
                     )
                 }
             }
             if (tabs.isEmpty()) return null
+            val groupsArr = root.optJSONArray("groups")
+            val groups = if (groupsArr == null) emptyList() else buildList {
+                for (i in 0 until groupsArr.length()) {
+                    val g = groupsArr.optJSONObject(i) ?: continue
+                    val id = g.optString("id", "").trim()
+                    val name = g.optString("name", "").trim()
+                    if (id.isBlank() || name.isBlank()) continue
+                    add(
+                        TabGroup(
+                            id = id,
+                            name = name,
+                            colorHex = g.optString("colorHex", "#2563EB").ifBlank { "#2563EB" },
+                            collapsed = g.optBoolean("collapsed", false)
+                        )
+                    )
+                }
+            }
             SavedSessionSnapshot(
                 tabs = tabs,
-                activeIndex = root.optInt("activeIndex", 0).coerceIn(0, tabs.lastIndex)
+                activeIndex = root.optInt("activeIndex", 0).coerceIn(0, tabs.lastIndex),
+                groups = groups
             )
         }.getOrNull()
     }
@@ -785,6 +829,202 @@ class BrowserRepository(
             if (result != null) return result.optString("result")
         }
         return ""
+    }
+
+    /**
+     * Parses a Chrome/Firefox/Brave/Edge Netscape bookmarks HTML file in Rust and merges
+     * non-duplicate entries into the active profile. Returns the number of newly added items.
+     */
+    fun importBookmarksFromNetscapeHtml(html: String): Int {
+        if (html.isBlank() || !RustCore.available) return 0
+        val args = JSONObject()
+            .put("html", html)
+            .put("maxItems", 2000)
+        val result = RustCore.callOrNull("repo.importBookmarks", args) ?: return 0
+        val arr = result.optJSONArray("items") ?: return 0
+        if (arr.length() == 0) return 0
+        val current = _bookmarks.value.toMutableList()
+        val existing = HashSet<String>(current.size * 2)
+        current.forEach { existing.add(it.url.trim().trimEnd('/').lowercase()) }
+        var added = 0
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val url = obj.optString("url", "").trim()
+            if (url.isBlank()) continue
+            val key = url.trimEnd('/').lowercase()
+            if (!existing.add(key)) continue
+            val title = obj.optString("title", "").ifBlank { UrlResolver.displayHost(url).ifBlank { url } }
+            val createdAt = obj.optLong("createdAt", System.currentTimeMillis())
+                .let { if (it > 0L) it else System.currentTimeMillis() }
+            current.add(
+                BookmarkItem(
+                    id = UUID.randomUUID().toString(),
+                    title = title,
+                    url = url,
+                    createdAt = createdAt
+                )
+            )
+            added++
+        }
+        if (added > 0) saveBookmarks(current)
+        return added
+    }
+
+    // --- Reading List (coalesced RustStore doc per profile) ---
+
+    fun isInReadingList(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val norm = url.trim().trimEnd('/').lowercase()
+        return _readingList.value.any { it.url.trim().trimEnd('/').lowercase() == norm }
+    }
+
+    fun addToReadingList(title: String, url: String, estMinutes: Int = 1): Boolean {
+        val cleanUrl = url.trim()
+        if (cleanUrl.isBlank() || cleanUrl.startsWith("about:") || cleanUrl.startsWith("data:")) return false
+        val norm = cleanUrl.trimEnd('/').lowercase()
+        val current = _readingList.value.toMutableList()
+        if (current.any { it.url.trim().trimEnd('/').lowercase() == norm }) return false
+        val host = UrlResolver.displayHost(cleanUrl).ifBlank { cleanUrl }
+        current.add(
+            0,
+            ReadingListItem(
+                id = UUID.randomUUID().toString(),
+                url = cleanUrl,
+                title = title.ifBlank { host },
+                host = host,
+                addedAtMs = System.currentTimeMillis(),
+                isRead = false,
+                estMinutes = estMinutes.coerceAtLeast(1)
+            )
+        )
+        saveReadingList(current.take(500))
+        return true
+    }
+
+    fun toggleReadingListRead(id: String): Boolean? {
+        val current = _readingList.value.toMutableList()
+        val idx = current.indexOfFirst { it.id == id }
+        if (idx < 0) return null
+        val updated = current[idx].copy(isRead = !current[idx].isRead)
+        current[idx] = updated
+        saveReadingList(current)
+        return updated.isRead
+    }
+
+    fun removeFromReadingList(id: String): ReadingListItem? {
+        val current = _readingList.value.toMutableList()
+        val idx = current.indexOfFirst { it.id == id }
+        if (idx < 0) return null
+        val removed = current.removeAt(idx)
+        saveReadingList(current)
+        return removed
+    }
+
+    fun restoreReadingListItem(item: ReadingListItem) {
+        val current = _readingList.value.toMutableList()
+        if (current.none { it.id == item.id }) {
+            current.add(0, item)
+            current.sortByDescending { it.addedAtMs }
+            saveReadingList(current.take(500))
+        }
+    }
+
+    private fun saveReadingList(items: List<ReadingListItem>) {
+        val docName = repoDocName("reading_list")
+        _readingList.value = items
+        persistExecutor.execute {
+            val arr = JSONArray()
+            items.forEach { item ->
+                arr.put(JSONObject().apply {
+                    put("id", item.id)
+                    put("url", item.url)
+                    put("title", item.title)
+                    put("host", item.host)
+                    put("addedAtMs", item.addedAtMs)
+                    put("isRead", item.isRead)
+                    put("estMinutes", item.estMinutes)
+                })
+            }
+            RustStore.writeDoc(docName, JSONObject().put("items", arr))
+        }
+    }
+
+    private fun loadReadingList(profileId: String = activeProfileId): List<ReadingListItem> {
+        val docName = repoDocName("reading_list", profileId)
+        val arr = RustStore.readDoc(docName)?.optJSONArray("items") ?: return emptyList()
+        return runCatching {
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val url = obj.optString("url", "").trim()
+                    if (url.isBlank()) continue
+                    add(
+                        ReadingListItem(
+                            id = obj.optString("id", UUID.randomUUID().toString()),
+                            url = url,
+                            title = obj.optString("title", url),
+                            host = obj.optString("host", ""),
+                            addedAtMs = obj.optLong("addedAtMs", 0L),
+                            isRead = obj.optBoolean("isRead", false),
+                            estMinutes = obj.optInt("estMinutes", 1).coerceAtLeast(1)
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    // --- Per-Site Dark Mode (coalesced RustStore doc per profile) ---
+
+    fun isDarkModeSite(rawHostOrUrl: String?): Boolean {
+        val host = normalizeHost(rawHostOrUrl) ?: return false
+        val sites = _darkModeSites.value
+        var candidate = host
+        while (candidate.isNotEmpty()) {
+            if (sites.contains(candidate)) return true
+            val dot = candidate.indexOf('.')
+            if (dot < 0) break
+            candidate = candidate.substring(dot + 1)
+        }
+        return false
+    }
+
+    fun toggleDarkModeSite(rawHostOrUrl: String?): Boolean {
+        val host = normalizeHost(rawHostOrUrl) ?: return false
+        val next = _darkModeSites.value.toMutableSet()
+        val enabled = if (next.contains(host)) {
+            next.remove(host)
+            false
+        } else {
+            next.add(host)
+            true
+        }
+        saveDarkModeSites(next)
+        return enabled
+    }
+
+    private fun saveDarkModeSites(sites: Set<String>) {
+        val docName = repoDocName("dark_sites")
+        val immutable = sites.toSet()
+        _darkModeSites.value = immutable
+        persistExecutor.execute {
+            val arr = JSONArray()
+            immutable.sorted().forEach { arr.put(it) }
+            RustStore.writeDoc(docName, JSONObject().put("hosts", arr))
+        }
+    }
+
+    private fun loadDarkModeSites(profileId: String = activeProfileId): Set<String> {
+        val docName = repoDocName("dark_sites", profileId)
+        val arr = RustStore.readDoc(docName)?.optJSONArray("hosts") ?: return emptySet()
+        return runCatching {
+            buildSet {
+                for (i in 0 until arr.length()) {
+                    val h = normalizeHost(arr.optString(i, ""))
+                    if (h != null) add(h)
+                }
+            }
+        }.getOrDefault(emptySet())
     }
 
     private fun normalizeOrigin(rawUrl: String?): String? {

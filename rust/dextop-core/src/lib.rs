@@ -22,6 +22,7 @@ pub mod perf;
 pub mod upcall;
 pub mod profile;
 pub mod proxy_listener;
+pub mod qr;
 pub mod relay_listener;
 pub mod repo;
 pub mod sha1;
@@ -541,6 +542,9 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         })),
         "url.isBlankNewTab" => Ok(json!({
             "result": url_resolver::is_blank_new_tab_url(arg_opt_str(args, "url").as_deref())
+        })),
+        "url.stripTrackingParams" => Ok(json!({
+            "url": url_resolver::strip_tracking_params(&arg_str(args, "url")?)
         })),
         "url.buildSuggestions" => {
             let to_inputs = |key: &str| -> Vec<url_resolver::SuggestionInput> {
@@ -2436,6 +2440,24 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 .collect();
             Ok(json!({"result": repo::export_bookmarks_netscape(&refs)}))
         }
+        "repo.importBookmarks" => {
+            let html = arg_str(args, "html")?;
+            let max_items = args
+                .get("maxItems")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(2000) as usize;
+            let items: Vec<Value> = repo::import_bookmarks_netscape(&html, max_items)
+                .into_iter()
+                .map(|(url, title, created_at)| {
+                    json!({
+                        "url": url,
+                        "title": title,
+                        "createdAt": created_at,
+                    })
+                })
+                .collect();
+            Ok(json!({"items": items}))
+        }
         "ext.isXpiDownload" => Ok(json!({
             "result": repo::is_xpi_download(&arg_str(args, "url")?, arg_opt_str(args, "mime").as_deref())
         })),
@@ -2850,6 +2872,11 @@ pub fn dispatch_binary(method: &str, args: &Value, payload: &[u8]) -> Result<Vec
             Ok(vec![torrent::verify_piece_single(&hash, payload) as u8])
         }
         "torrent.sha1" => Ok(crate::sha1::sha1(payload).to_vec()),
+        "qr.encode" => {
+            let text = arg_str(args, "text")?;
+            crate::qr::encode_packed(&text)
+                .ok_or_else(|| "URL empty or too long for QR (max 192 bytes)".to_string())
+        }
         "peer.buildHandshake" => {
             let info_hash = hex_decode(&arg_str(args, "infoHashHex")?)
                 .ok_or_else(|| "bad `infoHashHex`".to_string())?;
