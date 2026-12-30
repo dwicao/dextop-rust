@@ -1,10 +1,12 @@
 package com.dextop.rust.ui
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.RecyclerView
 import com.dextop.rust.R
@@ -35,6 +37,14 @@ class TabStripAdapter(
         private set
 
     private var dynamicTabWidthDp: Int = 172
+    private var themeContext: Context? = null
+
+    fun setThemeContext(context: Context) {
+        themeContext = context
+        if (itemCount > 0) {
+            notifyItemRangeChanged(0, itemCount)
+        }
+    }
 
     fun setDynamicTabWidthDp(widthDp: Int) {
         val clamped = widthDp.coerceIn(112, 208)
@@ -347,16 +357,14 @@ class TabStripAdapter(
             binding.ivTabPin.visibility = View.GONE
             binding.btnCloseTab.visibility = if (item.isPinned) View.GONE else View.VISIBLE
 
+            val themeCtx = themeContext ?: binding.root.context
             binding.ivTabIcon.imageTintList = null
             binding.ivTabIcon.alpha = if (item.isHibernated) 0.5f else 1.0f
             binding.ivTabIcon.isClickable = (item.isMediaPlaying || item.isMuted) && onToggleMuteTab != null
             if (item.hasCrashed) {
                 binding.ivTabIcon.setImageResource(R.drawable.ic_close)
                 binding.ivTabIcon.imageTintList = android.content.res.ColorStateList.valueOf(
-                    androidx.core.content.ContextCompat.getColor(
-                        binding.root.context,
-                        R.color.dextop_error
-                    )
+                    ContextCompat.getColor(themeCtx, R.color.dextop_error)
                 )
             } else if (item.favicon != null) {
                 binding.ivTabIcon.setImageBitmap(item.favicon)
@@ -365,8 +373,8 @@ class TabStripAdapter(
                     if (item.isPrivate) R.drawable.ic_incognito else R.drawable.ic_globe
                 )
                 binding.ivTabIcon.imageTintList = android.content.res.ColorStateList.valueOf(
-                    androidx.core.content.ContextCompat.getColor(
-                        binding.root.context,
+                    ContextCompat.getColor(
+                        themeCtx,
                         if (item.isPrivate) R.color.dextop_private_accent else R.color.dextop_text_secondary
                     )
                 )
@@ -383,21 +391,19 @@ class TabStripAdapter(
                 else -> item.url.ifBlank { null }
             }
 
-            binding.tabItemRoot.setBackgroundResource(
+            binding.tabItemRoot.background = ContextCompat.getDrawable(
+                themeCtx,
                 when {
                     item.isActive && item.isPrivate -> R.drawable.bg_tab_active_private
                     item.isActive -> R.drawable.bg_tab_active
                     else -> R.drawable.bg_tab_inactive
                 }
             )
-            val titleColor = androidx.core.content.ContextCompat.getColor(
-                binding.root.context,
-                if (item.isActive && item.isPrivate) R.color.dextop_text_primary else R.color.dextop_text_primary
-            )
+            val titleColor = ContextCompat.getColor(themeCtx, R.color.dextop_text_primary)
             binding.tvTabTitle.setTextColor(titleColor)
             binding.btnCloseTab.imageTintList = android.content.res.ColorStateList.valueOf(
-                androidx.core.content.ContextCompat.getColor(
-                    binding.root.context,
+                ContextCompat.getColor(
+                    themeCtx,
                     if (item.isActive && item.isPrivate) R.color.dextop_private_accent else R.color.dextop_text_secondary
                 )
             )

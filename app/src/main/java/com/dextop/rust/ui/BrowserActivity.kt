@@ -182,12 +182,44 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         val totalOnPage: Int,
         val isBookmarked: Boolean,
         val adStatus: AdblockStatus,
-        val filterListState: FilterListSummaryState
+        val filterListState: FilterListSummaryState,
+        val nightMask: Int
     )
 
     private var lastChromeBind: ChromeBindKey? = null
     private var lastBlankCheckUrl: String? = null
     private var lastBlankCheckResult: Boolean = false
+    private var themedUiContext: Context? = null
+    private var lastAppliedNightMask: Int = -1
+    private var appThemeCallbacksRegistered = false
+    // Listen to Application-level uiMode updates too so toggling Dark/Light in
+    // phone settings updates the Samsung DeX desktop UI immediately even if the
+    // external display Activity config lags behind.
+    private val appThemeCallbacks = object : ComponentCallbacks2 {
+        override fun onConfigurationChanged(newConfig: Configuration) {
+            val nightMask = newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK
+            if (nightMask == lastAppliedNightMask) return
+            runOnUiThread {
+                if (isDestroyed || isFinishing || !::binding.isInitialized) return@runOnUiThread
+                val merged = Configuration(resources.configuration).apply {
+                    uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or nightMask
+                }
+                applyLiveThemeColors(merged)
+                if (::app.isInitialized) {
+                    val systemIsDark = nightMask == Configuration.UI_MODE_NIGHT_YES
+                    app.adblockManager.updateSystemIsDark(systemIsDark)
+                }
+                if (::tabManager.isInitialized) {
+                    updateDarkModeToggleButton(tabManager.activeTab()?.url.orEmpty())
+                }
+            }
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun onLowMemory() = Unit
+
+        override fun onTrimMemory(level: Int) = Unit
+    }
 
 
 
@@ -447,6 +479,16 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
 
         app = application as DextopApp
+        if (!appThemeCallbacksRegistered) {
+            app.registerComponentCallbacks(appThemeCallbacks)
+            appThemeCallbacksRegistered = true
+        }
+        lastAppliedNightMask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        themedUiContext = android.view.ContextThemeWrapper(
+            createConfigurationContext(resources.configuration),
+            R.style.Theme_Dextop
+        )
+        binding.geckoView.setBackgroundColor(resolveViewportBackdropColor(resources.configuration))
         isPrimaryTaskWindow = !intent.getBooleanExtra(EXTRA_SKIP_SESSION_RESTORE, false)
         app.extensionManager.setUiHost(this)
         app.mcpBridge.attachHost(this)
@@ -643,7 +685,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        configureCaptionBarAppearance(newConfig)
+        applyLiveThemeColors(newConfig)
         val systemIsDark = (newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         app.adblockManager.updateSystemIsDark(systemIsDark)
         refreshDexEnvironment(newConfig)
@@ -786,6 +828,184 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             tabManager.hibernateBackgroundTabs(includeMediaTabs = false, keepMostRecent = 3)
             FaviconLoader.clearMemoryCache()
             lastTrimMemoryAtMs = now
+        }
+    }
+
+    private fun currentThemeContext(config: Configuration = resources.configuration): Context {
+        val desiredMask = if (lastAppliedNightMask != -1) {
+            lastAppliedNightMask
+        } else {
+            config.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        }
+        val existing = themedUiContext
+        if (existing != null &&
+            (existing.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == desiredMask
+        ) {
+            return existing
+        }
+        val effective = Configuration(config).apply {
+            uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or desiredMask
+        }
+        return android.view.ContextThemeWrapper(
+            createConfigurationContext(effective),
+            R.style.Theme_Dextop
+        ).also { themedUiContext = it }
+    }
+
+    private fun resolveViewportBackdropColor(config: Configuration = resources.configuration): Int {
+        val nightMask = if (lastAppliedNightMask != -1) {
+            lastAppliedNightMask
+        } else {
+            config.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        }
+        val sysDark = nightMask == Configuration.UI_MODE_NIGHT_YES
+        val themeCtx = currentThemeContext(config)
+        val lightOrThemeBg = ContextCompat.getColor(themeCtx, R.color.dextop_bg)
+        if (!::app.isInitialized || !::tabManager.isInitialized) {
+            return if (sysDark) 0xFF14171D.toInt() else lightOrThemeBg
+        }
+        val url = tabManager.activeTab()?.url.orEmpty()
+        val host = AdblockRuleMatcher.normalizeHost(url)
+        val override = app.repository.getSiteDarkOverride(url)
+        val policy = app.adblockManager.status.value.globalDarkModePolicy
+        val reported = host?.let { app.adblockManager.siteDarkStates.value[it]?.state }
+        return when {
+            reported == "NATIVE_DARK" || reported == "USER_OFF" || override == SiteDarkOverride.OFF -> lightOrThemeBg
+            reported == "FORCE_DARK_ACTIVE" ||
+                override == SiteDarkOverride.ON ||
+                policy == GlobalDarkModePolicy.ALWAYS_ON ||
+                (policy == GlobalDarkModePolicy.AUTO && sysDark) -> 0xFF14171D.toInt()
+            else -> lightOrThemeBg
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyLiveThemeColors(config: Configuration, force: Boolean = false) {
+        if (!::binding.isInitialized) return
+        val nightMask = config.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        if (!force && nightMask == lastAppliedNightMask) return
+        lastAppliedNightMask = nightMask
+        val mergedConfig = Configuration(resources.configuration).apply {
+            uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or nightMask
+        }
+        val themeCtx = android.view.ContextThemeWrapper(
+            createConfigurationContext(mergedConfig),
+            R.style.Theme_Dextop
+        )
+        themedUiContext = themeCtx
+
+        configureCaptionBarAppearance(mergedConfig)
+
+        val bgColor = ContextCompat.getColor(themeCtx, R.color.dextop_bg)
+        val surfaceColor = ContextCompat.getColor(themeCtx, R.color.dextop_surface)
+        val privateSurfaceColor = ContextCompat.getColor(themeCtx, R.color.dextop_private_surface)
+        val tabStripBgColor = ContextCompat.getColor(themeCtx, R.color.dextop_tab_strip_bg)
+        val dividerColor = ContextCompat.getColor(themeCtx, R.color.dextop_divider)
+        val textPrimary = ContextCompat.getColor(themeCtx, R.color.dextop_text_primary)
+        val textSecondary = ContextCompat.getColor(themeCtx, R.color.dextop_text_secondary)
+        val accent = ContextCompat.getColor(themeCtx, R.color.dextop_accent)
+        val accentText = ContextCompat.getColor(themeCtx, R.color.dextop_accent_text)
+        val textPrimaryList = ColorStateList.valueOf(textPrimary)
+
+        val isPrivate = ::tabManager.isInitialized && (tabManager.activeTab()?.isPrivate == true)
+        val activeSurface = if (isPrivate) privateSurfaceColor else surfaceColor
+
+        window.statusBarColor = tabStripBgColor
+        window.navigationBarColor = activeSurface
+
+        binding.rootContainer.setBackgroundColor(bgColor)
+        binding.chromeContainer.setBackgroundColor(surfaceColor)
+        binding.tabStripRow.setBackgroundColor(tabStripBgColor)
+        binding.navToolbar.setBackgroundColor(activeSurface)
+        binding.bookmarksBarRecycler.setBackgroundColor(surfaceColor)
+        binding.chromeBottomDivider.setBackgroundColor(dividerColor)
+
+        binding.mobileBottomBar.setBackgroundColor(activeSurface)
+        binding.mobileBottomBarDivider.setBackgroundColor(dividerColor)
+        listOf(
+            binding.btnMobileBack,
+            binding.btnMobileForward,
+            binding.btnMobileHome,
+            binding.btnMobileShare,
+            binding.btnMobileNewTab,
+            binding.btnMobileMenu
+        ).forEach { it.imageTintList = textPrimaryList }
+        binding.btnMobileTabs.background = ContextCompat.getDrawable(themeCtx, R.drawable.bg_dex_badge)
+        binding.btnMobileTabs.setTextColor(accentText)
+
+        // Desktop / Samsung DeX top chrome, omnibox, tab strip controls, and find bar
+        binding.dexModeBadge.background = ContextCompat.getDrawable(themeCtx, R.drawable.bg_dex_badge)
+        binding.dexModeBadge.setTextColor(accent)
+        binding.btnProfileSwitcher.background = ContextCompat.getDrawable(themeCtx, R.drawable.bg_profile_pill)
+        binding.tvActiveProfilePill.setTextColor(textPrimary)
+        listOf(
+            binding.btnPinnedScrollLeft,
+            binding.btnPinnedScrollRight,
+            binding.btnTabScrollLeft,
+            binding.btnTabScrollRight,
+            binding.btnTabNew,
+            binding.btnBack,
+            binding.btnForward,
+            binding.btnReload,
+            binding.btnBookmarkStar,
+            binding.btnExtensions,
+            binding.btnDownloads,
+            binding.btnMenu,
+            binding.btnDesktopToggle
+        ).forEach { it.imageTintList = textPrimaryList }
+
+        binding.omniboxContainer.background = ContextCompat.getDrawable(themeCtx, R.drawable.bg_omnibox)
+        binding.etOmnibox.setTextColor(textPrimary)
+        binding.etOmnibox.setHintTextColor(textSecondary)
+        binding.btnZoomBadge.setTextColor(textSecondary)
+
+        binding.findBarContainer.background = ContextCompat.getDrawable(themeCtx, R.drawable.bg_find_bar)
+        binding.etFindInput.setTextColor(textPrimary)
+        binding.etFindInput.setHintTextColor(textSecondary)
+        binding.tvFindCount.setTextColor(textSecondary)
+        listOf(binding.btnFindPrev, binding.btnFindNext, binding.btnFindClose)
+            .forEach { it.imageTintList = textPrimaryList }
+
+        val accentSoft = ContextCompat.getColor(themeCtx, R.color.dextop_accent_soft)
+        binding.blankTabShieldOverlay.setBackgroundColor(bgColor)
+        binding.blankTabShieldCard.background = ContextCompat.getDrawable(themeCtx, R.drawable.bg_card_rounded)
+        binding.tvBlankShieldStatus.setTextColor(textSecondary)
+        listOf(binding.btnBlankQuickSearch, binding.btnBlankShieldSettings, binding.btnBlankFullStats).forEach { btn ->
+            (btn as? com.google.android.material.button.MaterialButton)?.strokeColor =
+                ColorStateList.valueOf(dividerColor)
+            btn.setTextColor(if (btn === binding.btnBlankQuickSearch) textSecondary else accent)
+        }
+        listOf(binding.btnBlankProfiles, binding.btnBlankReadingList).forEach { btn ->
+            btn.backgroundTintList = ColorStateList.valueOf(accentSoft)
+            btn.setTextColor(accentText)
+        }
+        binding.tabCrashOverlay.setBackgroundColor(bgColor)
+
+        binding.geckoView.setBackgroundColor(resolveViewportBackdropColor(mergedConfig))
+
+        if (::pinnedTabStripAdapter.isInitialized) {
+            pinnedTabStripAdapter.setThemeContext(themeCtx)
+        }
+        if (::tabStripAdapter.isInitialized) {
+            tabStripAdapter.setThemeContext(themeCtx)
+        }
+        if (::bookmarksBarAdapter.isInitialized) {
+            bookmarksBarAdapter.setThemeContext(themeCtx)
+        }
+        if (::app.isInitialized) {
+            renderSpeedDialTiles(app.repository.bookmarks.value)
+        }
+
+        // Force renderActiveTab to refresh adShield pill & security icon tints with the new palette.
+        lastChromeBind = null
+        if (::tabManager.isInitialized && ::app.isInitialized) {
+            tabManager.activeTab()?.let { active ->
+                renderActiveTab(
+                    active,
+                    app.adblockManager.status.value,
+                    app.adblockManager.filterListState.value
+                )
+            }
         }
     }
 
@@ -1152,6 +1372,10 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         attachedExternalPauseListener = null
         if (::binding.isInitialized) binding.geckoView.releaseSession()
         if (::tabManager.isInitialized) tabManager.closeAllSessions()
+        if (appThemeCallbacksRegistered && ::app.isInitialized) {
+            runCatching { app.unregisterComponentCallbacks(appThemeCallbacks) }
+            appThemeCallbacksRegistered = false
+        }
         super.onDestroy()
     }
 
@@ -2075,11 +2299,13 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 launch {
                     app.repository.darkModeOverrides.collect { overrides ->
                         app.adblockManager.updateDarkModeOverrides(overrides.mapValues { it.value.name })
+                        binding.geckoView.setBackgroundColor(resolveViewportBackdropColor())
                         updateDarkModeToggleButton(tabManager.activeTab()?.url.orEmpty())
                     }
                 }
                 launch {
                     app.adblockManager.siteDarkStates.collect {
+                        binding.geckoView.setBackgroundColor(resolveViewportBackdropColor())
                         updateDarkModeToggleButton(tabManager.activeTab()?.url.orEmpty())
                     }
                 }
@@ -2155,9 +2381,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             // keeps the previous page painted until the new page's first
             // paint, and covering here caused a visible blank beat on every
             // click-through in 1.0.73.
-            binding.geckoView.coverUntilFirstPaint(
-                ContextCompat.getColor(this, R.color.dextop_bg)
-            )
+            binding.geckoView.coverUntilFirstPaint(resolveViewportBackdropColor())
             binding.geckoView.setSession(tab.session)
             app.extensionManager.onActiveTabSessionChanged()
         }
@@ -2194,7 +2418,8 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             totalOnPage = totalOnPage,
             isBookmarked = isBookmarked,
             adStatus = adStatus,
-            filterListState = filterListState
+            filterListState = filterListState,
+            nightMask = lastAppliedNightMask
         )
         if (lastChromeBind == bindKey) {
             // Progress is the only thing that changes on most emissions — skip all other work.
@@ -2242,12 +2467,14 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         binding.btnReload.setImageResource(reloadRes)
         binding.btnReload.contentDescription = reloadLabel
         binding.btnReload.tooltipText = reloadLabel
+        val themeCtx = currentThemeContext()
         val surfaceColor = ContextCompat.getColor(
-            this,
+            themeCtx,
             if (tab.isPrivate) R.color.dextop_private_surface else R.color.dextop_surface
         )
         binding.navToolbar.setBackgroundColor(surfaceColor)
         binding.mobileBottomBar.setBackgroundColor(surfaceColor)
+        binding.geckoView.setBackgroundColor(resolveViewportBackdropColor())
         binding.progressBar.visibility = if (tab.isLoading) View.VISIBLE else View.GONE
         binding.progressBar.progress = tab.progress
 
@@ -2261,11 +2488,13 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         )
         if (isPlainHttp) {
             binding.ivSecurityIcon.setColorFilter(
-                ContextCompat.getColor(this, R.color.dextop_shield_paused)
+                ContextCompat.getColor(themeCtx, R.color.dextop_shield_paused)
             )
             binding.ivSecurityIcon.contentDescription = "Not secure (HTTP)"
         } else {
-            binding.ivSecurityIcon.clearColorFilter()
+            binding.ivSecurityIcon.setColorFilter(
+                ContextCompat.getColor(themeCtx, R.color.dextop_text_primary)
+            )
             binding.ivSecurityIcon.contentDescription = when {
                 tab.isPrivate -> "Private browsing"
                 tab.isSecure -> "Connection is secure (HTTPS)"
@@ -2281,7 +2510,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         binding.tvAdShieldCount.text = totalOnPage.toString()
 
         val shieldColor = ContextCompat.getColor(
-            this,
+            themeCtx,
             if (isProtected) R.color.dextop_shield_active else R.color.dextop_shield_paused
         )
         binding.tvAdShieldCount.setTextColor(shieldColor)
@@ -2290,7 +2519,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             binding.btnAdShield,
             ColorStateList.valueOf(
                 ContextCompat.getColor(
-                    this,
+                    themeCtx,
                     if (isProtected) R.color.dextop_shield_active_bg else R.color.dextop_shield_paused_bg
                 )
             )
@@ -2723,7 +2952,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
         binding.btnDarkModeToggle.setImageResource(iconRes)
         binding.btnDarkModeToggle.imageTintList =
-            ColorStateList.valueOf(ContextCompat.getColor(this, tintRes))
+            ColorStateList.valueOf(ContextCompat.getColor(currentThemeContext(), tintRes))
         binding.btnDarkModeToggle.tooltipText = tip
         binding.btnDarkModeToggle.contentDescription = tip
         binding.btnDarkModeToggle.isEnabled = host != null
@@ -2839,15 +3068,22 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         val top = bookmarks.take(6)
         binding.speedDialScroll.visibility = if (top.isEmpty()) View.GONE else View.VISIBLE
         val marginEnd = dpToPx(8)
+        val themeCtx = currentThemeContext()
+        val chipTextColor = ContextCompat.getColor(themeCtx, R.color.dextop_text_primary)
+        val chipStrokeColor = ContextCompat.getColor(themeCtx, R.color.dextop_divider)
+        val chipRippleColor = ContextCompat.getColor(themeCtx, R.color.dextop_ripple)
         top.forEach { bm ->
             val chip = com.google.android.material.button.MaterialButton(
-                this,
+                themeCtx,
                 null,
                 com.google.android.material.R.attr.materialButtonOutlinedStyle
             ).apply {
                 text = bm.title.ifBlank { UrlResolver.displayHost(bm.url).ifBlank { "Site" } }.take(16)
                 isAllCaps = false
                 textSize = 12f
+                setTextColor(chipTextColor)
+                strokeColor = ColorStateList.valueOf(chipStrokeColor)
+                rippleColor = ColorStateList.valueOf(chipRippleColor)
                 minHeight = dpToPx(40)
                 setPadding(dpToPx(12), dpToPx(4), dpToPx(12), dpToPx(4))
                 layoutParams = LinearLayout.LayoutParams(

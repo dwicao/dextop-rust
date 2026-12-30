@@ -19,6 +19,8 @@
   if (!isTopFrame) return;
 
   const DM_CLASS = "dextop-dm";
+  const DM_OFF_CLASS = "dextop-dm-off";
+  const HINT_KEY = "__dextop_dm_hint";
   const BASE_STYLE_ID = "dextop-smart-dark-base";
   const DYN_STYLE_ID = "dextop-smart-dark-dyn";
   const EXT_STYLE_ID = "dextop-smart-dark-ext";
@@ -110,17 +112,56 @@
     return false;
   }
 
+  function readHint() {
+    try {
+      return window.sessionStorage ? window.sessionStorage.getItem(HINT_KEY) : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function writeHint(val) {
+    try {
+      if (window.sessionStorage) {
+        window.sessionStorage.setItem(HINT_KEY, val);
+      }
+    } catch (e) {}
+  }
+
+  function applySynchronousHint() {
+    const root = document.documentElement;
+    if (!root) return;
+    const hint = readHint();
+    if (hint === "1") {
+      root.classList.remove(DM_OFF_CLASS);
+      root.classList.add(DM_CLASS);
+      ensureStyleEl(BASE_STYLE_ID, engine.BASE_DARK_CSS);
+      state.active = true;
+      state.effectiveState = "FORCE_DARK_ACTIVE";
+    } else if (hint === "0") {
+      root.classList.add(DM_OFF_CLASS);
+      root.classList.remove(DM_CLASS);
+    }
+  }
+
+  // Apply same-origin hint synchronously at document_start BEFORE any async IPC
+  // so clicking internal links on a light site never flashes white for a frame.
+  applySynchronousHint();
+
   function detectSiteTheme() {
     const root = document.documentElement;
     const body = document.body;
     if (!root) return "unknown";
 
-    // Temporarily disable our class so we measure the site's TRUE native colors.
+    // Temporarily disable our classes and styles (including background.js prepaint CSS)
+    // so we measure the site's TRUE native colors.
     const hadClass = root.classList.contains(DM_CLASS);
+    const hadOffClass = root.classList.contains(DM_OFF_CLASS);
     const baseEl = document.getElementById(BASE_STYLE_ID);
     const dynEl = document.getElementById(DYN_STYLE_ID);
     const extEl = document.getElementById(EXT_STYLE_ID);
     if (hadClass) root.classList.remove(DM_CLASS);
+    if (!hadOffClass) root.classList.add(DM_OFF_CLASS);
     if (baseEl) baseEl.disabled = true;
     if (dynEl) dynEl.disabled = true;
     if (extEl) extEl.disabled = true;
@@ -203,6 +244,11 @@
       if (dynEl) dynEl.disabled = false;
       if (extEl) extEl.disabled = false;
       if (hadClass) root.classList.add(DM_CLASS);
+      if (hadOffClass) {
+        root.classList.add(DM_OFF_CLASS);
+      } else {
+        root.classList.remove(DM_OFF_CLASS);
+      }
     }
 
     const bgLum = backdropColor ? engine.relativeLuminance(backdropColor) : null;
@@ -428,7 +474,9 @@
     if (!root) return;
     state.active = true;
     state.effectiveState = "FORCE_DARK_ACTIVE";
+    writeHint("1");
     ensureStyleEl(BASE_STYLE_ID, engine.BASE_DARK_CSS);
+    root.classList.remove(DM_OFF_CLASS);
     root.classList.add(DM_CLASS);
     scanAndTransformSameOriginStyles();
     if (document.body) {
@@ -440,8 +488,12 @@
   function deactivateDark(reasonState) {
     state.active = false;
     state.effectiveState = reasonState;
+    writeHint("0");
     const root = document.documentElement;
-    if (root) root.classList.remove(DM_CLASS);
+    if (root) {
+      root.classList.remove(DM_CLASS);
+      root.classList.add(DM_OFF_CLASS);
+    }
     removeStyleEl(BASE_STYLE_ID);
     const dyn = document.getElementById(DYN_STYLE_ID);
     if (dyn) dyn.disabled = true;
@@ -474,8 +526,12 @@
       } else {
         state.active = true;
         state.effectiveState = "FORCE_DARK_ACTIVE";
+        writeHint("1");
         ensureStyleEl(BASE_STYLE_ID, engine.BASE_DARK_CSS);
-        document.documentElement && document.documentElement.classList.add(DM_CLASS);
+        if (document.documentElement) {
+          document.documentElement.classList.remove(DM_OFF_CLASS);
+          document.documentElement.classList.add(DM_CLASS);
+        }
       }
       return;
     }
@@ -576,7 +632,24 @@
       .catch(() => {});
   }
 
-  // Track prefers-color-scheme changes (e.g., phone Dark/Light toggle)
+  // Track bfcache Back/Forward restores and prefers-color-scheme changes
+  window.addEventListener("pageshow", (ev) => {
+    if (ev && ev.persisted) {
+      if (typeof browser !== "undefined" && browser.runtime && browser.runtime.sendMessage) {
+        browser.runtime
+          .sendMessage({ type: "getDarkModeConfig", host })
+          .then((cfg) => {
+            if (cfg) applyConfig(cfg, false);
+          })
+          .catch(() => {});
+      } else {
+        evaluate(false);
+      }
+    } else if (wantsDarkBeforeDetection()) {
+      scheduleReeval(false);
+    }
+  });
+
   try {
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
     if (mq && typeof mq.addEventListener === "function") {

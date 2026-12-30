@@ -93,14 +93,132 @@ function updateNativeDarkCache(rawHost, isDark, isPrivate) {
   const h = String(rawHost || "").trim().toLowerCase();
   if (!h) return;
   if (isDark) {
+    const alreadyCached = isNativeDarkCached(h);
     if (nativeDarkHosts.size >= MAX_NATIVE_DARK_CACHE && !nativeDarkHosts.has(h)) {
       const oldest = nativeDarkHosts.keys().next().value;
       if (oldest !== undefined) nativeDarkHosts.delete(oldest);
     }
     nativeDarkHosts.set(h, Date.now() + NATIVE_DARK_TTL_MS);
+    if (!alreadyCached) {
+      syncDarkModePrepaintScript();
+    }
   } else {
-    nativeDarkHosts.delete(h);
+    if (nativeDarkHosts.delete(h)) {
+      syncDarkModePrepaintScript();
+    }
   }
+}
+
+const DARK_PREPAINT_CSS =
+  "html:not(.dextop-dm-off),html:not(.dextop-dm-off) body{background-color:#14171d;color:#e6e8ec;}";
+let darkPrepaintHandle = null;
+let darkPrepaintSyncQueue = Promise.resolve();
+let lastDarkPrepaintSignature = "";
+
+function toDarkHostMatchPatterns(rawHost) {
+  if (!rawHost || typeof rawHost !== "string") return [];
+  const h = rawHost.trim().toLowerCase().replace(/^\.+|\.+$/g, "");
+  if (!h || h.includes("*") || h.includes(":") || h.includes("/") || h.includes(" ")) return [];
+  if (!/^[a-z0-9.-]+$/.test(h)) return [];
+  if (h.includes(".")) {
+    return [`*://*.${h}/*`, `*://${h}/*`];
+  }
+  return [`*://${h}/*`];
+}
+
+function syncDarkModePrepaintScript() {
+  darkPrepaintSyncQueue = darkPrepaintSyncQueue.then(async () => {
+    try {
+      if (
+        typeof browser === "undefined" ||
+        !browser.contentScripts ||
+        typeof browser.contentScripts.register !== "function"
+      ) {
+        return;
+      }
+
+      const globallyEligible =
+        state.globalDarkMode === "ALWAYS_ON" ||
+        (state.globalDarkMode === "AUTO" && Boolean(state.systemIsDark));
+
+      const onHosts = [];
+      const offHosts = [];
+      if (state.darkModeOverrides) {
+        for (const [host, mode] of state.darkModeOverrides.entries()) {
+          if (mode === "ON") onHosts.push(host);
+          else if (mode === "OFF") offHosts.push(host);
+        }
+      }
+
+      const now = Date.now();
+      const activeNativeDark = [];
+      for (const [host, exp] of nativeDarkHosts.entries()) {
+        if (now >= exp) {
+          nativeDarkHosts.delete(host);
+          continue;
+        }
+        if (getSiteDarkOverride(host) !== "ON") {
+          activeNativeDark.push(host);
+        }
+      }
+
+      const matchesSet = new Set();
+      const excludeSet = new Set();
+
+      if (globallyEligible) {
+        matchesSet.add("http://*/*");
+        matchesSet.add("https://*/*");
+        for (const h of offHosts) {
+          for (const pat of toDarkHostMatchPatterns(h)) excludeSet.add(pat);
+        }
+        for (const h of activeNativeDark) {
+          for (const pat of toDarkHostMatchPatterns(h)) excludeSet.add(pat);
+        }
+      } else {
+        for (const h of onHosts) {
+          for (const pat of toDarkHostMatchPatterns(h)) matchesSet.add(pat);
+        }
+        for (const h of activeNativeDark) {
+          for (const pat of toDarkHostMatchPatterns(h)) excludeSet.add(pat);
+        }
+      }
+
+      const matches = [...matchesSet].sort();
+      const excludeMatches = matches.length > 0 ? [...excludeSet].sort() : [];
+      const sig =
+        matches.length === 0
+          ? "off"
+          : `on|${matches.join(",")}|ex|${excludeMatches.join(",")}`;
+
+      if (sig === lastDarkPrepaintSignature) return;
+      lastDarkPrepaintSignature = sig;
+
+      const prev = darkPrepaintHandle;
+      darkPrepaintHandle = null;
+      if (prev) {
+        try {
+          await prev.unregister();
+        } catch (e) {}
+      }
+
+      if (matches.length === 0) return;
+
+      const opts = {
+        matches,
+        css: [{ code: DARK_PREPAINT_CSS }],
+        cssOrigin: "user",
+        runAt: "document_start",
+        allFrames: false
+      };
+      if (excludeMatches.length > 0) {
+        opts.excludeMatches = excludeMatches;
+      }
+      darkPrepaintHandle = await browser.contentScripts.register(opts);
+    } catch (e) {
+      darkPrepaintHandle = null;
+      lastDarkPrepaintSignature = "";
+    }
+  });
 }
 
 function shouldRewriteDarkStylesheet(pageHost) {
@@ -1295,6 +1413,7 @@ function connectNativeBridge() {
         if (darkChanged) {
           broadcastDarkModeToOpenTabs(true);
         }
+        syncDarkModePrepaintScript();
       } else if (msg.type === "filterSyncMeta") {
         if (Array.isArray(msg.excludedGenericDomains)) {
           excludedGenericDomains = msg.excludedGenericDomains.map((h) => String(h).toLowerCase());

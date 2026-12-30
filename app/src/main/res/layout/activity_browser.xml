@@ -372,6 +372,7 @@
             android:overScrollMode="never" />
 
         <View
+            android:id="@+id/chromeBottomDivider"
             android:layout_width="match_parent"
             android:layout_height="1dp"
             android:background="@color/dextop_divider" />
@@ -715,6 +716,7 @@
         android:visibility="gone">
 
         <View
+            android:id="@+id/mobileBottomBarDivider"
             android:layout_width="match_parent"
             android:layout_height="1dp"
             android:background="@color/dextop_divider" />

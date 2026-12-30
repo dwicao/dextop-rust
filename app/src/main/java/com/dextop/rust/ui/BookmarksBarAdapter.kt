@@ -1,17 +1,29 @@
 package com.dextop.rust.ui
 
+import android.content.Context
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
+import com.dextop.rust.R
 import com.dextop.rust.data.BookmarkItem
 import com.dextop.rust.databinding.ItemBookmarkChipBinding
 
 class BookmarksBarAdapter(
     private val onClick: (BookmarkItem) -> Unit
 ) : ListAdapter<BookmarkItem, BookmarksBarAdapter.ChipViewHolder>(DIFF) {
+
+    private var themeContext: Context? = null
+
+    fun setThemeContext(context: Context) {
+        themeContext = context
+        if (itemCount > 0) {
+            notifyItemRangeChanged(0, itemCount)
+        }
+    }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ChipViewHolder {
         val binding =
@@ -36,6 +48,11 @@ class BookmarksBarAdapter(
         }
 
         fun bind(item: BookmarkItem) {
+            val themeCtx = themeContext ?: binding.root.context
+            binding.root.background = ContextCompat.getDrawable(themeCtx, R.drawable.bg_bookmark_chip)
+            binding.tvBookmarkChipTitle.setTextColor(
+                ContextCompat.getColor(themeCtx, R.color.dextop_text_primary)
+            )
             binding.tvBookmarkChipTitle.text = item.title
             binding.root.tooltipText = if (item.title.isNotBlank() && item.url.isNotBlank()) {
                 "${item.title}\n${item.url}"
