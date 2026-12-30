@@ -52,19 +52,87 @@ const state = {
   allowlistedHosts: new Set(),
   customBlockedDomains: new Set(),
   siteDesktopMobileHosts: new Set(),
-  darkModeHosts: new Set()
+  darkModeHosts: new Set(),
+  globalForceDarkMode: false
 };
 
+// Smart Invert v2 for GeckoView/Firefox:
+// 1. background-color: #ffffff on inverted html maps cleanly to #141414 dark charcoal
+//    (fixing the v1.21.0 bug where #111318 self-inverted to #EAE8E4 near-white!).
+// 2. color-scheme: dark keeps native scrollbars, form controls, and canvas dark.
+// 3. html.dextop-dark-native disables inversion automatically on already-dark sites.
+// 4. Only leaf media, known video/map iframes, and non-gradient url() backgrounds are
+//    re-inverted, with nested duplicates excluded to prevent photo negatives.
 const SMART_DARK_MODE_CSS = `
-html {
+:root, html {
+  color-scheme: dark !important;
+  background-color: #ffffff !important;
+  min-height: 100% !important;
   filter: invert(0.92) hue-rotate(180deg) !important;
-  background-color: #111318 !important;
 }
-img, video, picture, canvas, svg, iframe, embed, object,
-[style*="background-image"] {
-  filter: invert(1) hue-rotate(180deg) !important;
+html.dextop-dark-native, :root.dextop-dark-native {
+  color-scheme: dark !important;
+  background-color: #141414 !important;
+  filter: none !important;
+}
+html.dextop-dark-fill-body body {
+  background-color: #ffffff !important;
+  min-height: 100vh !important;
+}
+html:not(.dextop-dark-native) body {
+  min-height: 100vh !important;
+}
+html:not(.dextop-dark-native) img:not(picture img),
+html:not(.dextop-dark-native) picture,
+html:not(.dextop-dark-native) video,
+html:not(.dextop-dark-native) canvas,
+html:not(.dextop-dark-native) embed,
+html:not(.dextop-dark-native) object,
+html:not(.dextop-dark-native) iframe[src*="youtube.com"],
+html:not(.dextop-dark-native) iframe[src*="youtube-nocookie.com"],
+html:not(.dextop-dark-native) iframe[src*="youtu.be"],
+html:not(.dextop-dark-native) iframe[src*="vimeo.com"],
+html:not(.dextop-dark-native) iframe[src*="dailymotion.com"],
+html:not(.dextop-dark-native) iframe[src*="maps.google"],
+html:not(.dextop-dark-native) iframe[src*="openstreetmap"],
+html:not(.dextop-dark-native) [style*="background-image"][style*="url("]:not([style*="gradient"]) {
+  filter: invert(1) hue-rotate(180deg) brightness(1.06) contrast(1.05) !important;
+}
+html:not(.dextop-dark-native) picture img,
+html:not(.dextop-dark-native) [style*="background-image"][style*="url("]:not([style*="gradient"]) img,
+html:not(.dextop-dark-native) [style*="background-image"][style*="url("]:not([style*="gradient"]) video,
+html:not(.dextop-dark-native) [style*="background-image"][style*="url("]:not([style*="gradient"]) svg {
+  filter: none !important;
 }
 `;
+
+function shouldForceDarkForHost(host) {
+  if (state.globalForceDarkMode) return true;
+  return Boolean(
+    state.darkModeHosts &&
+    state.darkModeHosts.size > 0 &&
+    matchesDomainSet(host, state.darkModeHosts)
+  );
+}
+
+function broadcastDarkModeToOpenTabs() {
+  if (typeof browser === "undefined" || !browser.tabs || typeof browser.tabs.query !== "function") return;
+  browser.tabs.query({}).then((tabs) => {
+    if (!Array.isArray(tabs)) return;
+    for (const t of tabs) {
+      if (!t || typeof t.id !== "number" || !t.url) continue;
+      if (!/^https?:\/\//i.test(t.url)) continue;
+      const host = extractHost(t.url);
+      if (!host) continue;
+      const wantDark = shouldForceDarkForHost(host);
+      browser.tabs.sendMessage(t.id, {
+        type: "dextopDarkModeToggle",
+        enabled: wantDark,
+        css: wantDark ? SMART_DARK_MODE_CSS : ""
+      }).catch(() => {});
+    }
+  }).catch(() => {});
+}
 
 let dynamicPrivacyScriptHandle = null;
 let dynamicPrivacySyncQueue = Promise.resolve();
@@ -1020,10 +1088,20 @@ function connectNativeBridge() {
             msg.siteDesktopMobileHosts.map((h) => String(h).toLowerCase())
           );
         }
+        let darkChanged = false;
+        if (typeof msg.globalForceDarkMode === "boolean" && msg.globalForceDarkMode !== state.globalForceDarkMode) {
+          state.globalForceDarkMode = msg.globalForceDarkMode;
+          darkChanged = true;
+        }
         if (Array.isArray(msg.darkModeHosts)) {
-          state.darkModeHosts = new Set(
-            msg.darkModeHosts.map((h) => String(h).toLowerCase())
-          );
+          const nextDark = new Set(msg.darkModeHosts.map((h) => String(h).toLowerCase()));
+          if (nextDark.size !== state.darkModeHosts.size || [...nextDark].some((h) => !state.darkModeHosts.has(h))) {
+            state.darkModeHosts = nextDark;
+            darkChanged = true;
+          }
+        }
+        if (darkChanged) {
+          broadcastDarkModeToOpenTabs();
         }
       } else if (msg.type === "filterSyncMeta") {
         if (Array.isArray(msg.excludedGenericDomains)) {
@@ -1799,12 +1877,7 @@ browser.runtime.onMessage.addListener((message, sender) => {
       siteCss: active ? siteCss : "",
       genericCss: active && !perfPolicy.skipGeneric ? genericCss : "",
       containmentCss: perfPolicy.containmentCss || "",
-      darkModeCss:
-        state.darkModeHosts &&
-        state.darkModeHosts.size > 0 &&
-        matchesDomainSet(topHost || host, state.darkModeHosts)
-          ? SMART_DARK_MODE_CSS
-          : ""
+      darkModeCss: shouldForceDarkForHost(topHost || host) ? SMART_DARK_MODE_CSS : ""
     });
 
     if (!active || !targetCosmeticHost || filterRevision === "empty") {

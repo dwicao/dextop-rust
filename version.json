@@ -1,11 +1,11 @@
 {
-  "versionName": "1.21.0",
-  "versionCode": 43,
-  "tag": "v1.21.0",
+  "versionName": "1.21.1",
+  "versionCode": 44,
+  "tag": "v1.21.1",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.21.0/DextopRust-v1.21.0-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.21.0/DextopRust-v1.21.0-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.21.0/DextopRust-v1.21.0-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.21.0 — Modern browser feature pack (zero new dependencies). (1) Privacy & Parity: HTTPS-Only Mode selector (Off / Private Only / All Sites, default Private Only), Rust Copy Clean URL (url.stripTrackingParams strips utm_*, fbclid, gclid, si, igsh, etc. while preserving functional params & fragments), dedicated Site Info & Permissions sheet from the lock icon (security status, blocked count, saved permissions, AdShield / Desktop Override / Dark Mode toggles, Clear Site Data, Copy Clean Link, QR Code, Translate), and Rust Netscape HTML Bookmarks Import via SAF OpenDocument. (2) Reading & Media: Reading List (dedicated RustStore doc per profile, All/Unread/Read filter, Delete Undo), zero-RAM Reader Mode dialog (Light/Sepia/Dark/OLED themes, Serif/Sans, font size -/+, reading time, Save to Reading List), opt-in Per-Site Dark Mode (smart CSS invert/re-invert via dextop_adblock), and Video Playback Speed controller (0.5x-3.0x with preservesPitch). (3) Power-User Tabs & Utilities: Native Tab Groups (named, colored, collapsible, persisted per profile, context menu + Tab Search badges), pure-Rust ISO/IEC 18004 QR Code Share encoder (Versions 1-8, ECC-L, rendered to Bitmap), opt-in EasyList Cookie Notices preset (fetched on demand), explicit opt-in Translate Page, optional Private-Tab Device Lock (KeyguardManager), and Speed-Dial quick-access chips + Reading List shortcut on the New Tab dashboard. Fixed leftover Indonesian 'Sematkan tab' a11y label. Split View (dual GeckoView) deferred to a dedicated follow-up release. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.21.1/DextopRust-v1.21.1-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.21.1/DextopRust-v1.21.1-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.21.1/DextopRust-v1.21.1-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.21.1 — Menu/Settings declutter, favicon-only pinned tabs & Smart Invert v2 Force Dark Mode. (1) Decluttered Menu & Settings: replaced the 47-item PopupMenu with a compact Material rounded popup (popup_browser_menu.xml: 5-icon quick action bar + 12 clean rows), added grouped Page Tools, Tabs & Windows, and unified Settings sheets (dialog_settings.xml), and collapsed advanced switches inside AdShield (dialog_adshield.xml). (2) Pinned Tabs Favicon Fix: hid ivTabPin completely on pinned tabs so the 16dp favicon renders dead-center inside a compact 36dp tab (with a slim 2dp bottom color bar for grouped pinned tabs). (3) Force Dark Mode Rework (Smart Invert v2): fixed the #111318 self-inversion bug on html that painted blank background gaps near-white (#EAE8E4), added color-scheme: dark and min-height viewport fills, gated inversion to isTopFrame only (no iframe double-inversion), stopped blind re-inversion of light iframes and inline CSS gradients, prevented nested picture>img double-inversion, added automatic already-dark site luminance detection, added optional global Force Dark Mode toggle in Settings, and wired live instant toggling without full page reload. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-30"
 }

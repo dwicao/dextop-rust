@@ -99,8 +99,10 @@ import com.dextop.rust.databinding.DialogPrivacyStatsBinding
 import com.dextop.rust.databinding.DialogQrShareBinding
 import com.dextop.rust.databinding.DialogReaderModeBinding
 import com.dextop.rust.databinding.DialogSecureDnsBinding
+import com.dextop.rust.databinding.DialogSettingsBinding
 import com.dextop.rust.databinding.DialogSiteInfoBinding
 import com.dextop.rust.databinding.DialogTabSearchBinding
+import com.dextop.rust.databinding.PopupBrowserMenuBinding
 import com.dextop.rust.RustCore
 import com.dextop.rust.data.TabGroup
 import org.json.JSONObject
@@ -2940,7 +2942,6 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         infoBinding.switchSiteInfoDarkMode.setOnCheckedChangeListener { _, _ ->
             val enabled = app.repository.toggleDarkModeSite(tab.url)
             app.adblockManager.updateDarkModeHosts(app.repository.darkModeSites.value)
-            reloadNeeded = true
             Toast.makeText(
                 this,
                 if (enabled) "Dark mode enabled for $host" else "Dark mode disabled for $host",
@@ -3309,228 +3310,364 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     }
 
     private fun showOverflowMenu(anchor: View) {
-        val popup = PopupMenu(this, anchor)
-        popup.menuInflater.inflate(R.menu.menu_browser, popup.menu)
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-            popup.setForceShowIcon(true)
+        val mBinding = PopupBrowserMenuBinding.inflate(layoutInflater)
+        val popup = PopupWindow(
+            mBinding.root,
+            dpToPx(276),
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            true
+        ).apply {
+            isOutsideTouchable = true
+            isFocusable = true
+            elevation = dpToPx(8).toFloat()
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
         }
+
         val activeTab = tabManager.activeTab()
-        popup.menu.findItem(R.id.action_back)?.isEnabled = activeTab?.canGoBack == true
-        popup.menu.findItem(R.id.action_forward)?.isEnabled = activeTab?.canGoForward == true
-        popup.menu.findItem(R.id.action_reload)?.title =
-            if (activeTab?.isLoading == true) "Stop Loading" else "Reload"
+        mBinding.menuQuickBack.isEnabled = activeTab?.canGoBack == true
+        mBinding.menuQuickBack.alpha = if (activeTab?.canGoBack == true) 1.0f else 0.35f
+        mBinding.menuQuickForward.isEnabled = activeTab?.canGoForward == true
+        mBinding.menuQuickForward.alpha = if (activeTab?.canGoForward == true) 1.0f else 0.35f
+        val isLoading = activeTab?.isLoading == true
+        mBinding.menuQuickReload.setImageResource(if (isLoading) R.drawable.ic_close else R.drawable.ic_refresh)
+        mBinding.menuQuickReload.contentDescription = if (isLoading) "Stop loading" else "Reload"
+        mBinding.menuQuickReload.tooltipText = mBinding.menuQuickReload.contentDescription
         val isBookmarkedNow = activeTab != null && app.repository.isBookmarked(activeTab.url)
-        popup.menu.findItem(R.id.action_bookmark_page)?.apply {
-            title = if (isBookmarkedNow) "Remove Bookmark" else "Bookmark This Page"
-            setIcon(if (isBookmarkedNow) R.drawable.ic_star_filled else R.drawable.ic_star)
+        mBinding.menuQuickBookmark.setImageResource(if (isBookmarkedNow) R.drawable.ic_star_filled else R.drawable.ic_star)
+        mBinding.menuQuickBookmark.contentDescription = if (isBookmarkedNow) "Remove bookmark" else "Bookmark page"
+        mBinding.menuQuickBookmark.tooltipText = mBinding.menuQuickBookmark.contentDescription
+        mBinding.menuCheckDesktopSite.isChecked = activeTab?.isDesktopMode == true
+
+        mBinding.menuQuickBack.setOnClickListener {
+            popup.dismiss()
+            tabManager.activeTab()?.session?.goBack()
         }
-        popup.menu.findItem(R.id.action_desktop_site)?.isChecked =
-            activeTab?.isDesktopMode == true
-        val activeUrl = activeTab?.url
+        mBinding.menuQuickForward.setOnClickListener {
+            popup.dismiss()
+            tabManager.activeTab()?.session?.goForward()
+        }
+        mBinding.menuQuickReload.setOnClickListener {
+            popup.dismiss()
+            val tab = tabManager.activeTab()
+            if (tab?.isLoading == true) tab.session.stop() else tabManager.reloadActiveTab(bypassCache = false)
+        }
+        mBinding.menuQuickBookmark.setOnClickListener {
+            popup.dismiss()
+            toggleBookmarkForCurrentPage()
+        }
+        mBinding.menuQuickShare.setOnClickListener {
+            popup.dismiss()
+            shareCurrentPage()
+        }
+
+        mBinding.menuItemNewTab.setOnClickListener {
+            popup.dismiss()
+            handleShortcut(BrowserShortcut.NEW_TAB)
+        }
+        mBinding.menuItemNewPrivateTab.setOnClickListener {
+            popup.dismiss()
+            handleShortcut(BrowserShortcut.NEW_PRIVATE_TAB)
+        }
+        mBinding.menuItemBookmarks.setOnClickListener {
+            popup.dismiss()
+            libraryUiController.showBookmarksDialog()
+        }
+        mBinding.menuItemReadingList.setOnClickListener {
+            popup.dismiss()
+            libraryUiController.showReadingListDialog()
+        }
+        mBinding.menuItemHistory.setOnClickListener {
+            popup.dismiss()
+            handleShortcut(BrowserShortcut.OPEN_HISTORY)
+        }
+        mBinding.menuItemDownloads.setOnClickListener {
+            popup.dismiss()
+            handleShortcut(BrowserShortcut.OPEN_DOWNLOADS)
+        }
+        mBinding.menuItemExtensions.setOnClickListener {
+            popup.dismiss()
+            showExtensionsDialog()
+        }
+        mBinding.menuItemFindInPage.setOnClickListener {
+            popup.dismiss()
+            handleShortcut(BrowserShortcut.FIND_IN_PAGE)
+        }
+        mBinding.menuItemDesktopSite.setOnClickListener {
+            popup.dismiss()
+            dexUiController.toggleDesktopModeFromUi()
+        }
+        mBinding.menuItemPageTools.setOnClickListener {
+            popup.dismiss()
+            showPageToolsDialog()
+        }
+        mBinding.menuItemTabsTools.setOnClickListener {
+            popup.dismiss()
+            showTabsToolsDialog()
+        }
+        mBinding.menuItemSettings.setOnClickListener {
+            popup.dismiss()
+            showSettingsDialog()
+        }
+
+        mBinding.root.setOnKeyListener { _, keyCode, event ->
+            if (keyCode == KeyEvent.KEYCODE_ESCAPE && event.action == KeyEvent.ACTION_UP) {
+                popup.dismiss()
+                true
+            } else false
+        }
+
+        mBinding.root.measure(
+            View.MeasureSpec.makeMeasureSpec(dpToPx(276), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(resources.displayMetrics.heightPixels, View.MeasureSpec.AT_MOST)
+        )
+        val popupH = mBinding.root.measuredHeight
+        val popupW = dpToPx(276)
+        val loc = IntArray(2)
+        anchor.getLocationOnScreen(loc)
+        val maxY = resources.displayMetrics.heightPixels - dpToPx(12)
+        val xOff = (anchor.width - popupW).coerceAtMost(0)
+        if (loc[1] + anchor.height + popupH > maxY && loc[1] - popupH > dpToPx(24)) {
+            popup.showAsDropDown(anchor, xOff, -(anchor.height + popupH + dpToPx(6)))
+        } else {
+            popup.showAsDropDown(anchor, xOff, dpToPx(4))
+        }
+    }
+
+    private fun showPageToolsDialog() {
+        val activeTab = tabManager.activeTab()
+        val activeUrl = activeTab?.url.orEmpty()
         val activeHost = AdblockRuleMatcher.normalizeHost(activeUrl)
-        val siteOverrideItemId = 9001
+        val isDark = app.repository.isDarkModeSite(activeUrl)
+        val items = mutableListOf(
+            "Reader Mode",
+            "Save to Reading List",
+            if (isDark) "Force Dark Mode: ON (Turn Off)" else "Force Dark Mode for This Site",
+            "Video Playback Speed…",
+            "Translate Page",
+            "Copy Clean Link",
+            "Share as QR Code…",
+            "Save Page as PDF",
+            "Picture-in-Picture (PiP)",
+            "Toggle Fullscreen",
+            "Site Info & Permissions…",
+            "Home"
+        )
         if (activeHost != null) {
-            val currentOverride = app.repository.getSiteDesktopOverride(activeHost)
-            val overrideLabel = when (currentOverride) {
+            val ov = app.repository.getSiteDesktopOverride(activeHost)
+            val label = when (ov) {
                 true -> "Site View: Always Desktop ($activeHost)"
                 false -> "Site View: Always Mobile ($activeHost)"
                 null -> "Site View Override ($activeHost)…"
             }
-            val viewItem = popup.menu.findItem(R.id.action_desktop_site)
-            popup.menu.add(viewItem?.groupId ?: 0, siteOverrideItemId, (viewItem?.order ?: 0) + 1, overrideLabel)
+            items.add(label)
         }
-        popup.menu.findItem(R.id.action_toggle_bookmarks_bar)?.isChecked =
-            app.repository.showBookmarksBar
-        popup.menu.findItem(R.id.action_bottom_navigation)?.isChecked =
-            app.repository.bottomNavigationForced
-        popup.menu.findItem(R.id.action_default_browser)?.title =
-            if (isDefaultBrowser()) "Default Browser (Active ✓)" else "Set as Default Browser"
-
-        popup.setOnMenuItemClickListener { item ->
-            when (item.itemId) {
-                R.id.action_back -> {
-                    tabManager.activeTab()?.session?.goBack()
-                    true
-                }
-                R.id.action_forward -> {
-                    tabManager.activeTab()?.session?.goForward()
-                    true
-                }
-                R.id.action_bookmark_page -> {
-                    toggleBookmarkForCurrentPage()
-                    true
-                }
-                R.id.action_profiles_manager -> {
-                    profileUiController.showProfilesManagerDialog()
-                    true
-                }
-                R.id.action_new_tab -> handleShortcut(BrowserShortcut.NEW_TAB)
-                R.id.action_new_private_tab -> handleShortcut(BrowserShortcut.NEW_PRIVATE_TAB)
-                R.id.action_new_window -> handleShortcut(BrowserShortcut.NEW_WINDOW)
-                R.id.action_reopen_tab -> handleShortcut(BrowserShortcut.REOPEN_CLOSED_TAB)
-                R.id.action_search_tabs -> {
-                    showSearchTabsDialog()
-                    true
-                }
-                R.id.action_reload -> {
-                    val tab = tabManager.activeTab()
-                    if (tab?.isLoading == true) {
-                        tab.session.stop()
-                    } else {
-                        tabManager.reloadActiveTab(bypassCache = false)
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Page Tools")
+            .setItems(items.toTypedArray()) { _, which ->
+                when (which) {
+                    0 -> showReaderModeDialog()
+                    1 -> {
+                        if (activeTab != null && activeUrl.startsWith("http", ignoreCase = true)) {
+                            val added = app.repository.addToReadingList(activeTab.title, activeUrl)
+                            Toast.makeText(
+                                this,
+                                if (added) "Saved to Reading List" else "Already in Reading List",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            Toast.makeText(this, "Open a web page first", Toast.LENGTH_SHORT).show()
+                        }
                     }
-                    true
+                    2 -> {
+                        if (activeHost != null) {
+                            val enabled = app.repository.toggleDarkModeSite(activeUrl)
+                            app.adblockManager.updateDarkModeHosts(app.repository.darkModeSites.value)
+                            Toast.makeText(
+                                this,
+                                if (enabled) "Dark mode enabled for $activeHost" else "Dark mode disabled for $activeHost",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            Toast.makeText(this, "Open a web page first", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    3 -> showVideoSpeedDialog()
+                    4 -> translateCurrentPage()
+                    5 -> copyCleanCurrentUrl()
+                    6 -> showQrShareDialog(activeUrl)
+                    7 -> saveActivePageAsPdf()
+                    8 -> enterPictureInPictureModeIfSupported(silent = false)
+                    9 -> handleShortcut(BrowserShortcut.TOGGLE_FULLSCREEN)
+                    10 -> showPageSecurityDialog()
+                    11 -> tabManager.loadInActiveTab(app.repository.homeUrl)
+                    12 -> activeHost?.let { showSiteDesktopOverrideDialog(it) }
                 }
-                R.id.action_home -> {
-                    tabManager.loadInActiveTab(app.repository.homeUrl)
-                    true
-                }
-                R.id.action_bottom_navigation -> {
-                    app.repository.bottomNavigationForced =
-                        !app.repository.bottomNavigationForced
-                    applyDexChromeLayout()
-                    true
-                }
-                R.id.action_desktop_site -> {
-                    dexUiController.toggleDesktopModeFromUi()
-                    true
-                }
-                siteOverrideItemId -> {
-                    activeHost?.let { showSiteDesktopOverrideDialog(it) }
-                    true
-                }
-                R.id.action_find_in_page -> handleShortcut(BrowserShortcut.FIND_IN_PAGE)
-                R.id.action_share_page -> {
-                    shareCurrentPage()
-                    true
-                }
-                R.id.action_copy_clean_url -> {
-                    copyCleanCurrentUrl()
-                    true
-                }
-                R.id.action_share_qr -> {
-                    tabManager.activeTab()?.url?.let { showQrShareDialog(it) }
-                    true
-                }
-                R.id.action_reader_mode -> {
-                    showReaderModeDialog()
-                    true
-                }
-                R.id.action_video_speed -> {
-                    showVideoSpeedDialog()
-                    true
-                }
-                R.id.action_translate_page -> {
-                    translateCurrentPage()
-                    true
-                }
-                R.id.action_site_info -> {
-                    showPageSecurityDialog()
-                    true
-                }
-                R.id.action_reading_list -> {
-                    libraryUiController.showReadingListDialog()
-                    true
-                }
-                R.id.action_save_reading_list -> {
-                    val tab = tabManager.activeTab()
-                    if (tab != null && tab.url.startsWith("http", ignoreCase = true)) {
-                        val added = app.repository.addToReadingList(tab.title, tab.url)
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showTabsToolsDialog() {
+        val items = arrayOf(
+            "Search Tabs",
+            "Reopen Closed Tab",
+            "New DeX Window",
+            "Put Inactive Tabs to Sleep"
+        )
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Tabs & Windows")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> showSearchTabsDialog()
+                    1 -> handleShortcut(BrowserShortcut.REOPEN_CLOSED_TAB)
+                    2 -> handleShortcut(BrowserShortcut.NEW_WINDOW)
+                    3 -> {
+                        val slept = tabManager.hibernateBackgroundTabs(includeMediaTabs = false)
                         Toast.makeText(
                             this,
-                            if (added) "Saved to Reading List" else "Already in Reading List",
+                            if (slept > 0) "Put $slept inactive tab(s) to sleep" else "No active background tabs to sleep",
                             Toast.LENGTH_SHORT
                         ).show()
-                    } else {
-                        Toast.makeText(this, "Open a web page first", Toast.LENGTH_SHORT).show()
                     }
-                    true
                 }
-                R.id.action_save_pdf -> {
-                    saveActivePageAsPdf()
-                    true
-                }
-                R.id.action_pip -> {
-                    enterPictureInPictureModeIfSupported(silent = false)
-                    true
-                }
-                R.id.action_bookmarks -> {
-                    libraryUiController.showBookmarksDialog()
-                    true
-                }
-                R.id.action_toggle_bookmarks_bar -> handleShortcut(BrowserShortcut.TOGGLE_BOOKMARKS_BAR)
-                R.id.action_history -> handleShortcut(BrowserShortcut.OPEN_HISTORY)
-                R.id.action_downloads -> handleShortcut(BrowserShortcut.OPEN_DOWNLOADS)
-                R.id.action_hibernate_tabs -> {
-                    val slept = tabManager.hibernateBackgroundTabs(includeMediaTabs = false)
-                    Toast.makeText(
-                        this,
-                        if (slept > 0) "Put $slept inactive tab(s) to sleep" else "No active background tabs to sleep",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    true
-                }
-                R.id.action_clear_data -> {
-                    libraryUiController.showClearBrowsingDataDialog()
-                    true
-                }
-                R.id.action_extensions -> {
-                    showExtensionsDialog()
-                    true
-                }
-                R.id.action_mcp_server -> {
-                    showMcpServerDialog()
-                    true
-                }
-                R.id.action_adshield -> {
-                    shieldUiController.showAdShieldDialog()
-                    true
-                }
-                R.id.action_privacy_stats -> {
-                    shieldUiController.showPrivacyStatsDialog()
-                    true
-                }
-                R.id.action_secure_dns -> {
-                    shieldUiController.showSecureDnsDialog()
-                    true
-                }
-                R.id.action_dex_mode -> {
-                    dexUiController.showDexModeDialog()
-                    true
-                }
-                R.id.action_search_engine -> {
-                    showSearchEngineDialog()
-                    true
-                }
-                R.id.action_new_tab_page -> {
-                    showNewTabPageDialog()
-                    true
-                }
-                R.id.action_default_browser -> {
-                    promptDefaultBrowser()
-                    true
-                }
-                R.id.action_fullscreen -> handleShortcut(BrowserShortcut.TOGGLE_FULLSCREEN)
-                R.id.action_shortcuts_help -> {
-                    showShortcutsHelpDialog()
-                    true
-                }
-                R.id.action_check_updates -> {
-                    updateUiController.showEngineUpdaterDialog()
-                    true
-                }
-                R.id.action_web_debug -> {
-                    shieldUiController.showWebDebugDialog()
-                    true
-                }
-                R.id.action_crash_logs -> {
-                    openDiagnosticsViewer()
-                    true
-                }
-                else -> false
             }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showSettingsDialog() {
+        val sBinding = DialogSettingsBinding.inflate(layoutInflater)
+        fun refreshLabels() {
+            val st = app.adblockManager.status.value
+            sBinding.switchSettingGlobalDark.isChecked = st.globalForceDarkMode
+            sBinding.switchSettingBottomNav.isChecked = app.repository.bottomNavigationForced
+            sBinding.switchSettingBookmarksBar.isChecked = app.repository.showBookmarksBar
+            sBinding.switchSettingPrivateLock.isChecked = st.privateLockEnabled
+
+            val dexLabel = when (app.repository.desktopModePreference) {
+                DesktopModePreference.AUTO_DEX -> "Auto (DeX)"
+                DesktopModePreference.ALWAYS_DESKTOP -> "Always Desktop"
+                DesktopModePreference.MOBILE -> "Mobile"
+            }
+            sBinding.btnSettingDexMode.text = "DeX Layout & UA Mode  ·  $dexLabel"
+            sBinding.btnSettingSearchEngine.text = "Search Engine  ·  ${app.repository.searchEngine.label}"
+            sBinding.btnSettingHomePage.text = "New Tab & Home Page"
+            val flState = app.adblockManager.filterListState.value
+            sBinding.btnSettingAdShield.text = "AdShield & Filter Lists  ·  ${if (st.globalEnabled) "${flState.enabledCount} active" else "Paused"}"
+            sBinding.btnSettingHttpsOnly.text = "HTTPS-Only Mode  ·  ${st.httpsOnlyMode.shortLabel}"
+            val dnsLabel = when (st.secureDnsMode) {
+                SecureDnsMode.OFF -> "Off"
+                SecureDnsMode.AUTOMATIC -> if (st.isOhttpDnsActive) "OHTTP" else st.secureDnsProvider.label
+                SecureDnsMode.STRICT -> if (st.isOhttpDnsActive) "OHTTP (Strict)" else "${st.secureDnsProvider.label} (Strict)"
+            }
+            sBinding.btnSettingSecureDns.text = "Secure DNS  ·  $dnsLabel"
+            sBinding.btnSettingProfiles.text = "Profiles & Proxies  ·  ${app.profileManager.activeProfile.value.name}"
+            sBinding.btnSettingDefaultBrowser.text =
+                if (isDefaultBrowser()) "Default Browser (Active ✓)" else "Set as Default Browser"
         }
-        popup.show()
+        refreshLabels()
+
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle("Settings")
+            .setView(sBinding.root)
+            .setPositiveButton("Done", null)
+            .show()
+        ResponsiveDialog.apply(dialog)
+
+        sBinding.switchSettingGlobalDark.setOnCheckedChangeListener { _, isChecked ->
+            app.adblockManager.setGlobalForceDarkMode(isChecked)
+            Toast.makeText(
+                this,
+                if (isChecked) "Force Dark Mode enabled for all light sites" else "Switched back to per-site Dark Mode",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        sBinding.switchSettingBottomNav.setOnCheckedChangeListener { _, isChecked ->
+            app.repository.bottomNavigationForced = isChecked
+            applyDexChromeLayout()
+        }
+        sBinding.switchSettingBookmarksBar.setOnCheckedChangeListener { _, isChecked ->
+            app.repository.showBookmarksBar = isChecked
+            applyDexChromeLayout()
+        }
+        sBinding.switchSettingPrivateLock.setOnCheckedChangeListener { _, isChecked ->
+            app.adblockManager.setPrivateLockEnabled(isChecked)
+            Toast.makeText(
+                this,
+                if (isChecked) "Private tabs will lock when leaving the app" else "Private tab lock disabled",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        sBinding.btnSettingDexMode.setOnClickListener {
+            dialog.dismiss()
+            dexUiController.showDexModeDialog()
+        }
+        sBinding.btnSettingSearchEngine.setOnClickListener {
+            dialog.dismiss()
+            showSearchEngineDialog()
+        }
+        sBinding.btnSettingHomePage.setOnClickListener {
+            dialog.dismiss()
+            showNewTabPageDialog()
+        }
+        sBinding.btnSettingAdShield.setOnClickListener {
+            dialog.dismiss()
+            shieldUiController.showAdShieldDialog()
+        }
+        sBinding.btnSettingHttpsOnly.setOnClickListener {
+            shieldUiController.showHttpsOnlyModeDialog { refreshLabels() }
+        }
+        sBinding.btnSettingSecureDns.setOnClickListener {
+            shieldUiController.showSecureDnsDialog { refreshLabels() }
+        }
+        sBinding.btnSettingProfiles.setOnClickListener {
+            dialog.dismiss()
+            profileUiController.showProfilesManagerDialog()
+        }
+        sBinding.btnSettingPrivacyStats.setOnClickListener {
+            dialog.dismiss()
+            shieldUiController.showPrivacyStatsDialog()
+        }
+        sBinding.btnSettingClearData.setOnClickListener {
+            dialog.dismiss()
+            libraryUiController.showClearBrowsingDataDialog()
+        }
+        sBinding.btnSettingDefaultBrowser.setOnClickListener {
+            dialog.dismiss()
+            promptDefaultBrowser()
+        }
+        sBinding.btnSettingShortcuts.setOnClickListener {
+            dialog.dismiss()
+            showShortcutsHelpDialog()
+        }
+        sBinding.btnSettingUpdates.setOnClickListener {
+            dialog.dismiss()
+            updateUiController.showEngineUpdaterDialog()
+        }
+        sBinding.btnSettingDiagnostics.setOnClickListener {
+            dialog.dismiss()
+            showDiagnosticsDialog()
+        }
+    }
+
+    private fun showDiagnosticsDialog() {
+        val items = arrayOf(
+            "Antigravity MCP Server",
+            "Web Debug Log",
+            "Crash & Diagnostic Logs"
+        )
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Developer & Diagnostics")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> showMcpServerDialog()
+                    1 -> shieldUiController.showWebDebugDialog()
+                    2 -> openDiagnosticsViewer()
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
     }
 
 
@@ -3667,7 +3804,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             if (pinnedCount > 0) {
                 val rowWidth = binding.tabStripRow.width
                 if (rowWidth > 0) {
-                    val perTabPx = dpToPx(44)
+                    val perTabPx = dpToPx(40)
                     val pinnedKey = "$rowWidth|$pinnedCount|$perTabPx"
                     val targetWidth = if (pinnedKey == lastPinnedWidthKey && lastPinnedWidthPx > 0) {
                         lastPinnedWidthPx

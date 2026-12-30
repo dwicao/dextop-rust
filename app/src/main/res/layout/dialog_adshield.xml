@@ -46,38 +46,49 @@
             android:layout_marginTop="6dp"
             android:text="SponsorBlock for YouTube (auto-skip sponsors)" />
 
-        <com.google.android.material.materialswitch.MaterialSwitch
-            android:id="@+id/switchPreventLangFp"
+        <Button
+            android:id="@+id/btnAdvancedShieldToggle"
+            style="@style/Widget.Material3.Button.TextButton"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:text="Prevent fingerprinting via language settings" />
+            android:layout_marginTop="4dp"
+            android:gravity="start|center_vertical"
+            android:text="Show advanced shield options…"
+            android:textSize="12sp" />
 
-        <com.google.android.material.materialswitch.MaterialSwitch
-            android:id="@+id/switchStealthMode"
+        <LinearLayout
+            android:id="@+id/containerAdvancedShield"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:text="True Stealth Mode (zero JS tampering; turn off if sites force mobile view)" />
+            android:orientation="vertical"
+            android:visibility="gone">
 
-        <com.google.android.material.materialswitch.MaterialSwitch
-            android:id="@+id/switchStrictEtp"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:text="Strict Gecko Tracking Protection (may break Google/login sites)" />
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/switchPreventLangFp"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="Prevent fingerprinting via language settings" />
 
-        <com.google.android.material.materialswitch.MaterialSwitch
-            android:id="@+id/switchPrivateTabLock"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:text="Lock Private tabs with device PIN/biometric" />
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/switchStealthMode"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="True Stealth Mode (zero JS tampering)" />
+
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/switchStrictEtp"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="Strict Gecko Tracking Protection (may break logins)" />
+        </LinearLayout>
 
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
+            android:layout_marginTop="8dp"
             android:orientation="horizontal">
 
             <Button
@@ -99,15 +110,6 @@
                 android:text="Secure DNS: Auto"
                 android:textSize="11.5sp" />
         </LinearLayout>
-
-        <Button
-            android:id="@+id/btnHttpsOnlyMode"
-            style="@style/Widget.Material3.Button.TonalButton"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="HTTPS-Only Mode: Private Tabs Only"
-            android:textSize="12sp" />
 
         <Button
             android:id="@+id/btnFilterLists"

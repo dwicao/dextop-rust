@@ -1,0 +1,202 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="20dp">
+
+        <!-- APPEARANCE & LAYOUT -->
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="APPEARANCE &amp; LAYOUT"
+            android:textColor="@color/dextop_accent_text"
+            android:textSize="11.5sp"
+            android:textStyle="bold" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchSettingGlobalDark"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:minHeight="48dp"
+            android:text="Force Dark Mode on all light sites" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchSettingBottomNav"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="Bottom navigation bar (mobile)" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchSettingBookmarksBar"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="Show bookmarks bar (DeX)" />
+
+        <Button
+            android:id="@+id/btnSettingDexMode"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:gravity="start|center_vertical"
+            android:minHeight="48dp"
+            android:text="DeX Layout &amp; UA Mode" />
+
+        <Button
+            android:id="@+id/btnSettingSearchEngine"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:gravity="start|center_vertical"
+            android:minHeight="48dp"
+            android:text="Search Engine" />
+
+        <Button
+            android:id="@+id/btnSettingHomePage"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:gravity="start|center_vertical"
+            android:minHeight="48dp"
+            android:text="New Tab &amp; Home Page" />
+
+        <!-- PRIVACY & SECURITY -->
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:text="PRIVACY &amp; SECURITY"
+            android:textColor="@color/dextop_accent_text"
+            android:textSize="11.5sp"
+            android:textStyle="bold" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/switchSettingPrivateLock"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:minHeight="48dp"
+            android:text="Lock Private tabs with device PIN/biometric" />
+
+        <Button
+            android:id="@+id/btnSettingAdShield"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:gravity="start|center_vertical"
+            android:minHeight="48dp"
+            android:text="AdShield &amp; Filter Lists" />
+
+        <Button
+            android:id="@+id/btnSettingHttpsOnly"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:gravity="start|center_vertical"
+            android:minHeight="48dp"
+            android:text="HTTPS-Only Mode" />
+
+        <Button
+            android:id="@+id/btnSettingSecureDns"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:gravity="start|center_vertical"
+            android:minHeight="48dp"
+            android:text="Secure DNS (DoH / OHTTP)" />
+
+        <Button
+            android:id="@+id/btnSettingProfiles"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:gravity="start|center_vertical"
+            android:minHeight="48dp"
+            android:text="Profiles &amp; Proxies" />
+
+        <Button
+            android:id="@+id/btnSettingPrivacyStats"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:gravity="start|center_vertical"
+            android:minHeight="48dp"
+            android:text="Privacy &amp; Shield Stats" />
+
+        <Button
+            android:id="@+id/btnSettingClearData"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:gravity="start|center_vertical"
+            android:minHeight="48dp"
+            android:text="Clear Browsing Data…"
+            android:textColor="@color/dextop_error" />
+
+        <!-- SYSTEM & UPDATES -->
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:text="SYSTEM &amp; UPDATES"
+            android:textColor="@color/dextop_accent_text"
+            android:textSize="11.5sp"
+            android:textStyle="bold" />
+
+        <Button
+            android:id="@+id/btnSettingDefaultBrowser"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:gravity="start|center_vertical"
+            android:minHeight="48dp"
+            android:text="Set as Default Browser" />
+
+        <Button
+            android:id="@+id/btnSettingShortcuts"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:gravity="start|center_vertical"
+            android:minHeight="48dp"
+            android:text="Keyboard Shortcuts" />
+
+        <Button
+            android:id="@+id/btnSettingUpdates"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:gravity="start|center_vertical"
+            android:minHeight="48dp"
+            android:text="GeckoEngine &amp; App Updates" />
+
+        <Button
+            android:id="@+id/btnSettingDiagnostics"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:gravity="start|center_vertical"
+            android:minHeight="48dp"
+            android:text="Developer &amp; Diagnostics…" />
+    </LinearLayout>
+</ScrollView>

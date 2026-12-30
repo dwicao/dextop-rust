@@ -125,6 +125,7 @@ data class AdblockStatus(
     val strictEtpEnabled: Boolean = false,
     val httpsOnlyMode: HttpsOnlyMode = HttpsOnlyMode.PRIVATE_ONLY,
     val privateLockEnabled: Boolean = false,
+    val globalForceDarkMode: Boolean = false,
     val fingerprintingMode: FingerprintingMode = FingerprintingMode.STANDARD,
     val stealthModeEnabled: Boolean = true,
     val preventLanguageFingerprinting: Boolean = true,
@@ -278,6 +279,7 @@ class AdblockManager(context: Context) {
         private const val KEY_STRICT_ETP = "strict_etp"
         private const val KEY_HTTPS_ONLY_MODE = "https_only_mode"
         private const val KEY_PRIVATE_LOCK_ENABLED = "private_lock_enabled"
+        private const val KEY_GLOBAL_FORCE_DARK_MODE = "global_force_dark_mode"
         private const val KEY_FINGERPRINTING_MODE = "fingerprinting_mode"
         private const val KEY_STEALTH_MODE = "stealth_mode_enabled"
         private const val KEY_PREVENT_LANG_FP = "prevent_lang_fp"
@@ -925,6 +927,7 @@ class AdblockManager(context: Context) {
             strictEtpEnabled = prefs.getBoolean(KEY_STRICT_ETP, false),
             httpsOnlyMode = HttpsOnlyMode.fromStored(prefs.getString(KEY_HTTPS_ONLY_MODE, null)),
             privateLockEnabled = prefs.getBoolean(KEY_PRIVATE_LOCK_ENABLED, false),
+            globalForceDarkMode = prefs.getBoolean(KEY_GLOBAL_FORCE_DARK_MODE, false),
             fingerprintingMode = FingerprintingMode.fromStored(prefs.getString(KEY_FINGERPRINTING_MODE, null)),
             stealthModeEnabled = prefs.getBoolean(KEY_STEALTH_MODE, true),
             preventLanguageFingerprinting = prefs.getBoolean(KEY_PREVENT_LANG_FP, true),
@@ -1852,6 +1855,12 @@ class AdblockManager(context: Context) {
         _status.value = _status.value.copy(privateLockEnabled = enabled)
     }
 
+    fun setGlobalForceDarkMode(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_GLOBAL_FORCE_DARK_MODE, enabled).apply()
+        _status.value = _status.value.copy(globalForceDarkMode = enabled)
+        pushConfigToExtension()
+    }
+
     fun setWebDebugEnabled(enabled: Boolean) {
         WebDebugLogger.setEnabled(appContext, enabled)
         pushConfigToExtension()
@@ -2246,6 +2255,7 @@ class AdblockManager(context: Context) {
             put("customBlockedDomains", JSONArray(snap.customBlockedDomains.toList()))
             put("siteDesktopMobileHosts", JSONArray(siteDesktopMobileHosts.toList()))
             put("darkModeHosts", JSONArray(darkModeHosts.toList()))
+            put("globalForceDarkMode", snap.globalForceDarkMode)
         }
         runCatching { port.postMessage(payload) }
     }

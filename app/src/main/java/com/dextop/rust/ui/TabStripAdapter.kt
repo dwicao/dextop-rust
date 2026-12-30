@@ -278,38 +278,59 @@ class TabStripAdapter(
             binding.tabItemRoot.tag = item.id
             binding.btnCloseTab.tag = item.id
 
-            // Pinned tabs are favicon-only (Chrome-style): 40dp wide, no title,
-            // no pin/close affordances. The pinned state stays in the a11y
-            // label and the context menu.
-            val targetWidth = ((if (item.isPinned) 40 else dynamicTabWidthDp) * density).roundToInt()
+            // Pinned tabs are strictly favicon-only (Chrome/Firefox-style):
+            // 36dp wide, centered 16dp favicon, no title, no pin/close icons.
+            // Grouped pinned tabs use a slim 2dp bottom color bar so the icon stays centered.
+            val targetWidth = ((if (item.isPinned) 36 else dynamicTabWidthDp) * density).roundToInt()
             if (binding.tabItemRoot.layoutParams.width != targetWidth) {
                 binding.tabItemRoot.layoutParams = binding.tabItemRoot.layoutParams.apply {
                     width = targetWidth
                 }
             }
-            val startPadPx = ((if (item.isPinned) 12 else 8) * density).roundToInt()
-            if (binding.tabItemRoot.paddingStart != startPadPx) {
-                binding.tabItemRoot.setPaddingRelative(
+            val startPadPx = ((if (item.isPinned) 0 else 8) * density).roundToInt()
+            val endPadPx = ((if (item.isPinned) 0 else 4) * density).roundToInt()
+            if (binding.tabContentRow.paddingStart != startPadPx || binding.tabContentRow.paddingEnd != endPadPx) {
+                binding.tabContentRow.setPaddingRelative(
                     startPadPx,
-                    binding.tabItemRoot.paddingTop,
-                    binding.tabItemRoot.paddingEnd,
-                    binding.tabItemRoot.paddingBottom
+                    binding.tabContentRow.paddingTop,
+                    endPadPx,
+                    binding.tabContentRow.paddingBottom
                 )
+            }
+            binding.tabContentRow.gravity = if (item.isPinned) {
+                android.view.Gravity.CENTER
+            } else {
+                android.view.Gravity.CENTER_VERTICAL
+            }
+            (binding.ivTabIcon.layoutParams as? ViewGroup.MarginLayoutParams)?.let { lp ->
+                val wantMarginEnd = if (item.isPinned) 0 else (6 * density).roundToInt()
+                if (lp.marginEnd != wantMarginEnd) {
+                    lp.marginEnd = wantMarginEnd
+                    binding.ivTabIcon.layoutParams = lp
+                }
             }
             binding.tvTabTitle.visibility = if (item.isPinned) View.GONE else View.VISIBLE
             binding.tvTabTitle.text = item.title.ifBlank { "Untitled" }
-            if (!item.groupColorHex.isNullOrBlank()) {
-                val parsedColor = runCatching { android.graphics.Color.parseColor(item.groupColorHex) }.getOrNull()
-                if (parsedColor != null) {
-                    binding.viewGroupAccent.setBackgroundColor(parsedColor)
-                    binding.viewGroupAccent.visibility = View.VISIBLE
-                } else {
+            val parsedGroupColor = if (!item.groupColorHex.isNullOrBlank()) {
+                runCatching { android.graphics.Color.parseColor(item.groupColorHex) }.getOrNull()
+            } else {
+                null
+            }
+            if (parsedGroupColor != null) {
+                if (item.isPinned) {
                     binding.viewGroupAccent.visibility = View.GONE
+                    binding.viewGroupAccentBottom.setBackgroundColor(parsedGroupColor)
+                    binding.viewGroupAccentBottom.visibility = View.VISIBLE
+                } else {
+                    binding.viewGroupAccent.setBackgroundColor(parsedGroupColor)
+                    binding.viewGroupAccent.visibility = View.VISIBLE
+                    binding.viewGroupAccentBottom.visibility = View.GONE
                 }
             } else {
                 binding.viewGroupAccent.visibility = View.GONE
+                binding.viewGroupAccentBottom.visibility = View.GONE
             }
-            binding.ivTabPin.visibility = if (item.isPinned) View.VISIBLE else View.GONE
+            binding.ivTabPin.visibility = View.GONE
             binding.btnCloseTab.visibility = if (item.isPinned) View.GONE else View.VISIBLE
 
             binding.ivTabIcon.imageTintList = null
