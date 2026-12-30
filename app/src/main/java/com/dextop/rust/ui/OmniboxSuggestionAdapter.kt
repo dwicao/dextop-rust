@@ -1,6 +1,6 @@
 package com.dextop.rust.ui
 
-import android.util.TypedValue
+import android.content.Context
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -26,6 +26,15 @@ class OmniboxSuggestionAdapter(
     private var items: List<OmniboxSuggestion> = emptyList()
     private var selectedIndex: Int = -1
     private var recyclerView: RecyclerView? = null
+    internal var themeContext: Context? = null
+        private set
+
+    fun setThemeContext(context: Context) {
+        themeContext = context
+        if (!skipObserverNotifyForTests && itemCount > 0) {
+            applyWhenIdle { notifyItemRangeChanged(0, itemCount) }
+        }
+    }
 
     override fun onAttachedToRecyclerView(recyclerView: RecyclerView) {
         this.recyclerView = recyclerView
@@ -115,11 +124,6 @@ class OmniboxSuggestionAdapter(
 
         private val selectableBgResId: Int = R.drawable.bg_suggestion_item
 
-        private val highlightedBgColor: Int = ContextCompat.getColor(
-            binding.root.context,
-            R.color.dextop_accent_soft
-        )
-
         init {
             binding.suggestionRowRoot.setOnClickListener {
                 val pos = bindingAdapterPosition
@@ -130,8 +134,12 @@ class OmniboxSuggestionAdapter(
         }
 
         fun bind(item: OmniboxSuggestion, isHighlighted: Boolean) {
+            val themeCtx = themeContext ?: binding.root.context
             binding.tvSuggestionTitle.text = item.title
             binding.tvSuggestionUrl.text = item.url
+            binding.tvSuggestionTitle.setTextColor(ContextCompat.getColor(themeCtx, R.color.dextop_text_primary))
+            binding.tvSuggestionUrl.setTextColor(ContextCompat.getColor(themeCtx, R.color.dextop_text_secondary))
+            binding.tvSuggestionBadge.setTextColor(ContextCompat.getColor(themeCtx, R.color.dextop_text_secondary))
 
             val (iconRes, badgeText) = when (item.source) {
                 SuggestionSource.BOOKMARK -> R.drawable.ic_star_filled to "Bookmark"
@@ -142,9 +150,12 @@ class OmniboxSuggestionAdapter(
             binding.tvSuggestionBadge.text = badgeText
 
             if (isHighlighted) {
-                binding.suggestionRowRoot.setBackgroundColor(highlightedBgColor)
+                binding.suggestionRowRoot.setBackgroundColor(
+                    ContextCompat.getColor(themeCtx, R.color.dextop_accent_soft)
+                )
             } else {
-                binding.suggestionRowRoot.setBackgroundResource(selectableBgResId)
+                binding.suggestionRowRoot.background =
+                    ContextCompat.getDrawable(themeCtx, selectableBgResId)
             }
 
             // Accessibility: contentDescription for TalkBack (unified English)

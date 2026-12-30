@@ -11,9 +11,18 @@ import com.dextop.rust.crash.WebDebugLogger
 import com.dextop.rust.data.DownloadRangePlanner
 import com.dextop.rust.data.DownloadRecord
 import com.dextop.rust.data.DownloadStatus
+import com.dextop.rust.profiles.BrowserProfile
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -121,6 +130,8 @@ class TorrentManager(
     private val watchLock = Any()
     private var watchExecutor: ScheduledExecutorService? = null
     private var watchFuture: ScheduledFuture<*>? = null
+    private val observerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var proxyObserverJob: Job? = null
     @Volatile private var isShutdown = false
 
     private val _torrents = MutableStateFlow<List<TorrentRecord>>(emptyList())
@@ -192,6 +203,42 @@ class TorrentManager(
         snapshotOf(session)
     }
 
+    /**
+     * Observes the active profile's proxy state and immediately pauses all active
+     * torrents whenever a proxy becomes enabled, preventing direct-socket IP leaks.
+     */
+    fun observeProfileProxy(activeProfile: StateFlow<BrowserProfile>) {
+        proxyObserverJob?.cancel()
+        proxyObserverJob = observerScope.launch {
+            activeProfile
+                .map { it.proxy.isEnabled }
+                .distinctUntilChanged()
+                .collect { proxyEnabled ->
+                    if (proxyEnabled) {
+                        pauseAll()
+                    }
+                }
+        }
+    }
+
+    /** Pauses every active/fetching/seeding torrent session. Returns how many were paused. */
+    fun pauseAll(): Int {
+        var paused = 0
+        for (session in sessions.values) {
+            if (session.isActiveDownloading()) {
+                runCatching { session.pause() }
+                paused++
+            }
+        }
+        if (paused > 0) {
+            WebDebugLogger.log("TORRENT", "paused $paused active torrent(s) due to proxy activation")
+            persist()
+            syncForegroundService()
+            emit(force = true)
+        }
+        return paused
+    }
+
     fun addTorrentBytes(
         bytes: ByteArray,
         wantedFiles: Set<Int>,
@@ -205,6 +252,9 @@ class TorrentManager(
         sessions[hex]?.let { existing ->
             existing.setWantedFiles(wantedFiles, seedAfterComplete)
             persist()
+            ensureWatcherRunning()
+            syncForegroundService()
+            emit(force = true)
             return@runCatching snapshotOf(existing)
         }
         saveMetainfoBytes(hex, bytes)
@@ -328,17 +378,10 @@ class TorrentManager(
                         if (!proxyActive) session.start()
                     }
                     TorrentState.COMPLETED.name -> {
-                        // Never auto-start peer/tracker networking while a proxy is active.
-                        if (!proxyActive) {
-                            runCatching {
-                                session.start()
-                                if (extras[hex]?.finalized != true &&
-                                    session.state != TorrentState.DOWNLOADING &&
-                                    session.state != TorrentState.SEEDING
-                                ) {
-                                    finalizeCompletionAsync(session)
-                                }
-                            }
+                        // Never start peer/tracker networking for already-COMPLETED torrents,
+                        // and still run local Downloads export finalization even while proxied.
+                        if (extras[hex]?.finalized != true) {
+                            runCatching { finalizeCompletionAsync(session) }
                         }
                     }
                     else -> Unit // PAUSED / AWAITING_FILES / ERROR stay parked
@@ -352,6 +395,8 @@ class TorrentManager(
 
     fun shutdown() {
         isShutdown = true
+        proxyObserverJob?.cancel()
+        observerScope.cancel()
         synchronized(watchLock) {
             watchFuture?.cancel(false)
             watchFuture = null
@@ -381,6 +426,10 @@ class TorrentManager(
     }
 
     private fun pollActiveSessions() {
+        if (isProxyActive()) {
+            pauseAll()
+            return
+        }
         var anyActive = false
         for (session in sessions.values) {
             if (session.needsPolling()) {
@@ -463,11 +512,27 @@ class TorrentManager(
 
     private fun metainfoDir(): File = File(appContext.filesDir, "torrents").apply { mkdirs() }
 
-    private fun metainfoFileFor(infoHashHex: String): File =
-        File(metainfoDir(), "$infoHashHex.torrent")
+    private fun isWithinCanonicalRoot(root: File, candidate: File): Boolean = runCatching {
+        val rootPath = root.canonicalPath
+        val candPath = candidate.canonicalPath
+        candPath == rootPath || candPath.startsWith(rootPath + File.separator)
+    }.getOrDefault(false)
 
-    private fun dataRootFor(infoHashHex: String): File =
-        File(appContext.filesDir, "torrents_data/$infoHashHex").apply { mkdirs() }
+    private fun metainfoFileFor(infoHashHex: String): File {
+        val dir = metainfoDir()
+        val safeHex = TorrentMetainfo.sanitizeSegment(infoHashHex)
+        val candidate = File(dir, "$safeHex.torrent")
+        require(isWithinCanonicalRoot(dir, candidate)) { "Invalid metainfo path" }
+        return candidate
+    }
+
+    private fun dataRootFor(infoHashHex: String): File {
+        val root = File(appContext.filesDir, "torrents_data").apply { mkdirs() }
+        val safeHex = TorrentMetainfo.sanitizeSegment(infoHashHex)
+        val candidate = File(root, safeHex)
+        require(isWithinCanonicalRoot(root, candidate)) { "Invalid torrent data path" }
+        return candidate.apply { mkdirs() }
+    }
 
     private fun saveMetainfoBytes(infoHashHex: String, bytes: ByteArray) {
         runCatching {
@@ -651,6 +716,10 @@ class TorrentManager(
             "Dextop/$torrentName"
         )
         val target = if (relativeSubPath.isBlank()) File(base, source.name) else File(base, relativeSubPath)
+        if (!isWithinCanonicalRoot(base, target)) {
+            WebDebugLogger.log("TORRENT", "Blocked path traversal in legacy export: $relativeSubPath")
+            return false
+        }
         target.parentFile?.mkdirs()
         return runCatching {
             source.inputStream().use { input ->

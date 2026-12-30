@@ -332,36 +332,46 @@ class BrowserRepository(
     fun switchProfile(profileId: String) {
         val nextId = profileId.ifBlank { com.dextop.rust.profiles.BrowserProfile.DEFAULT_PROFILE_ID }
         if (nextId == activeProfileId) return
-        activeProfileId = nextId
+        // Load all target profile data before exposing the new activeProfileId so observers
+        // never see half-switched state.
+        val nextBookmarks = loadBookmarks(nextId)
+        val nextHistory = loadHistory(nextId)
+        val nextDownloads = loadDownloads(nextId)
+        val nextReadingList = loadReadingList(nextId)
+        val nextDarkOverrides = loadDarkModeOverrides(nextId)
+        val nextSitePermissions = loadSitePermissions(nextId)
+
         lastSavedTabsPayload = null
         synchronized(bookmarksLock) {
-            val loaded = loadBookmarks(nextId)
-            if (loaded == null) {
-                seedDefaultBookmarks(nextId)
+            if (nextBookmarks == null) {
+                val defaults = defaultBookmarks()
+                saveBookmarks(defaults, nextId)
+                _bookmarks.value = defaults
             } else {
-                _bookmarks.value = loaded
+                _bookmarks.value = nextBookmarks
             }
         }
         synchronized(historyLock) {
-            _history.value = loadHistory(nextId)
+            _history.value = nextHistory
         }
         synchronized(downloadsLock) {
-            _downloads.value = loadDownloads(nextId)
+            _downloads.value = nextDownloads
         }
         synchronized(readingListLock) {
-            _readingList.value = loadReadingList(nextId)
+            _readingList.value = nextReadingList
         }
         synchronized(darkSitesLock) {
-            _darkModeOverrides.value = loadDarkModeOverrides(nextId)
+            _darkModeOverrides.value = nextDarkOverrides
         }
         synchronized(sitePermissionsLock) {
             sitePermissionsCache.clear()
-            sitePermissionsCache.putAll(loadSitePermissions(nextId))
+            sitePermissionsCache.putAll(nextSitePermissions)
         }
         synchronized(siteDesktopOverridesLock) {
             siteDesktopOverridesCache.clear()
             siteDesktopOverridesCacheProfile = null
         }
+        activeProfileId = nextId
     }
 
     fun clearProfileData(profileId: String) {
@@ -399,14 +409,15 @@ class BrowserRepository(
         }
     }
 
+    private fun defaultBookmarks(): List<BookmarkItem> = listOf(
+        BookmarkItem(UUID.randomUUID().toString(), "DuckDuckGo", "https://duckduckgo.com/"),
+        BookmarkItem(UUID.randomUUID().toString(), "Wikipedia", "https://en.wikipedia.org/"),
+        BookmarkItem(UUID.randomUUID().toString(), "GitHub", "https://github.com/"),
+        BookmarkItem(UUID.randomUUID().toString(), "YouTube", "https://www.youtube.com/")
+    )
+
     private fun seedDefaultBookmarks(profileId: String = activeProfileId) {
-        val defaults = listOf(
-            BookmarkItem(UUID.randomUUID().toString(), "DuckDuckGo", "https://duckduckgo.com/"),
-            BookmarkItem(UUID.randomUUID().toString(), "Wikipedia", "https://en.wikipedia.org/"),
-            BookmarkItem(UUID.randomUUID().toString(), "GitHub", "https://github.com/"),
-            BookmarkItem(UUID.randomUUID().toString(), "YouTube", "https://www.youtube.com/")
-        )
-        saveBookmarks(defaults, profileId)
+        saveBookmarks(defaultBookmarks(), profileId)
     }
 
     @Volatile
@@ -624,32 +635,35 @@ class BrowserRepository(
         }
     }
 
-    fun recordDownload(record: DownloadRecord) {
+    fun recordDownload(record: DownloadRecord, profileId: String = activeProfileId) {
         if (record.isPrivate) return
         synchronized(downloadsLock) {
-            val filtered = _downloads.value.filterNot { it.id == record.id }
+            val base = if (profileId == activeProfileId) _downloads.value else loadDownloads(profileId)
+            val filtered = base.filterNot { it.id == record.id }
             val updated = (listOf(record) + filtered).take(MAX_DOWNLOAD_ITEMS)
-            saveDownloadsLocked(updated)
+            saveDownloadsLocked(updated, profileId)
         }
     }
 
-    fun updateDownload(record: DownloadRecord) {
+    fun updateDownload(record: DownloadRecord, profileId: String = activeProfileId) {
         if (record.isPrivate) return
         synchronized(downloadsLock) {
-            val current = _downloads.value.toMutableList()
+            val base = if (profileId == activeProfileId) _downloads.value else loadDownloads(profileId)
+            val current = base.toMutableList()
             val idx = current.indexOfFirst { it.id == record.id }
             if (idx >= 0) {
                 current[idx] = record
             } else {
                 current.add(0, record)
             }
-            saveDownloadsLocked(current.take(MAX_DOWNLOAD_ITEMS))
+            saveDownloadsLocked(current.take(MAX_DOWNLOAD_ITEMS), profileId)
         }
     }
 
-    fun removeDownload(id: Long) {
+    fun removeDownload(id: Long, profileId: String = activeProfileId) {
         synchronized(downloadsLock) {
-            saveDownloadsLocked(_downloads.value.filterNot { it.id == id })
+            val base = if (profileId == activeProfileId) _downloads.value else loadDownloads(profileId)
+            saveDownloadsLocked(base.filterNot { it.id == id }, profileId)
         }
     }
 
@@ -779,9 +793,12 @@ class BrowserRepository(
         }.getOrNull()
     }
 
-    private fun saveDownloadsLocked(items: List<DownloadRecord>) {
-        val docName = repoDocName("downloads")
-        _downloads.value = items
+    private fun saveDownloadsLocked(items: List<DownloadRecord>, profileId: String = activeProfileId) {
+        val docName = repoDocName("downloads", profileId)
+        val fallbackKey = downloadsKey(profileId)
+        if (profileId == activeProfileId) {
+            _downloads.value = items
+        }
         val publicOnly = items.filterNot { it.isPrivate }
         val arr = JSONArray()
         publicOnly.forEach { item ->
@@ -806,7 +823,7 @@ class BrowserRepository(
             })
         }
         if (!RustStore.writeDoc(docName, JSONObject().put("items", arr))) {
-            prefs.edit().putString(downloadsKey(), arr.toString()).apply()
+            prefs.edit().putString(fallbackKey, arr.toString()).apply()
         }
     }
 
@@ -975,7 +992,7 @@ class BrowserRepository(
      */
     fun importBookmarksFromNetscapeHtml(html: String): Int {
         if (html.isBlank() || !RustCore.available) return 0
-        if (html.toByteArray(Charsets.UTF_8).size > MAX_BOOKMARK_IMPORT_BYTES) return 0
+        if (utf8ByteCountExceeds(html, MAX_BOOKMARK_IMPORT_BYTES)) return 0
         val targetProfile = activeProfileId
         synchronized(bookmarksLock) {
             if (targetProfile != activeProfileId) return 0
@@ -1176,6 +1193,27 @@ class BrowserRepository(
         }.getOrNull()
     }
 
+    private fun utf8ByteCountExceeds(text: String, maxBytes: Int): Boolean {
+        if (text.length > maxBytes) return true
+        var bytes = 0
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
+            when {
+                ch.code <= 0x7F -> bytes += 1
+                ch.code <= 0x7FF -> bytes += 2
+                Character.isHighSurrogate(ch) && i + 1 < text.length && Character.isLowSurrogate(text[i + 1]) -> {
+                    bytes += 4
+                    i++
+                }
+                else -> bytes += 3
+            }
+            if (bytes > maxBytes) return true
+            i++
+        }
+        return false
+    }
+
     private fun normalizeHost(rawHostOrUrl: String?): String? {
         if (rawHostOrUrl.isNullOrBlank()) return null
         val trimmed = rawHostOrUrl.trim().lowercase()
@@ -1192,7 +1230,7 @@ class BrowserRepository(
                     hostPart.substringBefore(':')
                 }
             }
-        }.getOrNull()?.takeIf { it.isNotBlank() }
+        }.getOrNull()?.trimEnd('.')?.takeIf { it.isNotBlank() }
     }
 
     private fun loadSitePermissions(profileId: String = activeProfileId): MutableMap<String, Boolean> {

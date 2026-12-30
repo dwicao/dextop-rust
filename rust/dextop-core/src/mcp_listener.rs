@@ -7,11 +7,11 @@
 //! dispatch via `mcp::dispatch_json_rpc` — tool execution upcalls into
 //! Kotlin through `upcall::execute_tool`.
 
-use crate::http_io::{LineRead, LineReader};
+use crate::http_io::{read_chunked_body_strict, ChunkedReadError, LineRead, LineReader};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -46,9 +46,11 @@ struct McpConfigState {
 }
 
 static CONFIG: Mutex<Option<McpConfigState>> = Mutex::new(None);
+static LIFECYCLE: Mutex<()> = Mutex::new(());
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static BOUND_PORT: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// Returns the canonical 23 MCP tool definitions owned by Rust (avoids
 /// shipping/rebuilding the static schema array over JNI).
@@ -261,7 +263,8 @@ pub fn is_running() -> bool {
 }
 
 pub fn start(preferred_port: u16, cfg: McpConfig) -> Result<u16, String> {
-    if RUNNING.swap(true, Ordering::SeqCst) {
+    let _life = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    if RUNNING.load(Ordering::SeqCst) {
         return Ok(port());
     }
     let internal = McpConfigState {
@@ -271,47 +274,30 @@ pub fn start(preferred_port: u16, cfg: McpConfig) -> Result<u16, String> {
         version: cfg.version,
         tools: Arc::new(cfg.tools),
     };
-    let mut cfg_guard = match CONFIG.lock() {
-        Ok(g) => g,
-        Err(_) => {
-            RUNNING.store(false, Ordering::SeqCst);
-            return Err("config lock poisoned".to_string());
-        }
-    };
-    *cfg_guard = Some(internal);
-    drop(cfg_guard);
-
     let listener = match TcpListener::bind(("127.0.0.1", preferred_port))
         .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))
     {
         Ok(l) => l,
         Err(e) => {
-            if let Ok(mut g) = CONFIG.lock() {
-                *g = None;
-            }
-            RUNNING.store(false, Ordering::SeqCst);
             return Err(format!("bind failed: {e}"));
         }
     };
     let local = match listener.local_addr() {
         Ok(a) => a,
         Err(e) => {
-            if let Ok(mut g) = CONFIG.lock() {
-                *g = None;
-            }
-            RUNNING.store(false, Ordering::SeqCst);
             return Err(e.to_string());
         }
     };
+    *CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = Some(internal);
     BOUND_PORT.store(local.port() as usize, Ordering::SeqCst);
+    RUNNING.store(true, Ordering::SeqCst);
+    let my_epoch = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
     if let Err(e) = std::thread::Builder::new()
         .name("dextop-mcp-accept".to_string())
-        .spawn(move || accept_loop(listener))
+        .spawn(move || accept_loop(listener, my_epoch))
     {
         BOUND_PORT.store(0, Ordering::SeqCst);
-        if let Ok(mut g) = CONFIG.lock() {
-            *g = None;
-        }
+        *CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = None;
         RUNNING.store(false, Ordering::SeqCst);
         return Err(format!("spawn accept loop: {e}"));
     }
@@ -319,37 +305,39 @@ pub fn start(preferred_port: u16, cfg: McpConfig) -> Result<u16, String> {
 }
 
 pub fn stop() {
-    RUNNING.store(false, Ordering::SeqCst);
-    // Wake the blocking accept() so the loop observes the flag now
-    // instead of after the next real connection.
-    let p = port();
-    BOUND_PORT.store(0, Ordering::SeqCst);
-    if let Ok(mut g) = CONFIG.lock() {
-        *g = None;
-    }
+    let p = {
+        let _life = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+        EPOCH.fetch_add(1, Ordering::SeqCst);
+        RUNNING.store(false, Ordering::SeqCst);
+        // Wake the blocking accept() so the loop observes the flag now
+        // instead of after the next real connection.
+        let p = port();
+        BOUND_PORT.store(0, Ordering::SeqCst);
+        *CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        p
+    };
     if p != 0 {
         let _ = TcpStream::connect(("127.0.0.1", p));
     }
 }
 
 pub fn update(token: Option<String>, require_auth: Option<bool>) {
-    if let Ok(mut g) = CONFIG.lock() {
-        if let Some(cfg) = g.as_mut() {
-            if let Some(t) = token {
-                cfg.token = t;
-            }
-            if let Some(r) = require_auth {
-                cfg.require_auth = r;
-            }
+    let mut g = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cfg) = g.as_mut() {
+        if let Some(t) = token {
+            cfg.token = t;
+        }
+        if let Some(r) = require_auth {
+            cfg.require_auth = r;
         }
     }
 }
 
-fn accept_loop(listener: TcpListener) {
-    while RUNNING.load(Ordering::SeqCst) {
+fn accept_loop(listener: TcpListener, my_epoch: u64) {
+    while RUNNING.load(Ordering::SeqCst) && EPOCH.load(Ordering::SeqCst) == my_epoch {
         match listener.accept() {
             Ok((stream, _)) => {
-                if !RUNNING.load(Ordering::SeqCst) {
+                if !RUNNING.load(Ordering::SeqCst) || EPOCH.load(Ordering::SeqCst) != my_epoch {
                     break;
                 }
                 if ACTIVE.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
@@ -367,62 +355,13 @@ fn accept_loop(listener: TcpListener) {
                     });
             }
             Err(_) => {
-                if !RUNNING.load(Ordering::SeqCst) {
+                if !RUNNING.load(Ordering::SeqCst) || EPOCH.load(Ordering::SeqCst) != my_epoch {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
     }
-}
-
-
-fn read_chunked_body(reader: &mut LineReader<TcpStream>) -> Result<Vec<u8>, ()> {
-    let mut out: Vec<u8> = Vec::new();
-    let mut scratch = [0u8; 8 * 1024];
-    loop {
-        match reader.read_line() {
-            LineRead::Line(line) => {
-                let size_hex = line.split(';').next().unwrap_or("").trim();
-                let chunk_size = match usize::from_str_radix(size_hex, 16) {
-                    Ok(v) => v,
-                    Err(_) => return Err(()),
-                };
-                if chunk_size == 0 {
-                    loop {
-                        match reader.read_line() {
-                            LineRead::Line(trailer) => {
-                                if trailer.is_empty() {
-                                    break;
-                                }
-                            }
-                            _ => break,
-                        }
-                    }
-                    break;
-                }
-                if chunk_size > MAX_BODY_BYTES.saturating_sub(out.len()) {
-                    return Err(());
-                }
-                let mut remaining = chunk_size;
-                while remaining > 0 {
-                    let to_read = remaining.min(scratch.len());
-                    let n = reader.read_exact_into(&mut scratch[..to_read]);
-                    if n == 0 {
-                        return Err(());
-                    }
-                    out.extend_from_slice(&scratch[..n]);
-                    remaining -= n;
-                }
-                if matches!(reader.read_line(), LineRead::Oversize) {
-                    return Err(());
-                }
-            }
-            LineRead::Oversize => return Err(()),
-            _ => return Err(()),
-        }
-    }
-    Ok(out)
 }
 
 fn read_fixed_body(reader: &mut LineReader<TcpStream>, len: usize) -> Result<Vec<u8>, ()> {
@@ -501,7 +440,9 @@ fn handle_client(stream: TcpStream) {
         .unwrap_or_else(|| "/".to_string());
 
     let mut content_len: i64 = -1;
+    let mut saw_content_len = false;
     let mut is_chunked = false;
+    let mut saw_other_te = false;
     let mut auth_header: Option<String> = None;
     let mut host_header: Option<String> = None;
     let mut origin_header: Option<String> = None;
@@ -511,8 +452,16 @@ fn handle_client(stream: TcpStream) {
     loop {
         let line = match reader.read_line() {
             LineRead::Line(l) => l,
-            LineRead::Oversize => return,
-            _ => break,
+            LineRead::Oversize => {
+                let _ = write_json(
+                    &mut writer,
+                    "431 Request Header Fields Too Large",
+                    &json!({"error": "Request header line too large"}),
+                    &[],
+                );
+                return;
+            }
+            LineRead::Eof | LineRead::IoError => return,
         };
         if line.is_empty() {
             break;
@@ -530,14 +479,29 @@ fn handle_client(stream: TcpStream) {
         if let Some((name, val)) = line.split_once(':') {
             let trimmed_val = val.trim();
             if name.eq_ignore_ascii_case("content-length") {
-                match trimmed_val.parse::<i64>() {
-                    Ok(n) if n >= 0 => content_len = n,
-                    _ => invalid_content_len = true,
+                if saw_content_len || trimmed_val.is_empty() || !trimmed_val.bytes().all(|b| b.is_ascii_digit()) {
+                    invalid_content_len = true;
+                } else {
+                    match trimmed_val.parse::<i64>() {
+                        Ok(n) if n >= 0 => {
+                            saw_content_len = true;
+                            content_len = n;
+                        }
+                        _ => invalid_content_len = true,
+                    }
                 }
-            } else if name.eq_ignore_ascii_case("transfer-encoding")
-                && trimmed_val.to_ascii_lowercase().contains("chunked")
-            {
-                is_chunked = true;
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                for tok in trimmed_val.split(',') {
+                    let t = tok.trim().to_ascii_lowercase();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    if t == "chunked" {
+                        is_chunked = true;
+                    } else {
+                        saw_other_te = true;
+                    }
+                }
             } else if name.eq_ignore_ascii_case("authorization") {
                 auth_header = Some(trimmed_val.to_string());
             } else if name.eq_ignore_ascii_case("host") {
@@ -614,11 +578,11 @@ fn handle_client(stream: TcpStream) {
         let _ = write_response(&mut writer, "405 Method Not Allowed", None, &[]);
         return;
     }
-    if invalid_content_len {
+    if invalid_content_len || saw_other_te || (is_chunked && saw_content_len) {
         let _ = write_json(
             &mut writer,
             "400 Bad Request",
-            &json!({"error": "Invalid Content-Length header"}),
+            &json!({"error": "Invalid Content-Length or Transfer-Encoding header"}),
             &[],
         );
         return;
@@ -635,13 +599,22 @@ fn handle_client(stream: TcpStream) {
     }
 
     let body = if is_chunked {
-        match read_chunked_body(&mut reader) {
+        match read_chunked_body_strict(&mut reader, MAX_BODY_BYTES) {
             Ok(b) => b,
-            Err(()) => {
+            Err(ChunkedReadError::TooLarge) => {
                 let _ = write_json(
                     &mut writer,
                     "413 Payload Too Large",
                     &json!({"error": "Payload exceeds 1 MB limit"}),
+                    &[],
+                );
+                return;
+            }
+            Err(_) => {
+                let _ = write_json(
+                    &mut writer,
+                    "400 Bad Request",
+                    &json!({"error": "Malformed chunked request body"}),
                     &[],
                 );
                 return;
@@ -706,8 +679,11 @@ fn handle_client(stream: TcpStream) {
 mod tests {
     use super::*;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn start_stop_and_port() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = McpConfig {
             token: "tok".to_string(),
             require_auth: false,
@@ -739,5 +715,60 @@ mod tests {
         let arr = tools.as_array().unwrap();
         assert_eq!(arr.len(), 23);
         assert!(arr.iter().all(|t| t["name"].is_string() && t["inputSchema"]["type"] == "object"));
+    }
+
+    #[test]
+    fn mcp_chunked_400_vs_413_and_mid_header_eof() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::io::Read as _;
+        let cfg = McpConfig {
+            token: "tok".to_string(),
+            require_auth: false,
+            session_id: "sess".to_string(),
+            version: "test".to_string(),
+            tools: json!([]),
+        };
+        let p = start(0, cfg).unwrap();
+
+        let send_raw = |raw: &[u8]| -> String {
+            let mut s = TcpStream::connect(("127.0.0.1", p)).unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = s.write_all(raw);
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            resp
+        };
+
+        // Malformed chunked body -> 400 (not 413).
+        let r_bad = send_raw(
+            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n",
+        );
+        assert!(r_bad.starts_with("HTTP/1.1 400 "), "got: {r_bad}");
+
+        // Oversized chunked body -> 413.
+        let r_big = send_raw(
+            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n200000\r\n",
+        );
+        assert!(r_big.starts_with("HTTP/1.1 413 "), "got: {r_big}");
+
+        // Conflicting TE + CL -> 400.
+        let r_tecl = send_raw(
+            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n",
+        );
+        assert!(r_tecl.starts_with("HTTP/1.1 400 "), "got: {r_tecl}");
+
+        // Mid-header EOF returns nothing (does not dispatch incomplete request).
+        let r_eof = send_raw(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+        assert!(r_eof.is_empty(), "expected empty on mid-header EOF, got: {r_eof}");
+
+        // Oversize header line -> 431.
+        let mut long_hdr = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Big: ".to_vec();
+        long_hdr.extend(std::iter::repeat(b'a').take(MAX_HEADER_LINE + 64));
+        long_hdr.extend_from_slice(b"\r\n\r\n");
+        let r_431 = send_raw(&long_hdr);
+        assert!(r_431.starts_with("HTTP/1.1 431 "), "got: {r_431}");
+
+        stop();
     }
 }

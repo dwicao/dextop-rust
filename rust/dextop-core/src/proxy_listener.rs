@@ -192,7 +192,7 @@ fn handle_client(stream: TcpStream) {
     if reader.read_exact_into(&mut first) == 0 {
         return;
     }
-    let cfg = match CONFIG.lock().ok().and_then(|g| g.clone()) {
+    let cfg = match CONFIG.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         Some(c) => c,
         None => return,
     };
@@ -207,13 +207,95 @@ fn handle_client(stream: TcpStream) {
     }
 }
 
+fn copy_shared_idle(
+    src: &mut dyn Read,
+    dst: &mut dyn Write,
+    start: std::time::Instant,
+    last_ms: &AtomicU64,
+    limit_ms: u64,
+) {
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        match src.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if dst.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+                last_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                let now_ms = start.elapsed().as_millis() as u64;
+                let prev = last_ms.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(prev) > limit_ms {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn splice_io_shared_idle(mut a: DuplexEnd, mut b: DuplexEnd, idle_limit: Duration) {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let ah = a.shutdown.take();
+    let bh = b.shutdown.take();
+    let ah2 = ah.as_ref().and_then(|s| s.try_clone().ok());
+    let bh2 = bh.as_ref().and_then(|s| s.try_clone().ok());
+    let start = Instant::now();
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
+    let last_down = Arc::clone(&last_activity_ms);
+    let limit_ms = idle_limit.as_millis() as u64;
+
+    let down = match std::thread::Builder::new()
+        .name("dextop-proxy-splice".to_string())
+        .spawn(move || {
+            copy_shared_idle(&mut b.reader, &mut a.writer, start, &last_down, limit_ms);
+            if let Some(s) = &ah {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+            if let Some(s) = &bh {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+        }) {
+        Ok(h) => h,
+        Err(_) => {
+            if let Some(s) = &ah2 {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+            if let Some(s) = &bh2 {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+            return;
+        }
+    };
+    copy_shared_idle(&mut a.reader, &mut b.writer, start, &last_activity_ms, limit_ms);
+    if let Some(s) = &ah2 {
+        let _ = s.shutdown(std::net::Shutdown::Both);
+    }
+    if let Some(s) = &bh2 {
+        let _ = s.shutdown(std::net::Shutdown::Both);
+    }
+    let _ = down.join();
+}
+
 fn splice_client_upstream(
     reader: ClientReader,
     writer: TcpStream,
     client_shutdown: Option<TcpStream>,
     upstream: AnyStream,
 ) {
-    let _ = writer.set_read_timeout(Some(RELAY_IDLE_TIMEOUT));
+    let poll_timeout = Duration::from_millis(250);
+    let _ = writer.set_read_timeout(Some(poll_timeout));
     let _ = writer.set_write_timeout(Some(RELAY_IDLE_TIMEOUT));
     let client_end = DuplexEnd {
         reader: Box::new(reader),
@@ -222,14 +304,10 @@ fn splice_client_upstream(
     };
     match upstream {
         AnyStream::Plain(tcp) => {
-            // Independent read/write halves via clones: no shared mutex
-            // can be held across a blocking read while the opposite
-            // direction needs to write (deadlock).
-            let _ = tcp.set_read_timeout(Some(RELAY_IDLE_TIMEOUT));
+            let _ = tcp.set_read_timeout(Some(poll_timeout));
             let _ = tcp.set_write_timeout(Some(RELAY_IDLE_TIMEOUT));
             let up_writer = tcp.try_clone().ok();
             let up_shutdown = tcp.try_clone().ok();
-            let mut use_polling = false;
             let up_end = match up_writer {
                 Some(w) => DuplexEnd {
                     reader: Box::new(tcp),
@@ -237,9 +315,6 @@ fn splice_client_upstream(
                     shutdown: up_shutdown,
                 },
                 None => {
-                    // Clone failed (should not happen): shared-stream
-                    // fallback with polling reads.
-                    use_polling = true;
                     let _ = tcp.set_read_timeout(Some(Duration::from_millis(100)));
                     let shared = SharedStream::new(AnyStream::Plain(tcp));
                     let shutdown = shared.shutdown_handle();
@@ -250,11 +325,7 @@ fn splice_client_upstream(
                     }
                 }
             };
-            if use_polling {
-                crate::http_io::splice_io_polling(client_end, up_end, RELAY_IDLE_TIMEOUT);
-            } else {
-                crate::http_io::splice_io(client_end, up_end);
-            }
+            splice_io_shared_idle(client_end, up_end, RELAY_IDLE_TIMEOUT);
         }
         tls_stream => {
             // TLS streams cannot be split into halves; poll with a short
@@ -270,7 +341,7 @@ fn splice_client_upstream(
                 writer: Box::new(upstream_shared),
                 shutdown: up_shutdown,
             };
-            crate::http_io::splice_io_polling(client_end, up_end, RELAY_IDLE_TIMEOUT);
+            splice_io_shared_idle(client_end, up_end, RELAY_IDLE_TIMEOUT);
         }
     }
 }
@@ -373,6 +444,87 @@ fn write_http_error(writer: &mut TcpStream, code: i64, reason: &str) {
     let _ = writer.flush();
 }
 
+fn has_upgrade_header(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("Upgrade"))
+}
+
+fn format_http_proxy_forward_head(
+    request_line: &str,
+    headers: &[(String, String)],
+    auth_header: Option<&str>,
+) -> String {
+    let mut req = String::new();
+    req.push_str(request_line);
+    req.push_str("\r\n");
+    let is_upgrade = has_upgrade_header(headers);
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("Proxy-Authorization")
+            || k.eq_ignore_ascii_case("Connection")
+            || k.eq_ignore_ascii_case("Proxy-Connection")
+            || k.eq_ignore_ascii_case("Keep-Alive")
+        {
+            continue;
+        }
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(auth) = auth_header {
+        req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+    }
+    if is_upgrade {
+        req.push_str("Connection: Upgrade\r\n");
+    } else {
+        req.push_str("Connection: close\r\n");
+    }
+    req.push_str("\r\n");
+    req
+}
+
+fn format_socks_forward_head(
+    method: &str,
+    origin_path: &str,
+    version: &str,
+    headers: &[(String, String)],
+    target_host: &str,
+    target_port: u16,
+) -> String {
+    let mut req = String::new();
+    req.push_str(&format!("{method} {origin_path} {version}\r\n"));
+    let is_upgrade = has_upgrade_header(headers);
+    let mut has_host = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("Proxy-Connection")
+            || k.eq_ignore_ascii_case("Proxy-Authorization")
+            || k.eq_ignore_ascii_case("Connection")
+            || k.eq_ignore_ascii_case("Keep-Alive")
+        {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("Host") {
+            has_host = true;
+        }
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !has_host {
+        let bracketed = if target_host.contains(':') && !target_host.starts_with('[') {
+            format!("[{target_host}]")
+        } else {
+            target_host.to_string()
+        };
+        req.push_str(&format!("Host: {bracketed}"));
+        if target_port != 80 {
+            req.push_str(&format!(":{target_port}"));
+        }
+        req.push_str("\r\n");
+    }
+    if is_upgrade {
+        req.push_str("Connection: Upgrade\r\n");
+    } else {
+        req.push_str("Connection: close\r\n");
+    }
+    req.push_str("\r\n");
+    req
+}
+
 fn handle_http_proxy(
     mut reader: ClientReader,
     mut writer: TcpStream,
@@ -438,27 +590,16 @@ fn handle_http_proxy(
         // Plain HTTP forwarded verbatim (absolute-form) to the HTTP proxy.
         match connect_raw_upstream(cfg, cfg.kind == ProxyKind::Https) {
             Ok(mut upstream) => {
-                let mut req = String::new();
-                req.push_str(&request_line);
-                req.push_str("\r\n");
-                for (k, v) in &head.headers {
-                    if k.eq_ignore_ascii_case("Proxy-Authorization")
-                        || k.eq_ignore_ascii_case("Connection")
-                        || k.eq_ignore_ascii_case("Proxy-Connection")
-                        || k.eq_ignore_ascii_case("Keep-Alive")
-                    {
-                        continue;
-                    }
-                    req.push_str(&format!("{k}: {v}\r\n"));
-                }
-                if cfg.has_auth() {
-                    req.push_str(&format!(
-                        "Proxy-Authorization: {}\r\n",
-                        profile::basic_auth_header(&cfg.username, &cfg.password)
-                    ));
-                }
-                req.push_str("Connection: close\r\n");
-                req.push_str("\r\n");
+                let auth = if cfg.has_auth() {
+                    Some(profile::basic_auth_header(&cfg.username, &cfg.password))
+                } else {
+                    None
+                };
+                let req = format_http_proxy_forward_head(
+                    &request_line,
+                    &head.headers,
+                    auth.as_deref(),
+                );
                 if upstream.write_all(req.as_bytes()).is_err() {
                     return;
                 }
@@ -481,39 +622,14 @@ fn handle_http_proxy(
         };
     match open_proxied(&target_host, target_port, cfg) {
         Ok(mut upstream) => {
-            let mut req = String::new();
-            req.push_str(&format!(
-                "{} {} {}\r\n",
-                head.method, origin_path, head.version
-            ));
-            let mut has_host = false;
-            for (k, v) in &head.headers {
-                if k.eq_ignore_ascii_case("Proxy-Connection")
-                    || k.eq_ignore_ascii_case("Proxy-Authorization")
-                    || k.eq_ignore_ascii_case("Connection")
-                    || k.eq_ignore_ascii_case("Keep-Alive")
-                {
-                    continue;
-                }
-                if k.eq_ignore_ascii_case("Host") {
-                    has_host = true;
-                }
-                req.push_str(&format!("{k}: {v}\r\n"));
-            }
-            if !has_host {
-                let bracketed = if target_host.contains(':') && !target_host.starts_with('[') {
-                    format!("[{target_host}]")
-                } else {
-                    target_host.clone()
-                };
-                req.push_str(&format!("Host: {bracketed}"));
-                if target_port != 80 {
-                    req.push_str(&format!(":{target_port}"));
-                }
-                req.push_str("\r\n");
-            }
-            req.push_str("Connection: close\r\n");
-            req.push_str("\r\n");
+            let req = format_socks_forward_head(
+                &head.method,
+                &origin_path,
+                &head.version,
+                &head.headers,
+                &target_host,
+                target_port,
+            );
             if upstream.write_all(req.as_bytes()).is_err() {
                 return;
             }
@@ -573,25 +689,15 @@ pub fn open_proxied(target_host: &str, target_port: u16, cfg: &ProxyCfg) -> Resu
         return Err(format!("Invalid target endpoint {target_host}:{target_port}"));
     }
     if !cfg.enabled {
-        return direct_connect(clean, target_port);
-    }
-    if cfg.kind == ProxyKind::Direct {
-        return Err("Proxy misconfigured: direct fallback blocked".to_string());
+        return Err("Proxy listener disabled: direct fallback blocked".to_string());
     }
     match cfg.kind {
-        ProxyKind::Direct => direct_connect(clean, target_port),
+        ProxyKind::Direct => Err("Proxy misconfigured: direct fallback blocked".to_string()),
         ProxyKind::Socks5 => open_via_socks5(clean, target_port, cfg),
         ProxyKind::Socks4a => open_via_socks4a(clean, target_port, cfg),
         ProxyKind::Http => open_via_http_connect(clean, target_port, cfg, false),
         ProxyKind::Https => open_via_http_connect(clean, target_port, cfg, true),
     }
-}
-
-fn direct_connect(host: &str, port: u16) -> Result<AnyStream, String> {
-    let tcp = resolve_first(host, port, CONNECT_TIMEOUT)?;
-    let _ = tcp.set_read_timeout(Some(CONNECT_TIMEOUT));
-    let _ = tcp.set_write_timeout(Some(CONNECT_TIMEOUT));
-    Ok(AnyStream::Plain(tcp))
 }
 
 fn connect_raw_upstream(cfg: &ProxyCfg, use_tls: bool) -> Result<AnyStream, String> {
@@ -669,6 +775,9 @@ fn open_via_socks5(target_host: &str, target_port: u16, cfg: &ProxyCfg) -> Resul
 fn open_via_socks4a(target_host: &str, target_port: u16, cfg: &ProxyCfg) -> Result<AnyStream, String> {
     let mut socket = connect_raw_upstream(cfg, false)?;
     let req = profile::socks4a_request(target_host, target_port as i64, &cfg.username);
+    if req.is_empty() {
+        return Err("socks4a invalid request target or credentials".into());
+    }
     socket.write_all(&req).map_err(|e| format!("socks4a write: {e}"))?;
     socket.flush().map_err(|e| format!("socks4a flush: {e}"))?;
     let reply = read_exact(&mut socket, 8)?;
@@ -693,26 +802,11 @@ fn open_via_http_connect(
     let req = profile::http_connect_request(target_host, target_port as i64, auth_header.as_deref());
     socket.write_all(&req).map_err(|e| format!("http connect write: {e}"))?;
     socket.flush().map_err(|e| format!("http connect flush: {e}"))?;
-    let mut reader = LineReader::new(&mut socket, MAX_HEADER_LINE);
-    let status_line = match reader.read_line() {
-        LineRead::Line(l) => l,
-        _ => return Err("Upstream HTTP proxy closed connection".to_string()),
-    };
-    let code: i64 = status_line
-        .split(' ')
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    loop {
-        match reader.read_line() {
-            LineRead::Line(l) => {
-                if l.is_empty() {
-                    break;
-                }
-            }
-            _ => break,
-        }
-    }
+    let (code, status_line) = crate::http_io::read_connect_response_unbuffered(
+        &mut socket,
+        MAX_HEADER_LINE,
+        MAX_HEADERS,
+    )?;
     if !(200..=299).contains(&code) {
         return Err(format!("HTTP proxy CONNECT failed: {status_line}"));
     }
@@ -739,5 +833,96 @@ mod tests {
         assert!(!cfg.has_auth());
         assert!(open_proxied("", 80, &cfg).is_err());
         assert!(open_proxied("example.com", 0, &cfg).is_err());
+    }
+
+    #[test]
+    fn upgrade_header_preserved_and_open_proxied_fails_closed() {
+        let ws_headers = vec![
+            ("Host".to_string(), "example.com".to_string()),
+            ("Connection".to_string(), "keep-alive, Upgrade".to_string()),
+            ("Upgrade".to_string(), "websocket".to_string()),
+        ];
+        let http_head = format_http_proxy_forward_head(
+            "GET http://example.com/ws HTTP/1.1",
+            &ws_headers,
+            None,
+        );
+        assert!(http_head.contains("Connection: Upgrade\r\n"));
+        assert!(!http_head.contains("Connection: close\r\n"));
+
+        let socks_head = format_socks_forward_head("GET", "/ws", "HTTP/1.1", &ws_headers, "example.com", 80);
+        assert!(socks_head.contains("Connection: Upgrade\r\n"));
+        assert!(!socks_head.contains("Connection: close\r\n"));
+
+        let plain_headers = vec![("Host".to_string(), "example.com".to_string())];
+        let plain_head = format_socks_forward_head("GET", "/", "HTTP/1.1", &plain_headers, "example.com", 80);
+        assert!(plain_head.contains("Connection: close\r\n"));
+
+        let disabled = ProxyCfg {
+            enabled: false,
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1080,
+            username: String::new(),
+            password: String::new(),
+        };
+        assert!(open_proxied("127.0.0.1", 80, &disabled).is_err());
+        let direct = ProxyCfg {
+            enabled: true,
+            kind: ProxyKind::Direct,
+            host: String::new(),
+            port: 0,
+            username: String::new(),
+            password: String::new(),
+        };
+        assert!(open_proxied("127.0.0.1", 80, &direct).is_err());
+    }
+
+    #[test]
+    fn unidirectional_stream_survives_shared_idle_timeout() {
+        let (a_r, mut a_w) = (
+            std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap(),
+            Option::<TcpStream>::None,
+        );
+        let port = a_r.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || a_r.accept().unwrap().0);
+        let client_sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let srv_sock = srv.join().unwrap();
+        let _ = a_w.replace(srv_sock.try_clone().unwrap());
+
+        let b_l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let b_port = b_l.local_addr().unwrap().port();
+        let srv2 = std::thread::spawn(move || b_l.accept().unwrap().0);
+        let up_sock = TcpStream::connect(("127.0.0.1", b_port)).unwrap();
+        let mut up_peer = srv2.join().unwrap();
+
+        let _ = client_sock.set_read_timeout(Some(Duration::from_millis(50)));
+        let _ = up_sock.set_read_timeout(Some(Duration::from_millis(50)));
+        let end_a = DuplexEnd {
+            reader: Box::new(client_sock.try_clone().unwrap()),
+            writer: Box::new(client_sock.try_clone().unwrap()),
+            shutdown: client_sock.try_clone().ok(),
+        };
+        let end_b = DuplexEnd {
+            reader: Box::new(up_sock.try_clone().unwrap()),
+            writer: Box::new(up_sock.try_clone().unwrap()),
+            shutdown: up_sock.try_clone().ok(),
+        };
+        let splicer = std::thread::spawn(move || {
+            splice_io_shared_idle(end_a, end_b, Duration::from_millis(220));
+        });
+        let mut client_peer = a_w.take().unwrap();
+        let _ = client_peer.set_read_timeout(Some(Duration::from_secs(2)));
+        // Send unidirectional chunks every 80ms for ~320ms (> 220ms idle limit).
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(80));
+            up_peer.write_all(b"x").unwrap();
+            let mut got = [0u8; 1];
+            client_peer.read_exact(&mut got).unwrap();
+            assert_eq!(got, [b'x']);
+        }
+        drop(up_peer);
+        drop(client_peer);
+        let _ = splicer.join();
     }
 }

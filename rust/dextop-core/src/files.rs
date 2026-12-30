@@ -394,9 +394,21 @@ pub fn classify_upload_prompt(raw_mimes: &[String], capture: i32, prompt_type: i
     }
 }
 
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Sanitizes an uploaded filename (strips directory segments, control chars,
 /// and appends a matching extension from `mime` when missing).
 pub fn sanitize_upload_filename(raw_name: &str, mime: &str) -> String {
+    const MAX_NAME_BYTES: usize = 140;
     let base = raw_name
         .trim()
         .rsplit(['/', '\\'])
@@ -417,14 +429,29 @@ pub fn sanitize_upload_filename(raw_name: &str, mime: &str) -> String {
     if name.is_empty() {
         name = "upload".to_string();
     }
-    if name.len() > 140 {
-        if let Some(dot) = name.rfind('.') {
+    if name.len() > MAX_NAME_BYTES {
+        if let Some(dot) = name.rfind('.').filter(|&i| i > 0) {
             let ext = &name[dot..];
-            let keep = 140usize.saturating_sub(ext.len()).max(1);
-            let stem: String = name[..dot].chars().take(keep).collect();
-            name = format!("{stem}{ext}");
+            if ext.len() > 32 {
+                let trunc = truncate_utf8_bytes(&name, MAX_NAME_BYTES);
+                name = if trunc.is_empty() {
+                    "upload".to_string()
+                } else {
+                    trunc.to_string()
+                };
+            } else {
+                let keep_bytes = MAX_NAME_BYTES.saturating_sub(ext.len()).max(1);
+                let stem = truncate_utf8_bytes(&name[..dot], keep_bytes);
+                let safe_stem = if stem.is_empty() { "f" } else { stem };
+                name = format!("{safe_stem}{ext}");
+            }
         } else {
-            name = name.chars().take(140).collect();
+            let trunc = truncate_utf8_bytes(&name, MAX_NAME_BYTES);
+            name = if trunc.is_empty() {
+                "upload".to_string()
+            } else {
+                trunc.to_string()
+            };
         }
     }
     let has_ext = name
@@ -433,7 +460,7 @@ pub fn sanitize_upload_filename(raw_name: &str, mime: &str) -> String {
         .unwrap_or(false);
     if !has_ext {
         let ext = extension_for_mime(mime);
-        if !ext.is_empty() {
+        if !ext.is_empty() && name.len() + 1 + ext.len() <= 200 {
             name.push('.');
             name.push_str(ext);
         }
@@ -441,10 +468,7 @@ pub fn sanitize_upload_filename(raw_name: &str, mime: &str) -> String {
     name
 }
 
-/// Extracts a filesystem path from pasted text (first non-empty line, one pair
-/// of surrounding quotes stripped, `file://` decoded to path). Returns `None`
-/// for `content://` URIs and non-path strings.
-pub fn extract_paste_path_text(raw: &str) -> Option<String> {
+fn first_unquoted_line(raw: &str) -> Option<String> {
     let mut t = raw
         .lines()
         .map(|l| l.trim())
@@ -457,17 +481,42 @@ pub fn extract_paste_path_text(raw: &str) -> Option<String> {
             t = t[1..t.len() - 1].trim().to_string();
         }
     }
-    if t.starts_with("content://") {
+    if t.is_empty() {
+        None
+    } else {
+        Some(t)
+    }
+}
+
+fn strip_file_uri(t: &str) -> Option<String> {
+    if t.len() < 7 || !t[..7].eq_ignore_ascii_case("file://") {
         return None;
     }
-    if let Some(rest) = t.strip_prefix("file://") {
-        let rest = rest.strip_prefix("localhost/").unwrap_or(rest);
-        let decoded = percent_decode_utf8(rest);
-        return if decoded.starts_with('/') {
-            Some(decoded)
-        } else {
-            Some(format!("/{decoded}"))
-        };
+    let rest = &t[7..];
+    let rest = if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("localhost/") {
+        &rest[9..]
+    } else {
+        rest
+    };
+    let no_query = rest.split(['?', '#']).next().unwrap_or("");
+    let decoded = percent_decode_utf8(no_query);
+    if decoded.starts_with('/') {
+        Some(decoded)
+    } else {
+        Some(format!("/{decoded}"))
+    }
+}
+
+/// Extracts a filesystem path from pasted text (first non-empty line, one pair
+/// of surrounding quotes stripped, `file://` decoded to path). Returns `None`
+/// for `content://` URIs and non-path strings.
+pub fn extract_paste_path_text(raw: &str) -> Option<String> {
+    let t = first_unquoted_line(raw)?;
+    if t.len() >= 10 && t[..10].eq_ignore_ascii_case("content://") {
+        return None;
+    }
+    if let Some(path) = strip_file_uri(&t) {
+        return Some(path);
     }
     if t.starts_with('/') {
         Some(t)
@@ -521,26 +570,11 @@ fn basename(path: &str) -> String {
 /// when the final segment's suffix after its last comma looks like a
 /// known extension (covers pasted names like `contact_sheet,jpg`).
 pub fn normalize_pasted_path(raw: &str) -> Vec<String> {
-    let mut line = raw
-        .lines()
-        .map(|l| l.trim())
-        .find(|l| !l.is_empty())
-        .unwrap_or("")
-        .to_string();
-    if line.len() >= 2 {
-        let first = line.as_bytes()[0];
-        let last = line.as_bytes()[line.len() - 1];
-        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
-            line = line[1..line.len() - 1].trim().to_string();
-        }
-    }
-    if let Some(rest) = line.strip_prefix("file://") {
-        let rest = rest.strip_prefix("localhost/").unwrap_or(rest);
-        line = if rest.starts_with('/') {
-            rest.to_string()
-        } else {
-            format!("/{rest}")
-        };
+    let Some(mut line) = first_unquoted_line(raw) else {
+        return Vec::new();
+    };
+    if let Some(decoded) = strip_file_uri(&line) {
+        line = decoded;
     }
     if line.is_empty() {
         return Vec::new();
@@ -672,23 +706,81 @@ pub fn unique_dest_path(dir_path: &str, safe_name: &str) -> String {
     let mut n = 1u32;
     while dest.exists() {
         dest = dir.join(format!("{stem}-{n}{ext}"));
-        n += 1;
+        n = match n.checked_add(1) {
+            Some(next) => next,
+            None => break,
+        };
     }
     dest.to_string_lossy().into_owned()
 }
 
 pub fn import_to_cache(path: &str, cache_dir: &str) -> Result<String, String> {
+    use std::io::{Read, Write};
     let meta = std::fs::metadata(path).map_err(|e| format!("stat failed: {e}"))?;
     if !meta.is_file() {
         return Err(format!("not a file: {path}"));
+    }
+    if meta.len() > MAX_STAGE_BYTES {
+        return Err(format!("file exceeds {MAX_STAGE_BYTES} byte limit"));
     }
     let dir = std::path::Path::new(cache_dir).join("picker-imports");
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
     let dir_s = dir.to_string_lossy();
     let _ = cleanup_cache(&dir_s, STAGE_MAX_AGE_MS, MAX_STAGE_BYTES);
-    let name = basename(path);
-    let dest = unique_dest_path(&dir_s, &name);
-    std::fs::copy(path, &dest).map_err(|e| format!("copy failed: {e}"))?;
+    let safe_name = sanitize_upload_filename(&basename(path), "");
+    let (dest, mut dst_file) = {
+        let mut chosen = None;
+        for _ in 0..64 {
+            let candidate = unique_dest_path(&dir_s, &safe_name);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => {
+                    chosen = Some((candidate, f));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("create dest failed: {e}")),
+            }
+        }
+        chosen.ok_or_else(|| "could not allocate unique cache file".to_string())?
+    };
+    let src_file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = std::fs::remove_file(&dest);
+            return Err(format!("open failed: {e}"));
+        }
+    };
+    let mut limited = src_file.take(MAX_STAGE_BYTES.saturating_add(1));
+    let mut buf = [0u8; 64 * 1024];
+    let mut copied: u64 = 0;
+    loop {
+        match limited.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                copied = copied.saturating_add(n as u64);
+                if copied > MAX_STAGE_BYTES {
+                    drop(dst_file);
+                    let _ = std::fs::remove_file(&dest);
+                    return Err(format!("file exceeds {MAX_STAGE_BYTES} byte limit"));
+                }
+                if let Err(e) = dst_file.write_all(&buf[..n]) {
+                    drop(dst_file);
+                    let _ = std::fs::remove_file(&dest);
+                    return Err(format!("copy failed: {e}"));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                drop(dst_file);
+                let _ = std::fs::remove_file(&dest);
+                return Err(format!("copy failed: {e}"));
+            }
+        }
+    }
     Ok(dest)
 }
 
@@ -909,6 +1001,36 @@ mod tests {
 
         let u1 = unique_dest_path(root_s, "b.bin");
         assert!(u1.ends_with("b-1.bin"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn paste_uri_normalization_and_utf8_filename_cap() {
+        assert_eq!(
+            normalize_pasted_path("FILE://LOCALHOST/storage/My%20Doc.pdf?dl=1#top"),
+            vec!["/storage/My Doc.pdf"]
+        );
+        assert_eq!(
+            extract_paste_path_text("FILE:///tmp/a%20b.txt?x=1#y"),
+            Some("/tmp/a b.txt".to_string())
+        );
+        let emoji_name = format!("{}.png", "😀".repeat(60));
+        let san = sanitize_upload_filename(&emoji_name, "image/png");
+        assert!(san.len() <= 140);
+        assert!(san.ends_with(".png"));
+        let long_ext = format!("file.{}", "x".repeat(200));
+        let san_ext = sanitize_upload_filename(&long_ext, "");
+        assert!(san_ext.len() <= 140);
+    }
+
+    #[test]
+    fn import_to_cache_rejects_oversize_file() {
+        let root = temp_root("import-cap");
+        let big = root.join("huge.bin");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(MAX_STAGE_BYTES + 1).unwrap();
+        drop(f);
+        assert!(import_to_cache(big.to_str().unwrap(), root.to_str().unwrap()).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

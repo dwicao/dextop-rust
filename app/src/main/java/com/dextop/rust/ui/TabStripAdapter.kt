@@ -244,7 +244,7 @@ class TabStripAdapter(
                 if (isDragging) return@setOnClickListener
                 resolveTabId()?.let(onSelectTab)
             }
-            binding.ivTabIcon.setOnClickListener {
+            binding.tabIconContainer.setOnClickListener {
                 if (isDragging) return@setOnClickListener
                 val pos = bindingAdapterPosition
                 val item = if (pos != RecyclerView.NO_POSITION) itemAt(pos) else null
@@ -349,11 +349,11 @@ class TabStripAdapter(
             } else {
                 android.view.Gravity.CENTER_VERTICAL
             }
-            (binding.ivTabIcon.layoutParams as? ViewGroup.MarginLayoutParams)?.let { lp ->
+            (binding.tabIconContainer.layoutParams as? ViewGroup.MarginLayoutParams)?.let { lp ->
                 val wantMarginEnd = if (item.isPinned) 0 else (6 * density).roundToInt()
                 if (lp.marginEnd != wantMarginEnd) {
                     lp.marginEnd = wantMarginEnd
-                    binding.ivTabIcon.layoutParams = lp
+                    binding.tabIconContainer.layoutParams = lp
                 }
             }
             binding.tvTabTitle.visibility = if (item.isPinned) View.GONE else View.VISIBLE
@@ -381,9 +381,11 @@ class TabStripAdapter(
             binding.btnCloseTab.visibility = if (item.isPinned) View.GONE else View.VISIBLE
 
             val themeCtx = themeContext ?: binding.root.context
+            val badgeState = audioBadgeState(item.isMuted, item.isMediaPlaying)
+            val iconInteractive = (item.isMediaPlaying || item.isMuted) && onToggleMuteTab != null
             binding.ivTabIcon.imageTintList = null
             binding.ivTabIcon.alpha = if (item.isHibernated) 0.5f else 1.0f
-            binding.ivTabIcon.isClickable = (item.isMediaPlaying || item.isMuted) && onToggleMuteTab != null
+            binding.tabIconContainer.isClickable = iconInteractive
             if (item.hasCrashed) {
                 binding.ivTabIcon.setImageResource(R.drawable.ic_close)
                 binding.ivTabIcon.imageTintList = android.content.res.ColorStateList.valueOf(
@@ -402,7 +404,32 @@ class TabStripAdapter(
                     )
                 )
             }
-            binding.ivTabIcon.tooltipText = when {
+            when (badgeState) {
+                AudioBadgeState.MUTED -> {
+                    binding.ivTabAudioBadge.visibility = View.VISIBLE
+                    binding.ivTabAudioBadge.setImageResource(R.drawable.ic_volume_off)
+                    binding.ivTabAudioBadge.backgroundTintList = android.content.res.ColorStateList.valueOf(
+                        ContextCompat.getColor(themeCtx, R.color.dextop_surface)
+                    )
+                    binding.ivTabAudioBadge.imageTintList = android.content.res.ColorStateList.valueOf(
+                        ContextCompat.getColor(themeCtx, R.color.dextop_error)
+                    )
+                }
+                AudioBadgeState.PLAYING -> {
+                    binding.ivTabAudioBadge.visibility = View.VISIBLE
+                    binding.ivTabAudioBadge.setImageResource(R.drawable.ic_volume_up)
+                    binding.ivTabAudioBadge.backgroundTintList = android.content.res.ColorStateList.valueOf(
+                        ContextCompat.getColor(themeCtx, R.color.dextop_surface)
+                    )
+                    binding.ivTabAudioBadge.imageTintList = android.content.res.ColorStateList.valueOf(
+                        ContextCompat.getColor(themeCtx, R.color.dextop_accent)
+                    )
+                }
+                AudioBadgeState.NONE -> {
+                    binding.ivTabAudioBadge.visibility = View.GONE
+                }
+            }
+            binding.tabIconContainer.tooltipText = when {
                 item.isMuted && onToggleMuteTab != null -> "Unmute tab"
                 item.isMediaPlaying && onToggleMuteTab != null -> "Mute tab"
                 item.hasCrashed -> "Tab crashed"
@@ -456,12 +483,13 @@ class TabStripAdapter(
             binding.tabItemRoot.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES)
             binding.tabItemRoot.apply { if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) setScreenReaderFocusable(true) }
 
-            binding.ivTabIcon.contentDescription = when {
+            binding.tabIconContainer.contentDescription = when {
                 item.isMuted && onToggleMuteTab != null -> "Unmute tab $titleText"
                 item.isMediaPlaying && onToggleMuteTab != null -> "Mute tab $titleText"
                 else -> "Site icon for $titleText"
             }
-            binding.ivTabIcon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES)
+            binding.tabIconContainer.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES)
+            binding.ivTabIcon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO)
 
             binding.btnCloseTab.contentDescription = if (item.isPinned) {
                 "Pinned tab cannot be closed"
@@ -479,7 +507,15 @@ class TabStripAdapter(
         }
     }
 
+    enum class AudioBadgeState { NONE, PLAYING, MUTED }
+
     companion object {
+        internal fun audioBadgeState(isMuted: Boolean, isMediaPlaying: Boolean): AudioBadgeState = when {
+            isMuted -> AudioBadgeState.MUTED
+            isMediaPlaying -> AudioBadgeState.PLAYING
+            else -> AudioBadgeState.NONE
+        }
+
         fun fromTabs(
             tabs: List<BrowserTab>,
             activeTabId: String?,

@@ -130,31 +130,43 @@ pub fn saved_proxy_upsert_batch(
     existing: &[(String, String, i64, String, String)], // (type, host, port, username, label)
     incoming: &[(String, String, i64, String, String)],
 ) -> Vec<(i64, String)> {
-    let mut work: Vec<(String, String, i64, String, String)> = existing.to_vec();
+    use rustc_hash::FxHashMap;
+    // Map (type, lower_host, port, username) -> (logical_offset, label_index).
+    // Logical index at any point is `logical_offset + prepended_count`,
+    // matching prepend-at-0 semantics in O(N) instead of O(N^2).
+    let mut index: FxHashMap<(String, String, i64, String), (isize, usize)> =
+        FxHashMap::with_capacity_and_hasher(existing.len() + incoming.len(), Default::default());
+    let mut labels: Vec<String> = Vec::with_capacity(existing.len() + incoming.len());
+    for (i, (t, h, p, u, lbl)) in existing.iter().enumerate() {
+        labels.push(lbl.clone());
+        let key = (t.clone(), h.to_ascii_lowercase(), *p, u.clone());
+        index.entry(key).or_insert((i as isize, i));
+    }
+    let mut prepended: isize = 0;
     let mut out = Vec::with_capacity(incoming.len());
     for (p_type, p_host, p_port, p_user, label) in incoming {
-        let idx = work.iter().position(|(t, h, p, u, _)| {
-            t == p_type && h.eq_ignore_ascii_case(p_host) && p == p_port && u == p_user
-        });
+        let key = (
+            p_type.clone(),
+            p_host.to_ascii_lowercase(),
+            *p_port,
+            p_user.clone(),
+        );
         let trimmed = label.trim();
-        match idx {
-            Some(i) => {
-                let resolved = if trimmed.is_empty() {
-                    work[i].4.clone()
-                } else {
-                    trimmed.to_string()
-                };
-                work[i].4 = resolved.clone();
-                out.push((i as i64, resolved));
-            }
-            None => {
-                let resolved = trimmed.to_string();
-                work.insert(
-                    0,
-                    (p_type.clone(), p_host.clone(), *p_port, p_user.clone(), resolved.clone()),
-                );
-                out.push((-1, resolved));
-            }
+        if let Some(&(offset, lbl_idx)) = index.get(&key) {
+            let resolved = if trimmed.is_empty() {
+                labels[lbl_idx].clone()
+            } else {
+                trimmed.to_string()
+            };
+            labels[lbl_idx] = resolved.clone();
+            out.push(((offset + prepended) as i64, resolved));
+        } else {
+            let resolved = trimmed.to_string();
+            let lbl_idx = labels.len();
+            labels.push(resolved.clone());
+            prepended += 1;
+            index.insert(key, (-prepended, lbl_idx));
+            out.push((-1, resolved));
         }
     }
     out
@@ -406,8 +418,20 @@ pub fn import_bookmarks_netscape(html: &str, max_items: usize) -> Vec<(String, S
             continue;
         };
         let url = unescape_html(raw_href).trim().to_string();
+        if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            continue;
+        }
         let url_l = url.trim_end_matches('/').to_ascii_lowercase();
-        if !(url_l.starts_with("http://") || url_l.starts_with("https://")) {
+        let after_scheme = if let Some(r) = url_l.strip_prefix("http://") {
+            r
+        } else if let Some(r) = url_l.strip_prefix("https://") {
+            r
+        } else {
+            continue;
+        };
+        let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+        let host_part = authority.rsplit('@').next().unwrap_or("");
+        if host_part.is_empty() {
             continue;
         }
         let add_date_ms = extract_attr("add_date")
@@ -498,7 +522,7 @@ pub fn parse_amo_target(slug_or_url: &str) -> Result<Option<String>, String> {
         return Ok(None);
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
+    if lower.starts_with("https://") {
         let before_q = trimmed.split('?').next().unwrap_or(trimmed);
         if before_q.to_ascii_lowercase().ends_with(".xpi") {
             return Ok(Some(trimmed.to_string()));
@@ -507,6 +531,9 @@ pub fn parse_amo_target(slug_or_url: &str) -> Result<Option<String>, String> {
             return Err(slug);
         }
         return Ok(Some(trimmed.to_string()));
+    }
+    if lower.starts_with("http://") {
+        return Ok(None);
     }
     Err(trimmed.to_string())
 }
@@ -633,6 +660,17 @@ fn uri_scheme_host_port(raw: &str) -> Option<(String, String, Option<i64>)> {
     }
     let authority = raw[sep + 3..].split(['/', '?', '#']).next().unwrap_or("");
     let host_port = authority.rsplit('@').next().unwrap_or("");
+    let parse_valid_port = |p: &str| -> Option<i64> {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n: i64 = p.parse().ok()?;
+        if (1..=65535).contains(&n) {
+            Some(n)
+        } else {
+            None
+        }
+    };
     if let Some(rest) = host_port.strip_prefix('[') {
         let close = rest.find(']')?;
         let host = &rest[..close];
@@ -645,7 +683,7 @@ fn uri_scheme_host_port(raw: &str) -> Option<(String, String, Option<i64>)> {
         }
         let after = &rest[close + 1..];
         let port = if let Some(p) = after.strip_prefix(':') {
-            Some(p.parse::<i64>().ok()?)
+            Some(parse_valid_port(p)?)
         } else if after.is_empty() {
             None
         } else {
@@ -654,10 +692,7 @@ fn uri_scheme_host_port(raw: &str) -> Option<(String, String, Option<i64>)> {
         return Some((scheme.to_lowercase(), host.to_lowercase(), port));
     }
     let (host, port) = match host_port.rfind(':') {
-        Some(colon) => {
-            let p: i64 = host_port[colon + 1..].parse().ok()?;
-            (&host_port[..colon], Some(p))
-        }
+        Some(colon) => (&host_port[..colon], Some(parse_valid_port(&host_port[colon + 1..])?)),
         None => (host_port, None),
     };
     if host.is_empty()
@@ -683,11 +718,16 @@ pub fn favicon_origin_key(raw_url: Option<&str>) -> Option<String> {
     if scheme != "http" && scheme != "https" {
         return None;
     }
+    let formatted_host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
+    };
     let port_suffix = match port {
-        Some(p) if p > 0 => format!(":{p}"),
+        Some(p) if (1..=65535).contains(&p) => format!(":{p}"),
         _ => String::new(),
     };
-    Some(format!("{scheme}://{host}{port_suffix}"))
+    Some(format!("{scheme}://{formatted_host}{port_suffix}"))
 }
 
 pub fn favicon_host_of(raw_url: Option<&str>) -> Option<String> {
@@ -747,7 +787,9 @@ pub fn embedded_png_range(bytes: &[u8]) -> Option<(usize, usize)> {
                 let offset = u32le(base + 12) as i64;
                 if offset >= 0
                     && size > PNG_MAGIC.len() as i64
-                    && (offset as usize) + (size as usize) <= bytes.len()
+                    && (offset as usize)
+                        .checked_add(size as usize)
+                        .is_some_and(|end| end <= bytes.len())
                 {
                     let start = offset as usize;
                     if bytes[start..start + PNG_MAGIC.len()] == PNG_MAGIC[..]
@@ -760,7 +802,7 @@ pub fn embedded_png_range(bytes: &[u8]) -> Option<(usize, usize)> {
             }
             if best_offset >= 0 && best_size > 0 {
                 let start = best_offset as usize;
-                return Some((start, start + best_size as usize));
+                return start.checked_add(best_size as usize).map(|end| (start, end));
             }
         }
     }
@@ -771,8 +813,11 @@ pub fn embedded_png_range(bytes: &[u8]) -> Option<(usize, usize)> {
     }
     let start = start as usize;
     let iend = index_of_sequence(bytes, &PNG_IEND_CHUNK, start + PNG_MAGIC.len());
-    let end = if iend > start as i64 && (iend as usize) + PNG_IEND_CHUNK.len() <= bytes.len() {
-        iend as usize + PNG_IEND_CHUNK.len()
+    let end = if iend > start as i64 {
+        (iend as usize)
+            .checked_add(PNG_IEND_CHUNK.len())
+            .filter(|&e| e <= bytes.len())
+            .unwrap_or(bytes.len())
     } else {
         bytes.len()
     };
@@ -870,7 +915,7 @@ pub fn refresh_due(
         .iter()
         .enumerate()
         .filter(|(_, (enabled, downloaded, last_updated))| {
-            *enabled && (force || !downloaded || now_ms - last_updated >= interval_ms)
+            *enabled && (force || !downloaded || now_ms.saturating_sub(*last_updated) >= interval_ms)
         })
         .map(|(i, _)| i)
         .collect();

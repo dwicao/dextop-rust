@@ -39,7 +39,7 @@ class LibraryUiController(
     private val copyToClipboard: (label: String, text: String) -> Unit
 ) {
     private val layoutInflater: LayoutInflater
-        get() = activity.layoutInflater
+        get() = LayoutInflater.from(activity.themeContext())
 
     fun showBookmarksDialog() {
         val panelBinding = DialogListPanelBinding.inflate(layoutInflater)
@@ -95,7 +95,7 @@ class LibraryUiController(
             }
         })
 
-        dialog = MaterialAlertDialogBuilder(activity)
+        dialog = MaterialAlertDialogBuilder(activity.themeContext())
             .setTitle("Bookmarks")
             .setView(panelBinding.root)
             .setNegativeButton("Import HTML") { _, _ ->
@@ -171,7 +171,7 @@ class LibraryUiController(
                         if (item.isRead) "Mark as Unread" else "Mark as Read",
                         "Copy link"
                     )
-                    MaterialAlertDialogBuilder(activity)
+                    MaterialAlertDialogBuilder(activity.themeContext())
                         .setTitle(item.title)
                         .setItems(actions) { _, which ->
                             when (which) {
@@ -220,21 +220,27 @@ class LibraryUiController(
             }
         })
 
-        dialog = MaterialAlertDialogBuilder(activity)
+        dialog = MaterialAlertDialogBuilder(activity.themeContext())
             .setTitle("Reading List (${app.repository.readingList.value.size})")
             .setView(panelBinding.root)
             .setNeutralButton("Filter: All", null)
             .setNegativeButton("Save Current") { _, _ ->
                 val tab = tabManager.activeTab()
-                if (tab != null && tab.url.startsWith("http", ignoreCase = true)) {
-                    val added = app.repository.addToReadingList(tab.title, tab.url)
-                    Toast.makeText(
-                        activity,
-                        if (added) "Saved to Reading List" else "Already in Reading List",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                } else {
-                    Toast.makeText(activity, "Open a web page first", Toast.LENGTH_SHORT).show()
+                when {
+                    tab == null || !tab.url.startsWith("http", ignoreCase = true) -> {
+                        Toast.makeText(activity, "Open a web page first", Toast.LENGTH_SHORT).show()
+                    }
+                    tab.isPrivate -> {
+                        Toast.makeText(activity, "Private tabs cannot be saved to Reading List", Toast.LENGTH_SHORT).show()
+                    }
+                    else -> {
+                        val added = app.repository.addToReadingList(tab.title, tab.url)
+                        Toast.makeText(
+                            activity,
+                            if (added) "Saved to Reading List" else "Already in Reading List",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
                 }
             }
             .setPositiveButton("Close", null)
@@ -296,11 +302,11 @@ class LibraryUiController(
             }
         })
 
-        dialog = MaterialAlertDialogBuilder(activity)
+        dialog = MaterialAlertDialogBuilder(activity.themeContext())
             .setTitle("History (Ctrl+H)")
             .setView(panelBinding.root)
             .setNeutralButton("Clear History") { _, _ ->
-                MaterialAlertDialogBuilder(activity)
+                MaterialAlertDialogBuilder(activity.themeContext())
                     .setTitle("Clear browsing history?")
                     .setMessage("This removes all saved history entries and cannot be undone.")
                     .setNegativeButton("Cancel", null)
@@ -404,7 +410,7 @@ class LibraryUiController(
             },
             onRemove = { record ->
                 val kindLabel = if (record.torrentKind) "torrent" else "download"
-                MaterialAlertDialogBuilder(activity)
+                MaterialAlertDialogBuilder(activity.themeContext())
                     .setTitle("Remove $kindLabel?")
                     .setMessage("Remove \"${record.filename}\" from the list?")
                     .setNegativeButton("Cancel", null)
@@ -442,7 +448,7 @@ class LibraryUiController(
             }
         }
 
-        MaterialAlertDialogBuilder(activity)
+        val downloadsDialog = MaterialAlertDialogBuilder(activity.themeContext())
             .setTitle("Downloads (Multi-Connection • Ctrl+J)")
             .setView(panelBinding.root)
             .setNeutralButton("System Downloads") { _, _ ->
@@ -455,6 +461,7 @@ class LibraryUiController(
                 observerJob.cancel()
             }
             .show()
+        ResponsiveDialog.apply(downloadsDialog)
     }
 
     private fun openCompletedDownload(record: DownloadRecord) {
@@ -549,7 +556,7 @@ class LibraryUiController(
         )
         val checked = booleanArrayOf(true, true, true, false)
         val isIsolated = !activeContextId.isNullOrBlank()
-        val builder = MaterialAlertDialogBuilder(activity)
+        val builder = MaterialAlertDialogBuilder(activity.themeContext())
             .setTitle("Clear Data (${activeProfile.name})")
         if (isIsolated) {
             builder.setMessage(

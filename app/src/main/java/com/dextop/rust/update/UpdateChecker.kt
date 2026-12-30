@@ -14,8 +14,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
-import java.net.HttpURLConnection
-import java.net.URL
 import java.security.MessageDigest
 
 data class RemoteVersionInfo(
@@ -177,6 +175,7 @@ object UpdateChecker {
     fun shouldRunPeriodicCheck(context: Context, nowMs: Long = System.currentTimeMillis()): Boolean {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val last = prefs.getLong(KEY_LAST_CHECK_MS, 0L)
+        if (nowMs < last) return true
         return nowMs - last >= CHECK_INTERVAL_MS
     }
 
@@ -207,7 +206,7 @@ object UpdateChecker {
                 }
                 candidates += if (matchingMetadata != null) {
                     matchingMetadata.copy(
-                        apkUrl = apiInfo.apkUrl,
+                        apkUrl = apiInfo.apkUrl.ifBlank { matchingMetadata.apkUrl },
                         sha256Url = apiInfo.sha256Url.ifBlank { matchingMetadata.sha256Url }
                     )
                 } else {

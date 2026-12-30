@@ -139,16 +139,66 @@ pub fn format_eta(remaining_bytes: i64, speed_bytes_per_sec: i64) -> String {
     }
 }
 
+pub fn parse_content_range_strict(header: Option<&str>) -> Option<(i64, i64, Option<i64>)> {
+    let h = header?.trim();
+    if h.len() < 6 || !h[..5].eq_ignore_ascii_case("bytes") || !h.as_bytes()[5].is_ascii_whitespace() {
+        return None;
+    }
+    let rest = h[5..].trim();
+    let (range_part, total_part) = rest.split_once('/')?;
+    if total_part.contains('/') {
+        return None;
+    }
+    let range_part = range_part.trim();
+    let total_part = total_part.trim();
+    let total = if total_part == "*" {
+        None
+    } else if total_part.is_empty() || !total_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    } else {
+        let v = total_part.parse::<i64>().ok()?;
+        if v <= 0 {
+            return None;
+        }
+        Some(v)
+    };
+    let (start_s, end_s) = range_part.split_once('-')?;
+    if end_s.contains('-')
+        || start_s.is_empty()
+        || end_s.is_empty()
+        || !start_s.bytes().all(|b| b.is_ascii_digit())
+        || !end_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let start = start_s.parse::<i64>().ok()?;
+    let end = end_s.parse::<i64>().ok()?;
+    if start < 0 || end < start {
+        return None;
+    }
+    if let Some(t) = total {
+        if end >= t {
+            return None;
+        }
+    }
+    Some((start, end, total))
+}
+
 pub fn parse_content_range_total(header: Option<&str>) -> i64 {
-    let Some(header) = header else { return -1 };
-    if header.trim().is_empty() {
-        return -1;
+    let Some(h) = header.map(str::trim) else { return -1 };
+    if let Some((_, _, total)) = parse_content_range_strict(Some(h)) {
+        return total.unwrap_or(-1);
     }
-    let total_part = header.split('/').nth(1).unwrap_or("").trim();
-    if total_part.is_empty() || total_part == "*" {
-        return -1;
+    // Also accept RFC 9110 unsatisfied-range form "bytes */<total>" (used by 416).
+    if h.len() >= 6 && h[..5].eq_ignore_ascii_case("bytes") && h.as_bytes()[5].is_ascii_whitespace() {
+        if let Some(total_part) = h[5..].trim().strip_prefix("*/") {
+            let t = total_part.trim();
+            if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
+                return t.parse::<i64>().ok().filter(|v| *v > 0).unwrap_or(-1);
+            }
+        }
     }
-    total_part.parse::<i64>().ok().filter(|v| *v > 0).unwrap_or(-1)
+    -1
 }
 
 pub fn is_unexpected_html_response(
@@ -495,6 +545,10 @@ mod tests {
     fn content_range_and_html_guards() {
         assert_eq!(parse_content_range_total(Some("bytes 0-0/524288000")), 524_288_000);
         assert_eq!(parse_content_range_total(Some("bytes 0-0/*")), -1);
+        assert_eq!(parse_content_range_total(Some("bytes */1024")), 1024);
+        assert_eq!(parse_content_range_total(Some("items 0-0/1024")), -1);
+        assert_eq!(parse_content_range_total(Some("bytes 5-2/1024")), -1);
+        assert_eq!(parse_content_range_total(Some("bytes 0-1024/1024")), -1);
         assert_eq!(parse_content_range_total(None), -1);
 
         assert!(is_unexpected_html_response(

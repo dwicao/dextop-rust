@@ -7,10 +7,6 @@
 pub const MAX_WORKSPACE_OUTPUT_CHARS: usize = 12_000;
 pub const DEFAULT_READ_LIMIT: i64 = 220;
 
-fn is_ws(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\n' | '\x0B' | '\x0C' | '\r')
-}
-
 pub fn cap_output(raw: &str) -> String {
     cap_output_max(raw, MAX_WORKSPACE_OUTPUT_CHARS)
 }
@@ -29,7 +25,7 @@ pub fn is_binary_bytes(bytes: &[u8]) -> bool {
 }
 
 pub fn search_files(root_dir: &str, target_dir: &str, query: &str) -> String {
-    use std::io::{BufRead, BufReader, Read};
+    use std::io::{BufRead, BufReader};
     use std::path::Path;
 
     let q_trim = query.trim();
@@ -175,6 +171,9 @@ pub fn kotlin_line_count(s: &str) -> usize {
 }
 
 pub fn path_within_root(root_path: &str, target_path: &str) -> bool {
+    if root_path == "/" {
+        return target_path.starts_with('/');
+    }
     target_path == root_path
         || target_path
             .strip_prefix(root_path)
@@ -194,19 +193,20 @@ pub fn format_read_slice(path: &str, text: &str, start_line: i64, explicit_end: 
     let collect_end = if explicit_end >= 0 {
         start.max(explicit_end)
     } else {
-        start + DEFAULT_READ_LIMIT - 1
+        start.saturating_add(DEFAULT_READ_LIMIT - 1)
     };
     let end = if explicit_end >= 0 {
         explicit_end.clamp(start, total.max(start))
     } else {
-        total.min(start + DEFAULT_READ_LIMIT - 1)
+        total.min(start.saturating_add(DEFAULT_READ_LIMIT - 1))
     };
-    let mut out = String::with_capacity(256 + ((end - start + 1).max(0) as usize).min(4096) * 48);
+    let cap_lines = (end.saturating_sub(start).saturating_add(1)).max(0).min(4096) as usize;
+    let mut out = String::with_capacity(256 + cap_lines * 48);
     let _ = writeln!(out, "// {path} (lines {start}-{end} of {total})");
-    let skip = (start - 1) as usize;
-    let take = (collect_end.min(total) - start + 1).max(0) as usize;
+    let skip = start.saturating_sub(1) as usize;
+    let take = (collect_end.min(total).saturating_sub(start).saturating_add(1)).max(0) as usize;
     for (idx, line) in text.lines().skip(skip).take(take).enumerate() {
-        let _ = writeln!(out, "{}: {line}", start + idx as i64);
+        let _ = writeln!(out, "{}: {line}", start.saturating_add(idx as i64));
     }
     out
 }
@@ -293,7 +293,9 @@ pub fn is_destructive_command(cmd: &str) -> bool {
                         j += 1;
                     }
                     let rest = &target_slice[j..];
-                    let end_tok = |b: u8| is_ws_byte(b) || b == b'"' || b == b'\'';
+                    let end_tok = |b: u8| {
+                        is_ws_byte(b) || matches!(b, b'"' | b'\'' | b';' | b'&' | b'|' | b')')
+                    };
                     let is_root = rest.is_empty()
                         || end_tok(rest[0])
                         || (rest[0] == b'*' && (rest.len() == 1 || end_tok(rest[1])))
@@ -379,13 +381,27 @@ pub fn is_destructive_command(cmd: &str) -> bool {
             if saw_rec && (bytes[i..].starts_with(b"777") || bytes[i..].starts_with(b"0777")) {
                 let adv = if bytes[i..].starts_with(b"0777") { 4 } else { 3 };
                 let j = skip_ws_bytes(bytes, i + adv);
-                if j > i + adv && j < bytes.len() && bytes[j] == b'/' {
-                    let rest = &bytes[j + 1..];
-                    if rest.is_empty()
-                        || is_ws_byte(rest[0])
-                        || (rest[0] == b'*' && (rest.len() == 1 || is_ws_byte(rest[1])))
-                    {
-                        return true;
+                if j > i + adv && j < bytes.len() {
+                    let mut target_slice = &bytes[j..];
+                    if target_slice.starts_with(b"\"") || target_slice.starts_with(b"'") {
+                        target_slice = &target_slice[1..];
+                    }
+                    if target_slice.starts_with(b"/") {
+                        let mut k = 0;
+                        while k < target_slice.len() && target_slice[k] == b'/' {
+                            k += 1;
+                        }
+                        let rest = &target_slice[k..];
+                        let end_tok = |b: u8| {
+                            is_ws_byte(b) || matches!(b, b'"' | b'\'' | b';' | b'&' | b'|' | b')')
+                        };
+                        let is_root = rest.is_empty()
+                            || end_tok(rest[0])
+                            || (rest[0] == b'*' && (rest.len() == 1 || end_tok(rest[1])))
+                            || (rest[0] == b'.' && (rest.len() == 1 || end_tok(rest[1])));
+                        if is_root {
+                            return true;
+                        }
                     }
                 }
             }
@@ -663,144 +679,50 @@ pub fn meta_rev(parts: &[(String, bool, Option<(i64, i64)>, i64)], abpindo_enabl
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn destructive_guard() {
-        assert!(is_destructive_command("rm -rf /"));
-        // Kotlin regex requires '/' followed by whitespace/end, so "/data" alone does not match.
-        assert!(!is_destructive_command("rm -rf /data"));
-        assert!(!is_destructive_command("rm file.txt"));
-        assert!(!is_destructive_command("ls -la /storage"));
-        assert!(is_destructive_command("mkfs.ext4 /dev/sda"));
-        assert!(is_destructive_command("dd if=/dev/zero of=/dev/sda bs=1M"));
-        assert!(is_destructive_command("echo x >: /dev/sda"));
-        assert!(is_destructive_command("chmod -R 777 /"));
-        assert!(!is_destructive_command("chmod -R 777 /sdcard"));
-        assert!(is_destructive_command("wipefs -a /dev/sda"));
-        assert!(is_destructive_command("cat /data/data/com.dextop.browser/files/x"));
-        assert!(is_destructive_command("cat /data/user/0/com.dextop.browser/x"));
-        assert!(!is_destructive_command("cat /data/user/0/com.dextop.browserx/x"));
-        assert!(is_destructive_command(":() { :|:& }; :"));
-        assert!(is_destructive_command("rm -R /"));
-        assert!(is_destructive_command("rm -rf -- /"));
-        assert!(is_destructive_command("rm -r -f /"));
-        assert!(is_destructive_command("rm -rf /*"));
-        assert!(is_destructive_command("echo /data/data/com.dextop.browserx && rm -rf /data/data/com.dextop.browser"));
-        assert!(!is_destructive_command("form -r /"));
-        assert!(!is_destructive_command("add if=x of=/dev/null"));
-        assert!(!is_safe_mcp_endpoint_url("http://192.168.evil.com/mcp"));
-        assert!(is_safe_mcp_endpoint_url("http://192.168.1.10:8080/mcp"));
-        assert_eq!(redact_bearer_tokens("unbearerable token"), "unbearerable token");
-        assert_eq!(redact_bearer_tokens("Authorization: Bearer secret123"), "Authorization: Bearer ••••");
+fn canonicalize_best_effort(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return Ok(c);
     }
-
-    #[test]
-    fn output_and_lines() {
-        assert_eq!(cap_output("abc"), "abc");
-        let long = "x".repeat(12_005);
-        let capped = cap_output(&long);
-        assert!(capped.ends_with("…[truncated 5 chars]"));
-        assert_eq!(kotlin_line_count(""), 1);
-        assert_eq!(kotlin_line_count("a\n"), 1);
-        assert_eq!(kotlin_line_count("a\n\n"), 2);
-        assert_eq!(kotlin_line_count("a\nb"), 2);
-        assert_eq!(kotlin_line_count("a\r\nb\r\n"), 2);
-        assert!(is_binary_bytes(&[1, 2, 0]));
-        assert!(!is_binary_bytes(&[1, 2, 3]));
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!(
+            "Symlink escapes or cannot be resolved inside workspace root: {}",
+            path.display()
+        ));
     }
-
-    #[test]
-    fn read_slice_format() {
-        let text = "l1\nl2\nl3\nl4\nl5\n";
-        assert_eq!(
-            format_read_slice("/x.txt", text, 2, 3),
-            "// /x.txt (lines 2-3 of 5)\n2: l2\n3: l3\n"
-        );
-        assert_eq!(
-            format_read_slice("/x.txt", text, 99, -1),
-            "(file has 5 lines; requested startLine=99)"
-        );
+    let mut cur = path;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let base = loop {
+        if let Ok(c) = std::fs::canonicalize(cur) {
+            break c;
+        }
+        if std::fs::symlink_metadata(cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!(
+                "Symlink escapes or cannot be resolved inside workspace root: {}",
+                path.display()
+            ));
+        }
+        match cur.file_name() {
+            Some(n) => {
+                tail.push(n.to_os_string());
+                match cur.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => cur = p,
+                    _ => break std::path::PathBuf::from("/"),
+                }
+            }
+            None => break std::path::PathBuf::from("/"),
+        }
+    };
+    let mut out = base;
+    for seg in tail.into_iter().rev() {
+        if seg == "." {
+            continue;
+        } else if seg == ".." {
+            out.pop();
+        } else {
+            out.push(seg);
+        }
     }
-
-    #[test]
-    fn url_safety_and_redaction() {
-        assert!(is_safe_mcp_endpoint_url(""));
-        assert!(is_safe_mcp_endpoint_url("https://example.com/mcp"));
-        assert!(!is_safe_mcp_endpoint_url("http://example.com/mcp"));
-        assert!(is_safe_mcp_endpoint_url("http://192.168.1.5:8080/mcp"));
-        assert!(is_safe_mcp_endpoint_url("http://localhost:3000"));
-        assert!(!is_safe_mcp_endpoint_url("ftp://127.0.0.1"));
-        assert_eq!(
-            redact_bearer_tokens("Authorization: Bearer abc123 ok"),
-            "Authorization: Bearer •••• ok"
-        );
-        assert!(looks_like_html_error_page("  <!DOCTYPE html><html>"));
-        assert!(!looks_like_html_error_page("||ads.example^"));
-        assert_eq!(
-            derive_custom_label("https://lists.example.com/path/filters.txt"),
-            "lists.example.com / filters.txt"
-        );
-        assert_eq!(scoped_key("abc123", "bookmarks_json"), "p_abc123_bookmarks_json");
-        assert_eq!(scoped_key("default", "bookmarks_json"), "bookmarks_json");
-    }
-
-    #[test]
-    fn execute_tool_round_trip_and_traversal_block() {
-        let root = std::env::temp_dir().join(format!("dextop-ws-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let root_s = root.to_str().unwrap();
-
-        let (ok, _) = execute_tool(
-            root_s,
-            "workspace_write_file",
-            &serde_json::json!({"path": "hello.txt", "content": "line1\nline2\nline3\n"}),
-        );
-        assert!(ok);
-
-        let (ok, list) = execute_tool(root_s, "workspace_list_dir", &serde_json::json!({}));
-        assert!(ok && list.contains("hello.txt"));
-
-        let (ok, read) = execute_tool(
-            root_s,
-            "workspace_read_file",
-            &serde_json::json!({"path": "hello.txt", "startLine": 2, "endLine": 2}),
-        );
-        assert!(ok && read.contains("2: line2"));
-
-        let (ok, edit) = execute_tool(
-            root_s,
-            "workspace_edit_file",
-            &serde_json::json!({"path": "hello.txt", "old_text": "line2", "new_text": "LINE_TWO"}),
-        );
-        assert!(ok && edit.contains("Updated"));
-
-        let (ok, search) = execute_tool(
-            root_s,
-            "workspace_search_files",
-            &serde_json::json!({"query": "line_two"}),
-        );
-        assert!(ok && search.contains("hello.txt:2:"));
-
-        let (ok, err) = execute_tool(
-            root_s,
-            "workspace_read_file",
-            &serde_json::json!({"path": "../etc/passwd"}),
-        );
-        assert!(!ok && err.contains("escapes workspace root"));
-
-        let (ok, blocked) = execute_tool(
-            root_s,
-            "workspace_run_command",
-            &serde_json::json!({"command": "rm -rf /"}),
-        );
-        assert!(!ok && blocked.contains("destructive"));
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
+    Ok(out)
 }
 
 pub fn execute_tool(root_raw: &str, tool_name: &str, args: &serde_json::Value) -> (bool, String) {
@@ -809,7 +731,7 @@ pub fn execute_tool(root_raw: &str, tool_name: &str, args: &serde_json::Value) -
     } else {
         root_raw.trim()
     };
-    let root_dir = match std::fs::canonicalize(root_in) {
+    let root_dir = match canonicalize_best_effort(std::path::Path::new(root_in)) {
         Ok(p) => p,
         Err(_) => std::path::PathBuf::from(root_in),
     };
@@ -824,7 +746,7 @@ pub fn execute_tool(root_raw: &str, tool_name: &str, args: &serde_json::Value) -
     }
 }
 
-fn ws_resolve_safe_path(root_dir: &std::path::Path, raw_path: &str) -> Result<std::path::PathBuf, String> {
+pub(crate) fn ws_resolve_safe_path(root_dir: &std::path::Path, raw_path: &str) -> Result<std::path::PathBuf, String> {
     let cleaned = raw_path.trim();
     if cleaned.is_empty() || cleaned == "." {
         return Ok(root_dir.to_path_buf());
@@ -834,53 +756,10 @@ fn ws_resolve_safe_path(root_dir: &std::path::Path, raw_path: &str) -> Result<st
     } else {
         root_dir.join(cleaned)
     };
-    let target = match std::fs::canonicalize(&joined) {
-        Ok(p) => p,
-        Err(_) => {
-            // Reject dangling leaf symlinks so fs::write cannot create files outside workspaceRoot.
-            if std::fs::symlink_metadata(&joined).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err(format!("Symlink escapes or cannot be resolved inside workspace root: {cleaned}"));
-            }
-            // For write_file on new paths, canonicalize nearest existing ancestor and normalize remainder.
-            let mut cur = joined.as_path();
-            let mut tail: Vec<std::ffi::OsString> = Vec::new();
-            let base = loop {
-                if let Ok(c) = std::fs::canonicalize(cur) {
-                    break c;
-                }
-                if std::fs::symlink_metadata(cur).is_ok_and(|m| m.file_type().is_symlink()) {
-                    return Err(format!("Symlink escapes or cannot be resolved inside workspace root: {cleaned}"));
-                }
-                match cur.file_name() {
-                    Some(n) => {
-                        tail.push(n.to_os_string());
-                        match cur.parent() {
-                            Some(p) if !p.as_os_str().is_empty() => cur = p,
-                            _ => break std::path::PathBuf::from("/"),
-                        }
-                    }
-                    None => break std::path::PathBuf::from("/"),
-                }
-            };
-            let mut out = base;
-            for seg in tail.into_iter().rev() {
-                if seg == "." {
-                    continue;
-                } else if seg == ".." {
-                    out.pop();
-                } else {
-                    out.push(seg);
-                }
-            }
-            out
-        }
-    };
+    let target = canonicalize_best_effort(&joined)?;
     let root_raw = root_dir.to_string_lossy();
-    let root_s = if root_raw.len() > 1 {
-        root_raw.trim_end_matches('/')
-    } else {
-        root_raw.as_ref()
-    };
+    let trimmed = root_raw.trim_end_matches('/');
+    let root_s = if trimmed.is_empty() { "/" } else { trimmed };
     let target_s = target.to_string_lossy();
     if !path_within_root(root_s, &target_s) {
         return Err(format!("Path escapes workspace root ({root_s}): {cleaned}"));
@@ -1063,8 +942,77 @@ fn ws_search_files(root_dir: &std::path::Path, args: &serde_json::Value) -> (boo
     (true, search_files(&root_dir.to_string_lossy(), &dir.to_string_lossy(), query))
 }
 
+fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(
+    pipe: Option<R>,
+    max_bytes: usize,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("dextop-ws-pipe".to_string())
+        .spawn(move || {
+            let mut out = Vec::new();
+            if let Some(mut r) = pipe {
+                let mut buf = [0u8; 2048];
+                while let Ok(n) = r.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if out.len() < max_bytes {
+                        let keep = n.min(max_bytes - out.len());
+                        out.extend_from_slice(&buf[..keep]);
+                    }
+                }
+            }
+            let _ = tx.send(out);
+        });
+    rx
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+fn kill_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        const SIGTERM: i32 = 15;
+        const SIGKILL: i32 = 9;
+        let pid = child.id();
+        if pid > 0 && pid <= i32::MAX as u32 {
+            let pgid = -(pid as i32);
+            unsafe {
+                kill(pgid, SIGTERM);
+            }
+            let grace = std::time::Instant::now() + std::time::Duration::from_millis(200);
+            while std::time::Instant::now() < grace {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    // Still signal group with SIGKILL in case a grandchild outlived the leader.
+                    unsafe {
+                        kill(pgid, SIGKILL);
+                    }
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            unsafe {
+                kill(pgid, SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn ws_run_command(root_dir: &std::path::Path, args: &serde_json::Value) -> (bool, String) {
-    use std::io::Read;
+    ws_run_command_with_timeout(root_dir, args, std::time::Duration::from_secs(25))
+}
+
+fn ws_run_command_with_timeout(
+    root_dir: &std::path::Path,
+    args: &serde_json::Value,
+    timeout: std::time::Duration,
+) -> (bool, String) {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -1088,7 +1036,8 @@ fn ws_run_command(root_dir: &std::path::Path, args: &serde_json::Value) -> (bool
     } else {
         "/bin/sh"
     };
-    let mut child = match Command::new(shell)
+    let mut command = Command::new(shell);
+    command
         .arg("-c")
         .arg(cmd)
         .current_dir(&cwd)
@@ -1096,50 +1045,20 @@ fn ws_run_command(root_dir: &std::path::Path, args: &serde_json::Value) -> (bool
         .env_remove("LD_LIBRARY_PATH")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
     {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => return (false, format!("Failed to spawn shell: {e}")),
     };
     let max_bytes = MAX_WORKSPACE_OUTPUT_CHARS * 4;
-    let read_pipe = |pipe: Option<std::process::ChildStdout>| -> std::thread::JoinHandle<Vec<u8>> {
-        std::thread::spawn(move || {
-            let mut out = Vec::new();
-            if let Some(mut r) = pipe {
-                let mut buf = [0u8; 2048];
-                while let Ok(n) = r.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    if out.len() < max_bytes {
-                        let keep = n.min(max_bytes - out.len());
-                        out.extend_from_slice(&buf[..keep]);
-                    }
-                }
-            }
-            out
-        })
-    };
-    let stdout_h = read_pipe(child.stdout.take());
-    let stderr_pipe = child.stderr.take();
-    let stderr_h = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        if let Some(mut r) = stderr_pipe {
-            let mut buf = [0u8; 2048];
-            while let Ok(n) = r.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                if out.len() < max_bytes {
-                    let keep = n.min(max_bytes - out.len());
-                    out.extend_from_slice(&buf[..keep]);
-                }
-            }
-        }
-        out
-    });
-    let deadline = Instant::now() + Duration::from_secs(25);
+    let stdout_rx = spawn_pipe_reader(child.stdout.take(), max_bytes);
+    let stderr_rx = spawn_pipe_reader(child.stderr.take(), max_bytes);
+    let deadline = Instant::now() + timeout;
     let mut timed_out = false;
     let exit_code = loop {
         match child.try_wait() {
@@ -1147,8 +1066,7 @@ fn ws_run_command(root_dir: &std::path::Path, args: &serde_json::Value) -> (bool
             Ok(None) => {
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_process_group(&mut child);
                     break -1;
                 }
                 std::thread::sleep(Duration::from_millis(25));
@@ -1156,15 +1074,21 @@ fn ws_run_command(root_dir: &std::path::Path, args: &serde_json::Value) -> (bool
             Err(_) => break -1,
         }
     };
-    let mut merged = stdout_h.join().unwrap_or_default();
-    let err_b = stderr_h.join().unwrap_or_default();
+    let drain_wait = if timed_out {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(2)
+    };
+    let mut merged = stdout_rx.recv_timeout(drain_wait).unwrap_or_default();
+    let err_b = stderr_rx.recv_timeout(Duration::from_millis(250)).unwrap_or_default();
     if !err_b.is_empty() && merged.len() < max_bytes {
         let keep = err_b.len().min(max_bytes - merged.len());
         merged.extend_from_slice(&err_b[..keep]);
     }
     let output = String::from_utf8_lossy(&merged);
     if timed_out {
-        return (false, cap_output(&format!("Timed out after 25s\n{output}")));
+        let secs = timeout.as_secs();
+        return (false, cap_output(&format!("Timed out after {secs}s\n{output}")));
     }
     let body = if output.trim().is_empty() {
         "(no output)"
@@ -1172,4 +1096,175 @@ fn ws_run_command(root_dir: &std::path::Path, args: &serde_json::Value) -> (bool
         output.as_ref()
     };
     (exit_code == 0, cap_output(&format!("[exit={exit_code}]\n{body}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destructive_guard() {
+        assert!(is_destructive_command("rm -rf /"));
+        assert!(is_destructive_command("rm -rf /; echo hi"));
+        assert!(is_destructive_command("rm -rf /&"));
+        assert!(is_destructive_command("rm -rf /| cat"));
+        assert!(is_destructive_command("(rm -rf /)"));
+        assert!(!is_destructive_command("rm -rf /data"));
+        assert!(!is_destructive_command("rm file.txt"));
+        assert!(!is_destructive_command("ls -la /storage"));
+        assert!(is_destructive_command("mkfs.ext4 /dev/sda"));
+        assert!(is_destructive_command("dd if=/dev/zero of=/dev/sda bs=1M"));
+        assert!(is_destructive_command("echo x >: /dev/sda"));
+        assert!(is_destructive_command("chmod -R 777 /"));
+        assert!(is_destructive_command("chmod -R 777 ///"));
+        assert!(is_destructive_command("chmod -R 777 /."));
+        assert!(is_destructive_command("chmod -R 777 /;"));
+        assert!(!is_destructive_command("chmod -R 777 /sdcard"));
+        assert!(is_destructive_command("wipefs -a /dev/sda"));
+        assert!(is_destructive_command("cat /data/data/com.dextop.browser/files/x"));
+        assert!(is_destructive_command("cat /data/user/0/com.dextop.browser/x"));
+        assert!(!is_destructive_command("cat /data/user/0/com.dextop.browserx/x"));
+        assert!(is_destructive_command(":() { :|:& }; :"));
+        assert!(is_destructive_command("rm -R /"));
+        assert!(is_destructive_command("rm -rf -- /"));
+        assert!(is_destructive_command("rm -r -f /"));
+        assert!(is_destructive_command("rm -rf /*"));
+        assert!(is_destructive_command("echo /data/data/com.dextop.browserx && rm -rf /data/data/com.dextop.browser"));
+        assert!(!is_destructive_command("form -r /"));
+        assert!(!is_destructive_command("add if=x of=/dev/null"));
+        assert!(!is_safe_mcp_endpoint_url("http://192.168.evil.com/mcp"));
+        assert!(is_safe_mcp_endpoint_url("http://192.168.1.10:8080/mcp"));
+        assert_eq!(redact_bearer_tokens("unbearerable token"), "unbearerable token");
+        assert_eq!(redact_bearer_tokens("Authorization: Bearer secret123"), "Authorization: Bearer ••••");
+    }
+
+    #[test]
+    fn output_and_lines() {
+        assert_eq!(cap_output("abc"), "abc");
+        let long = "x".repeat(12_005);
+        let capped = cap_output(&long);
+        assert!(capped.ends_with("…[truncated 5 chars]"));
+        assert_eq!(kotlin_line_count(""), 1);
+        assert_eq!(kotlin_line_count("a\n"), 1);
+        assert_eq!(kotlin_line_count("a\n\n"), 2);
+        assert_eq!(kotlin_line_count("a\nb"), 2);
+        assert_eq!(kotlin_line_count("a\r\nb\r\n"), 2);
+        assert!(is_binary_bytes(&[1, 2, 0]));
+        assert!(!is_binary_bytes(&[1, 2, 3]));
+    }
+
+    #[test]
+    fn read_slice_format_and_i64_max() {
+        let text = "l1\nl2\nl3\nl4\nl5\n";
+        assert_eq!(
+            format_read_slice("/x.txt", text, 2, 3),
+            "// /x.txt (lines 2-3 of 5)\n2: l2\n3: l3\n"
+        );
+        assert_eq!(
+            format_read_slice("/x.txt", text, 99, -1),
+            "(file has 5 lines; requested startLine=99)"
+        );
+        assert!(format_read_slice("/x.txt", text, i64::MAX, -1).contains("requested startLine="));
+        assert!(format_read_slice("/x.txt", text, 1, i64::MAX).contains("5: l5"));
+    }
+
+    #[test]
+    fn url_safety_and_redaction() {
+        assert!(is_safe_mcp_endpoint_url(""));
+        assert!(is_safe_mcp_endpoint_url("https://example.com/mcp"));
+        assert!(!is_safe_mcp_endpoint_url("http://example.com/mcp"));
+        assert!(is_safe_mcp_endpoint_url("http://192.168.1.5:8080/mcp"));
+        assert!(is_safe_mcp_endpoint_url("http://localhost:3000"));
+        assert!(!is_safe_mcp_endpoint_url("ftp://127.0.0.1"));
+        assert_eq!(
+            redact_bearer_tokens("Authorization: Bearer abc123 ok"),
+            "Authorization: Bearer •••• ok"
+        );
+        assert!(looks_like_html_error_page("  <!DOCTYPE html><html>"));
+        assert!(!looks_like_html_error_page("||ads.example^"));
+        assert_eq!(
+            derive_custom_label("https://lists.example.com/path/filters.txt"),
+            "lists.example.com / filters.txt"
+        );
+        assert_eq!(scoped_key("abc123", "bookmarks_json"), "p_abc123_bookmarks_json");
+        assert_eq!(scoped_key("default", "bookmarks_json"), "bookmarks_json");
+    }
+
+    #[test]
+    fn root_dir_triple_slash_stays_root() {
+        let p = ws_resolve_safe_path(std::path::Path::new("///"), "/tmp").unwrap();
+        assert!(p.starts_with("/"));
+    }
+
+    #[test]
+    fn execute_tool_round_trip_and_traversal_block() {
+        let root = std::env::temp_dir().join(format!("dextop-ws-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root_s = root.to_str().unwrap();
+
+        let (ok, _) = execute_tool(
+            root_s,
+            "workspace_write_file",
+            &serde_json::json!({"path": "hello.txt", "content": "line1\nline2\nline3\n"}),
+        );
+        assert!(ok);
+
+        let (ok, list) = execute_tool(root_s, "workspace_list_dir", &serde_json::json!({}));
+        assert!(ok && list.contains("hello.txt"));
+
+        let (ok, read) = execute_tool(
+            root_s,
+            "workspace_read_file",
+            &serde_json::json!({"path": "hello.txt", "startLine": 2, "endLine": 2}),
+        );
+        assert!(ok && read.contains("2: line2"));
+
+        let (ok, edit) = execute_tool(
+            root_s,
+            "workspace_edit_file",
+            &serde_json::json!({"path": "hello.txt", "old_text": "line2", "new_text": "LINE_TWO"}),
+        );
+        assert!(ok && edit.contains("Updated"));
+
+        let (ok, search) = execute_tool(
+            root_s,
+            "workspace_search_files",
+            &serde_json::json!({"query": "line_two"}),
+        );
+        assert!(ok && search.contains("hello.txt:2:"));
+
+        let (ok, err) = execute_tool(
+            root_s,
+            "workspace_read_file",
+            &serde_json::json!({"path": "../etc/passwd"}),
+        );
+        assert!(!ok && err.contains("escapes workspace root"));
+
+        let (ok, blocked) = execute_tool(
+            root_s,
+            "workspace_run_command",
+            &serde_json::json!({"command": "rm -rf /"}),
+        );
+        assert!(!ok && blocked.contains("destructive"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_command_timeout_kills_grandchild_without_hanging() {
+        let root = std::env::temp_dir().join(format!("dextop-ws-cmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let t0 = std::time::Instant::now();
+        let (ok, out) = ws_run_command_with_timeout(
+            &root,
+            &serde_json::json!({"command": "sh -c 'echo started; sleep 30' & wait"}),
+            std::time::Duration::from_millis(300),
+        );
+        assert!(!ok);
+        assert!(out.contains("Timed out"));
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

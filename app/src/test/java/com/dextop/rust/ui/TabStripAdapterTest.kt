@@ -97,4 +97,24 @@ class TabStripAdapterTest {
         adapter.clearStationaryLongPressCandidate()
         assertNull(adapter.consumeStationaryLongPressId())
     }
+
+    @Test
+    fun audioBadgeStatePrioritizesMutedOverPlaying() {
+        assertEquals(
+            TabStripAdapter.AudioBadgeState.NONE,
+            TabStripAdapter.audioBadgeState(isMuted = false, isMediaPlaying = false)
+        )
+        assertEquals(
+            TabStripAdapter.AudioBadgeState.PLAYING,
+            TabStripAdapter.audioBadgeState(isMuted = false, isMediaPlaying = true)
+        )
+        assertEquals(
+            TabStripAdapter.AudioBadgeState.MUTED,
+            TabStripAdapter.audioBadgeState(isMuted = true, isMediaPlaying = false)
+        )
+        assertEquals(
+            TabStripAdapter.AudioBadgeState.MUTED,
+            TabStripAdapter.audioBadgeState(isMuted = true, isMediaPlaying = true)
+        )
+    }
 }

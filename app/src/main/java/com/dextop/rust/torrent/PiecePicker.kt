@@ -17,6 +17,7 @@ class PiecePicker(
     wantedPieces: BooleanArray
 ) : AutoCloseable {
 
+    @Volatile
     private var handle: Long = 0
 
     init {
@@ -43,6 +44,11 @@ class PiecePicker(
     // acquirePiece callback for these must not double-acquire in Rust.
     private val preAcquired = HashSet<Int>()
 
+    private fun activeHandle(): Long = synchronized(batchLock) {
+        check(!closed && handle != 0L) { "PiecePicker closed" }
+        handle
+    }
+
     private fun flushPendingHaves() {
         val h: Long
         val batch: List<Int>
@@ -59,9 +65,9 @@ class PiecePicker(
     }
 
     private fun counts(): JSONObject {
-        check(!closed) { "PiecePicker closed" }
+        val h = activeHandle()
         flushPendingHaves()
-        return RustCore.call("picker.counts", JSONObject().put("handle", handle))
+        return RustCore.call("picker.counts", JSONObject().put("handle", h))
     }
 
     val completedWantedCount: Int
@@ -71,37 +77,39 @@ class PiecePicker(
         get() = counts().optInt("wantedCount")
 
     fun isWanted(piece: Int): Boolean =
-        RustCore.callBool("picker.isWanted", JSONObject().put("handle", handle).put("piece", piece))
+        RustCore.callBool("picker.isWanted", JSONObject().put("handle", activeHandle()).put("piece", piece))
 
     fun isComplete(piece: Int): Boolean =
-        RustCore.callBool("picker.isComplete", JSONObject().put("handle", handle).put("piece", piece))
+        RustCore.callBool("picker.isComplete", JSONObject().put("handle", activeHandle()).put("piece", piece))
 
     fun allWantedComplete(): Boolean = counts().optBoolean("allWantedComplete")
 
     fun setWantedPieces(newWanted: BooleanArray) {
         require(newWanted.size == pieceCount) { "Wanted bitmap size mismatch" }
+        val h = activeHandle()
         runCatching {
             RustCore.call(
                 "picker.setWanted",
-                JSONObject().put("handle", handle).put("wanted", newWanted.toJsonArray())
+                JSONObject().put("handle", h).put("wanted", newWanted.toJsonArray())
             )
         }.getOrElse { throw IllegalArgumentException(it.message) }
     }
 
     fun markCompleted(piece: Int) {
-        RustCore.call("picker.markCompleted", JSONObject().put("handle", handle).put("piece", piece))
+        RustCore.call("picker.markCompleted", JSONObject().put("handle", activeHandle()).put("piece", piece))
     }
 
     fun onPeerBitfield(bitfield: BooleanArray) {
         RustCore.call(
             "picker.onPeerBitfield",
-            JSONObject().put("handle", handle).put("bitfield", bitfield.toJsonArray())
+            JSONObject().put("handle", activeHandle()).put("bitfield", bitfield.toJsonArray())
         )
     }
 
     fun onHave(piece: Int) {
         val shouldFlush: Boolean
         synchronized(batchLock) {
+            if (closed || handle == 0L) return
             pendingHaves.add(piece)
             shouldFlush = pendingHaves.size >= HAVE_BATCH_FLUSH_THRESHOLD
         }
@@ -111,7 +119,7 @@ class PiecePicker(
     fun onPeerPiecesGone(pieces: Set<Int>) {
         RustCore.call(
             "picker.onPeerPiecesGone",
-            JSONObject().put("handle", handle).put("pieces", JSONArray(pieces.toList()))
+            JSONObject().put("handle", activeHandle()).put("pieces", JSONArray(pieces.toList()))
         )
     }
 
@@ -119,25 +127,38 @@ class PiecePicker(
         RustCore.call(
             "picker.onPeerGone",
             JSONObject()
-                .put("handle", handle)
+                .put("handle", activeHandle())
                 .put("bitfield", bitfield?.toJsonArray() ?: JSONObject.NULL)
         )
     }
 
     fun acquireInFlight(piece: Int) {
-        val alreadyAcquired = synchronized(batchLock) { preAcquired.remove(piece) }
+        val h: Long
+        val alreadyAcquired = synchronized(batchLock) {
+            if (closed || handle == 0L) return
+            h = handle
+            preAcquired.remove(piece)
+        }
         if (alreadyAcquired) return
-        RustCore.call("picker.acquireInFlight", JSONObject().put("handle", handle).put("piece", piece))
+        RustCore.call("picker.acquireInFlight", JSONObject().put("handle", h).put("piece", piece))
     }
 
     fun releaseInFlight(piece: Int) {
-        synchronized(batchLock) { preAcquired.remove(piece) }
-        RustCore.call("picker.releaseInFlight", JSONObject().put("handle", handle).put("piece", piece))
+        val h = synchronized(batchLock) {
+            if (closed || handle == 0L) return
+            preAcquired.remove(piece)
+            handle
+        }
+        RustCore.call("picker.releaseInFlight", JSONObject().put("handle", h).put("piece", piece))
     }
 
     fun clearInFlight(piece: Int) {
-        synchronized(batchLock) { preAcquired.remove(piece) }
-        RustCore.call("picker.clearInFlight", JSONObject().put("handle", handle).put("piece", piece))
+        val h = synchronized(batchLock) {
+            if (closed || handle == 0L) return
+            preAcquired.remove(piece)
+            handle
+        }
+        RustCore.call("picker.clearInFlight", JSONObject().put("handle", h).put("piece", piece))
     }
 
     /**
@@ -147,13 +168,16 @@ class PiecePicker(
      * for pieces returned here.
      */
     fun pick(havePieces: Set<Int>): Int? {
+        val h = activeHandle()
         flushPendingHaves()
         val piece = RustCore.call(
             "picker.pickSetAcquire",
-            JSONObject().put("handle", handle).put("pieces", JSONArray(havePieces.toList()))
+            JSONObject().put("handle", h).put("pieces", JSONArray(havePieces.toList()))
         ).optInt("piece", -1)
         if (piece < 0) return null
-        synchronized(batchLock) { preAcquired.add(piece) }
+        synchronized(batchLock) {
+            if (!closed) preAcquired.add(piece)
+        }
         return piece
     }
 
@@ -163,10 +187,11 @@ class PiecePicker(
      * duplicated in endgame (when nothing else is available).
      */
     fun pick(peerHas: BooleanArray): Int? {
+        val h = activeHandle()
         flushPendingHaves()
         val piece = RustCore.call(
             "picker.pickBitfield",
-            JSONObject().put("handle", handle).put("peerHas", peerHas.toJsonArray())
+            JSONObject().put("handle", h).put("peerHas", peerHas.toJsonArray())
         ).optInt("piece", -1)
         return piece.takeIf { it >= 0 }
     }
@@ -175,7 +200,7 @@ class PiecePicker(
     fun completedSnapshot(): BooleanArray {
         val arr = RustCore.callArray(
             "picker.completedSnapshot",
-            JSONObject().put("handle", handle),
+            JSONObject().put("handle", activeHandle()),
             "completed"
         )
         return BooleanArray(arr.length()) { arr.optBoolean(it) }

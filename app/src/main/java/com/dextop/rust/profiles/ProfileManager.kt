@@ -13,7 +13,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import org.mozilla.geckoview.GeckoRuntime
-import java.io.File
 import java.util.Properties
 import java.util.UUID
 
@@ -33,7 +32,6 @@ class ProfileManager(
         private const val KEY_PROFILES_JSON = "profiles_json"
         private const val KEY_SAVED_PROXIES_JSON = "saved_proxies_json"
         private const val KEY_ACTIVE_PROFILE_ID = "active_profile_id"
-        private const val STARTUP_PROPS_FILE = "fingerprint_startup.properties"
 
         fun filterProfiles(profiles: List<BrowserProfile>, rawQuery: String): List<BrowserProfile> {
             if (RustCore.available) {
@@ -236,7 +234,7 @@ class ProfileManager(
                 }
             }
             if (createProfiles) {
-                for (proxy in parsed) {
+                for (proxy in enabledProxies) {
                     val idx = workingProfiles.size + 1
                     val prof = BrowserProfileGenerator.generateStealthProfile(
                         name = "Proxy #$idx (${proxy.host})",
@@ -491,16 +489,20 @@ class ProfileManager(
     }
 
     private fun persistStartupEnvForProfile(profile: BrowserProfile) {
-        runCatching {
-            val props = Properties().apply {
-                setProperty("timezoneOverride", profile.timezoneOverride)
-                setProperty("localeOverride", profile.localeOverride)
-                setProperty("screenPreset", profile.screenPreset.name)
-                setProperty("activeProfileId", profile.id)
+        synchronized(RustStore.startupPropsLock) {
+            runCatching {
+                val props = Properties()
+                RustStore.readStartupPropsText(appContext)?.let { text ->
+                    runCatching { props.load(java.io.StringReader(text)) }
+                }
+                props.setProperty("timezoneOverride", profile.timezoneOverride)
+                props.setProperty("localeOverride", profile.localeOverride)
+                props.setProperty("screenPreset", profile.screenPreset.name)
+                props.setProperty("activeProfileId", profile.id)
+                val sw = java.io.StringWriter()
+                props.store(sw, "Dextop active profile startup env")
+                RustStore.writeText(RustStore.STARTUP_PROPS_NAME, sw.toString())
             }
-            val sw = java.io.StringWriter()
-            props.store(sw, "Dextop active profile startup env")
-            RustStore.writeText(RustStore.STARTUP_PROPS_NAME, sw.toString())
         }
     }
 
@@ -518,6 +520,11 @@ class ProfileManager(
             if (parsed.isNotEmpty()) {
                 val hasDefault = parsed.any { it.isDefault }
                 return if (hasDefault) parsed else listOf(createDefaultProfile(initialLegacyStatus)) + parsed
+            }
+            // Back up corrupt profiles JSON instead of silently wiping user profiles/proxies.
+            val backedUp = RustStore.writeText("profiles_corrupt_${System.currentTimeMillis()}.bak", raw)
+            if (!backedUp) {
+                prefs.edit().putString("${KEY_PROFILES_JSON}_corrupt_backup", raw).commit()
             }
         }
         val defaultProfile = createDefaultProfile(initialLegacyStatus)

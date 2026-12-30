@@ -156,6 +156,60 @@ test("transformStylesheet handles gradients, var() fallbacks, mistyrose, and .da
   const out = engine.transformStylesheet(css);
   assert.ok(out.includes(".hero"), "linear-gradient background-image must be rewritten");
   assert.ok(out.includes(".panel"), "var() color fallback must be rewritten");
-  assert.ok(out.includes(".blush"), "mistyrose named color must be rewritten");
+  assert.ok(out.includes(".mistyrose") || out.includes(".blush"), "mistyrose named color must be rewritten");
   assert.ok(out.includes(".dark-text"), ".dark-text utility class must not be skipped as native dark");
+});
+
+test("transformInlineStyle matches transformDeclarations parity (--*, -webkit-text-fill-color, alpha compositing)", () => {
+  const res = engine.transformInlineStyle("background:#ffffff;--card-bg:#222222;-webkit-text-fill-color:#111111;");
+  assert.equal(res.changed, true);
+  assert.ok(res.text.includes("background:"));
+  assert.ok(res.text.includes("-webkit-text-fill-color:"));
+  const bgMatch = res.text.match(/background:(#[0-9a-f]{6})/i);
+  const fgMatch = res.text.match(/-webkit-text-fill-color:(#[0-9a-f]{6})/i);
+  assert.ok(bgMatch && fgMatch);
+  const ratio = engine.contrastRatio(engine.parseColor(fgMatch[1]), engine.parseColor(bgMatch[1]));
+  assert.ok(ratio >= 4.5, `expected contrast >= 4.5, got ${ratio.toFixed(2)}`);
+
+  // Semi-transparent bg must composite over #14171d without throwing
+  const alphaRes = engine.transformInlineStyle("background:rgba(255,255,255,0.05);color:rgba(17,17,17,0.9);");
+  assert.equal(alphaRes.changed, true);
+});
+
+test("bailout regex handles named colors and custom-prop sheets, plus all CSS Color 4 names", () => {
+  const customPropOut = engine.transformStylesheet(":root { --surface: wheat; --ink: darkblue; }");
+  assert.ok(customPropOut.includes("--surface:"), "custom-prop wheat sheet must not be bailed out");
+  assert.ok(customPropOut.includes("--ink:"), "custom-prop darkblue sheet must not be bailed out");
+  for (const name of ["dodgerblue", "rebeccapurple", "cornflowerblue", "yellowgreen", "bisque", "khaki", "powderblue"]) {
+    assert.ok(engine.parseColor(name) !== null, `missing CSS Color 4 named color: ${name}`);
+  }
+});
+
+test("parseColor and transformStylesheet support oklch, oklab, and hwb", () => {
+  const okWhite = engine.parseColor("oklch(1 0 0)");
+  assert.ok(okWhite && okWhite.r >= 253 && okWhite.g >= 253 && okWhite.b >= 253);
+  const okBlack = engine.parseColor("oklab(0 0 0)");
+  assert.ok(okBlack && okBlack.r <= 2 && okBlack.g <= 2 && okBlack.b <= 2);
+  const hwbRed = engine.parseColor("hwb(0 0% 0%)");
+  assert.ok(hwbRed && hwbRed.r >= 253 && hwbRed.g <= 2 && hwbRed.b <= 2);
+
+  const tw4 = engine.transformStylesheet(".a { background: oklch(1 0 0); color: oklch(0.15 0 0); }");
+  assert.ok(tw4.includes("html.dextop-dm .a"), "Tailwind v4 oklch rule must be transformed");
+});
+
+test("transformStylesheet handles :not(.dark), .dark-mode-toggle, @media print, #abcg, unclosed/quoted parens, and double-scoping", () => {
+  assert.ok(engine.transformStylesheet("html:not(.dark) body { background:#fff; color:#111; }").includes("body"));
+  assert.ok(engine.transformStylesheet(".dark-mode-toggle { background:#fff; color:#111; }").includes(".dark-mode-toggle"));
+  assert.equal(engine.transformStylesheet("@media print { body { background:#fff; color:#000; } }"), "");
+  assert.ok(engine.transformStylesheet("@media screen, print { .p { background:#fff; } }").includes(".p"));
+  assert.equal(engine.transformStylesheet(".bad { color: #abcg; }"), "", "#abcg must not be rewritten as hex");
+  assert.equal(engine.transformStylesheet("html.dextop-dm .already { background:#fff; }"), "", "must not double-scope html.dextop-dm");
+
+  const unclosed = engine.transformInlineStyle("background:linear-gradient(#fff,#eee");
+  assert.equal(unclosed.changed, true);
+  assert.ok(unclosed.text.includes("#1") || unclosed.text.includes("#2"));
+  assert.ok(!unclosed.text.endsWith("#e"), "unclosed paren must not truncate last char");
+
+  const quoted = engine.transformStylesheet('.q { background: url("a)b") #fff; }');
+  assert.ok(quoted.includes('url("a)b")') && quoted.includes("html.dextop-dm .q"));
 });

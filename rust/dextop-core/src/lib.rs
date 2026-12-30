@@ -124,16 +124,28 @@ pub fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
     if clean.len() % 4 != 0 {
         return Err("invalid base64 length".to_string());
     }
-    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
-    for chunk in clean.chunks(4) {
-        let pad = chunk.iter().filter(|&&b| b == b'=').count();
+    let num_chunks = clean.len() / 4;
+    let mut out = Vec::with_capacity(num_chunks * 3);
+    for (ci, chunk) in clean.chunks(4).enumerate() {
+        let is_last = ci + 1 == num_chunks;
+        let pad = match (chunk[2] == b'=', chunk[3] == b'=') {
+            (false, false) => 0,
+            (false, true) => 1,
+            (true, true) => 2,
+            (true, false) => return Err("invalid base64 padding".to_string()),
+        };
+        if pad > 0 && !is_last {
+            return Err("invalid base64 padding".to_string());
+        }
         let mut vals = [0u8; 4];
-        for (i, &c) in chunk.iter().enumerate() {
-            if c == b'=' {
-                vals[i] = 0;
-            } else {
-                vals[i] = b64_val(c).ok_or("invalid base64 character")?;
-            }
+        for i in 0..(4 - pad) {
+            vals[i] = b64_val(chunk[i]).ok_or("invalid base64 character")?;
+        }
+        if pad == 1 && (vals[2] & 0x03) != 0 {
+            return Err("non-zero base64 padding bits".to_string());
+        }
+        if pad == 2 && (vals[1] & 0x0F) != 0 {
+            return Err("non-zero base64 padding bits".to_string());
         }
         out.push((vals[0] << 2) | (vals[1] >> 4));
         if pad < 2 {
@@ -164,6 +176,32 @@ fn arg_i64(args: &Value, key: &str) -> Result<i64, String> {
 }
 fn arg_i64_default(args: &Value, key: &str, default: i64) -> i64 {
     args.get(key).and_then(|v| v.as_i64()).unwrap_or(default)
+}
+fn arg_non_neg_usize(args: &Value, key: &str, default: Option<i64>) -> Result<usize, String> {
+    let raw = match default {
+        Some(d) => arg_i64_default(args, key, d),
+        None => arg_i64(args, key)?,
+    };
+    if raw < 0 {
+        return Err(format!("{key} must be non-negative: {raw}"));
+    }
+    usize::try_from(raw).map_err(|_| format!("{key} out of range: {raw}"))
+}
+fn arg_u16_port(
+    args: &Value,
+    key: &str,
+    default: Option<i64>,
+    allow_zero: bool,
+) -> Result<u16, String> {
+    let raw = match default {
+        Some(d) => arg_i64_default(args, key, d),
+        None => arg_i64(args, key)?,
+    };
+    let min = if allow_zero { 0 } else { 1 };
+    if raw < min || raw > u16::MAX as i64 {
+        return Err(format!("invalid port {key}: {raw}"));
+    }
+    Ok(raw as u16)
 }
 fn arg_bool(args: &Value, key: &str) -> bool {
     args.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
@@ -341,7 +379,7 @@ fn session_create_args(
         info_hash_hex: arg_str(args, "infoHashHex")?,
         peer_id_hex: arg_opt_str(args, "peerIdHex"),
         root_dir: arg_str(args, "rootDir")?,
-        listen_port: arg_i64_default(args, "listenPort", 6881) as u16,
+        listen_port: arg_u16_port(args, "listenPort", Some(6881), true)?,
         magnet_display_name: arg_opt_str(args, "magnetDisplayName"),
         trackers: arg_str_vec(args, "trackers"),
         wanted_files: i64_array_arg(args, "wantedFiles"),
@@ -673,7 +711,7 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 expected_filename: arg_str(args, "expectedFilename").unwrap_or_default(),
                 expected_mime: arg_str(args, "expectedMimeType").unwrap_or_default(),
                 proxy_host: arg_str(args, "proxyHost").unwrap_or_default(),
-                proxy_port: arg_i64_default(args, "proxyPort", 0) as u16,
+                proxy_port: arg_u16_port(args, "proxyPort", Some(0), true)?,
                 proxy_type: arg_str(args, "proxyType").unwrap_or_default(),
                 default_user_agent: arg_str(args, "defaultUserAgent").unwrap_or_default(),
             })?;
@@ -1141,7 +1179,7 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         }
         "torrent.bencodeParsePrefix" => {
             let data = b64_decode(&arg_str(args, "dataB64")?)?;
-            let offset = arg_i64_default(args, "offset", 0) as usize;
+            let offset = arg_non_neg_usize(args, "offset", Some(0))?;
             let (value, consumed) = torrent::bencode_parse_prefix(&data, offset)?;
             Ok(json!({"tree": tree_to_json(&value), "consumed": consumed as i64}))
         }
@@ -1198,10 +1236,16 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             }
             let offset = arg_i64(args, "offset")?;
             let length = arg_i64(args, "length")?;
-            let (first, last) = if length <= 0 {
+            if offset < 0 || length < 0 {
+                return Err("offset and length must be non-negative".to_string());
+            }
+            let (first, last) = if length == 0 {
                 (-1, -2)
             } else {
-                (offset / piece_length, (offset + length - 1) / piece_length)
+                let end = offset
+                    .checked_add(length - 1)
+                    .ok_or_else(|| "offset + length overflow".to_string())?;
+                (offset / piece_length, end / piece_length)
             };
             Ok(json!({"first": first, "last": last}))
         }
@@ -1422,19 +1466,32 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 "allWantedComplete": picker.all_wanted_complete(),
             }))
         }
-        "picker.isWanted" => Ok(json!({
-            "result": get_picker(args)?.is_wanted(arg_i64(args, "piece")? as usize)
-        })),
-        "picker.isComplete" => Ok(json!({
-            "result": get_picker(args)?.is_complete(arg_i64(args, "piece")? as usize)
-        })),
+        "picker.isWanted" => {
+            let piece = arg_non_neg_usize(args, "piece", None)?;
+            Ok(json!({
+                "result": get_picker(args)?.is_wanted(piece)
+            }))
+        }
+        "picker.isComplete" => {
+            let piece = arg_non_neg_usize(args, "piece", None)?;
+            Ok(json!({
+                "result": get_picker(args)?.is_complete(piece)
+            }))
+        }
         "picker.wantedForFiles" => {
             let meta_json = arg_obj(args, "metainfo")?;
             let meta = metainfo_from_json(&meta_json);
+            validate_metainfo_ranges(&meta)?;
             let wanted_files: HashSet<usize> = args
                 .get("wantedFiles")
                 .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_i64()).filter(|&x| x >= 0).map(|x| x as usize).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_i64())
+                        .filter(|&x| x >= 0)
+                        .map(|x| x as usize)
+                        .collect()
+                })
                 .unwrap_or_default();
             Ok(json!({"wanted": torrent::wanted_pieces_for_files(&meta, &wanted_files)}))
         }
@@ -1834,12 +1891,18 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         "log.sanitize" => Ok(json!({
             "result": logging::sanitize_message(&arg_str(args, "raw")?)
         })),
-        "log.truncate" => Ok(json!({
-            "result": logging::truncate_chars(&arg_str(args, "raw")?, arg_i64_default(args, "max", 1200) as usize)
-        })),
-        "log.cleanMessage" => Ok(json!({
-            "result": logging::clean_message(&arg_str(args, "raw")?, arg_i64_default(args, "max", 1200) as usize)
-        })),
+        "log.truncate" => {
+            let max = arg_non_neg_usize(args, "max", Some(1200))?;
+            Ok(json!({
+                "result": logging::truncate_chars(&arg_str(args, "raw")?, max)
+            }))
+        }
+        "log.cleanMessage" => {
+            let max = arg_non_neg_usize(args, "max", Some(1200))?;
+            Ok(json!({
+                "result": logging::clean_message(&arg_str(args, "raw")?, max)
+            }))
+        }
         "log.formatHms" => Ok(json!({
             "result": logging::format_hms(arg_i64(args, "epochMs")?, arg_i64(args, "offsetMs")?)
         })),
@@ -2152,11 +2215,16 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             let root = arg_str(args, "root")?;
             let dir = arg_str(args, "dir")?;
             let query = arg_str(args, "query")?;
-            if !workspace::path_within_root(&root, &dir) {
-                return Err("dir escapes workspace root".to_string());
-            }
+            let root_path = std::fs::canonicalize(&root)
+                .unwrap_or_else(|_| std::path::PathBuf::from(&root));
+            let safe_dir = workspace::ws_resolve_safe_path(&root_path, &dir)
+                .map_err(|_| "dir escapes workspace root".to_string())?;
             Ok(json!({
-                "result": workspace::search_files(&root, &dir, &query)
+                "result": workspace::search_files(
+                    &root_path.to_string_lossy(),
+                    &safe_dir.to_string_lossy(),
+                    &query
+                )
             }))
         }
         "ws.isBinaryBytes" => Ok(json!({
@@ -2370,7 +2438,7 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             "tools": mcp_listener::default_tools()
         })),
         "mcpserver.startListener" => {
-            let preferred = arg_i64_default(args, "preferredPort", 0);
+            let preferred = arg_u16_port(args, "preferredPort", Some(0), true)?;
             let tools = match args.get("tools") {
                 Some(t) if t.is_array() && !t.as_array().map(|a| a.is_empty()).unwrap_or(true) => t.clone(),
                 _ => mcp_listener::default_tools(),
@@ -2382,7 +2450,7 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 version: arg_str(args, "version")?,
                 tools,
             };
-            let port = mcp_listener::start(preferred.max(0) as u16, cfg)?;
+            let port = mcp_listener::start(preferred, cfg)?;
             Ok(json!({"result": port}))
         }
         "mcpserver.stopListener" => {
@@ -2481,10 +2549,11 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             }))
         }
         "repo.normalizeProfile" => {
+            let count = arg_non_neg_usize(args, "count", Some(0))?;
             let n = repo::normalize_profile_decision(
                 &arg_str(args, "id").unwrap_or_default(),
                 &arg_str(args, "name").unwrap_or_default(),
-                arg_i64_default(args, "count", 0) as usize,
+                count,
                 arg_opt_str(args, "contextId").as_deref(),
                 &arg_str(args, "timezone").unwrap_or_default(),
                 &arg_str(args, "locale").unwrap_or_default(),
@@ -2738,15 +2807,18 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 "accept": head.accept
             }))
         }
-        "relay.simpleResponseHead" => Ok(json!({
-            "result": adblock::simple_response_head(
-                arg_i64(args, "status")?,
-                &arg_str(args, "reason")?,
-                &arg_str(args, "contentType")?,
-                arg_i64_default(args, "bodyLength", 0) as usize,
-                arg_bool(args, "close")
-            )
-        })),
+        "relay.simpleResponseHead" => {
+            let body_len = arg_non_neg_usize(args, "bodyLength", Some(0))?;
+            Ok(json!({
+                "result": adblock::simple_response_head(
+                    arg_i64(args, "status")?,
+                    &arg_str(args, "reason")?,
+                    &arg_str(args, "contentType")?,
+                    body_len,
+                    arg_bool(args, "close")
+                )
+            }))
+        }
         "download.sanitizeFilename" => Ok(json!({
             "result": download_planner::sanitize_filename(&arg_str(args, "raw")?)
         })),
@@ -2803,12 +2875,15 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         "torrent.syntheticId" => Ok(json!({
             "result": torrent::synthetic_download_id(&arg_str(args, "infoHashHex")?)
         })),
-        "torrent.effectiveWanted" => Ok(json!({
-            "indices": torrent::effective_wanted_indices(
-                arg_i64_default(args, "fileCount", 0) as usize,
-                &i64_array_arg(args, "wanted")
-            )
-        })),
+        "torrent.effectiveWanted" => {
+            let file_count = arg_non_neg_usize(args, "fileCount", Some(0))?;
+            Ok(json!({
+                "indices": torrent::effective_wanted_indices(
+                    file_count,
+                    &i64_array_arg(args, "wanted")
+                )
+            }))
+        }
         "torrent.totalSelectedBytes" => Ok(json!({
             "result": torrent::total_selected_bytes(
                 &i64_array_arg(args, "lengths"),
@@ -2843,10 +2918,8 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         }
         "torrent.sessionAddPeer" => {
             let session = session_or_err(&arg_str(args, "id")?)?;
-            session.add_peer_endpoint(
-                arg_str(args, "host")?,
-                arg_i64(args, "port")? as u16,
-            );
+            let port = arg_u16_port(args, "port", None, false)?;
+            session.add_peer_endpoint(arg_str(args, "host")?, port);
             Ok(json!({"ok": true}))
         }
         "torrent.sessionSnapshot" => {
@@ -2907,11 +2980,12 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 "HTTPS" => proxy_listener::ProxyKind::Https,
                 _ => proxy_listener::ProxyKind::Direct,
             };
+            let port = arg_u16_port(args, "port", None, true)?;
             let cfg = proxy_listener::ProxyCfg {
                 enabled: arg_bool(args, "enabled"),
                 kind,
                 host: arg_str(args, "host")?,
-                port: arg_i64(args, "port")? as u16,
+                port,
                 username: arg_opt_str(args, "username").unwrap_or_default(),
                 password: arg_opt_str(args, "password").unwrap_or_default(),
             };
@@ -2954,11 +3028,11 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         })),
         "profile.generatorAssembly" => {
             let a = profile::generator_assembly(
-                arg_i64_default(args, "osIndex", 0) as usize,
-                arg_i64_default(args, "gpuIndex", 0) as usize,
-                arg_i64_default(args, "coresIndex", 0) as usize,
-                arg_i64_default(args, "screenIndex", 0) as usize,
-                arg_i64_default(args, "colorIndex", 0) as usize,
+                arg_non_neg_usize(args, "osIndex", Some(0))?,
+                arg_non_neg_usize(args, "gpuIndex", Some(0))?,
+                arg_non_neg_usize(args, "coresIndex", Some(0))?,
+                arg_non_neg_usize(args, "screenIndex", Some(0))?,
+                arg_non_neg_usize(args, "colorIndex", Some(0))?,
                 arg_bool(args, "proxyEnabled"),
                 &arg_str(args, "proxyTimezone").unwrap_or_default(),
                 &arg_str(args, "proxyCountryCode").unwrap_or_default(),
@@ -3013,51 +3087,7 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
 // Companion channel to `dispatch`: bulk bytes travel as a raw JNI byte array
 // instead of base64 inside a JSON string (+33% size, UTF-16 jstring copies).
 // Existing JSON methods remain for control-plane calls; this routes the
-// binary-heavy torrent/peer/proxy/favicon paths. `"bytes"`/`"dataB64"`
-// results are decoded once here so Kotlin receives raw frames.
-
-fn binary_out(method: &str, args: &Value, key: &str) -> Result<Vec<u8>, String> {
-    let v = dispatch(method, args)?;
-    let s = v
-        .get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("missing `{key}` in `{method}` result"))?;
-    b64_decode(s)
-}
-
-fn binary_in(method: &str, args: &Value, arg_key: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
-    let mut a = args.as_object().cloned().unwrap_or_default();
-    a.insert(arg_key.to_string(), json!(b64_encode(payload)));
-    let v = dispatch(method, &Value::Object(a))?;
-    Ok(v.to_string().into_bytes())
-}
-
-fn binary_in_out(
-    method: &str,
-    args: &Value,
-    arg_key: &str,
-    payload: &[u8],
-    out_key: &str,
-) -> Result<Vec<u8>, String> {
-    let mut a = args.as_object().cloned().unwrap_or_default();
-    a.insert(arg_key.to_string(), json!(b64_encode(payload)));
-    binary_out(method, &Value::Object(a), out_key)
-}
-
-/// Rewrites `{from_hex}` (hex string) args into `{to_b64}` (base64) so the
-/// existing JSON dispatch arms can be reused unchanged.
-fn hex_args_to_b64(args: &Value, pairs: &[(&str, &str)]) -> Result<Value, String> {
-    let mut a = args.as_object().cloned().unwrap_or_default();
-    for (hex_key, b64_key) in pairs {
-        let hex = a
-            .remove(*hex_key)
-            .and_then(|v| v.as_str().map(str::to_string))
-            .ok_or_else(|| format!("missing `{hex_key}`"))?;
-        let bytes = hex_decode(&hex).ok_or_else(|| format!("bad hex in `{hex_key}`"))?;
-        a.insert(b64_key.to_string(), json!(b64_encode(&bytes)));
-    }
-    Ok(Value::Object(a))
-}
+// binary-heavy torrent/peer/proxy/favicon paths.
 
 pub fn dispatch_binary(method: &str, args: &Value, payload: &[u8]) -> Result<Vec<u8>, String> {
     match method {
@@ -3280,16 +3310,23 @@ pub fn dispatch_binary(method: &str, args: &Value, payload: &[u8]) -> Result<Vec
                 Some(v)
             };
             if let Some(count) = read_u32_le(payload, &mut pos) {
-                for _ in 0..count.min(64) {
-                    let Some(id_len) = read_u32_le(payload, &mut pos) else { break };
+                if count > 64 {
+                    return Err(format!("too many filter sources: {count} (max 64)"));
+                }
+                for _ in 0..count {
+                    let Some(id_len) = read_u32_le(payload, &mut pos) else {
+                        return Err("truncated filter source id length".to_string());
+                    };
                     if id_len > payload.len().saturating_sub(pos) {
-                        break;
+                        return Err("truncated filter source id".to_string());
                     }
                     let id = String::from_utf8_lossy(&payload[pos..pos + id_len]).into_owned();
                     pos += id_len;
-                    let Some(data_len) = read_u32_le(payload, &mut pos) else { break };
+                    let Some(data_len) = read_u32_le(payload, &mut pos) else {
+                        return Err("truncated filter source data length".to_string());
+                    };
                     if data_len > payload.len().saturating_sub(pos) {
-                        break;
+                        return Err("truncated filter source data".to_string());
                     }
                     let slice = &payload[pos..pos + data_len];
                     pos += data_len;
@@ -3532,6 +3569,21 @@ fn bool_array_arg(args: &Value, key: &str) -> Vec<bool> {
         .and_then(|v| v.as_array())
         .map(|a| a.iter().map(|x| x.as_bool().unwrap_or(false)).collect())
         .unwrap_or_default()
+}
+
+fn validate_metainfo_ranges(meta: &torrent::TorrentMetainfo) -> Result<(), String> {
+    if meta.piece_length <= 0 {
+        return Err("pieceLength must be positive".to_string());
+    }
+    for f in &meta.files {
+        if f.offset < 0 || f.length < 0 {
+            return Err("file offset and length must be non-negative".to_string());
+        }
+        if f.length > 0 && f.offset.checked_add(f.length - 1).is_none() {
+            return Err("file range overflow".to_string());
+        }
+    }
+    Ok(())
 }
 
 fn metainfo_from_json(v: &Value) -> torrent::TorrentMetainfo {
@@ -4438,8 +4490,9 @@ mod jni_bridge {
 
     /// Binary companion entry:
     /// `external fun nativeCallBinary(method: String, argsJson: String, payload: ByteArray?): ByteArray?`
-    /// Returns null on dispatch error. Bulk bytes cross as a raw `byte[]`
-    /// instead of base64 inside the JSON string.
+    /// Returns a tagged envelope: leading `0x01` + raw result bytes on success,
+    /// or leading `0x00` + UTF-8 error message on failure. Bulk bytes cross as
+    /// a raw `byte[]` instead of base64 inside the JSON string.
     #[allow(deprecated)]
     #[no_mangle]
     pub extern "system" fn Java_com_dextop_rust_RustCore_nativeCallBinary(
@@ -4530,6 +4583,51 @@ mod tests {
         }
         assert_eq!(b64_encode(b"foo"), "Zm9v");
         assert_eq!(b64_encode(b"f"), "Zg==");
+        assert!(b64_decode("AB=C").is_err());
+        assert!(b64_decode("====").is_err());
+        assert!(b64_decode("Zg==AAAA").is_err());
+        assert!(b64_decode("AB==").is_err());
+        assert!(b64_decode("AAB=").is_err());
+        assert_eq!(b64_decode("AQ==").unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn dispatch_validation_guards() {
+        assert!(dispatch(
+            "picker.wantedForFiles",
+            &json!({"metainfo": {"pieceLength": 0, "files": [{"offset": 0, "length": 10}]}, "wantedFiles": [0]})
+        )
+        .is_err());
+        assert!(dispatch(
+            "picker.wantedForFiles",
+            &json!({"metainfo": {"pieceLength": 16, "files": [{"offset": -1, "length": 10}]}, "wantedFiles": [0]})
+        )
+        .is_err());
+        assert!(dispatch(
+            "torrent.filePieceRange",
+            &json!({"pieceLength": 16, "offset": i64::MAX, "length": 10})
+        )
+        .is_err());
+        assert!(dispatch(
+            "log.cleanMessage",
+            &json!({"raw": "hello", "max": -1})
+        )
+        .is_err());
+        assert!(dispatch(
+            "log.truncate",
+            &json!({"raw": "hello", "max": -5})
+        )
+        .is_err());
+        assert!(dispatch(
+            "torrent.sessionAddPeer",
+            &json!({"id": "missing", "host": "127.0.0.1", "port": 70000})
+        )
+        .is_err());
+        let created = dispatch("picker.create", &json!({"pieceCount": 2, "wanted": [true, false]})).unwrap();
+        let h = created["handle"].as_i64().unwrap();
+        assert!(dispatch("picker.isWanted", &json!({"handle": h, "piece": -1})).is_err());
+        assert!(dispatch("picker.isComplete", &json!({"handle": h, "piece": -1})).is_err());
+        let _ = dispatch("picker.free", &json!({"handle": h}));
     }
 
     #[test]

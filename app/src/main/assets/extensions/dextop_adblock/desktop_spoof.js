@@ -32,7 +32,7 @@
             ["width", targetW],
             ["availWidth", targetW],
             ["height", targetH],
-            ["availHeight", targetH - 40]
+            ["availHeight", Math.max(0, targetH - 40)]
           ]) {
             try {
               Object.defineProperty(screenProto, prop, {
@@ -49,7 +49,11 @@
         try {
           const raw = ev && ev.detail;
           const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
-          if (parsed && parsed.stealthMode === false) {
+          if (
+            parsed &&
+            parsed.stealthMode === false &&
+            String(parsed.fingerprintingMode || "").toUpperCase() !== "OFF"
+          ) {
             applyFallbackDesktopCompat();
           }
         } catch (e) {}

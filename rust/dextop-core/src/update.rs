@@ -28,10 +28,10 @@ const ALLOWED_UPDATE_HOSTS: &[&str] = &[
 
 pub fn is_trusted_update_url(raw_url: Option<&str>) -> bool {
     let Some(raw_url) = raw_url else { return false };
-    if raw_url.trim().is_empty() {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c <= ' ' || c.is_control()) {
         return false;
     }
-    let trimmed = raw_url.trim();
     let Some((scheme, rest)) = trimmed.split_once("://") else {
         return false;
     };
@@ -42,14 +42,36 @@ pub fn is_trusted_update_url(raw_url: Option<&str>) -> bool {
     if authority.contains('@') {
         return false;
     }
+    let valid_port = |p: &str| {
+        !p.is_empty()
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && p.parse::<u16>().is_ok_and(|n| n > 0)
+    };
     // Strip :port (not for IPv6 literals, which never match allowlist).
     let host = if let Some(stripped) = authority.strip_prefix('[') {
-        match stripped.find(']') {
-            Some(end) => &stripped[..end],
-            None => return false,
+        let Some(end) = stripped.find(']') else {
+            return false;
+        };
+        let after = &stripped[end + 1..];
+        if !after.is_empty() {
+            let Some(p) = after.strip_prefix(':') else {
+                return false;
+            };
+            if !valid_port(p) {
+                return false;
+            }
         }
+        &stripped[..end]
     } else {
-        authority.split(':').next().unwrap_or("")
+        match authority.split_once(':') {
+            Some((h, p)) => {
+                if !valid_port(p) {
+                    return false;
+                }
+                h
+            }
+            None => authority,
+        }
     };
     let host = host.to_lowercase();
     if host.is_empty() {
@@ -100,7 +122,9 @@ pub fn parse_version_json(json_text: &str) -> Option<RemoteVersionInfo> {
 
 pub fn parse_github_release_api_json(json_text: &str) -> Option<RemoteVersionInfo> {
     let obj: Value = serde_json::from_str(json_text).ok()?;
-    if obj.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+    if obj.get("draft").and_then(|v| v.as_bool()).unwrap_or(false)
+        || obj.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false)
+    {
         return None;
     }
     let tag = opt_str(&obj, "tag_name");
@@ -174,8 +198,36 @@ pub fn compare_semver(a: &str, b: &str) -> i64 {
         (None, None) => 0,
         (Some(_), None) => -1,
         (None, Some(_)) => 1,
-        (Some(pa), Some(pb)) => pa.cmp(&pb) as i64,
+        (Some(pa), Some(pb)) => compare_prerelease(&pa, &pb) as i64,
     }
+}
+
+fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let ids_a: Vec<&str> = a.split('.').collect();
+    let ids_b: Vec<&str> = b.split('.').collect();
+    let is_numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    for (ia, ib) in ids_a.iter().zip(ids_b.iter()) {
+        if ia == ib {
+            continue;
+        }
+        let na = is_numeric(ia);
+        let nb = is_numeric(ib);
+        let ord = match (na, nb) {
+            (true, true) => {
+                let sa = ia.trim_start_matches('0');
+                let sb = ib.trim_start_matches('0');
+                sa.len().cmp(&sb.len()).then_with(|| sa.cmp(sb))
+            }
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => ia.cmp(ib),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    ids_a.len().cmp(&ids_b.len())
 }
 
 pub fn pick_newest_remote_version(candidates: &[RemoteVersionInfo]) -> Option<RemoteVersionInfo> {
@@ -410,8 +462,34 @@ mod tests {
         assert!(!is_trusted_update_url(Some("https://evil.github.com/a.apk")));
         assert!(!is_trusted_update_url(Some("https://notgithub.com/a.apk")));
         assert!(!is_trusted_update_url(Some("http://github.com/a.apk")));
+        assert!(!is_trusted_update_url(Some("https://github.com:99999/a.apk")));
+        assert!(!is_trusted_update_url(Some("https://github.com:0/a.apk")));
+        assert!(!is_trusted_update_url(Some("https://github.com:+443/a.apk")));
+        assert!(!is_trusted_update_url(Some("https://github.com:443:80/a.apk")));
+        assert!(!is_trusted_update_url(Some("https://github.com/a\nb.apk")));
+        assert!(!is_trusted_update_url(Some("https://github.com/a b.apk")));
+        assert!(is_trusted_update_url(Some("https://github.com:443/a.apk")));
         assert!(!is_trusted_update_url(None));
         assert!(!is_trusted_update_url(Some("   ")));
+    }
+
+    #[test]
+    fn semver_prerelease_follows_spec_and_skips_github_prerelease() {
+        assert_eq!(compare_semver("1.0.0-alpha.2", "1.0.0-alpha.10"), -1);
+        assert_eq!(compare_semver("1.0.0-alpha.10", "1.0.0-alpha.2"), 1);
+        assert_eq!(compare_semver("1.0.0-1", "1.0.0-alpha"), -1);
+        assert_eq!(compare_semver("1.0.0-alpha", "1.0.0-alpha.1"), -1);
+        assert_eq!(compare_semver("1.0.0-rc.1", "1.0.0"), -1);
+        assert_eq!(compare_semver("1.0.0-alpha.02", "1.0.0-alpha.2"), 0);
+        let pre = r#"{
+              "tag_name": "v2.0.0-beta.1",
+              "draft": false,
+              "prerelease": true,
+              "assets": [
+                {"name": "Dextop-v2.0.0-beta.1.apk", "browser_download_url": "https://github.com/dwicao/dextop/releases/download/v2.0.0-beta.1/Dextop-v2.0.0-beta.1.apk"}
+              ]
+            }"#;
+        assert!(parse_github_release_api_json(pre).is_none());
     }
 
     #[test]

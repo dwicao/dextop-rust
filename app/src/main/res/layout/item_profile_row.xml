@@ -109,12 +109,12 @@
 
         <ImageButton
             android:id="@+id/btnProfileMore"
-            android:layout_width="34dp"
-            android:layout_height="34dp"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
             android:layout_marginStart="4dp"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:contentDescription="@string/profile_menu"
-            android:padding="5dp"
+            android:padding="12dp"
             android:src="@drawable/ic_more_vert" />
     </LinearLayout>
 

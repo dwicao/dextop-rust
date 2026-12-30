@@ -12,7 +12,10 @@
 
 use crate::adblock;
 use crate::profile;
-use crate::http_io::{dial_http_stream, http_request, http_request_on_stream, AnyStream, LineRead, LineReader};
+use crate::http_io::{
+    dial_http_stream, http_request_on_stream, read_chunked_body_strict, AnyStream,
+    ChunkedReadError, LineRead, LineReader,
+};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -24,6 +27,7 @@ const MAX_HEADERS: usize = 64;
 const MAX_BODY_BYTES: usize = 65_536;
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_CONNECTIONS: usize = 32;
+const MAX_CONSECUTIVE_EMPTY_LINES: usize = 16;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const READ_TIMEOUT: Duration = Duration::from_secs(8);
@@ -74,9 +78,7 @@ pub fn start(cfg: RelayCfg) -> u16 {
             .is_some_and(|prev| prev.upstream_url != cfg.upstream_url);
         *g = Some(cfg);
         if changed {
-            if let Ok(mut idle) = IDLE_UPSTREAM.lock() {
-                *idle = None;
-            }
+            *IDLE_UPSTREAM.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
     if !RUNNING.load(Ordering::SeqCst) {
@@ -105,10 +107,11 @@ pub fn start(cfg: RelayCfg) -> u16 {
                 .name("dextop-ohttp-warmup".to_string())
                 .spawn(move || {
                     if let Ok(stream) = dial_http_stream(&url, CONNECT_TIMEOUT, READ_TIMEOUT) {
-                        if let Ok(mut idle) = IDLE_UPSTREAM.lock() {
-                            if RUNNING.load(Ordering::SeqCst) {
-                                *idle = Some((url, stream, Instant::now()));
-                            }
+                        let mut idle = IDLE_UPSTREAM.lock().unwrap_or_else(|e| e.into_inner());
+                        if RUNNING.load(Ordering::SeqCst)
+                            && EPOCH.load(Ordering::SeqCst) == my_epoch
+                        {
+                            *idle = Some((url, stream, Instant::now()));
                         }
                     }
                 });
@@ -125,9 +128,7 @@ pub fn stop() {
         let p = port();
         BOUND_PORT.store(0, Ordering::SeqCst);
         *CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        if let Ok(mut idle) = IDLE_UPSTREAM.lock() {
-            *idle = None;
-        }
+        *IDLE_UPSTREAM.lock().unwrap_or_else(|e| e.into_inner()) = None;
         p
     };
     if wake_port != 0 {
@@ -139,7 +140,7 @@ fn accept_loop(listener: std::net::TcpListener, my_epoch: u64) {
     while RUNNING.load(Ordering::SeqCst) && EPOCH.load(Ordering::SeqCst) == my_epoch {
         match listener.accept() {
             Ok((stream, _)) => {
-                if !RUNNING.load(Ordering::SeqCst) {
+                if !RUNNING.load(Ordering::SeqCst) || EPOCH.load(Ordering::SeqCst) != my_epoch {
                     break;
                 }
                 if ACTIVE.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
@@ -153,7 +154,7 @@ fn accept_loop(listener: std::net::TcpListener, my_epoch: u64) {
                     .name("dextop-ohttp-client".to_string())
                     .spawn(move || {
                         let _guard = guard;
-                        handle_client(stream);
+                        handle_client(stream, my_epoch);
                     });
             }
             Err(_) => {
@@ -182,65 +183,24 @@ fn write_simple(
     let _ = writer.flush();
 }
 
-fn read_exact_relay(reader: &mut LineReader<TcpStream>, len: usize) -> Result<Vec<u8>, ()> {
+fn read_exact_relay(reader: &mut LineReader<TcpStream>, len: usize) -> Result<Vec<u8>, bool> {
     if len > MAX_BODY_BYTES {
-        return Err(());
+        return Err(true);
     }
     let mut buf = vec![0u8; len];
     let mut read = 0;
     while read < len {
         match reader.read(&mut buf[read..]) {
-            Ok(0) => return Err(()),
+            Ok(0) => return Err(false),
             Ok(n) => read += n,
-            Err(_) => return Err(()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(false),
         }
     }
     Ok(buf)
 }
 
-fn read_chunked_relay(reader: &mut LineReader<TcpStream>) -> Result<Vec<u8>, ()> {
-    let mut out: Vec<u8> = Vec::new();
-    loop {
-        let size_line = match reader.read_line() {
-            LineRead::Line(l) => l,
-            _ => return Err(()),
-        };
-        let hex = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_size = i64::from_str_radix(hex, 16).map_err(|_| ())?;
-        if chunk_size == 0 {
-            loop {
-                match reader.read_line() {
-                    LineRead::Line(trailer) => {
-                        if trailer.is_empty() {
-                            break;
-                        }
-                    }
-                    _ => break,
-                }
-            }
-            break;
-        }
-        if chunk_size < 0 || (chunk_size as usize) > MAX_BODY_BYTES.saturating_sub(out.len()) {
-            return Err(());
-        }
-        let mut remaining = chunk_size as usize;
-        let mut scratch = [0u8; 4096];
-        while remaining > 0 {
-            let to_read = remaining.min(scratch.len());
-            let n = reader.read_exact_into(&mut scratch[..to_read]);
-            if n == 0 {
-                return Err(());
-            }
-            out.extend_from_slice(&scratch[..n]);
-            remaining -= n;
-        }
-        // Trailing CRLF line after each chunk.
-        let _ = reader.read_line();
-    }
-    Ok(out)
-}
-
-fn handle_client(stream: TcpStream) {
+fn handle_client(stream: TcpStream, my_epoch: u64) {
     let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
     let _ = stream.set_nodelay(true);
@@ -250,6 +210,7 @@ fn handle_client(stream: TcpStream) {
     };
     let mut reader = LineReader::new(stream, MAX_HEADER_LINE);
     let mut writer = writer_tcp;
+    let mut empty_lines = 0usize;
 
     'conn: loop {
         let request_line = match reader.read_line() {
@@ -257,8 +218,13 @@ fn handle_client(stream: TcpStream) {
             _ => break,
         };
         if request_line.is_empty() {
+            empty_lines += 1;
+            if empty_lines > MAX_CONSECUTIVE_EMPTY_LINES {
+                break;
+            }
             continue;
         }
+        empty_lines = 0;
         let parts: Vec<&str> = request_line.split(' ').collect();
         if parts.len() < 2 {
             write_simple(&mut writer, 400, "Bad Request", "text/plain", &[], true);
@@ -290,14 +256,28 @@ fn handle_client(stream: TcpStream) {
             break;
         }
         let body = if head.is_chunked {
-            match read_chunked_relay(&mut reader) {
+            match read_chunked_body_strict(&mut reader, MAX_BODY_BYTES) {
                 Ok(b) => b,
-                Err(()) => break,
+                Err(ChunkedReadError::TooLarge) => {
+                    write_simple(&mut writer, 413, "Payload Too Large", "text/plain", &[], true);
+                    break;
+                }
+                Err(_) => {
+                    write_simple(&mut writer, 400, "Bad Request", "text/plain", &[], true);
+                    break;
+                }
             }
         } else if head.content_length > 0 {
             match read_exact_relay(&mut reader, head.content_length as usize) {
                 Ok(b) => b,
-                Err(()) => break,
+                Err(true) => {
+                    write_simple(&mut writer, 413, "Payload Too Large", "text/plain", &[], true);
+                    break;
+                }
+                Err(false) => {
+                    write_simple(&mut writer, 400, "Bad Request", "text/plain", &[], true);
+                    break;
+                }
             }
         } else {
             Vec::new()
@@ -308,7 +288,7 @@ fn handle_client(stream: TcpStream) {
             break;
         }
 
-        let cfg = match CONFIG.lock().ok().and_then(|g| g.clone()) {
+        let cfg = match CONFIG.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             Some(c) => c,
             None => break,
         };
@@ -335,7 +315,8 @@ fn handle_client(stream: TcpStream) {
                 ("Accept".to_string(), accept.clone()),
                 ("User-Agent".to_string(), user_agent.clone()),
             ];
-            let reused = IDLE_UPSTREAM.lock().ok().and_then(|mut slot| {
+            let reused = {
+                let mut slot = IDLE_UPSTREAM.lock().unwrap_or_else(|e| e.into_inner());
                 let matches = slot.as_ref().is_some_and(|(u, _, ts)| {
                     u == &cfg.upstream_url && ts.elapsed() < KEEPALIVE_MAX_IDLE
                 });
@@ -345,7 +326,7 @@ fn handle_client(stream: TcpStream) {
                     *slot = None;
                     None
                 }
-            });
+            };
             let mut result = reused.and_then(|stream| {
                 http_request_on_stream(
                     stream,
@@ -369,27 +350,15 @@ fn handle_client(stream: TcpStream) {
                         MAX_RESPONSE_BYTES,
                     )
                     .ok();
-                } else {
-                    result = http_request(
-                        &head.method,
-                        &cfg.upstream_url,
-                        &req_headers,
-                        &body,
-                        CONNECT_TIMEOUT,
-                        READ_TIMEOUT,
-                        false,
-                        MAX_RESPONSE_BYTES,
-                    )
-                    .ok()
-                    .map(|r| (r, None));
                 }
             }
             result.map(|(r, keep)| {
                 if let Some(s) = keep {
-                    if let Ok(mut slot) = IDLE_UPSTREAM.lock() {
-                        if RUNNING.load(Ordering::SeqCst) {
-                            *slot = Some((cfg.upstream_url.clone(), s, Instant::now()));
-                        }
+                    let mut slot = IDLE_UPSTREAM.lock().unwrap_or_else(|e| e.into_inner());
+                    if RUNNING.load(Ordering::SeqCst)
+                        && EPOCH.load(Ordering::SeqCst) == my_epoch
+                    {
+                        *slot = Some((cfg.upstream_url.clone(), s, Instant::now()));
                     }
                 }
                 let ct = r.header("content-type").unwrap_or_else(|| "message/ohttp-res".to_string());
@@ -419,8 +388,11 @@ fn handle_client(stream: TcpStream) {
 mod tests {
     use super::*;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn relay_start_binds_loopback() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = RelayCfg {
             upstream_url: "http://127.0.0.1:9/relay".to_string(),
             firefox_version: "161.0".to_string(),
@@ -429,6 +401,44 @@ mod tests {
         };
         let p = start(cfg);
         assert!(p > 0);
+        stop();
+    }
+
+    #[test]
+    fn relay_rejects_blank_flood_and_bad_chunked_body() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = RelayCfg {
+            upstream_url: "http://127.0.0.1:9/relay".to_string(),
+            firefox_version: "161.0".to_string(),
+            android_version: "16".to_string(),
+            use_upcall: true,
+        };
+        let p = start(cfg);
+        assert!(p > 0);
+
+        // Blank-line flood closes connection cleanly.
+        let mut s = TcpStream::connect(("127.0.0.1", p)).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        s.write_all(&b"\r\n".repeat(MAX_CONSECUTIVE_EMPTY_LINES + 5)).unwrap();
+        let mut buf = [0u8; 64];
+        assert_eq!(s.read(&mut buf).unwrap_or(0), 0);
+
+        // Truncated/malformed chunked body returns HTTP 400.
+        let mut s2 = TcpStream::connect(("127.0.0.1", p)).unwrap();
+        let _ = s2.set_read_timeout(Some(Duration::from_secs(2)));
+        s2.write_all(b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n").unwrap();
+        let mut resp = String::new();
+        let _ = s2.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.1 400 "), "got: {resp}");
+
+        // Oversized chunked body returns HTTP 413.
+        let mut s3 = TcpStream::connect(("127.0.0.1", p)).unwrap();
+        let _ = s3.set_read_timeout(Some(Duration::from_secs(2)));
+        s3.write_all(b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n20000\r\n").unwrap();
+        let mut resp3 = String::new();
+        let _ = s3.read_to_string(&mut resp3);
+        assert!(resp3.starts_with("HTTP/1.1 413 "), "got: {resp3}");
+
         stop();
     }
 }

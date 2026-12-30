@@ -169,22 +169,17 @@ object DesktopFontInstaller {
 
         for (name in assetNames) {
             val target = File(fontsDir, name)
-            // Stat-first skip: when the asset size is known, an identical-size target
-            // needs no read at all (and keeps its mtime so Gecko's FontNameCache stays warm).
-            val expectedSize = assetSizes[name] ?: -1L
-            if (expectedSize >= 0L && target.isFile && target.length() == expectedSize) {
-                continue
-            }
             val bytes = loadAssetBytes?.invoke(name)
                 ?: runCatching { openAsset(name).use { it.readBytes() } }.getOrNull()
                 ?: continue
             if (target.isFile && target.length() == bytes.size.toLong()) {
-                continue
+                val sameContent = runCatching { target.readBytes().contentEquals(bytes) }.getOrDefault(false)
+                if (sameContent) continue
             }
             val tmp = File(fontsDir, "$name.tmp")
             runCatching {
                 tmp.writeBytes(bytes)
-                if (target.exists()) target.delete()
+                // Atomic POSIX overwrite: do not delete target before renameTo.
                 if (!tmp.renameTo(target)) {
                     target.writeBytes(bytes)
                     tmp.delete()

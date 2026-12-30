@@ -98,22 +98,44 @@ fn read_capped(path: &PathBuf, max_bytes: u64) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+struct CappedWriter<W: std::io::Write> {
+    inner: W,
+    written: u64,
+    limit: u64,
+}
+
+impl<W: std::io::Write> std::io::Write for CappedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.saturating_add(buf.len() as u64);
+        if next > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "write exceeds limit",
+            ));
+        }
+        let n = self.inner.write(buf)?;
+        self.written = self.written.saturating_add(n as u64);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 pub fn doc_write(name: &str, value: &Value) -> Result<bool, String> {
     use std::io::Write;
     let path = resolve(name)?;
     let tmp = tmp_path_for(&path);
     let write_res = std::fs::File::create(&tmp).and_then(|file| {
-        let mut writer = BufWriter::new(file);
+        let mut writer = CappedWriter {
+            inner: BufWriter::new(file),
+            written: 0,
+            limit: MAX_DOC_BYTES,
+        };
         serde_json::to_writer(&mut writer, value)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         writer.flush()?;
-        let inner = writer.into_inner().map_err(|e| e.into_error())?;
-        if inner.metadata()?.len() > MAX_DOC_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "document exceeds MAX_DOC_BYTES",
-            ));
-        }
+        let inner = writer.inner.into_inner().map_err(|e| e.into_error())?;
         inner.sync_all()
     });
     if write_res.is_err() {
@@ -134,11 +156,17 @@ pub fn doc_read(name: &str) -> Result<Option<Value>, String> {
 
 pub fn text_write(name: &str, text: &str) -> Result<bool, String> {
     let path = resolve(name)?;
+    if (text.len() as u64) > DEFAULT_MAX_READ_BYTES {
+        return Ok(false);
+    }
     Ok(atomic_write(&path, text.as_bytes()))
 }
 
 pub fn bytes_write(name: &str, bytes: &[u8]) -> Result<bool, String> {
     let path = resolve(name)?;
+    if (bytes.len() as u64) > DEFAULT_MAX_READ_BYTES {
+        return Ok(false);
+    }
     Ok(atomic_write(&path, bytes))
 }
 
@@ -202,19 +230,31 @@ pub fn delete(name: &str) -> Result<bool, String> {
 /// Copies `from_path` into the store under `name` when `name` is absent
 /// (one-time legacy migration). Returns true when the entry now exists.
 pub fn import_file(name: &str, from_path: &str) -> Result<bool, String> {
+    use std::io::{Read, Write};
     let dest = resolve(name)?;
     if dest.exists() {
         return Ok(true);
     }
+    let meta = match std::fs::metadata(from_path) {
+        Ok(m) if m.is_file() && m.len() <= DEFAULT_MAX_READ_BYTES => m,
+        _ => return Ok(false),
+    };
+    let _ = meta;
     let tmp = tmp_path_for(&dest);
-    let ok = std::fs::copy(from_path, &tmp).is_ok()
-        && std::fs::OpenOptions::new()
-            .read(true)
-            .open(&tmp)
-            .and_then(|f| f.sync_all())
-            .is_ok()
-        && std::fs::rename(&tmp, &dest).is_ok();
-    if !ok {
+    let copy_res = std::fs::File::open(from_path).and_then(|src| {
+        let file = std::fs::File::create(&tmp)?;
+        let mut writer = CappedWriter {
+            inner: BufWriter::new(file),
+            written: 0,
+            limit: DEFAULT_MAX_READ_BYTES,
+        };
+        let mut limited = src.take(DEFAULT_MAX_READ_BYTES.saturating_add(1));
+        std::io::copy(&mut limited, &mut writer)?;
+        writer.flush()?;
+        let inner = writer.inner.into_inner().map_err(|e| e.into_error())?;
+        inner.sync_all()
+    });
+    if copy_res.is_err() || std::fs::rename(&tmp, &dest).is_err() {
         let _ = std::fs::remove_file(&tmp);
         return Ok(false);
     }
@@ -235,7 +275,11 @@ mod tests {
 
     #[test]
     fn store_round_trip_and_guards() {
-        let dir = std::env::temp_dir().join(format!("dextop-store-test-{}", std::process::id()));
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "dextop-store-mod-test-{}-{seq}",
+            std::process::id()
+        ));
         let dir_s = dir.to_string_lossy().to_string();
         assert!(init(&dir_s));
         assert!(initialized());
@@ -246,6 +290,19 @@ mod tests {
             Some(json!({"a": 1, "b": "x"}))
         );
         assert_eq!(doc_read("missing.json").unwrap(), None);
+
+        // Pre-write cap aborts immediately before writing full oversize tmp file.
+        {
+            use std::io::Write;
+            let mut sink = CappedWriter {
+                inner: Vec::<u8>::new(),
+                written: 0,
+                limit: 8,
+            };
+            assert!(sink.write_all(b"12345").is_ok());
+            assert!(sink.write_all(b"6789").is_err());
+            assert_eq!(sink.inner.len(), 5);
+        }
 
         assert!(text_write("blob.txt", "hello").unwrap());
         assert_eq!(text_read("blob.txt").unwrap().as_deref(), Some("hello"));

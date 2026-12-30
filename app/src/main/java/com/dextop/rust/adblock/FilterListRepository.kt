@@ -2,6 +2,7 @@ package com.dextop.rust.adblock
 
 import android.content.Context
 import android.content.SharedPreferences
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -10,24 +11,20 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.InetSocketAddress
-import java.net.Proxy
 import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.Locale
 import java.util.zip.GZIPInputStream
 import com.dextop.rust.RustCore
+import com.dextop.rust.crash.CrashLogger
 import com.dextop.rust.data.RustStore
 import com.dextop.rust.profiles.ProxyConfig
 
@@ -86,9 +83,13 @@ class FilterListRepository(
     private val onSnapshotCompiled: (AbpFilterEngine.CompiledFilterSnapshot) -> Unit
 ) {
     private val appContext = context.applicationContext
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        CrashLogger.logNonFatal(appContext, "FilterListRepository", throwable)
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
     private val compileMutex = Mutex()
     private val refreshMutex = Mutex()
+    private val metaLock = Any()
 
     @Volatile
     var currentSnapshot: AbpFilterEngine.CompiledFilterSnapshot = AbpFilterEngine.CompiledFilterSnapshot.empty()
@@ -413,14 +414,18 @@ class FilterListRepository(
             .putStringSet(KEY_CUSTOM_DISABLED, disabled)
             .apply()
         scope.launch {
-            runCatching {
-                RustStore.delete(cacheStoreName(url))
-                legacyCacheFile(url).delete()
+            refreshMutex.withLock {
+                runCatching {
+                    RustStore.delete(cacheStoreName(url))
+                    legacyCacheFile(url).delete()
+                }
+                synchronized(metaLock) {
+                    val meta = readAllMeta()
+                    meta.remove(url)
+                    saveAllMeta(meta)
+                }
+                recompileFromDiskCache()
             }
-            val meta = readAllMeta()
-            meta.remove(url)
-            saveAllMeta(meta)
-            recompileFromDiskCache()
         }
         return true
     }
@@ -633,12 +638,14 @@ class FilterListRepository(
             heldRevision = compiled.revision
             heldNetworkRuleCount = compiled.networkRuleCount
             heldCosmeticRuleCount = compiled.genericCosmeticCount + compiled.specificCosmeticCount
-            _state.value = _state.value.copy(
-                items = items,
-                compiledRevision = compiled.revision,
-                networkRuleCount = compiled.networkRuleCount,
-                cosmeticRuleCount = compiled.genericCosmeticCount + compiled.specificCosmeticCount
-            )
+            _state.update {
+                it.copy(
+                    items = items,
+                    compiledRevision = compiled.revision,
+                    networkRuleCount = compiled.networkRuleCount,
+                    cosmeticRuleCount = compiled.genericCosmeticCount + compiled.specificCosmeticCount
+                )
+            }
             onSnapshotCompiled(compiled)
         }
     }
@@ -696,26 +703,42 @@ class FilterListRepository(
         force: Boolean,
         now: Long
     ) {
-            _state.value = _state.value.copy(isUpdating = true, lastSyncError = null, items = buildItemsSnapshot(meta))
+        _state.update { it.copy(isUpdating = true, lastSyncError = null, items = buildItemsSnapshot(meta)) }
 
-            var anyChanged = false
-            var firstError: String? = null
-            val results = due.map { item ->
-                scope.async {
-                    val prevMeta = meta[item.id]
-                    val outcome = downloadFilterList(
-                        itemId = item.id,
-                        url = item.url,
-                        etag = if (item.downloaded && !force) prevMeta?.etag.orEmpty() else ""
-                    )
-                    item to outcome
-                }
-            }.awaitAll()
+        var anyChanged = false
+        var firstError: String? = null
+        val results = due.map { item ->
+            scope.async {
+                val prevMeta = meta[item.id]
+                val outcome = downloadFilterList(
+                    itemId = item.id,
+                    url = item.url,
+                    etag = if (item.downloaded && !force) prevMeta?.etag.orEmpty() else ""
+                )
+                item to outcome
+            }
+        }.awaitAll()
+
+        val mergedMeta = synchronized(metaLock) {
+            val latestMeta = readAllMeta()
+            val validIds = buildSet {
+                BuiltinFilterList.entries.forEach { add(it.id) }
+                getCustomUrls().forEach { add(it) }
+            }
+            latestMeta.keys.retainAll(validIds)
 
             for ((item, outcome) in results) {
+                if (item.id !in validIds) {
+                    // List was removed while download was in-flight; drop its body and do not resurrect meta.
+                    runCatching {
+                        RustStore.delete(cacheStoreName(item.id))
+                        legacyCacheFile(item.id).delete()
+                    }
+                    continue
+                }
                 when (outcome) {
                     is DownloadOutcome.UpdatedInStore -> {
-                        meta[item.id] = ListCacheMeta(
+                        latestMeta[item.id] = ListCacheMeta(
                             lastUpdatedMs = now,
                             etag = outcome.etag,
                             lastError = null
@@ -723,16 +746,16 @@ class FilterListRepository(
                         anyChanged = true
                     }
                     is DownloadOutcome.NotModified -> {
-                        val prev = meta[item.id]
-                        meta[item.id] = ListCacheMeta(
+                        val prev = latestMeta[item.id]
+                        latestMeta[item.id] = ListCacheMeta(
                             lastUpdatedMs = now,
                             etag = prev?.etag.orEmpty(),
                             lastError = null
                         )
                     }
                     is DownloadOutcome.Failed -> {
-                        val prev = meta[item.id]
-                        meta[item.id] = ListCacheMeta(
+                        val prev = latestMeta[item.id]
+                        latestMeta[item.id] = ListCacheMeta(
                             lastUpdatedMs = prev?.lastUpdatedMs ?: 0L,
                             etag = prev?.etag.orEmpty(),
                             lastError = outcome.reason
@@ -741,18 +764,24 @@ class FilterListRepository(
                     }
                 }
             }
+            saveAllMeta(latestMeta)
+            latestMeta
+        }
 
-            saveAllMeta(meta)
-            if (anyChanged) {
-                recompileFromDiskCache()
-            } else {
-                _state.value = _state.value.copy(items = buildItemsSnapshot(meta))
-            }
-            _state.value = _state.value.copy(
+        if (anyChanged) {
+            runCatching { recompileFromDiskCache() }
+                .onFailure { err ->
+                    CrashLogger.logNonFatal(appContext, "FilterListCompile", err)
+                    if (firstError == null) firstError = err.message ?: "Filter compile failed"
+                }
+        }
+        _state.update {
+            it.copy(
                 isUpdating = false,
                 lastSyncError = firstError,
-                items = buildItemsSnapshot(meta)
+                items = buildItemsSnapshot(mergedMeta)
             )
+        }
     }
 
     private sealed class DownloadOutcome {

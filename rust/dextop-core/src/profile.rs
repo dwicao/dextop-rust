@@ -114,7 +114,7 @@ fn parse_host_port(raw: &str) -> Option<(String, i64)> {
             return None;
         }
         let host = rest[..close].trim().to_string();
-        let port_str = rest[close + 1..].strip_prefix(':').unwrap_or(&rest[close + 1..]);
+        let port_str = rest[close + 1..].strip_prefix(':')?;
         let port = parse_port(port_str)?;
         return Some((host, port));
     }
@@ -200,22 +200,23 @@ pub fn parse_proxy(raw_input: &str, default_type: &str) -> Option<ParsedProxy> {
 
     // Case 1: user:pass@host:port
     if let Some(at) = remainder.rfind('@') {
-        if at > 0 {
-            let creds = &remainder[..at];
-            let host_port = &remainder[at + 1..];
-            let (host, port) = parse_host_port(host_port)?;
-            let (user_raw, pass_raw) = match creds.find(':') {
-                Some(c) => (&creds[..c], &creds[c + 1..]),
-                None => (creds, ""),
-            };
-            return Some(ParsedProxy {
-                type_name: parsed_type,
-                host,
-                port,
-                username: decode_uri_component(user_raw),
-                password: decode_uri_component(pass_raw),
-            });
+        if at == 0 {
+            return None;
         }
+        let creds = &remainder[..at];
+        let host_port = &remainder[at + 1..];
+        let (host, port) = parse_host_port(host_port)?;
+        let (user_raw, pass_raw) = match creds.find(':') {
+            Some(c) => (&creds[..c], &creds[c + 1..]),
+            None => (creds, ""),
+        };
+        return Some(ParsedProxy {
+            type_name: parsed_type,
+            host,
+            port,
+            username: decode_uri_component(user_raw),
+            password: decode_uri_component(pass_raw),
+        });
     }
 
     // Case 2: [ipv6]:port[:user[:pass]]
@@ -670,15 +671,22 @@ pub fn socks5_connect_request(target_host: &str, target_port: i64) -> Option<Vec
 }
 
 pub fn socks4a_request(target_host: &str, target_port: i64, username: &str) -> Vec<u8> {
-    let user: Vec<u8> = username.bytes().filter(|&b| b != 0).collect();
-    let host: Vec<u8> = ascii_bytes(target_host).into_iter().filter(|&b| b != 0).collect();
+    if target_host.is_empty()
+        || target_host.contains('\0')
+        || username.contains('\0')
+        || !(1..=65535).contains(&target_port)
+    {
+        return Vec::new();
+    }
+    let user: &[u8] = username.as_bytes();
+    let host: Vec<u8> = ascii_bytes(target_host);
     let mut out = Vec::with_capacity(10 + user.len() + host.len());
     out.push(0x04);
     out.push(0x01);
     out.push(((target_port >> 8) & 0xFF) as u8);
     out.push((target_port & 0xFF) as u8);
     out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
-    out.extend_from_slice(&user);
+    out.extend_from_slice(user);
     out.push(0x00);
     out.extend_from_slice(&host);
     out.push(0x00);
@@ -858,8 +866,8 @@ pub fn parse_connect_target(raw: &str) -> Option<(String, i64)> {
         return None;
     }
     if clean[..colon].contains(':') {
-        // Unbracketed IPv6 literal with default port 443.
-        return Some((clean.to_string(), 443));
+        // Reject ambiguous unbracketed multi-colon targets (e.g. "a:b:c").
+        return None;
     }
     let host = &clean[..colon];
     let port: i64 = clean[colon + 1..].parse().ok()?;

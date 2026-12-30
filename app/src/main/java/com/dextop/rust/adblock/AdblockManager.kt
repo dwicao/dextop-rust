@@ -23,7 +23,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
@@ -34,11 +36,12 @@ import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoRuntimeSettings
 import org.mozilla.geckoview.WebExtension
-import java.io.File
 import java.util.Locale
 import java.util.Properties
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.atomic.AtomicReference
 
 enum class FingerprintingMode(val label: String) {
     OFF("Off (Identity & Network Only)"),
@@ -321,7 +324,6 @@ class AdblockManager(context: Context) {
         private const val KEY_SPOOF_WEBGL = "fp_spoof_webgl"
         private const val KEY_SPOOF_DEVICE_SPECS = "fp_spoof_device_specs"
         private const val KEY_BLOCK_SENSORS_BATTERY = "fp_block_sensors_battery"
-        private const val STARTUP_PROPS_FILE = "fingerprint_startup.properties"
         private const val KEY_SECURE_DNS_MODE = "secure_dns_mode"
         private const val KEY_SECURE_DNS_PROVIDER = "secure_dns_provider"
         private const val KEY_CUSTOM_DOH_URI = "custom_doh_uri"
@@ -574,12 +576,18 @@ class AdblockManager(context: Context) {
             size > 200
     }
     private val pageStatsLock = Any()
-    private val topDomainCounts = ConcurrentHashMap<String, Int>(_status.value.topBlockedDomains)
+    private val statsLock = Any()
+    private val topDomainCounts = HashMap<String, Int>(_status.value.topBlockedDomains)
     private val hostFaviconHints = android.util.LruCache<String, String>(256)
     private val pendingMcpEvals = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
     private val pendingCookieOps = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
     private val faviconListeners = mutableListOf<java.lang.ref.WeakReference<(String, String) -> Unit>>()
     private val openTabListeners = mutableListOf<java.lang.ref.WeakReference<(String, Boolean) -> Unit>>()
+    private val allowlistChangedListeners = CopyOnWriteArraySet<(host: String) -> Unit>()
+    private val videoDimensionsListeners = CopyOnWriteArraySet<(Int, Int) -> Unit>()
+    private val profileFingerprintMutatedListeners = CopyOnWriteArraySet<(AdblockStatus) -> Unit>()
+    private val extensionReadyCallbacks = CopyOnWriteArraySet<() -> Unit>()
+    private val onExtensionReadyRef = AtomicReference<(() -> Unit)?>(null)
     @Volatile
     private var activePort: WebExtension.Port? = null
 
@@ -587,10 +595,50 @@ class AdblockManager(context: Context) {
     val isExtensionReady: Boolean get() = activePort != null
 
     /** One-shot hook fired on the next extension connect, after the desktop config is pushed. */
-    var onExtensionReady: (() -> Unit)? = null
+    var onExtensionReady: (() -> Unit)?
+        get() = onExtensionReadyRef.get()
+        set(value) {
+            onExtensionReadyRef.set(value)
+        }
+
+    fun addExtensionReadyCallback(callback: () -> Unit) {
+        extensionReadyCallbacks.add(callback)
+    }
+
+    fun removeExtensionReadyCallback(callback: () -> Unit) {
+        extensionReadyCallbacks.remove(callback)
+    }
+
+    private fun drainExtensionReadyCallbacks() {
+        val singleSlot = onExtensionReadyRef.getAndSet(null)
+        val snapshot = extensionReadyCallbacks.toList()
+        if (snapshot.isNotEmpty()) {
+            extensionReadyCallbacks.removeAll(snapshot.toSet())
+        }
+        singleSlot?.let { ready -> runCatching { ready() } }
+        for (cb in snapshot) {
+            runCatching { cb() }
+        }
+    }
 
     /** Fired when a site is added to or removed from the per-profile allowlist. */
+    @Volatile
     var onAllowlistChanged: ((host: String) -> Unit)? = null
+
+    fun addAllowlistChangedListener(listener: (host: String) -> Unit) {
+        allowlistChangedListeners.add(listener)
+    }
+
+    fun removeAllowlistChangedListener(listener: (host: String) -> Unit) {
+        allowlistChangedListeners.remove(listener)
+    }
+
+    private fun notifyAllowlistChanged(host: String) {
+        onAllowlistChanged?.let { runCatching { it(host) } }
+        for (listener in allowlistChangedListeners) {
+            runCatching { listener(host) }
+        }
+    }
 
     private var attachedRuntime: GeckoRuntime? = null
     private var proxyBridge: LocalProxyBridge? = null
@@ -613,6 +661,21 @@ class AdblockManager(context: Context) {
 
     @Volatile
     var onVideoDimensionsChanged: ((Int, Int) -> Unit)? = null
+
+    fun addVideoDimensionsListener(listener: (Int, Int) -> Unit) {
+        videoDimensionsListeners.add(listener)
+    }
+
+    fun removeVideoDimensionsListener(listener: (Int, Int) -> Unit) {
+        videoDimensionsListeners.remove(listener)
+    }
+
+    private fun notifyVideoDimensionsChanged(width: Int, height: Int) {
+        onVideoDimensionsChanged?.let { runCatching { it(width, height) } }
+        for (listener in videoDimensionsListeners) {
+            runCatching { listener(width, height) }
+        }
+    }
 
     fun setPipActive(active: Boolean) {
         postToExtensionPort(JSONObject().put("type", "pipState").put("active", active))
@@ -658,7 +721,13 @@ class AdblockManager(context: Context) {
         }
     }
 
-    suspend fun extractReaderArticle(targetUrl: String?, timeoutMs: Long = 8_000L): JSONObject {
+    suspend fun extractReaderArticle(
+        targetUrl: String?,
+        timeoutMs: Long = 8_000L,
+        tabId: Int? = null,
+        preferActive: Boolean? = null,
+        targetIncognito: Boolean? = null
+    ): JSONObject {
         val code = """
             (function() {
               try {
@@ -711,10 +780,25 @@ class AdblockManager(context: Context) {
               }
             })();
         """.trimIndent()
-        return executeScriptInTab(targetUrl, code, timeoutMs, allowPrivate = true)
+        return executeScriptInTab(
+            targetUrl = targetUrl,
+            code = code,
+            timeoutMs = timeoutMs,
+            allowPrivate = true,
+            tabId = tabId,
+            preferActive = preferActive,
+            targetIncognito = targetIncognito
+        )
     }
 
-    suspend fun setVideoPlaybackSpeed(targetUrl: String?, speed: Double, timeoutMs: Long = 5_000L): JSONObject {
+    suspend fun setVideoPlaybackSpeed(
+        targetUrl: String?,
+        speed: Double,
+        timeoutMs: Long = 5_000L,
+        tabId: Int? = null,
+        preferActive: Boolean? = null,
+        targetIncognito: Boolean? = null
+    ): JSONObject {
         val clamped = speed.coerceIn(0.25, 4.0)
         val code = """
             (function() {
@@ -730,7 +814,15 @@ class AdblockManager(context: Context) {
               return JSON.stringify({ ok: true, count: count, speed: $clamped });
             })();
         """.trimIndent()
-        return executeScriptInTab(targetUrl, code, timeoutMs, allowPrivate = true)
+        return executeScriptInTab(
+            targetUrl = targetUrl,
+            code = code,
+            timeoutMs = timeoutMs,
+            allowPrivate = true,
+            tabId = tabId,
+            preferActive = preferActive,
+            targetIncognito = targetIncognito
+        )
     }
 
     // Cached bridge state: avoids reopening the local proxy / OHTTP relay (socket + threads +
@@ -739,7 +831,23 @@ class AdblockManager(context: Context) {
     private var lastOhttpUpstream: String? = null
     private var lastOhttpLocalUri: String = ""
 
+    @Volatile
     var onProfileFingerprintMutated: ((AdblockStatus) -> Unit)? = null
+
+    fun addProfileFingerprintMutatedListener(listener: (AdblockStatus) -> Unit) {
+        profileFingerprintMutatedListeners.add(listener)
+    }
+
+    fun removeProfileFingerprintMutatedListener(listener: (AdblockStatus) -> Unit) {
+        profileFingerprintMutatedListeners.remove(listener)
+    }
+
+    private fun notifyProfileFingerprintMutated(status: AdblockStatus) {
+        onProfileFingerprintMutated?.let { runCatching { it(status) } }
+        for (listener in profileFingerprintMutatedListeners) {
+            runCatching { listener(status) }
+        }
+    }
 
     fun attachProxyBridge(bridge: LocalProxyBridge) {
         proxyBridge = bridge
@@ -787,37 +895,42 @@ class AdblockManager(context: Context) {
             .putBoolean(KEY_BLOCK_SENSORS_BATTERY, profile.blockSensorsAndBattery)
             .apply()
 
-        _status.value = _status.value.copy(
-            identityPreset = profile.identityPreset,
-            fingerprintingMode = profile.fingerprintingMode,
-            stealthModeEnabled = profile.stealthModeEnabled,
-            deterministicNoiseEnabled = profile.deterministicNoiseEnabled,
-            profileSeed = profile.profileSeed,
-            screenPreset = profile.screenPreset,
-            colorSchemeOverride = profile.colorSchemeOverride,
-            webRtcPolicy = profile.webRtcPolicy,
-            timezoneOverride = profile.timezoneOverride,
-            localeOverride = profile.localeOverride,
-            preventLanguageFingerprinting = profile.preventLanguageFingerprinting,
-            spoofWebGlEnabled = profile.spoofWebGlEnabled,
-            webglRendererOverride = profile.webglRendererOverride,
-            spoofDeviceSpecsEnabled = profile.spoofDeviceSpecsEnabled,
-            hardwareConcurrencyOverride = profile.hardwareConcurrencyOverride,
-            blockSensorsAndBattery = profile.blockSensorsAndBattery,
-            customUserAgent = profile.customUserAgent,
-            geolocation = profile.geolocation,
-            activeProxy = nextProxy,
-            allowlistedHosts = profileAllowlist,
-            ohttpBypassDomains = profileOhttpBypass,
-            customBlockedDomains = profileCustomRules
-        )
+        _status.update { snap ->
+            snap.copy(
+                identityPreset = profile.identityPreset,
+                fingerprintingMode = profile.fingerprintingMode,
+                stealthModeEnabled = profile.stealthModeEnabled,
+                deterministicNoiseEnabled = profile.deterministicNoiseEnabled,
+                profileSeed = profile.profileSeed,
+                screenPreset = profile.screenPreset,
+                colorSchemeOverride = profile.colorSchemeOverride,
+                webRtcPolicy = profile.webRtcPolicy,
+                timezoneOverride = profile.timezoneOverride,
+                localeOverride = profile.localeOverride,
+                preventLanguageFingerprinting = profile.preventLanguageFingerprinting,
+                spoofWebGlEnabled = profile.spoofWebGlEnabled,
+                webglRendererOverride = profile.webglRendererOverride,
+                spoofDeviceSpecsEnabled = profile.spoofDeviceSpecsEnabled,
+                hardwareConcurrencyOverride = profile.hardwareConcurrencyOverride,
+                blockSensorsAndBattery = profile.blockSensorsAndBattery,
+                customUserAgent = profile.customUserAgent,
+                geolocation = profile.geolocation,
+                activeProxy = nextProxy,
+                allowlistedHosts = profileAllowlist,
+                ohttpBypassDomains = profileOhttpBypass,
+                customBlockedDomains = profileCustomRules
+            )
+        }
         AdblockRuleMatcher.syncAllowlistedHosts(profileAllowlist)
         persistStartupEnv(profile.timezoneOverride, profile.localeOverride, profile.screenPreset.name)
         lastSyncedNativePrefSpecs = null
-        lastAppliedProxy = null
+        // Preserve the just-configured proxy so syncNativeFingerprintPrefs doesn't configure it twice.
+        lastAppliedProxy = if (nextProxy.isEnabled) nextProxy else ProxyConfig()
         lastOhttpUpstream = null
         lastOhttpLocalUri = ""
-        accInitialized = false
+        synchronized(statsLock) {
+            accInitialized = false
+        }
         if (runtime != null) {
             applyRuntimePrivacySettings(runtime)
         } else if (!deferNativeSync) {
@@ -826,19 +939,31 @@ class AdblockManager(context: Context) {
         pushConfigToExtension()
     }
 
+    private suspend fun postToExtensionPortSuspend(payload: JSONObject): Boolean =
+        withContext(Dispatchers.Main.immediate) {
+            val port = activePort ?: return@withContext false
+            port.postMessage(payload)
+            true
+        }
+
     suspend fun exportProfileCookiesJson(timeoutMs: Long = 8_000L): JSONObject {
-        val port = activePort ?: return JSONObject()
-            .put("ok", false)
-            .put("error", "WebExtension bridge not connected yet")
+        if (activePort == null) {
+            return JSONObject()
+                .put("ok", false)
+                .put("error", "WebExtension bridge not connected yet")
+        }
         val requestId = UUID.randomUUID().toString()
         val deferred = CompletableDeferred<JSONObject>()
         pendingCookieOps[requestId] = deferred
         return try {
-            port.postMessage(
+            val posted = postToExtensionPortSuspend(
                 JSONObject()
                     .put("type", "exportCookies")
                     .put("requestId", requestId)
             )
+            if (!posted) {
+                return JSONObject().put("ok", false).put("error", "WebExtension bridge not connected yet")
+            }
             withTimeoutOrNull(timeoutMs) { deferred.await() }
                 ?: JSONObject().put("ok", false).put("error", "Cookie export timed out")
         } catch (err: Throwable) {
@@ -849,19 +974,24 @@ class AdblockManager(context: Context) {
     }
 
     suspend fun importProfileCookiesJson(cookiesJson: String, timeoutMs: Long = 10_000L): JSONObject {
-        val port = activePort ?: return JSONObject()
-            .put("ok", false)
-            .put("error", "WebExtension bridge not connected yet")
+        if (activePort == null) {
+            return JSONObject()
+                .put("ok", false)
+                .put("error", "WebExtension bridge not connected yet")
+        }
         val requestId = UUID.randomUUID().toString()
         val deferred = CompletableDeferred<JSONObject>()
         pendingCookieOps[requestId] = deferred
         return try {
-            port.postMessage(
+            val posted = postToExtensionPortSuspend(
                 JSONObject()
                     .put("type", "importCookies")
                     .put("requestId", requestId)
                     .put("cookiesJson", cookiesJson)
             )
+            if (!posted) {
+                return JSONObject().put("ok", false).put("error", "WebExtension bridge not connected yet")
+            }
             withTimeoutOrNull(timeoutMs) { deferred.await() }
                 ?: JSONObject().put("ok", false).put("error", "Cookie import timed out")
         } catch (err: Throwable) {
@@ -915,11 +1045,16 @@ class AdblockManager(context: Context) {
         targetUrl: String?,
         code: String,
         timeoutMs: Long = 10_000L,
-        allowPrivate: Boolean = false
+        allowPrivate: Boolean = false,
+        tabId: Int? = null,
+        preferActive: Boolean? = null,
+        targetIncognito: Boolean? = null
     ): JSONObject {
-        val port = activePort ?: return JSONObject()
-            .put("ok", false)
-            .put("error", "WebExtension bridge not connected yet")
+        if (activePort == null) {
+            return JSONObject()
+                .put("ok", false)
+                .put("error", "WebExtension bridge not connected yet")
+        }
         val requestId = UUID.randomUUID().toString()
         val deferred = CompletableDeferred<JSONObject>()
         pendingMcpEvals[requestId] = deferred
@@ -930,7 +1065,13 @@ class AdblockManager(context: Context) {
                 .put("targetUrl", targetUrl.orEmpty())
                 .put("code", code)
                 .put("allowPrivate", allowPrivate)
-            port.postMessage(payload)
+            if (tabId != null) payload.put("tabId", tabId)
+            if (preferActive != null) payload.put("preferActive", preferActive)
+            if (targetIncognito != null) payload.put("targetIncognito", targetIncognito)
+            val posted = postToExtensionPortSuspend(payload)
+            if (!posted) {
+                return JSONObject().put("ok", false).put("error", "WebExtension bridge not connected yet")
+            }
             withTimeoutOrNull(timeoutMs) { deferred.await() }
                 ?: JSONObject().put("ok", false).put("error", "Script execution timed out")
         } catch (err: Throwable) {
@@ -1284,17 +1425,19 @@ class AdblockManager(context: Context) {
         locale: String,
         screenPresetName: String = _status.value.screenPreset.name
     ) {
-        runCatching {
-            val props = Properties()
-            RustStore.readStartupPropsText(appContext)?.let { text ->
-                runCatching { props.load(java.io.StringReader(text)) }
+        synchronized(RustStore.startupPropsLock) {
+            runCatching {
+                val props = Properties()
+                RustStore.readStartupPropsText(appContext)?.let { text ->
+                    runCatching { props.load(java.io.StringReader(text)) }
+                }
+                props.setProperty("timezoneOverride", timezone)
+                props.setProperty("localeOverride", locale)
+                props.setProperty("screenPreset", screenPresetName)
+                val sw = java.io.StringWriter()
+                props.store(sw, "Dextop startup fingerprint env")
+                RustStore.writeText(RustStore.STARTUP_PROPS_NAME, sw.toString())
             }
-            props.setProperty("timezoneOverride", timezone)
-            props.setProperty("localeOverride", locale)
-            props.setProperty("screenPreset", screenPresetName)
-            val sw = java.io.StringWriter()
-            props.store(sw, "Dextop startup fingerprint env")
-            RustStore.writeText(RustStore.STARTUP_PROPS_NAME, sw.toString())
         }
     }
 
@@ -1443,10 +1586,7 @@ class AdblockManager(context: Context) {
                         })
                         pushConfigToExtension()
                         pushFilterSyncMetaToExtension(filterListRepository.currentSnapshot)
-                        onExtensionReady?.let { ready ->
-                            onExtensionReady = null
-                            runCatching { ready() }
-                        }
+                        drainExtensionReadyCallbacks()
                     }
                 }, NATIVE_APP_ID)
             },
@@ -1664,7 +1804,7 @@ class AdblockManager(context: Context) {
                 val w = json.optInt("width", 0)
                 val h = json.optInt("height", 0)
                 if (w > 0 && h > 0) {
-                    onVideoDimensionsChanged?.invoke(w, h)
+                    notifyVideoDimensionsChanged(w, h)
                 }
             }
             "getSiteCosmetic" -> {
@@ -1714,10 +1854,12 @@ class AdblockManager(context: Context) {
         recordBlockedHit(ev.pageHost, ev.blockedHost, ev.deltaBytes, ev.deltaTimeMs, isTracker = true, isFingerprinting = false)
     }
 
-    // Single-entry memo for resolveBlockedEvent's page-host resolution:
-    // every block on one page load resolves the same page host.
-    private var lastBlockedPageKey: String? = null
-    private var lastBlockedPageHost: String? = null
+    // Single-entry immutable memo for resolveBlockedEvent's page-host resolution:
+    // every block on one page load resolves the same page host without torn key/host reads.
+    private data class BlockedPageMemo(val key: String, val host: String)
+
+    @Volatile
+    private var blockedPageMemo: BlockedPageMemo? = null
 
     private data class BlockedEventResolved(
         val pageHost: String,
@@ -1740,7 +1882,8 @@ class AdblockManager(context: Context) {
         // resolved locally with the same helpers as the fallback below.
         val memoKey = if (pageHostRaw != null) "H:$pageHostRaw" else "U:${pageUrl.orEmpty()}"
         if (RustCore.available) {
-            val memoHost = if (memoKey == lastBlockedPageKey) lastBlockedPageHost else null
+            val memo = blockedPageMemo
+            val memoHost = if (memo != null && memo.key == memoKey) memo.host else null
             if (memoHost != null) {
                 return BlockedEventResolved(
                     pageHost = memoHost,
@@ -1774,8 +1917,7 @@ class AdblockManager(context: Context) {
                     )
                 }.getOrNull()
                 if (parsed != null) {
-                    lastBlockedPageKey = memoKey
-                    lastBlockedPageHost = parsed.pageHost
+                    blockedPageMemo = BlockedPageMemo(memoKey, parsed.pageHost)
                     return parsed
                 }
             }
@@ -1816,71 +1958,100 @@ class AdblockManager(context: Context) {
             )
         }
 
-        if (!isFingerprinting) {
-            topDomainCounts.merge(blockedHost, 1) { old, one -> old + one }
-            if (topDomainCounts.size > MAX_TOP_DOMAINS * 2) {
-                val keepKeys = topDomainCounts.entries
+        val now = System.currentTimeMillis()
+        var shouldPush = false
+        var shouldFlush = false
+        var adsSnapshot = 0L
+        var trackersSnapshot = 0L
+        var fpSnapshot = 0L
+        var lifetimeBytesSnapshot = 0L
+        var lifetimeTimeSnapshot = 0L
+        var totalSessionSnapshot = 0L
+        var sessionBytesSnapshot = 0L
+        var sessionTimeSnapshot = 0L
+        var sortedTop: Map<String, Int> = emptyMap()
+
+        synchronized(statsLock) {
+            if (!isFingerprinting) {
+                topDomainCounts[blockedHost] = (topDomainCounts[blockedHost] ?: 0) + 1
+                if (topDomainCounts.size > MAX_TOP_DOMAINS * 2) {
+                    val keepKeys = topDomainCounts.entries
+                        .sortedByDescending { it.value }
+                        .take(MAX_TOP_DOMAINS)
+                        .map { it.key }
+                        .toSet()
+                    topDomainCounts.keys.retainAll(keepKeys)
+                }
+            }
+
+            // Keep lifetime counters in a mutable accumulator; only push to the StateFlow (which
+            // triggers UI recomposition) at most ~4 times per second to avoid jank on busy pages.
+            if (!accInitialized) {
+                val snap = _status.value
+                totalBlockedSessionAcc = snap.totalBlockedSession
+                sessionBytesSavedAcc = snap.sessionBytesSaved
+                sessionTimeSavedMsAcc = snap.sessionTimeSavedMs
+                lifetimeAdsBlockedAcc = snap.lifetimeAdsBlocked
+                lifetimeTrackersBlockedAcc = snap.lifetimeTrackersBlocked
+                lifetimeFingerprintingBlockedAcc = snap.lifetimeFingerprintingBlocked
+                lifetimeBytesSavedAcc = snap.lifetimeBytesSaved
+                lifetimeTimeSavedMsAcc = snap.lifetimeTimeSavedMs
+                accInitialized = true
+            }
+            lifetimeAdsBlockedAcc += if (!isTracker) 1L else 0L
+            lifetimeTrackersBlockedAcc += if (isTracker) 1L else 0L
+            lifetimeFingerprintingBlockedAcc += if (isFingerprinting) 1L else 0L
+            lifetimeBytesSavedAcc += deltaBytes
+            lifetimeTimeSavedMsAcc += deltaTimeMs
+            totalBlockedSessionAcc += 1L
+            sessionBytesSavedAcc += deltaBytes
+            sessionTimeSavedMsAcc += deltaTimeMs
+
+            if (now - lastStatusPushAt >= 250L) {
+                lastStatusPushAt = now
+                shouldPush = true
+                totalSessionSnapshot = totalBlockedSessionAcc
+                sessionBytesSnapshot = sessionBytesSavedAcc
+                sessionTimeSnapshot = sessionTimeSavedMsAcc
+                adsSnapshot = lifetimeAdsBlockedAcc
+                trackersSnapshot = lifetimeTrackersBlockedAcc
+                fpSnapshot = lifetimeFingerprintingBlockedAcc
+                lifetimeBytesSnapshot = lifetimeBytesSavedAcc
+                lifetimeTimeSnapshot = lifetimeTimeSavedMsAcc
+                sortedTop = topDomainCounts.entries
                     .sortedByDescending { it.value }
                     .take(MAX_TOP_DOMAINS)
-                    .map { it.key }
-                    .toSet()
-                topDomainCounts.keys.retainAll(keepKeys)
+                    .associate { it.key to it.value }
+                if (now - lastStatsFlushAt > 1500L) {
+                    lastStatsFlushAt = now
+                    shouldFlush = true
+                }
             }
         }
 
-        // Keep lifetime counters in a mutable accumulator; only push to the StateFlow (which
-        // triggers UI recomposition) at most ~4 times per second to avoid jank on busy pages.
-        if (!accInitialized) {
-            val snap = _status.value
-            totalBlockedSessionAcc = snap.totalBlockedSession
-            sessionBytesSavedAcc = snap.sessionBytesSaved
-            sessionTimeSavedMsAcc = snap.sessionTimeSavedMs
-            lifetimeAdsBlockedAcc = snap.lifetimeAdsBlocked
-            lifetimeTrackersBlockedAcc = snap.lifetimeTrackersBlocked
-            lifetimeFingerprintingBlockedAcc = snap.lifetimeFingerprintingBlocked
-            lifetimeBytesSavedAcc = snap.lifetimeBytesSaved
-            lifetimeTimeSavedMsAcc = snap.lifetimeTimeSavedMs
-            accInitialized = true
-        }
-        lifetimeAdsBlockedAcc += if (!isTracker) 1L else 0L
-        lifetimeTrackersBlockedAcc += if (isTracker) 1L else 0L
-        lifetimeFingerprintingBlockedAcc += if (isFingerprinting) 1L else 0L
-        lifetimeBytesSavedAcc += deltaBytes
-        lifetimeTimeSavedMsAcc += deltaTimeMs
-        totalBlockedSessionAcc += 1L
-        sessionBytesSavedAcc += deltaBytes
-        sessionTimeSavedMsAcc += deltaTimeMs
-
-        val now = System.currentTimeMillis()
-        if (now - lastStatusPushAt >= 250L) {
-            lastStatusPushAt = now
-            val sortedTop = topDomainCounts.entries
-                .sortedByDescending { it.value }
-                .take(MAX_TOP_DOMAINS)
-                .associate { it.key to it.value }
+        if (shouldPush) {
             val pageMapSnapshot = synchronized(pageStatsLock) { HashMap(pageStatsMap) }
             _status.update { snap ->
                 snap.copy(
-                    totalBlockedSession = totalBlockedSessionAcc,
-                    sessionBytesSaved = sessionBytesSavedAcc,
-                    sessionTimeSavedMs = sessionTimeSavedMsAcc,
-                    lifetimeAdsBlocked = lifetimeAdsBlockedAcc,
-                    lifetimeTrackersBlocked = lifetimeTrackersBlockedAcc,
-                    lifetimeFingerprintingBlocked = lifetimeFingerprintingBlockedAcc,
-                    lifetimeBytesSaved = lifetimeBytesSavedAcc,
-                    lifetimeTimeSavedMs = lifetimeTimeSavedMsAcc,
+                    totalBlockedSession = totalSessionSnapshot,
+                    sessionBytesSaved = sessionBytesSnapshot,
+                    sessionTimeSavedMs = sessionTimeSnapshot,
+                    lifetimeAdsBlocked = adsSnapshot,
+                    lifetimeTrackersBlocked = trackersSnapshot,
+                    lifetimeFingerprintingBlocked = fpSnapshot,
+                    lifetimeBytesSaved = lifetimeBytesSnapshot,
+                    lifetimeTimeSavedMs = lifetimeTimeSnapshot,
                     topBlockedDomains = sortedTop,
                     blockedByPageHost = pageMapSnapshot
                 )
             }
-            if (now - lastStatsFlushAt > 1500L) {
-                lastStatsFlushAt = now
+            if (shouldFlush) {
                 persistLifetimeStats(
-                    lifetimeAdsBlockedAcc,
-                    lifetimeTrackersBlockedAcc,
-                    lifetimeFingerprintingBlockedAcc,
-                    lifetimeBytesSavedAcc,
-                    lifetimeTimeSavedMsAcc,
+                    adsSnapshot,
+                    trackersSnapshot,
+                    fpSnapshot,
+                    lifetimeBytesSnapshot,
+                    lifetimeTimeSnapshot,
                     sortedTop
                 )
             }
@@ -1909,8 +2080,21 @@ class AdblockManager(context: Context) {
 
     fun resetPrivacyStats() {
         synchronized(pageStatsLock) { pageStatsMap.clear() }
-        topDomainCounts.clear()
-        accInitialized = false
+        synchronized(statsLock) {
+            topDomainCounts.clear()
+            totalBlockedSessionAcc = 0L
+            sessionBytesSavedAcc = 0L
+            sessionTimeSavedMsAcc = 0L
+            lifetimeAdsBlockedAcc = 0L
+            lifetimeTrackersBlockedAcc = 0L
+            lifetimeFingerprintingBlockedAcc = 0L
+            lifetimeBytesSavedAcc = 0L
+            lifetimeTimeSavedMsAcc = 0L
+            accInitialized = false
+            lastStatusPushAt = 0L
+            lastStatsFlushAt = 0L
+        }
+        blockedPageMemo = null
         prefs.edit()
             .putLong(KEY_LIFETIME_ADS, 0L)
             .putLong(KEY_LIFETIME_TRACKERS, 0L)
@@ -1919,18 +2103,20 @@ class AdblockManager(context: Context) {
             .putLong(KEY_LIFETIME_TIME_MS, 0L)
             .remove(KEY_TOP_BLOCKED_DOMAINS)
             .apply()
-        _status.value = _status.value.copy(
-            totalBlockedSession = 0L,
-            sessionBytesSaved = 0L,
-            sessionTimeSavedMs = 0L,
-            lifetimeAdsBlocked = 0L,
-            lifetimeTrackersBlocked = 0L,
-            lifetimeFingerprintingBlocked = 0L,
-            lifetimeBytesSaved = 0L,
-            lifetimeTimeSavedMs = 0L,
-            topBlockedDomains = emptyMap(),
-            blockedByPageHost = emptyMap()
-        )
+        _status.update { snap ->
+            snap.copy(
+                totalBlockedSession = 0L,
+                sessionBytesSaved = 0L,
+                sessionTimeSavedMs = 0L,
+                lifetimeAdsBlocked = 0L,
+                lifetimeTrackersBlocked = 0L,
+                lifetimeFingerprintingBlocked = 0L,
+                lifetimeBytesSaved = 0L,
+                lifetimeTimeSavedMs = 0L,
+                topBlockedDomains = emptyMap(),
+                blockedByPageHost = emptyMap()
+            )
+        }
     }
 
     fun clearPageStats(url: String?) {
@@ -1954,50 +2140,50 @@ class AdblockManager(context: Context) {
 
     fun setGlobalEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_GLOBAL_ENABLED, enabled).apply()
-        _status.value = _status.value.copy(globalEnabled = enabled)
+        _status.update { it.copy(globalEnabled = enabled) }
         pushConfigToExtension()
     }
 
     fun setCosmeticEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_COSMETIC_ENABLED, enabled).apply()
-        _status.value = _status.value.copy(cosmeticEnabled = enabled)
+        _status.update { it.copy(cosmeticEnabled = enabled) }
         pushConfigToExtension()
     }
 
     fun setIndonesianEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_INDONESIAN_ENABLED, enabled).apply()
-        _status.value = _status.value.copy(indonesianEnabled = enabled)
+        _status.update { it.copy(indonesianEnabled = enabled) }
         filterListRepository.setBuiltinEnabled(BuiltinFilterList.ABPINDO, enabled)
         pushConfigToExtension()
     }
 
     fun setSponsorBlockEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_SPONSORBLOCK_ENABLED, enabled).apply()
-        _status.value = _status.value.copy(sponsorBlockEnabled = enabled)
+        _status.update { it.copy(sponsorBlockEnabled = enabled) }
         pushConfigToExtension()
     }
 
     fun setBlockYoutubeShortsEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_BLOCK_YOUTUBE_SHORTS, enabled).apply()
-        _status.value = _status.value.copy(blockYoutubeShortsEnabled = enabled)
+        _status.update { it.copy(blockYoutubeShortsEnabled = enabled) }
         pushConfigToExtension()
     }
 
     fun setStrictEtpEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_STRICT_ETP, enabled).apply()
-        _status.value = _status.value.copy(strictEtpEnabled = enabled)
+        _status.update { it.copy(strictEtpEnabled = enabled) }
         attachedRuntime?.let { applyRuntimePrivacySettings(it) }
     }
 
     fun setHttpsOnlyMode(mode: HttpsOnlyMode) {
         prefs.edit().putString(KEY_HTTPS_ONLY_MODE, mode.name).apply()
-        _status.value = _status.value.copy(httpsOnlyMode = mode)
+        _status.update { it.copy(httpsOnlyMode = mode) }
         attachedRuntime?.let { applyRuntimePrivacySettings(it) }
     }
 
     fun setPrivateLockEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_PRIVATE_LOCK_ENABLED, enabled).apply()
-        _status.value = _status.value.copy(privateLockEnabled = enabled)
+        _status.update { it.copy(privateLockEnabled = enabled) }
     }
 
     fun setGlobalDarkModePolicy(policy: GlobalDarkModePolicy) {
@@ -2005,7 +2191,7 @@ class AdblockManager(context: Context) {
             .putString(KEY_GLOBAL_DARK_MODE_POLICY, policy.name)
             .putBoolean(KEY_GLOBAL_FORCE_DARK_MODE, policy == GlobalDarkModePolicy.ALWAYS_ON)
             .apply()
-        _status.value = _status.value.copy(globalDarkModePolicy = policy)
+        _status.update { it.copy(globalDarkModePolicy = policy) }
         attachedRuntime?.let { applyRuntimePrivacySettings(it) }
         pushConfigToExtension()
     }
@@ -2017,73 +2203,73 @@ class AdblockManager(context: Context) {
 
     fun setFingerprintingMode(mode: FingerprintingMode) {
         prefs.edit().putString(KEY_FINGERPRINTING_MODE, mode.name).apply()
-        _status.value = _status.value.copy(fingerprintingMode = mode)
-        onProfileFingerprintMutated?.invoke(_status.value)
+        val updated = _status.updateAndGet { it.copy(fingerprintingMode = mode) }
+        notifyProfileFingerprintMutated(updated)
         attachedRuntime?.let { applyRuntimePrivacySettings(it) }
         pushConfigToExtension()
     }
 
     fun setStealthModeEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_STEALTH_MODE, enabled).apply()
-        _status.value = _status.value.copy(stealthModeEnabled = enabled)
-        onProfileFingerprintMutated?.invoke(_status.value)
+        val updated = _status.updateAndGet { it.copy(stealthModeEnabled = enabled) }
+        notifyProfileFingerprintMutated(updated)
         attachedRuntime?.let { applyRuntimePrivacySettings(it) }
         pushConfigToExtension()
     }
 
     fun setPreventLanguageFingerprinting(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_PREVENT_LANG_FP, enabled).apply()
-        _status.value = _status.value.copy(preventLanguageFingerprinting = enabled)
-        onProfileFingerprintMutated?.invoke(_status.value)
+        val updated = _status.updateAndGet { it.copy(preventLanguageFingerprinting = enabled) }
+        notifyProfileFingerprintMutated(updated)
         attachedRuntime?.let { applyRuntimePrivacySettings(it) }
         pushConfigToExtension()
     }
 
     fun setIdentityPreset(preset: IdentityProfilePreset) {
         prefs.edit().putString(KEY_IDENTITY_PRESET, preset.name).apply()
-        _status.value = _status.value.copy(identityPreset = preset, webglRendererOverride = "")
-        onProfileFingerprintMutated?.invoke(_status.value)
+        val updated = _status.updateAndGet { it.copy(identityPreset = preset, webglRendererOverride = "") }
+        notifyProfileFingerprintMutated(updated)
         attachedRuntime?.let { applyRuntimePrivacySettings(it) }
         pushConfigToExtension()
     }
 
     fun setDeterministicNoiseEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_DETERMINISTIC_NOISE, enabled).apply()
-        _status.value = _status.value.copy(deterministicNoiseEnabled = enabled)
-        onProfileFingerprintMutated?.invoke(_status.value)
+        val updated = _status.updateAndGet { it.copy(deterministicNoiseEnabled = enabled) }
+        notifyProfileFingerprintMutated(updated)
         pushConfigToExtension()
     }
 
     fun regenerateProfileSeed(): String {
         val nextSeed = FingerprintProfileEngine.generateProfileSeed()
         prefs.edit().putString(KEY_PROFILE_SEED, nextSeed).apply()
-        _status.value = _status.value.copy(profileSeed = nextSeed)
-        onProfileFingerprintMutated?.invoke(_status.value)
+        val updated = _status.updateAndGet { it.copy(profileSeed = nextSeed) }
+        notifyProfileFingerprintMutated(updated)
         pushConfigToExtension()
         return nextSeed
     }
 
     fun setScreenPreset(preset: ScreenProfilePreset) {
         prefs.edit().putString(KEY_SCREEN_PRESET, preset.name).apply()
-        _status.value = _status.value.copy(screenPreset = preset)
-        persistStartupEnv(_status.value.timezoneOverride, _status.value.localeOverride, preset.name)
-        onProfileFingerprintMutated?.invoke(_status.value)
+        val updated = _status.updateAndGet { it.copy(screenPreset = preset) }
+        persistStartupEnv(updated.timezoneOverride, updated.localeOverride, preset.name)
+        notifyProfileFingerprintMutated(updated)
         attachedRuntime?.let { applyRuntimePrivacySettings(it) }
         pushConfigToExtension()
     }
 
     fun setColorSchemeOverride(override: ColorSchemeOverride) {
         prefs.edit().putString(KEY_COLOR_SCHEME_OVERRIDE, override.name).apply()
-        _status.value = _status.value.copy(colorSchemeOverride = override)
-        onProfileFingerprintMutated?.invoke(_status.value)
+        val updated = _status.updateAndGet { it.copy(colorSchemeOverride = override) }
+        notifyProfileFingerprintMutated(updated)
         attachedRuntime?.let { applyRuntimePrivacySettings(it) }
         pushConfigToExtension()
     }
 
     fun setWebRtcPolicy(policy: WebRtcPolicy) {
         prefs.edit().putString(KEY_WEBRTC_POLICY, policy.name).apply()
-        _status.value = _status.value.copy(webRtcPolicy = policy)
-        onProfileFingerprintMutated?.invoke(_status.value)
+        val updated = _status.updateAndGet { it.copy(webRtcPolicy = policy) }
+        notifyProfileFingerprintMutated(updated)
         syncNativeFingerprintPrefs()
     }
 
@@ -2093,9 +2279,9 @@ class AdblockManager(context: Context) {
             FingerprintProfileEngine.normalizeTimezoneId(trimmed).ifEmpty { return false }
         }
         prefs.edit().putString(KEY_TIMEZONE_OVERRIDE, normalized).apply()
-        _status.value = _status.value.copy(timezoneOverride = normalized)
-        persistStartupEnv(normalized, _status.value.localeOverride)
-        onProfileFingerprintMutated?.invoke(_status.value)
+        val updated = _status.updateAndGet { it.copy(timezoneOverride = normalized) }
+        persistStartupEnv(normalized, updated.localeOverride)
+        notifyProfileFingerprintMutated(updated)
         pushConfigToExtension()
         return true
     }
@@ -2106,9 +2292,9 @@ class AdblockManager(context: Context) {
             FingerprintProfileEngine.normalizeLocaleTag(trimmed).ifEmpty { return false }
         }
         prefs.edit().putString(KEY_LOCALE_OVERRIDE, normalized).apply()
-        _status.value = _status.value.copy(localeOverride = normalized)
-        persistStartupEnv(_status.value.timezoneOverride, normalized)
-        onProfileFingerprintMutated?.invoke(_status.value)
+        val updated = _status.updateAndGet { it.copy(localeOverride = normalized) }
+        persistStartupEnv(updated.timezoneOverride, normalized)
+        notifyProfileFingerprintMutated(updated)
         attachedRuntime?.let { applyRuntimePrivacySettings(it) }
         pushConfigToExtension()
         return true
@@ -2116,24 +2302,24 @@ class AdblockManager(context: Context) {
 
     fun setSpoofWebGlEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_SPOOF_WEBGL, enabled).apply()
-        _status.value = _status.value.copy(spoofWebGlEnabled = enabled)
-        onProfileFingerprintMutated?.invoke(_status.value)
+        val updated = _status.updateAndGet { it.copy(spoofWebGlEnabled = enabled) }
+        notifyProfileFingerprintMutated(updated)
         syncNativeFingerprintPrefs()
         pushConfigToExtension()
     }
 
     fun setSpoofDeviceSpecsEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_SPOOF_DEVICE_SPECS, enabled).apply()
-        _status.value = _status.value.copy(spoofDeviceSpecsEnabled = enabled)
-        onProfileFingerprintMutated?.invoke(_status.value)
+        val updated = _status.updateAndGet { it.copy(spoofDeviceSpecsEnabled = enabled) }
+        notifyProfileFingerprintMutated(updated)
         syncNativeFingerprintPrefs()
         pushConfigToExtension()
     }
 
     fun setBlockSensorsAndBattery(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_BLOCK_SENSORS_BATTERY, enabled).apply()
-        _status.value = _status.value.copy(blockSensorsAndBattery = enabled)
-        onProfileFingerprintMutated?.invoke(_status.value)
+        val updated = _status.updateAndGet { it.copy(blockSensorsAndBattery = enabled) }
+        notifyProfileFingerprintMutated(updated)
         syncNativeFingerprintPrefs()
     }
 
@@ -2151,11 +2337,7 @@ class AdblockManager(context: Context) {
         val cleanRelay = customOhttpRelayUri.trim()
         val cleanConfig = customOhttpConfigUri.trim()
         val cleanTarget = customOhttpTargetUri.trim()
-        val ohttpEndpointChanged =
-            obliviousPreset != _status.value.obliviousDnsPreset ||
-                cleanRelay != _status.value.customOhttpRelayUri ||
-                cleanConfig != _status.value.customOhttpConfigUri ||
-                cleanTarget != _status.value.customOhttpTargetUri
+        var ohttpEndpointChanged = false
         prefs.edit()
             .putString(KEY_SECURE_DNS_MODE, mode.name)
             .putString(KEY_SECURE_DNS_PROVIDER, provider.name)
@@ -2166,16 +2348,23 @@ class AdblockManager(context: Context) {
             .putString(KEY_CUSTOM_OHTTP_CONFIG_URI, cleanConfig)
             .putString(KEY_CUSTOM_OHTTP_TARGET_URI, cleanTarget)
             .apply()
-        _status.value = _status.value.copy(
-            secureDnsMode = mode,
-            secureDnsProvider = provider,
-            customDohUri = cleanCustom,
-            obliviousHttpDnsEnabled = obliviousHttpEnabled,
-            obliviousDnsPreset = obliviousPreset,
-            customOhttpRelayUri = cleanRelay,
-            customOhttpConfigUri = cleanConfig,
-            customOhttpTargetUri = cleanTarget
-        )
+        _status.update { prev ->
+            ohttpEndpointChanged =
+                obliviousPreset != prev.obliviousDnsPreset ||
+                    cleanRelay != prev.customOhttpRelayUri ||
+                    cleanConfig != prev.customOhttpConfigUri ||
+                    cleanTarget != prev.customOhttpTargetUri
+            prev.copy(
+                secureDnsMode = mode,
+                secureDnsProvider = provider,
+                customDohUri = cleanCustom,
+                obliviousHttpDnsEnabled = obliviousHttpEnabled,
+                obliviousDnsPreset = obliviousPreset,
+                customOhttpRelayUri = cleanRelay,
+                customOhttpConfigUri = cleanConfig,
+                customOhttpTargetUri = cleanTarget
+            )
+        }
         // Bypass entries were earned against the previous relay/target; don't carry them over.
         if (ohttpEndpointChanged) clearOhttpBypassDomains()
         attachedRuntime?.let { applyRuntimePrivacySettings(it) }
@@ -2183,31 +2372,45 @@ class AdblockManager(context: Context) {
 
     fun toggleSiteAllowlist(url: String?): Boolean {
         val host = AdblockRuleMatcher.normalizeHost(url) ?: return false
-        val current = _status.value.allowlistedHosts.toMutableSet()
-        val nowProtected = if (current.contains(host)) {
-            current.remove(host)
-            true
-        } else {
-            current.add(host)
-            false
+        var nowProtected = true
+        var updatedSet: Set<String> = emptySet()
+        _status.update { snap ->
+            val current = snap.allowlistedHosts.toMutableSet()
+            nowProtected = if (current.contains(host)) {
+                current.remove(host)
+                true
+            } else {
+                current.add(host)
+                false
+            }
+            updatedSet = current.toSet()
+            snap.copy(allowlistedHosts = updatedSet)
         }
-        prefs.edit().putStringSet(scopedPrefKey(activeProfileId, KEY_ALLOWLIST), current).apply()
-        val updatedSet = current.toSet()
+        prefs.edit().putStringSet(scopedPrefKey(activeProfileId, KEY_ALLOWLIST), updatedSet).apply()
         AdblockRuleMatcher.syncAllowlistedHosts(updatedSet)
-        _status.value = _status.value.copy(allowlistedHosts = updatedSet)
         pushConfigToExtension()
-        onAllowlistChanged?.invoke(host)
+        notifyAllowlistChanged(host)
         return nowProtected
     }
 
     fun addOhttpBypassDomain(url: String?): Boolean {
         val host = AdblockRuleMatcher.normalizeHost(url) ?: return false
-        val current = _status.value.ohttpBypassDomains.toMutableSet()
-        if (current.size >= MAX_OHTTP_BYPASS_DOMAINS && host !in current) return false
-        val added = current.add(host)
+        var added = false
+        var updatedSet: Set<String> = emptySet()
+        _status.update { snap ->
+            val current = snap.ohttpBypassDomains.toMutableSet()
+            if (current.size >= MAX_OHTTP_BYPASS_DOMAINS && host !in current) {
+                snap
+            } else if (current.add(host)) {
+                added = true
+                updatedSet = current.toSet()
+                snap.copy(ohttpBypassDomains = updatedSet)
+            } else {
+                snap
+            }
+        }
         if (added) {
-            prefs.edit().putStringSet(scopedPrefKey(activeProfileId, KEY_OHTTP_BYPASS), current).apply()
-            _status.value = _status.value.copy(ohttpBypassDomains = current.toSet())
+            prefs.edit().putStringSet(scopedPrefKey(activeProfileId, KEY_OHTTP_BYPASS), updatedSet).apply()
             attachedRuntime?.let { applyRuntimePrivacySettings(it) }
         }
         return added
@@ -2215,11 +2418,20 @@ class AdblockManager(context: Context) {
 
     fun removeOhttpBypassDomain(url: String?): Boolean {
         val host = AdblockRuleMatcher.normalizeHost(url) ?: return false
-        val current = _status.value.ohttpBypassDomains.toMutableSet()
-        val removed = current.remove(host)
+        var removed = false
+        var updatedSet: Set<String> = emptySet()
+        _status.update { snap ->
+            val current = snap.ohttpBypassDomains.toMutableSet()
+            if (current.remove(host)) {
+                removed = true
+                updatedSet = current.toSet()
+                snap.copy(ohttpBypassDomains = updatedSet)
+            } else {
+                snap
+            }
+        }
         if (removed) {
-            prefs.edit().putStringSet(scopedPrefKey(activeProfileId, KEY_OHTTP_BYPASS), current).apply()
-            _status.value = _status.value.copy(ohttpBypassDomains = current.toSet())
+            prefs.edit().putStringSet(scopedPrefKey(activeProfileId, KEY_OHTTP_BYPASS), updatedSet).apply()
             attachedRuntime?.let { applyRuntimePrivacySettings(it) }
         }
         return removed
@@ -2227,16 +2439,18 @@ class AdblockManager(context: Context) {
 
     fun clearOhttpBypassDomains() {
         prefs.edit().remove(scopedPrefKey(activeProfileId, KEY_OHTTP_BYPASS)).apply()
-        _status.value = _status.value.copy(ohttpBypassDomains = emptySet())
+        _status.update { it.copy(ohttpBypassDomains = emptySet()) }
     }
 
     fun cycleOhttpProvider(): ObliviousDnsPreset {
-        val current = _status.value.obliviousDnsPreset
         val presets = ObliviousDnsPreset.entries.filter { it != ObliviousDnsPreset.CUSTOM }
-        val nextIndex = (presets.indexOf(current) + 1) % presets.size
-        val next = presets[nextIndex]
+        var next = ObliviousDnsPreset.FASTLY_CLOUDFLARE
+        _status.update { snap ->
+            val nextIndex = (presets.indexOf(snap.obliviousDnsPreset) + 1) % presets.size
+            next = presets[nextIndex]
+            snap.copy(obliviousDnsPreset = next)
+        }
         prefs.edit().putString(KEY_OHTTP_DNS_PRESET, next.name).apply()
-        _status.value = _status.value.copy(obliviousDnsPreset = next)
         clearOhttpBypassDomains()
         attachedRuntime?.let { applyRuntimePrivacySettings(it) }
         pushConfigToExtension()
@@ -2295,11 +2509,11 @@ class AdblockManager(context: Context) {
     fun setBuiltinFilterListEnabled(list: BuiltinFilterList, enabled: Boolean) {
         if (list == BuiltinFilterList.ABPINDO) {
             prefs.edit().putBoolean(KEY_INDONESIAN_ENABLED, enabled).apply()
-            _status.value = _status.value.copy(indonesianEnabled = enabled)
+            _status.update { it.copy(indonesianEnabled = enabled) }
             pushConfigToExtension()
         } else if (list == BuiltinFilterList.YOUTUBE_SHORTS) {
             prefs.edit().putBoolean(KEY_BLOCK_YOUTUBE_SHORTS, enabled).apply()
-            _status.value = _status.value.copy(blockYoutubeShortsEnabled = enabled)
+            _status.update { it.copy(blockYoutubeShortsEnabled = enabled) }
             pushConfigToExtension()
         }
         filterListRepository.setBuiltinEnabled(list, enabled)
@@ -2357,7 +2571,7 @@ class AdblockManager(context: Context) {
     }
 
     private fun pushConfigToExtension() {
-        val port = activePort ?: return
+        if (activePort == null) return
         val snap = _status.value
         val shieldConfig = snap.toShieldConfig(lastDesktopModeForSync)
         val identity = FingerprintProfileEngine.resolveDesktopIdentity(
@@ -2416,6 +2630,6 @@ class AdblockManager(context: Context) {
             put("globalDarkMode", snap.globalDarkModePolicy.name)
             put("systemIsDark", systemIsDark)
         }
-        runCatching { port.postMessage(payload) }
+        postToExtensionPort(payload)
     }
 }

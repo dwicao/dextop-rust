@@ -151,4 +151,38 @@ class AdblockRuleMatcherTest {
         assertTrue(reparsed.getBoolean("ok"))
         assertEquals(".ad{display:none}", reparsed.getString("css"))
     }
+
+    @Test
+    fun isSiteProtected_isThreadSafeUnderConcurrentAllowlistSync() {
+        val allowA = setOf("alpha.example")
+        val allowB = setOf("beta.example")
+        val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+        val threads = (0 until 4).map { idx ->
+            Thread {
+                try {
+                    repeat(100) { iter ->
+                        val active = if ((idx + iter) % 2 == 0) allowA else allowB
+                        AdblockRuleMatcher.syncAllowlistedHosts(active)
+                        val protectedSelf = AdblockRuleMatcher.isSiteProtected(
+                            if (active === allowA) "https://sub.alpha.example/page" else "https://sub.beta.example/page",
+                            globalEnabled = true,
+                            allowlistedHosts = active
+                        )
+                        assertFalse(protectedSelf)
+                        val protectedOther = AdblockRuleMatcher.isSiteProtected(
+                            "https://unlisted.example.org/",
+                            globalEnabled = true,
+                            allowlistedHosts = active
+                        )
+                        assertTrue(protectedOther)
+                    }
+                } catch (t: Throwable) {
+                    errors.add(t)
+                }
+            }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join(5_000L) }
+        assertTrue("Concurrent allowlist sync failed: $errors", errors.isEmpty())
+    }
 }

@@ -74,6 +74,8 @@ class ExtensionManager(context: Context) {
     }
 
     companion object {
+        private const val MAX_XPI_BYTES = 100L * 1024 * 1024
+
         val RECOMMENDED_ADDONS = listOf(
             RecommendedAddon("Dark Reader", "darkreader", "Dark mode for every website"),
             RecommendedAddon("uBlock Origin", "ublock-origin", "Wide-spectrum content blocker"),
@@ -299,7 +301,10 @@ class ExtensionManager(context: Context) {
     }
 
     fun refreshExtensions(onLoaded: (List<WebExtension>) -> Unit = {}) {
-        val controller = runtime?.webExtensionController ?: return
+        val controller = runtime?.webExtensionController ?: run {
+            onLoaded(emptyList())
+            return
+        }
         mainHandler.post {
             controller.list().accept(
                 { list ->
@@ -313,6 +318,7 @@ class ExtensionManager(context: Context) {
                 },
                 { err ->
                     CrashLogger.logNonFatal(appContext, "ExtensionList", err)
+                    onLoaded(_extensions.value)
                 }
             )
         }
@@ -499,9 +505,19 @@ class ExtensionManager(context: Context) {
             unbindSessionDelegates(previousPopupSession)
             runCatching { previousPopupSession.close() }
         }
-        bindSessionDelegates(popupSession)
-        host.openExtensionPopupSession(extension, popupSession, initialUrl)
-        return GeckoResult.fromValue(popupSession)
+        return try {
+            bindSessionDelegates(popupSession)
+            host.openExtensionPopupSession(extension, popupSession, initialUrl)
+            GeckoResult.fromValue(popupSession)
+        } catch (err: Throwable) {
+            unbindSessionDelegates(popupSession)
+            if (activePopupSession === popupSession) {
+                activePopupSession = null
+            }
+            runCatching { popupSession.close() }
+            CrashLogger.logNonFatal(appContext, "ExtensionPopupOpen", err)
+            null
+        }
     }
 
     fun installFromUri(
@@ -558,7 +574,19 @@ class ExtensionManager(context: Context) {
             activeTempXpis.add(tempFile.name)
             try {
                 appContext.contentResolver.openInputStream(contentUri)?.use { input ->
-                    FileOutputStream(tempFile).use { out -> input.copyTo(out) }
+                    FileOutputStream(tempFile).use { out ->
+                        val buffer = ByteArray(64 * 1024)
+                        var total = 0L
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            total += read
+                            if (total > MAX_XPI_BYTES) {
+                                throw IllegalStateException("Extension archive exceeds 100 MiB limit")
+                            }
+                            out.write(buffer, 0, read)
+                        }
+                    }
                 } ?: throw IllegalStateException("Cannot open selected file")
             } catch (t: Throwable) {
                 activeTempXpis.remove(tempFile.name)
@@ -599,7 +627,10 @@ class ExtensionManager(context: Context) {
     }
 
     fun setEnabled(extension: WebExtension, enabled: Boolean, onDone: (Boolean) -> Unit = {}) {
-        val controller = runtime?.webExtensionController ?: return
+        val controller = runtime?.webExtensionController ?: run {
+            onDone(false)
+            return
+        }
         mainHandler.post {
             val op = if (enabled) {
                 controller.enable(extension, WebExtensionController.EnableSource.USER)
@@ -624,7 +655,10 @@ class ExtensionManager(context: Context) {
         allowed: Boolean,
         onDone: (Boolean) -> Unit = {}
     ) {
-        val controller = runtime?.webExtensionController ?: return
+        val controller = runtime?.webExtensionController ?: run {
+            onDone(false)
+            return
+        }
         mainHandler.post {
             controller.setAllowedInPrivateBrowsing(extension, allowed).accept(
                 { updated ->
@@ -640,7 +674,10 @@ class ExtensionManager(context: Context) {
     }
 
     fun uninstall(extension: WebExtension, onDone: (Boolean) -> Unit = {}) {
-        val controller = runtime?.webExtensionController ?: return
+        val controller = runtime?.webExtensionController ?: run {
+            onDone(false)
+            return
+        }
         mainHandler.post {
             controller.uninstall(extension).accept(
                 {

@@ -26,8 +26,8 @@ configure<ApplicationExtension> {
         targetSdk {
             version = release(37)
         }
-        versionCode = 55
-        versionName = "1.24.4"
+        versionCode = 56
+        versionName = "1.24.5"
 
         val geckoVersion = libs.versions.geckoview.get()
         val firefoxVersion = "${geckoVersion.substringBefore('.')}.0"
@@ -129,12 +129,13 @@ val rustHostTargetDir = rootProject.file("build/rust-host")
 val rustAndroidTargetDir = rootProject.file("build/rust-android")
 
 fun findCargoExecutable(): File? {
-    val cargoHome = System.getenv("CARGO_HOME")?.takeIf { it.isNotBlank() }
-        ?: "${System.getProperty("user.home")}/.cargo"
+    val cargoHome = providers.environmentVariable("CARGO_HOME").orNull?.takeIf { it.isNotBlank() }
+        ?: "${providers.systemProperty("user.home").orNull.orEmpty()}/.cargo"
     val direct = File(cargoHome, "bin/cargo")
     if (direct.exists()) return direct
-    val pathEnv = System.getenv("PATH").orEmpty()
+    val pathEnv = providers.environmentVariable("PATH").orNull.orEmpty()
     for (dir in pathEnv.split(File.pathSeparator)) {
+        if (dir.isBlank()) continue
         val candidate = File(dir, "cargo")
         if (candidate.exists()) return candidate
     }
@@ -142,15 +143,18 @@ fun findCargoExecutable(): File? {
 }
 
 fun findNdkDir(): File? {
-    System.getenv("ANDROID_NDK_HOME")?.takeIf { it.isNotBlank() }?.let { return File(it) }
+    providers.environmentVariable("ANDROID_NDK_HOME").orNull?.takeIf { it.isNotBlank() }?.let { return File(it) }
+    val localProps = rootProject.layout.projectDirectory.file("local.properties")
+    val sdkDirFromProps = providers.fileContents(localProps).asText.orNull
+        ?.lineSequence()
+        ?.firstOrNull { it.startsWith("sdk.dir=") }
+        ?.removePrefix("sdk.dir=")
+        ?.trim()
     val roots = listOfNotNull(
-        System.getenv("ANDROID_SDK_ROOT"),
-        System.getenv("ANDROID_HOME"),
-        rootProject.file("local.properties").takeIf { it.exists() }?.let { props ->
-            props.readLines().firstOrNull { it.startsWith("sdk.dir=") }
-                ?.removePrefix("sdk.dir=")?.trim()
-        },
-        "${System.getProperty("user.home")}/android-sdk"
+        providers.environmentVariable("ANDROID_SDK_ROOT").orNull,
+        providers.environmentVariable("ANDROID_HOME").orNull,
+        sdkDirFromProps,
+        "${providers.systemProperty("user.home").orNull.orEmpty()}/android-sdk"
     )
     for (root in roots) {
         val ndkRoot = File(root, "ndk")
@@ -165,6 +169,7 @@ val cargoExecutable = findCargoExecutable()
 val ndkDir = findNdkDir()
 val hasCargo = cargoExecutable != null
 val hasAndroidRustToolchain = hasCargo && ndkDir != null
+val rustAndroidFlags = "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--icf=safe"
 
 val buildRustHostForTests = if (hasCargo) {
     tasks.register<Exec>("buildRustHostForTests") {
@@ -172,7 +177,7 @@ val buildRustHostForTests = if (hasCargo) {
         description = "Builds host libdextop_core.so for JVM unit tests"
         workingDir = rustCoreDir
         environment("CARGO_TARGET_DIR", rustHostTargetDir.absolutePath)
-        commandLine("cargo", "build")
+        commandLine(cargoExecutable!!.absolutePath, "build")
         inputs.dir(rustCoreDir.resolve("src"))
         inputs.file(rustCoreDir.resolve("Cargo.toml"))
         inputs.file(rustCoreDir.resolve("Cargo.lock"))
@@ -208,9 +213,17 @@ val buildRustAndroid = if (hasAndroidRustToolchain) {
         // 16KB ELF PT_LOAD alignment for Android 15/16 mmap + safe ICF.
         environment(
             "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS",
-            "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--icf=safe"
+            rustAndroidFlags
         )
-        commandLine("cargo", "build", "--target", "aarch64-linux-android", "--release")
+        commandLine(
+            cargoExecutable!!.absolutePath,
+            "build",
+            "--target",
+            "aarch64-linux-android",
+            "--release"
+        )
+        inputs.property("ndkHome", ndkDir.absolutePath)
+        inputs.property("rustflags", rustAndroidFlags)
         inputs.dir(rustCoreDir.resolve("src"))
         inputs.file(rustCoreDir.resolve("Cargo.toml"))
         inputs.file(rustCoreDir.resolve("Cargo.lock"))
@@ -226,9 +239,9 @@ val buildRustAndroid = if (hasAndroidRustToolchain) {
 }
 
 val copyRustCoreLib = if (hasAndroidRustToolchain) {
-    tasks.register<Copy>("copyRustCoreLib") {
+    tasks.register<Sync>("copyRustCoreLib") {
         group = "build"
-        description = "Copies libdextop_core.so into src/main/jniLibs/arm64-v8a"
+        description = "Syncs libdextop_core.so into src/main/jniLibs/arm64-v8a"
         dependsOn(buildRustAndroid)
         from(rustAndroidTargetDir.resolve("aarch64-linux-android/release/libdextop_core.so"))
         into(layout.projectDirectory.dir("src/main/jniLibs/arm64-v8a"))
@@ -246,10 +259,8 @@ val copyRustCoreLib = if (hasAndroidRustToolchain) {
 
 // mergeReleaseJniLibFolders (MergeSourceSetFolders) is the task that reads
 // src/main/jniLibs; merge*NativeLibs consume its output. Depend from both.
-tasks.withType<Task>().configureEach {
-    if (name.startsWith("merge") && name.contains("JniLib")) {
-        dependsOn(copyRustCoreLib)
-    }
+tasks.matching { it.name.startsWith("merge") && it.name.contains("JniLib") }.configureEach {
+    dependsOn(copyRustCoreLib)
 }
 
 tasks.withType<Test>().configureEach {

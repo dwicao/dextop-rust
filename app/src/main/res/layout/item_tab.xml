@@ -39,14 +39,33 @@
             android:src="@drawable/ic_pin"
             android:visibility="gone" />
 
-        <ImageView
-            android:id="@+id/ivTabIcon"
+        <FrameLayout
+            android:id="@+id/tabIconContainer"
             android:layout_width="16dp"
             android:layout_height="16dp"
-            android:layout_marginEnd="6dp"
-            android:pointerIcon="hand"
-            android:scaleType="centerCrop"
-            android:src="@drawable/ic_globe" />
+            android:layout_marginEnd="6dp">
+
+            <ImageView
+                android:id="@+id/ivTabIcon"
+                android:layout_width="16dp"
+                android:layout_height="16dp"
+                android:pointerIcon="hand"
+                android:scaleType="centerCrop"
+                android:src="@drawable/ic_globe" />
+
+            <ImageView
+                android:id="@+id/ivTabAudioBadge"
+                android:layout_width="10dp"
+                android:layout_height="10dp"
+                android:layout_gravity="bottom|end"
+                android:background="@drawable/bg_profile_dot"
+                android:backgroundTint="@color/dextop_surface"
+                android:contentDescription="@null"
+                android:importantForAccessibility="no"
+                android:padding="1dp"
+                android:src="@drawable/ic_volume_up"
+                android:visibility="gone" />
+        </FrameLayout>
 
         <TextView
             android:id="@+id/tvTabTitle"

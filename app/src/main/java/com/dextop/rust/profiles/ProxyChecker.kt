@@ -1,18 +1,11 @@
 package com.dextop.rust.profiles
 
+import com.dextop.rust.BuildConfig
 import com.dextop.rust.RustCore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
 import java.io.IOException
-import java.io.InputStream
-import java.util.Locale
-import javax.net.ssl.SNIHostName
-import javax.net.ssl.SSLParameters
-import javax.net.ssl.SSLSocket
-import javax.net.ssl.SSLSocketFactory
 
 data class ProxyCheckResult(
     val ok: Boolean,
@@ -117,7 +110,7 @@ object ProxyChecker {
             .put(
                 "headers",
                 JSONObject()
-                    .put("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:161.0) Gecko/20100101 Firefox/161.0")
+                    .put("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:${BuildConfig.FIREFOX_VERSION}) Gecko/20100101 Firefox/${BuildConfig.FIREFOX_VERSION}")
                     .put("Accept", "application/json")
             )
         if (proxy.isEnabled) {

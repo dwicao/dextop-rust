@@ -215,7 +215,7 @@ pub fn compute_tab_width_dp(strip_width_dp: i64, regular_count: i64) -> i64 {
         return DEFAULT_DP;
     }
     // Account for 4dp horizontal margin per tab.
-    let usable = (strip_width_dp - regular_count * 4).max(0);
+    let usable = strip_width_dp.saturating_sub(regular_count.saturating_mul(4)).max(0);
     let ideal = usable / regular_count;
     ideal.clamp(MIN_DP, MAX_DP)
 }

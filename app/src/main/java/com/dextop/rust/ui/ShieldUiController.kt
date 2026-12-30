@@ -63,7 +63,7 @@ class ShieldUiController(
     private val defaultDesktopModeProvider: () -> Boolean
 ) {
     private val layoutInflater: LayoutInflater
-        get() = activity.layoutInflater
+        get() = LayoutInflater.from(activity.themeContext())
 
     fun showAdShieldDialog() {
         val tab = tabManager.activeTab()
@@ -183,7 +183,7 @@ class ShieldUiController(
         }
 
         val customRuleCount = app.adblockManager.status.value.customBlockedDomains.size
-        val shieldDialog = MaterialAlertDialogBuilder(activity)
+        val shieldDialog = MaterialAlertDialogBuilder(activity.themeContext())
             .setTitle("Dextop AdShield")
             .setView(dialogBinding.root)
             .setNeutralButton("Custom Rules ($customRuleCount)", null)
@@ -216,7 +216,13 @@ class ShieldUiController(
         }
 
         dialogBinding.btnFingerprintSuite.setOnClickListener {
-            showFingerprintSuiteDialog()
+            showFingerprintSuiteDialog(
+                onUpdated = {
+                    reloadNeeded = true
+                    refreshShieldActionLabels()
+                },
+                reloadOnDismiss = false
+            )
         }
 
         dialogBinding.btnViewPrivacyStats.setOnClickListener {
@@ -241,7 +247,7 @@ class ShieldUiController(
             return
         }
         val selected = BooleanArray(domains.size)
-        MaterialAlertDialogBuilder(activity)
+        MaterialAlertDialogBuilder(activity.themeContext())
             .setTitle("Custom Blocked Domains")
             .setMultiChoiceItems(domains.toTypedArray(), selected) { _, which, isChecked ->
                 selected[which] = isChecked
@@ -265,7 +271,7 @@ class ShieldUiController(
     fun showHttpsOnlyModeDialog(onChanged: () -> Unit = {}) {
         val modes = HttpsOnlyMode.entries
         val currentIdx = modes.indexOf(app.adblockManager.status.value.httpsOnlyMode).coerceAtLeast(0)
-        MaterialAlertDialogBuilder(activity)
+        MaterialAlertDialogBuilder(activity.themeContext())
             .setTitle("HTTPS-Only Mode")
             .setSingleChoiceItems(modes.map { it.label }.toTypedArray(), currentIdx) { dlg, which ->
                 app.adblockManager.setHttpsOnlyMode(modes[which])
@@ -309,6 +315,10 @@ class ShieldUiController(
                 override fun onNothingSelected(parent: AdapterView<*>) = Unit
             }
 
+        val themeCtx = activity.themeContext()
+        val builtinSwitches = LinkedHashMap<String, MaterialSwitch>()
+        var lastCustomSignature: List<String>? = null
+
         fun renderFilterLists(flState: FilterListSummaryState) {
             flBinding.tvFilterListsSummary.text = if (flState.isUpdating) {
                 "Updating enabled filter lists..."
@@ -324,68 +334,96 @@ class ShieldUiController(
                 flBinding.tvFilterListsError.visibility = View.GONE
             }
 
-            flBinding.containerBuiltinLists.removeAllViews()
-            flBinding.containerCustomLists.removeAllViews()
-
             val builtins = flState.items.filter { it.isBuiltin }
-            for (item in builtins) {
-                val builtinEnum = BuiltinFilterList.byId(item.id) ?: continue
-                val sizeLabel = if (item.downloaded) {
-                    " · ${AdblockRuleMatcher.formatDataSaved(item.byteSize)}"
-                } else {
-                    " · pending download"
+            val builtinIds = builtins.map { it.id }
+            if (builtinSwitches.keys.toList() != builtinIds) {
+                flBinding.containerBuiltinLists.removeAllViews()
+                builtinSwitches.clear()
+                for (item in builtins) {
+                    val builtinEnum = BuiltinFilterList.byId(item.id) ?: continue
+                    val sizeLabel = if (item.downloaded) {
+                        " · ${AdblockRuleMatcher.formatDataSaved(item.byteSize)}"
+                    } else {
+                        " · pending download"
+                    }
+                    val sw = MaterialSwitch(themeCtx).apply {
+                        text = "${item.label}$sizeLabel\n${item.description}"
+                        isChecked = item.enabled
+                        setOnCheckedChangeListener { _, isChecked ->
+                            app.adblockManager.setBuiltinFilterListEnabled(builtinEnum, isChecked)
+                            changed = true
+                        }
+                    }
+                    builtinSwitches[item.id] = sw
+                    flBinding.containerBuiltinLists.addView(sw)
                 }
-                val sw = MaterialSwitch(activity).apply {
-                    text = "${item.label}$sizeLabel\n${item.description}"
-                    isChecked = item.enabled
-                    setOnCheckedChangeListener { _, isChecked ->
-                        app.adblockManager.setBuiltinFilterListEnabled(builtinEnum, isChecked)
-                        changed = true
+            } else {
+                for (item in builtins) {
+                    val builtinEnum = BuiltinFilterList.byId(item.id) ?: continue
+                    val sw = builtinSwitches[item.id] ?: continue
+                    val sizeLabel = if (item.downloaded) {
+                        " · ${AdblockRuleMatcher.formatDataSaved(item.byteSize)}"
+                    } else {
+                        " · pending download"
+                    }
+                    val desiredText = "${item.label}$sizeLabel\n${item.description}"
+                    if (sw.text?.toString() != desiredText) sw.text = desiredText
+                    if (sw.isChecked != item.enabled) {
+                        sw.setOnCheckedChangeListener(null)
+                        sw.isChecked = item.enabled
+                        sw.setOnCheckedChangeListener { _, isChecked ->
+                            app.adblockManager.setBuiltinFilterListEnabled(builtinEnum, isChecked)
+                            changed = true
+                        }
                     }
                 }
-                flBinding.containerBuiltinLists.addView(sw)
             }
 
             val customs = flState.items.filter { !it.isBuiltin }
-            if (customs.isEmpty()) {
-                val emptyTv = TextView(activity).apply {
-                    text = "No custom filter list URLs added yet."
-                    textSize = 12f
-                    setPadding(0, 6, 0, 6)
-                    setTextColor(ContextCompat.getColor(context, R.color.dextop_text_secondary))
-                }
-                flBinding.containerCustomLists.addView(emptyTv)
-            } else {
-                for (item in customs) {
-                    val row = LinearLayout(activity).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = android.view.Gravity.CENTER_VERTICAL
+            val customSig = customs.map { "${it.url}|${it.label}|${it.enabled}|${it.downloaded}|${it.byteSize}" }
+            if (customSig != lastCustomSignature) {
+                lastCustomSignature = customSig
+                flBinding.containerCustomLists.removeAllViews()
+                if (customs.isEmpty()) {
+                    val emptyTv = TextView(themeCtx).apply {
+                        text = "No custom filter list URLs added yet."
+                        textSize = 12f
+                        setPadding(0, 6, 0, 6)
+                        setTextColor(ContextCompat.getColor(themeCtx, R.color.dextop_text_secondary))
                     }
-                    val sizeLabel = if (item.downloaded) {
-                        " (${AdblockRuleMatcher.formatDataSaved(item.byteSize)})"
-                    } else {
-                        " (pending)"
-                    }
-                    val sw = MaterialSwitch(activity).apply {
-                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                        text = "${item.label}$sizeLabel"
-                        isChecked = item.enabled
-                        setOnCheckedChangeListener { _, isChecked ->
-                            app.adblockManager.setCustomFilterListEnabled(item.url, isChecked)
-                            changed = true
+                    flBinding.containerCustomLists.addView(emptyTv)
+                } else {
+                    for (item in customs) {
+                        val row = LinearLayout(themeCtx).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = android.view.Gravity.CENTER_VERTICAL
                         }
-                    }
-                    val removeBtn = Button(activity, null, android.R.attr.borderlessButtonStyle).apply {
-                        text = "Remove"
-                        textSize = 11.5f
-                        setOnClickListener {
-                            app.adblockManager.removeCustomFilterList(item.url)
-                            changed = true
+                        val sizeLabel = if (item.downloaded) {
+                            " (${AdblockRuleMatcher.formatDataSaved(item.byteSize)})"
+                        } else {
+                            " (pending)"
                         }
+                        val sw = MaterialSwitch(themeCtx).apply {
+                            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                            text = "${item.label}$sizeLabel"
+                            isChecked = item.enabled
+                            setOnCheckedChangeListener { _, isChecked ->
+                                app.adblockManager.setCustomFilterListEnabled(item.url, isChecked)
+                                changed = true
+                            }
+                        }
+                        val removeBtn = Button(themeCtx, null, android.R.attr.borderlessButtonStyle).apply {
+                            text = "Remove"
+                            textSize = 11.5f
+                            setOnClickListener {
+                                app.adblockManager.removeCustomFilterList(item.url)
+                                changed = true
+                            }
+                        }
+                        row.addView(sw)
+                        row.addView(removeBtn)
+                        flBinding.containerCustomLists.addView(row)
                     }
-                    row.addView(sw)
-                    row.addView(removeBtn)
-                    flBinding.containerCustomLists.addView(row)
                 }
             }
         }
@@ -413,7 +451,7 @@ class ShieldUiController(
             }
         }
 
-        MaterialAlertDialogBuilder(activity)
+        val filterListsDialog = MaterialAlertDialogBuilder(activity.themeContext())
             .setTitle("Filter Lists (EasyList / ABP)")
             .setView(flBinding.root)
             .setPositiveButton("Done", null)
@@ -422,11 +460,16 @@ class ShieldUiController(
                 if (changed) onChanged()
             }
             .show()
+        ResponsiveDialog.apply(filterListsDialog)
     }
 
-    fun showFingerprintSuiteDialog() {
+    fun showFingerprintSuiteDialog(
+        onUpdated: () -> Unit = {},
+        reloadOnDismiss: Boolean = true
+    ) {
         val suiteBinding = DialogFingerprintSuiteBinding.inflate(layoutInflater)
         var reloadNeeded = false
+        var anyUpdated = false
 
         fun renderSuite() {
             val s = app.adblockManager.status.value
@@ -496,12 +539,13 @@ class ShieldUiController(
         suiteBinding.btnFpIdentityPreset.setOnClickListener {
             val presets = IdentityProfilePreset.entries
             val current = app.adblockManager.status.value.identityPreset
-            MaterialAlertDialogBuilder(activity)
+            MaterialAlertDialogBuilder(activity.themeContext())
                 .setTitle("Select OS / Browser Identity Profile")
                 .setSingleChoiceItems(presets.map { it.label }.toTypedArray(), presets.indexOf(current).coerceAtLeast(0)) { dlg, which ->
                     app.adblockManager.setIdentityPreset(presets[which])
                     tabManager.refreshDesktopSettingsForAllTabs()
                     reloadNeeded = true
+                    anyUpdated = true
                     renderSuite()
                     dlg.dismiss()
                 }
@@ -512,6 +556,7 @@ class ShieldUiController(
         suiteBinding.btnFpTierMode.setOnClickListener {
             showFingerprintingModeDialog {
                 reloadNeeded = true
+                anyUpdated = true
                 renderSuite()
             }
         }
@@ -519,17 +564,19 @@ class ShieldUiController(
         suiteBinding.switchDeterministicNoise.setOnCheckedChangeListener { _, isChecked ->
             app.adblockManager.setDeterministicNoiseEnabled(isChecked)
             reloadNeeded = true
+            anyUpdated = true
             renderSuite()
         }
 
         suiteBinding.btnRegenerateSeed.setOnClickListener {
-            MaterialAlertDialogBuilder(activity)
+            MaterialAlertDialogBuilder(activity.themeContext())
                 .setTitle("Regenerate profile seed?")
                 .setMessage("This changes the deterministic fingerprint seed for this profile and cannot be undone.")
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Regenerate") { _, _ ->
                     val newSeed = app.adblockManager.regenerateProfileSeed()
                     reloadNeeded = true
+                    anyUpdated = true
                     renderSuite()
                     Toast.makeText(activity, "Generated new profile seed: ${newSeed.take(12)}…", Toast.LENGTH_SHORT).show()
                 }
@@ -539,11 +586,12 @@ class ShieldUiController(
         suiteBinding.btnFpScreenPreset.setOnClickListener {
             val presets = ScreenProfilePreset.entries
             val current = app.adblockManager.status.value.screenPreset
-            MaterialAlertDialogBuilder(activity)
+            MaterialAlertDialogBuilder(activity.themeContext())
                 .setTitle("Screen & Display Model (restart for native dimensions)")
                 .setSingleChoiceItems(presets.map { it.label }.toTypedArray(), presets.indexOf(current).coerceAtLeast(0)) { dlg, which ->
                     app.adblockManager.setScreenPreset(presets[which])
                     reloadNeeded = true
+                    anyUpdated = true
                     renderSuite()
                     Toast.makeText(activity, "Screen profile updated (restart app for native window size)", Toast.LENGTH_SHORT).show()
                     dlg.dismiss()
@@ -555,11 +603,12 @@ class ShieldUiController(
         suiteBinding.btnFpColorScheme.setOnClickListener {
             val schemes = ColorSchemeOverride.entries
             val current = app.adblockManager.status.value.colorSchemeOverride
-            MaterialAlertDialogBuilder(activity)
+            MaterialAlertDialogBuilder(activity.themeContext())
                 .setTitle("Color Scheme Override")
                 .setSingleChoiceItems(schemes.map { it.label }.toTypedArray(), schemes.indexOf(current).coerceAtLeast(0)) { dlg, which ->
                     app.adblockManager.setColorSchemeOverride(schemes[which])
                     reloadNeeded = true
+                    anyUpdated = true
                     renderSuite()
                     dlg.dismiss()
                 }
@@ -571,11 +620,12 @@ class ShieldUiController(
             val locales = FingerprintProfileEngine.COMMON_LOCALES
             val current = app.adblockManager.status.value.localeOverride
             val idx = locales.indexOfFirst { it.first.equals(current, ignoreCase = true) }.coerceAtLeast(0)
-            MaterialAlertDialogBuilder(activity)
+            MaterialAlertDialogBuilder(activity.themeContext())
                 .setTitle("Profile Locale & Accept-Language")
                 .setSingleChoiceItems(locales.map { it.second }.toTypedArray(), idx) { dlg, which ->
                     app.adblockManager.setLocaleOverride(locales[which].first)
                     reloadNeeded = true
+                    anyUpdated = true
                     renderSuite()
                     dlg.dismiss()
                 }
@@ -587,27 +637,29 @@ class ShieldUiController(
             val zones = FingerprintProfileEngine.COMMON_TIMEZONES
             val current = app.adblockManager.status.value.timezoneOverride
             val idx = zones.indexOfFirst { it.first.equals(current, ignoreCase = true) }.coerceAtLeast(0)
-            MaterialAlertDialogBuilder(activity)
+            MaterialAlertDialogBuilder(activity.themeContext())
                 .setTitle("Profile Timezone (applied at engine startup)")
                 .setSingleChoiceItems(zones.map { it.second }.toTypedArray(), idx) { dlg, which ->
                     app.adblockManager.setTimezoneOverride(zones[which].first)
+                    anyUpdated = true
                     renderSuite()
                     Toast.makeText(activity, "Timezone saved — restart Dextop to apply to all Gecko workers", Toast.LENGTH_LONG).show()
                     dlg.dismiss()
                 }
                 .setNeutralButton("Custom IANA") { dlg, _ ->
                     dlg.dismiss()
-                    val input = EditText(activity).apply {
+                    val input = EditText(activity.themeContext()).apply {
                         hint = "e.g. Europe/Paris or Asia/Tokyo"
                         setText(current)
                         setSingleLine(true)
                     }
-                    MaterialAlertDialogBuilder(activity)
+                    MaterialAlertDialogBuilder(activity.themeContext())
                         .setTitle("Custom IANA Timezone")
                         .setView(input)
                         .setPositiveButton("Apply") { _, _ ->
                             val raw = input.text?.toString().orEmpty()
                             if (app.adblockManager.setTimezoneOverride(raw)) {
+                                anyUpdated = true
                                 renderSuite()
                                 Toast.makeText(activity, "Timezone saved — restart Dextop to apply", Toast.LENGTH_LONG).show()
                             } else {
@@ -624,11 +676,12 @@ class ShieldUiController(
         suiteBinding.btnFpWebRtcPolicy.setOnClickListener {
             val policies = WebRtcPolicy.entries
             val current = app.adblockManager.status.value.webRtcPolicy
-            MaterialAlertDialogBuilder(activity)
+            MaterialAlertDialogBuilder(activity.themeContext())
                 .setTitle("WebRTC IP Leak Protection")
                 .setSingleChoiceItems(policies.map { it.label }.toTypedArray(), policies.indexOf(current).coerceAtLeast(0)) { dlg, which ->
                     app.adblockManager.setWebRtcPolicy(policies[which])
                     reloadNeeded = true
+                    anyUpdated = true
                     renderSuite()
                     dlg.dismiss()
                 }
@@ -639,31 +692,38 @@ class ShieldUiController(
         suiteBinding.switchSpoofWebGl.setOnCheckedChangeListener { _, isChecked ->
             app.adblockManager.setSpoofWebGlEnabled(isChecked)
             reloadNeeded = true
+            anyUpdated = true
             renderSuite()
         }
 
         suiteBinding.switchSpoofDeviceSpecs.setOnCheckedChangeListener { _, isChecked ->
             app.adblockManager.setSpoofDeviceSpecsEnabled(isChecked)
             reloadNeeded = true
+            anyUpdated = true
             renderSuite()
         }
 
         suiteBinding.switchBlockSensorsBattery.setOnCheckedChangeListener { _, isChecked ->
             app.adblockManager.setBlockSensorsAndBattery(isChecked)
             reloadNeeded = true
+            anyUpdated = true
             renderSuite()
         }
 
-        MaterialAlertDialogBuilder(activity)
+        val suiteDialog = MaterialAlertDialogBuilder(activity.themeContext())
             .setTitle("13-Vector Fingerprint Suite")
             .setView(suiteBinding.root)
             .setPositiveButton("Done", null)
             .setOnDismissListener {
-                if (reloadNeeded) {
+                if (anyUpdated) {
+                    onUpdated()
+                }
+                if (reloadOnDismiss && reloadNeeded) {
                     tabManager.activeTab()?.session?.reload(GeckoSession.LOAD_FLAGS_BYPASS_CACHE)
                 }
             }
             .show()
+        ResponsiveDialog.apply(suiteDialog)
     }
 
     fun showFingerprintingModeDialog(onSelected: () -> Unit = {}) {
@@ -672,7 +732,7 @@ class ShieldUiController(
         val checkedIdx = modes.indexOf(current).coerceAtLeast(0)
         val labels = modes.map { it.label }.toTypedArray()
 
-        MaterialAlertDialogBuilder(activity)
+        MaterialAlertDialogBuilder(activity.themeContext())
             .setTitle("Block Fingerprinting (Brave-style)")
             .setSingleChoiceItems(labels, checkedIdx) { dialog, which ->
                 val chosen = modes[which]
@@ -745,7 +805,7 @@ class ShieldUiController(
         dnsBinding.switchObliviousHttp.setOnCheckedChangeListener { _, _ -> updateProviderFieldState() }
         dnsBinding.rgOhttpPreset.setOnCheckedChangeListener { _, _ -> updateProviderFieldState() }
 
-        val dnsDialog = MaterialAlertDialogBuilder(activity)
+        val dnsDialog = MaterialAlertDialogBuilder(activity.themeContext())
             .setTitle("Use Secure DNS (DoH / Oblivious HTTP)")
             .setView(dnsBinding.root)
             .setNegativeButton("Cancel", null)
@@ -884,7 +944,7 @@ class ShieldUiController(
             showAdShieldDialog()
         }
         statsBinding.btnStatReset.setOnClickListener {
-            MaterialAlertDialogBuilder(activity)
+            MaterialAlertDialogBuilder(activity.themeContext())
                 .setTitle("Reset Privacy Statistics?")
                 .setMessage("Clear lifetime blocked ads, trackers, data saved, and time saved counters?")
                 .setNegativeButton("Cancel", null)
@@ -895,12 +955,13 @@ class ShieldUiController(
                 .show()
         }
 
-        dialog = MaterialAlertDialogBuilder(activity)
+        dialog = MaterialAlertDialogBuilder(activity.themeContext())
             .setTitle("Privacy & Shield Stats")
             .setView(statsBinding.root)
             .setPositiveButton("Close", null)
             .setOnDismissListener { observerJob.cancel() }
             .show()
+        ResponsiveDialog.apply(dialog)
     }
 
     private fun buildWebDebugReport(): String {
@@ -922,7 +983,7 @@ class ShieldUiController(
             "window=${cfg.screenWidthDp}x${cfg.screenHeightDp}dp density=${cfg.densityDpi}, screen=${s.screenPreset.name}, " +
             "viewport=$viewportLabel(${vpMode ?: -1}), uaMode=${uaMode ?: -1}"
         return WebDebugLogger.buildReport(
-            activeUrl = active?.url,
+            activeUrl = redactPrivateDebugUrl(active?.isPrivate == true, active?.url),
             isDesktopMode = active?.isDesktopMode ?: defaultDesktopModeProvider(),
             envSummary = env
         )
@@ -931,14 +992,19 @@ class ShieldUiController(
     fun showWebDebugDialog() {
         val dbgBinding = DialogWebDebugBinding.inflate(layoutInflater)
         dbgBinding.switchWebDebugCapture.isChecked = WebDebugLogger.isEnabled(activity)
+        val nearBottomPx = (48f * activity.resources.displayMetrics.density).toInt()
 
-        fun renderLog() {
+        fun renderLog(forceScrollToBottom: Boolean = false) {
+            val sv = dbgBinding.svWebDebugLog
+            val child = sv.getChildAt(0)
+            val wasNearBottom = forceScrollToBottom || child == null ||
+                (child.bottom - (sv.scrollY + sv.height)) <= nearBottomPx
             dbgBinding.tvWebDebugLog.text = buildWebDebugReport()
-            dbgBinding.svWebDebugLog.post {
-                dbgBinding.svWebDebugLog.fullScroll(View.FOCUS_DOWN)
+            if (wasNearBottom) {
+                sv.post { sv.fullScroll(View.FOCUS_DOWN) }
             }
         }
-        renderLog()
+        renderLog(forceScrollToBottom = true)
 
         dbgBinding.switchWebDebugCapture.setOnCheckedChangeListener { _, isChecked ->
             app.adblockManager.setWebDebugEnabled(isChecked)
@@ -978,7 +1044,7 @@ class ShieldUiController(
         }
 
         dbgBinding.btnWebDebugClear.setOnClickListener {
-            MaterialAlertDialogBuilder(activity)
+            MaterialAlertDialogBuilder(activity.themeContext())
                 .setTitle("Clear web debug log?")
                 .setMessage("All captured network and console entries will be cleared.")
                 .setNegativeButton("Cancel", null)
@@ -1002,7 +1068,7 @@ class ShieldUiController(
             }
         }
 
-        MaterialAlertDialogBuilder(activity)
+        val dbgDialog = MaterialAlertDialogBuilder(activity.themeContext())
             .setTitle("Web Debug Log")
             .setView(dbgBinding.root)
             .setPositiveButton("Reload Tab") { _, _ ->
@@ -1013,5 +1079,11 @@ class ShieldUiController(
                 collectJob.cancel()
             }
             .show()
+        ResponsiveDialog.apply(dbgDialog)
+    }
+
+    internal companion object {
+        internal fun redactPrivateDebugUrl(isPrivate: Boolean, url: String?): String? =
+            if (isPrivate) null else url
     }
 }

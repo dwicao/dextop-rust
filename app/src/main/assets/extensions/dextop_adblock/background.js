@@ -23,7 +23,7 @@ const state = {
   effectiveLocaleTag: "en-US",
   reducedAcceptLanguage: "en-US,en;q=0.9",
   timezoneOverride: "",
-  engineFirefoxVersion: "161.0",
+  engineFirefoxVersion: "162.0",
   debugLoggingEnabled: false,
   ohttpDnsActive: false,
   perfConfig: {
@@ -353,7 +353,50 @@ function attachDarkModeCssFilter(details, pageHost) {
   } catch (e) {}
 }
 
-async function transformExternalCssUrls(urls) {
+async function readResponseTextWithCap(resp, maxBytes) {
+  if (resp.headers && typeof resp.headers.get === "function") {
+    const contentLength = Number(resp.headers.get("content-length"));
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      try { if (resp.body && typeof resp.body.cancel === "function") await resp.body.cancel(); } catch (e) {}
+      return null;
+    }
+  }
+  if (resp.body && typeof resp.body.getReader === "function") {
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let received = 0;
+    let out = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          received += value.byteLength;
+          if (received > maxBytes) {
+            try { await reader.cancel(); } catch (e) {}
+            return null;
+          }
+          out += decoder.decode(value, { stream: true });
+        }
+      }
+      out += decoder.decode();
+      return out;
+    } catch (e) {
+      try { await reader.cancel(); } catch (_) {}
+      throw e;
+    }
+  }
+  const text = await resp.text();
+  if (!text || text.length > maxBytes) return null;
+  return text;
+}
+
+const EXTERNAL_CSS_FETCH_TIMEOUT_MS = 8000;
+
+async function transformExternalCssUrls(urls, options = {}) {
+  if (options && (options.isPrivate || options.allowlisted)) {
+    return "";
+  }
   if (!Array.isArray(urls) || urls.length === 0 || typeof DextopDarkEngine === "undefined") {
     return "";
   }
@@ -363,19 +406,42 @@ async function transformExternalCssUrls(urls) {
   for (let i = 0; i < Math.min(urls.length, 10); i++) {
     const raw = String(urls[i] || "");
     if (!/^https?:\/\//i.test(raw)) continue;
+    const remaining = maxTotal - totalBytes;
+    if (remaining <= 0) break;
+    let controller = null;
+    let timer = null;
     try {
-      const resp = await fetch(raw, {
+      const fetchOpts = {
         method: "GET",
         cache: "force-cache",
         credentials: "omit"
-      });
+      };
+      if (typeof AbortController === "function") {
+        controller = new AbortController();
+        fetchOpts.signal = controller.signal;
+        timer = setTimeout(() => {
+          try { controller.abort(); } catch (e) {}
+        }, EXTERNAL_CSS_FETCH_TIMEOUT_MS);
+      }
+      const resp = await fetch(raw, fetchOpts);
       if (!resp.ok) continue;
-      const text = await resp.text();
-      if (!text || text.length + totalBytes > maxTotal) continue;
+      const contentType =
+        resp.headers && typeof resp.headers.get === "function"
+          ? String(resp.headers.get("content-type") || "").toLowerCase()
+          : "";
+      if (!contentType.includes("text/css")) {
+        try { if (resp.body && typeof resp.body.cancel === "function") await resp.body.cancel(); } catch (e) {}
+        continue;
+      }
+      const text = await readResponseTextWithCap(resp, remaining);
+      if (!text) continue;
       totalBytes += text.length;
       const scoped = DextopDarkEngine.transformStylesheet(text);
       if (scoped) out.push(scoped);
-    } catch (e) {}
+    } catch (e) {
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
   }
   return out.join("\n");
 }
@@ -417,13 +483,13 @@ function syncDynamicPrivacyScript() {
       const code = DextopPrivacyBuilder.buildDynamicPrivacyCode(buildDynamicShieldSnapshot());
       const excludeMatches = [];
       if (state.allowlistedHosts) {
+        const excludeSet = new Set();
         for (const h of state.allowlistedHosts) {
-          const norm = normalizeHost(h);
-          if (norm) {
-            excludeMatches.push(`*://${norm}/*`);
-            excludeMatches.push(`*://*.${norm}/*`);
+          for (const pat of toDarkHostMatchPatterns(h)) {
+            excludeSet.add(pat);
           }
         }
+        excludeMatches.push(...excludeSet);
       }
       excludeMatches.sort();
       const syncKey = `${code}\n__ex__:${excludeMatches.join(",")}`;
@@ -493,9 +559,9 @@ function buildDesktopUaHeader(rawUaValue) {
   const m = String(rawUaValue || "").match(/Firefox\/(\d+(?:\.\d+)?)/i);
   const detected = m ? m[1] : "";
   const ver =
-    detected && parseFloat(detected) >= 161
+    detected && parseFloat(detected) >= 162
       ? detected
-      : (state.engineFirefoxVersion || "161.0");
+      : (state.engineFirefoxVersion || "162.0");
   return `Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:${ver}) Gecko/20100101 Firefox/${ver}`;
 }
 
@@ -503,7 +569,7 @@ const tabOriginHosts = new Map();
 let nativePort = null;
 
 const MAX_DECISION_CACHE = 1024;
-const MAX_CACHE_URL_LEN = 384;
+const MAX_CACHE_URL_LEN = 1024;
 const decisionCache = new Map();
 const inFlightAbpMatch = new Map();
 let filterRevision = "empty";
@@ -513,6 +579,18 @@ let excludedGenericDomainSet = new Set();
 let sharedGenericCssHandle = null;
 let sharedGenericCssSignature = "";
 let sharedGenericCssActive = false;
+let sharedGenericCssSyncQueue = Promise.resolve();
+
+function hashCacheUrl(url) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < url.length; i++) {
+    const c = url.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+  }
+  return `h:${url.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
+}
 const siteCosmeticCache = new Map();
 const MAX_SITE_COSMETIC_CACHE = 150;
 const pendingSiteCosmeticRequests = new Map();
@@ -634,56 +712,59 @@ function sendNativeJsonWithTimeout(payload, timeoutMs) {
   });
 }
 
-async function syncSharedGenericCssRegistration() {
-  const want =
-    Boolean(state.enabled) &&
-    Boolean(state.cosmeticEnabled) &&
-    filterRevision !== "empty" &&
-    typeof browser !== "undefined" &&
-    browser.contentScripts &&
-    typeof browser.contentScripts.register === "function";
-  const excludes = want ? buildGenericExcludeMatches() : [];
-  const sig = want
-    ? `${filterRevision}|${genericCssValidatedRev}|${excludes.length}|${excludes.join(",")}`
-    : "off";
-  if (sig === sharedGenericCssSignature) return;
-  sharedGenericCssSignature = sig;
-  const prev = sharedGenericCssHandle;
-  sharedGenericCssHandle = null;
-  sharedGenericCssActive = false;
-  if (prev) {
-    try {
-      await prev.unregister();
-    } catch (e) {}
-  }
-  if (!want) return;
-  try {
-    const res = await sendNativeJsonWithTimeout({ type: "getGenericCss" }, 10000);
-    const cssCode = res && typeof res.css === "string" ? res.css : "";
-    if (!cssCode) {
-      sharedGenericCssSignature = "";
-      return;
-    }
-    // Check if revision changed while awaiting native response.
-    if (res && res.revision && String(res.revision) !== filterRevision) {
-      sharedGenericCssSignature = "";
-      return;
-    }
-    const opts = {
-      matches: ["<all_urls>"],
-      css: [{ code: cssCode }],
-      cssOrigin: "user",
-      runAt: "document_start",
-      allFrames: true
-    };
-    if (excludes.length > 0) opts.excludeMatches = excludes;
-    sharedGenericCssHandle = await browser.contentScripts.register(opts);
-    sharedGenericCssActive = true;
-  } catch (e) {
+function syncSharedGenericCssRegistration() {
+  sharedGenericCssSyncQueue = sharedGenericCssSyncQueue.then(async () => {
+    const want =
+      Boolean(state.enabled) &&
+      Boolean(state.cosmeticEnabled) &&
+      filterRevision !== "empty" &&
+      typeof browser !== "undefined" &&
+      browser.contentScripts &&
+      typeof browser.contentScripts.register === "function";
+    const excludes = want ? buildGenericExcludeMatches() : [];
+    const sig = want
+      ? `${filterRevision}|${genericCssValidatedRev}|${excludes.length}|${excludes.join(",")}`
+      : "off";
+    if (sig === sharedGenericCssSignature) return;
+    sharedGenericCssSignature = sig;
+    const prev = sharedGenericCssHandle;
     sharedGenericCssHandle = null;
     sharedGenericCssActive = false;
-    sharedGenericCssSignature = "";
-  }
+    if (prev) {
+      try {
+        await prev.unregister();
+      } catch (e) {}
+    }
+    if (!want) return;
+    try {
+      const res = await sendNativeJsonWithTimeout({ type: "getGenericCss" }, 10000);
+      const cssCode = res && typeof res.css === "string" ? res.css : "";
+      if (!cssCode) {
+        sharedGenericCssSignature = "";
+        return;
+      }
+      // Check if revision changed while awaiting native response.
+      if (res && res.revision && String(res.revision) !== filterRevision) {
+        sharedGenericCssSignature = "";
+        return;
+      }
+      const opts = {
+        matches: ["<all_urls>"],
+        css: [{ code: cssCode }],
+        cssOrigin: "user",
+        runAt: "document_start",
+        allFrames: true
+      };
+      if (excludes.length > 0) opts.excludeMatches = excludes;
+      sharedGenericCssHandle = await browser.contentScripts.register(opts);
+      sharedGenericCssActive = true;
+    } catch (e) {
+      sharedGenericCssHandle = null;
+      sharedGenericCssActive = false;
+      sharedGenericCssSignature = "";
+    }
+  });
+  return sharedGenericCssSyncQueue;
 }
 
 function collectRejectedSelectors(rawSelectorsText) {
@@ -926,9 +1007,14 @@ function isLiveChatPayload(node) {
   return !!(cc && typeof cc === "object" && Object.prototype.hasOwnProperty.call(cc, "liveChatContinuation"));
 }
 
-function pruneYoutubeAdsInObject(node, depth = 0) {
+function pruneYoutubeAdsInObject(node, depth = 0, seen = null) {
   if (!node || typeof node !== "object" || depth > 24) return 0;
   if (depth === 0 && isLiveChatPayload(node)) return 0;
+  const visited = seen || (typeof WeakSet === "function" ? new WeakSet() : null);
+  if (visited) {
+    if (visited.has(node)) return 0;
+    visited.add(node);
+  }
   let removed = 0;
 
   if (Array.isArray(node)) {
@@ -938,8 +1024,11 @@ function pruneYoutubeAdsInObject(node, depth = 0) {
         let isAdItem = false;
         for (const key of YT_AD_KEYS) {
           if (Object.prototype.hasOwnProperty.call(item, key)) {
-            isAdItem = true;
-            break;
+            const v = item[key];
+            if (Array.isArray(v) ? v.length > 0 : Boolean(v)) {
+              isAdItem = true;
+              break;
+            }
           }
         }
         if (isAdItem) {
@@ -947,7 +1036,7 @@ function pruneYoutubeAdsInObject(node, depth = 0) {
           removed++;
           continue;
         }
-        removed += pruneYoutubeAdsInObject(item, depth + 1);
+        removed += pruneYoutubeAdsInObject(item, depth + 1, visited);
       }
     }
     return removed;
@@ -975,7 +1064,7 @@ function pruneYoutubeAdsInObject(node, depth = 0) {
         removed++;
       }
     } else {
-      removed += pruneYoutubeAdsInObject(node[key], depth + 1);
+      removed += pruneYoutubeAdsInObject(node[key], depth + 1, visited);
     }
   }
   return removed;
@@ -1037,6 +1126,7 @@ function attachYoutubeJsonFilter(details) {
         }
         chunks.length = 0;
         try { filter.write(event.data); } catch (e) {}
+        try { filter.disconnect(); } catch (e) {}
         return;
       }
       chunks.push(event.data);
@@ -1185,7 +1275,7 @@ function evaluateRequestBlocking(details, knownReqHost) {
     if (details.type === "main_frame" && details.tabId >= 0) {
       const host = extractHost(url);
       if (host) tabOriginHosts.set(details.tabId, host);
-    } else if (details.type === "stylesheet") {
+    } else if (details.type === "stylesheet" && details.frameId === 0) {
       const tabHost =
         (details.tabId >= 0 ? tabOriginHosts.get(details.tabId) : "") ||
         extractHost(details.documentUrl || details.originUrl || url);
@@ -1248,10 +1338,9 @@ function evaluateRequestBlocking(details, knownReqHost) {
   }
 
   const reqType = details.type || "other";
-  const cacheable = url.length <= MAX_CACHE_URL_LEN;
-  const cacheKey = cacheable
-    ? reqType + "\u0001" + (originHost || "") + "\u0001" + reqHost + "\u0001" + url
-    : "";
+  const cacheable = true;
+  const cacheUrlPart = url.length <= MAX_CACHE_URL_LEN ? url : hashCacheUrl(url);
+  const cacheKey = reqType + "\u0001" + (originHost || "") + "\u0001" + reqHost + "\u0001" + cacheUrlPart;
 
   if (cacheable) {
     const cached = decisionCache.get(cacheKey);
@@ -1412,8 +1501,6 @@ function connectNativeBridge() {
           state.perfConfig = msg.perfConfig;
         }
         receivedNativeConfig = true;
-        persistCachedPrivacyState();
-        syncDynamicPrivacyScript();
         if (Array.isArray(msg.sponsorBlockCategories) && msg.sponsorBlockCategories.length > 0) {
           state.sponsorBlockCategories = msg.sponsorBlockCategories.map((c) => String(c));
         }
@@ -1422,6 +1509,8 @@ function connectNativeBridge() {
             msg.allowlistedHosts.map((h) => String(h).toLowerCase())
           );
         }
+        persistCachedPrivacyState();
+        syncDynamicPrivacyScript();
         syncSharedGenericCssRegistration();
         if (Array.isArray(msg.customBlockedDomains)) {
           state.customBlockedDomains = new Set(
@@ -1621,7 +1710,11 @@ function connectNativeBridge() {
         const requestId = String(msg.requestId);
         const targetUrl = String(msg.targetUrl || "");
         const code = String(msg.code || "null");
-        runMcpExec(targetUrl, code, Boolean(msg.allowPrivate)).then((res) => {
+        const execOpts = {};
+        if (typeof msg.tabId === "number") execOpts.tabId = msg.tabId;
+        if (typeof msg.preferActive === "boolean") execOpts.preferActive = msg.preferActive;
+        if (typeof msg.targetIncognito === "boolean") execOpts.targetIncognito = msg.targetIncognito;
+        runMcpExec(targetUrl, code, Boolean(msg.allowPrivate), execOpts).then((res) => {
           if (nativePort) {
             try {
               nativePort.postMessage(Object.assign({ type: "mcpExecResult", requestId }, res));
@@ -1776,21 +1869,37 @@ async function handleImportCookies(rawJson) {
   }
 }
 
-async function runMcpExec(targetUrl, code, allowPrivate = false) {
+async function runMcpExec(targetUrl, code, allowPrivate = false, options = {}) {
   try {
+    const opts = options && typeof options === "object" ? options : {};
     const tabs = await browser.tabs.query({});
-    const candidateTabs = allowPrivate ? tabs : tabs.filter((t) => !t.incognito);
+    let candidateTabs = allowPrivate ? tabs : tabs.filter((t) => !t.incognito);
+    if (typeof opts.targetIncognito === "boolean") {
+      candidateTabs = candidateTabs.filter((t) => Boolean(t.incognito) === opts.targetIncognito);
+    }
     let target = null;
-    if (targetUrl) {
-      target =
-        candidateTabs.find((t) => t.url === targetUrl && t.active) ||
-        candidateTabs.find((t) => t.url === targetUrl) ||
-        null;
+    if (typeof opts.tabId === "number") {
+      target = candidateTabs.find((t) => t.id === opts.tabId) || null;
+      if (!target) {
+        return { ok: false, error: allowPrivate ? "Matching target tab not found" : "Matching non-private target tab not found" };
+      }
+    } else if (targetUrl) {
+      if (opts.preferActive === false) {
+        target =
+          candidateTabs.find((t) => t.url === targetUrl && !t.active) ||
+          candidateTabs.find((t) => t.url === targetUrl) ||
+          null;
+      } else {
+        target =
+          candidateTabs.find((t) => t.url === targetUrl && t.active) ||
+          candidateTabs.find((t) => t.url === targetUrl) ||
+          null;
+      }
       if (!target) {
         return { ok: false, error: allowPrivate ? "Matching target tab not found" : "Matching non-private target tab not found" };
       }
     } else {
-      target = candidateTabs.find((t) => t.active) || candidateTabs[0] || null;
+      target = candidateTabs.find((t) => t.active) || null;
     }
     if (!target || typeof target.id !== "number") {
       return { ok: false, error: allowPrivate ? "No active browser tab available" : "No active non-private browser tab available" };
@@ -1947,14 +2056,32 @@ browser.webRequest.onBeforeRequest.addListener(
         return q >= 0 ? q : (h >= 0 ? h : reqUrl.length);
       })() : -1;
       const pathname = pathStart >= 0 ? reqUrl.slice(pathStart, pathEnd) : "/";
+      const isNocookieHost = /(^|\.)youtube-nocookie\.com$/i.test(reqHost);
       if (
+        !isNocookieHost &&
         details.type === "main_frame" &&
         (pathname === "/shorts" || pathname.startsWith("/shorts/"))
       ) {
         const shortsMatch = pathname.match(/^\/shorts\/([a-zA-Z0-9_-]{11})(?:\/|$)/);
-        const redirectUrl = shortsMatch
-          ? `https://${reqHost}/watch?v=${shortsMatch[1]}`
-          : `https://${reqHost}/`;
+        let redirectUrl;
+        if (shortsMatch) {
+          const qIdx = reqUrl.indexOf("?", pathStart);
+          let extraQuery = "";
+          if (qIdx >= 0) {
+            const hIdx = reqUrl.indexOf("#", qIdx);
+            const rawSearch = hIdx >= 0 ? reqUrl.slice(qIdx + 1, hIdx) : reqUrl.slice(qIdx + 1);
+            try {
+              const params = new URLSearchParams(rawSearch);
+              params.delete("v");
+              extraQuery = params.toString();
+            } catch (e) {
+              extraQuery = "";
+            }
+          }
+          redirectUrl = `https://${reqHost}/watch?v=${shortsMatch[1]}${extraQuery ? "&" + extraQuery : ""}`;
+        } else {
+          redirectUrl = `https://${reqHost}/`;
+        }
         notifyBlockedHost(reqHost, "youtube-shorts", "shorts-redirect", isDetailsPrivate(details, null));
         return { redirectUrl };
       }
@@ -2332,7 +2459,15 @@ browser.runtime.onMessage.addListener((message, sender) => {
   }
 
   if (message.type === "transformExternalCss") {
-    return transformExternalCssUrls(message.urls).then((css) => ({ css }));
+    const isPriv = isDetailsPrivate(null, sender);
+    const host = extractHost((sender && (sender.url || (sender.tab && sender.tab.url))) || "");
+    const tabId = sender && sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : -1;
+    const topHost =
+      (tabId >= 0 ? tabOriginHosts.get(tabId) : "") ||
+      extractHost((sender && sender.tab && sender.tab.url) || "");
+    const allowlisted =
+      isPageAllowlisted(host) || (Boolean(topHost) && isPageAllowlisted(topHost));
+    return transformExternalCssUrls(message.urls, { isPrivate: isPriv, allowlisted }).then((css) => ({ css }));
   }
 
   if (message.type === "webDebugEvent") {
@@ -2401,6 +2536,15 @@ browser.runtime.onMessage.addListener((message, sender) => {
   }
 
   if (message.type === "videoDimensions") {
+    if (
+      !sender ||
+      !sender.tab ||
+      !sender.tab.active ||
+      sender.tab.incognito ||
+      (sender.frameId !== 0 && sender.frameId != null)
+    ) {
+      return Promise.resolve({ ok: true });
+    }
     const w = Number(message.width) || 0;
     const h = Number(message.height) || 0;
     if (w > 0 && h > 0 && nativePort) {

@@ -58,12 +58,12 @@
 
         <ImageButton
             android:id="@+id/btnDownloadRemove"
-            android:layout_width="44dp"
-            android:layout_height="44dp"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
             android:layout_marginStart="2dp"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:contentDescription="Remove download"
-            android:padding="10dp"
+            android:padding="12dp"
             android:pointerIcon="hand"
             android:src="@drawable/ic_delete" />
     </LinearLayout>

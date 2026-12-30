@@ -12,8 +12,6 @@ import com.dextop.rust.adblock.FingerprintProfileEngine
 import com.dextop.rust.adblock.FingerprintingMode
 import com.dextop.rust.adblock.GlobalDarkModePolicy
 import com.dextop.rust.adblock.ScreenProfilePreset
-import com.dextop.rust.agent.McpCallResponse
-import com.dextop.rust.agent.McpProtocol
 import com.dextop.rust.crash.CrashLogger
 import com.dextop.rust.crash.WebDebugLogger
 import com.dextop.rust.data.BrowserRepository
@@ -155,7 +153,10 @@ class DextopApp : Application() {
         }
         torrentManager = TorrentManager(this) {
             adblockManager.status.value.activeProxy.isEnabled
-        }.apply { restore() }
+        }.apply {
+            observeProfileProxy(profileManager.activeProfile)
+            restore()
+        }
 
         val status = adblockManager.status.value
         val contentBlockingSettings = AdblockManager.buildContentBlockingSettings(status)
@@ -231,7 +232,18 @@ class DextopApp : Application() {
             .build()
 
         // Install desktop compatibility TTFs into existing Gecko profiles BEFORE GeckoRuntime initializes gfxFT2FontList.
-        val desktopFontsEnabled = initialDexState.effectiveDesktopUserAgent &&
+        val initialIsDesktopEnv = initialDexState.isSamsungDex ||
+            initialDexState.isDeskUiMode ||
+            initialDexState.hasExternalDisplay ||
+            initialDexState.hasHardwareKeyboardOrMouse ||
+            initialDexState.isWideViewport
+        val initialEffectiveDesktop = TabManager.resolveEffectiveDesktopMode(
+            preference = repository.desktopModePreference,
+            isDesktopEnv = initialIsDesktopEnv,
+            scopedChoice = repository.desktopSiteChoiceFor(initialIsDesktopEnv),
+            recordIsDesktop = null
+        )
+        val desktopFontsEnabled = initialEffectiveDesktop &&
             status.fingerprintingMode != FingerprintingMode.OFF
         val fontSyncKey = "${desktopFontsEnabled}|${activeProfile.identityPreset}"
         val prefs = getSharedPreferences("dextop_font_sync", MODE_PRIVATE)
@@ -251,14 +263,18 @@ class DextopApp : Application() {
             Thread {
                 repeat(20) {
                     Thread.sleep(250)
+                    val retryPreset = profileManager.activeProfile.value.identityPreset
                     val synced = runCatching {
                         DesktopFontInstaller.syncProfileFonts(
                             this,
                             true,
-                            profileManager.activeProfile.value.identityPreset
+                            retryPreset
                         )
                     }.getOrDefault(0)
-                    if (synced > 0) return@Thread
+                    if (synced > 0) {
+                        prefs.edit().putString("key", "${desktopFontsEnabled}|${retryPreset}").apply()
+                        return@Thread
+                    }
                 }
             }.apply {
                 isDaemon = true
@@ -286,19 +302,8 @@ class DextopApp : Application() {
         }
 
         // Apply initial identity/fingerprint prefs using the environment-scoped
-        // choice (so a phone user who unchecked Desktop never gets a desktop UA
-        // written back into Gecko prefs.js on cold start).
-        val initialIsDesktopEnv = initialDexState.isSamsungDex ||
-            initialDexState.isDeskUiMode ||
-            initialDexState.hasExternalDisplay ||
-            initialDexState.hasHardwareKeyboardOrMouse ||
-            initialDexState.isWideViewport
-        val initialEffectiveDesktop = TabManager.resolveEffectiveDesktopMode(
-            preference = repository.desktopModePreference,
-            isDesktopEnv = initialIsDesktopEnv,
-            scopedChoice = repository.desktopSiteChoiceFor(initialIsDesktopEnv),
-            recordIsDesktop = null
-        )
+        // choice computed above (so a phone user who unchecked Desktop never gets
+        // a desktop UA written back into Gecko prefs.js on cold start).
         adblockManager.deferNativeSync = false
         adblockManager.syncNativeFingerprintPrefs(initialEffectiveDesktop)
         TabManager.syncNativeIdentityPrefs(

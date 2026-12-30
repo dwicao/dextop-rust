@@ -437,6 +437,11 @@ fn map_resource_type_bit(type_str: &str) -> u16 {
 }
 
 fn base_domain(host: &str) -> &str {
+    let host = host.trim_end_matches('.');
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
     if host.is_empty() {
         return "";
     }
@@ -572,6 +577,10 @@ fn matches_abp_wildcard(pattern: &str, lower_url: &str) -> bool {
             8
         } else if text.starts_with(b"http://") {
             7
+        } else if text.starts_with(b"wss://") {
+            6
+        } else if text.starts_with(b"ws://") {
+            5
         } else {
             return false;
         };
@@ -1413,11 +1422,15 @@ mod tests {
     fn wildcard_and_two_level_tld_helpers() {
         assert!(matches_abp_wildcard("||ads.com^", "https://sub.ads.com/x"));
         assert!(matches_abp_wildcard("||ads.com^", "https://ads.com"));
+        assert!(matches_abp_wildcard("||ads.com^", "wss://ws.ads.com/sock"));
+        assert!(matches_abp_wildcard("||ads.com^", "ws://ads.com/sock"));
         assert!(!matches_abp_wildcard("||ads.com^", "https://ads.com.evil.com/"));
         assert!(matches_abp_wildcard("|https://foo.*/bar|", "https://foo.bar/bar"));
         assert!(!matches_abp_wildcard("|https://foo.*/bar|", "https://foo.bar/bar?x"));
         assert_eq!(base_domain("sub.example.co.id"), "example.co.id");
         assert_eq!(base_domain("a.b.example.com"), "example.com");
+        assert_eq!(base_domain("a.b.example.com."), "example.com");
+        assert_eq!(base_domain("[::1]"), "::1");
     }
 
     #[test]

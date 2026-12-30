@@ -70,11 +70,24 @@
     sbState.wasMutedBeforeSb = false;
   }
 
+  const REAL_HIDDEN_SYM = Symbol.for("dextop.realHidden");
+
+  function isPageActuallyHidden() {
+    try {
+      const fn = window[REAL_HIDDEN_SYM];
+      if (typeof fn === "function") return Boolean(fn());
+    } catch (e) {}
+    return Boolean(document.hidden);
+  }
+
   window.addEventListener("dextop-adshield-state", (ev) => {
     const detail = parseEventDetail(ev);
     if (!detail) return;
     if (typeof detail.enabled === "boolean") {
       shieldActive = detail.enabled;
+      if (!shieldActive) {
+        restoreAdVideoState(getActivePlayerAndVideo().video);
+      }
     }
     if (typeof detail.sponsorBlockEnabled === "boolean") {
       sbState.enabled = detail.sponsorBlockEnabled;
@@ -154,11 +167,35 @@
     return false;
   }
 
-  function pruneAds(node, depth = 0) {
+  function canDeleteProp(obj, key) {
+    try {
+      const desc = Object.getOwnPropertyDescriptor(obj, key);
+      return !desc || desc.configurable !== false;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function canWriteProp(obj, key) {
+    try {
+      const desc = Object.getOwnPropertyDescriptor(obj, key);
+      return !desc || (desc.writable === true && !Object.isFrozen(obj));
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function pruneAds(node, depth = 0, seen = null) {
     if (!shieldActive || !node || typeof node !== "object" || depth > 22) return 0;
+    const visited = seen || (typeof WeakSet === "function" ? new WeakSet() : null);
+    if (visited) {
+      if (visited.has(node)) return 0;
+      visited.add(node);
+    }
     let removed = 0;
 
     if (Array.isArray(node)) {
+      const canMutateArray = !Object.isFrozen(node) && !Object.isSealed(node);
       for (let i = node.length - 1; i >= 0; i--) {
         const item = node[i];
         if (item && typeof item === "object") {
@@ -173,11 +210,15 @@
             }
           }
           if (isAdItem) {
-            node.splice(i, 1);
-            removed++;
+            if (canMutateArray) {
+              try {
+                node.splice(i, 1);
+                removed++;
+              } catch (e) {}
+            }
             continue;
           }
-          removed += pruneAds(item, depth + 1);
+          removed += pruneAds(item, depth + 1, visited);
         }
       }
       return removed;
@@ -186,36 +227,50 @@
     for (const key of Object.keys(node)) {
       if (AD_KEYS.has(key)) {
         if (Array.isArray(node[key])) {
-          if (node[key].length > 0) removed += node[key].length;
-          node[key] = [];
-        } else {
-          delete node[key];
-          removed++;
+          if (canWriteProp(node, key)) {
+            if (node[key].length > 0) removed += node[key].length;
+            try { node[key] = []; } catch (e) {}
+          }
+        } else if (canDeleteProp(node, key)) {
+          try {
+            delete node[key];
+            removed++;
+          } catch (e) {}
         }
       } else if (key === "playbackTracking" && node[key] && typeof node[key] === "object") {
-        if (Object.prototype.hasOwnProperty.call(node[key], "ptrackingUrl")) {
-          delete node[key].ptrackingUrl;
-          removed++;
+        if (Object.prototype.hasOwnProperty.call(node[key], "ptrackingUrl") && canDeleteProp(node[key], "ptrackingUrl")) {
+          try {
+            delete node[key].ptrackingUrl;
+            removed++;
+          } catch (e) {}
         }
-        if (Object.prototype.hasOwnProperty.call(node[key], "atrUrl")) {
-          delete node[key].atrUrl;
-          removed++;
+        if (Object.prototype.hasOwnProperty.call(node[key], "atrUrl") && canDeleteProp(node[key], "atrUrl")) {
+          try {
+            delete node[key].atrUrl;
+            removed++;
+          } catch (e) {}
         }
       } else if (key === "liveChatContinuation") {
         // Never recurse into live-chat subtrees (see isLiveChatPayload).
         continue;
       } else {
-        removed += pruneAds(node[key], depth + 1);
+        removed += pruneAds(node[key], depth + 1, visited);
       }
     }
     return removed;
+  }
+
+  function safePruneAds(data, label) {
+    try {
+      if (pruneAds(data) > 0) reportBlocked(label);
+    } catch (e) {}
   }
 
   // 1) Property traps for inline initial payloads (ytInitialPlayerResponse / ytInitialData)
   function trapGlobalObject(propName) {
     let internalValue = window[propName];
     if (internalValue && typeof internalValue === "object") {
-      if (pruneAds(internalValue) > 0) reportBlocked("youtube-initial-payload");
+      safePruneAds(internalValue, "youtube-initial-payload");
     }
     try {
       Object.defineProperty(window, propName, {
@@ -226,7 +281,7 @@
         },
         set(val) {
           if (shieldActive && val && typeof val === "object") {
-            if (pruneAds(val) > 0) reportBlocked("youtube-initial-payload");
+            safePruneAds(val, "youtube-initial-payload");
           }
           internalValue = val;
         }
@@ -244,7 +299,7 @@
       ? origJsonParse.call(this, text, reviver)
       : origJsonParse.call(this, text);
     if (shieldActive && shouldPrunePayload(parsed)) {
-      if (pruneAds(parsed) > 0) reportBlocked("youtube-json-parse");
+      safePruneAds(parsed, "youtube-json-parse");
     }
     return parsed;
   };
@@ -258,7 +313,7 @@
     Response.prototype.json = function (...args) {
       return origResponseJson.apply(this, args).then((data) => {
         if (shieldActive && shouldPrunePayload(data)) {
-          if (pruneAds(data) > 0) reportBlocked("youtube-fetch-json");
+          safePruneAds(data, "youtube-fetch-json");
         }
         return data;
       });
@@ -287,7 +342,7 @@
   }
 
   function sweepAdPlayerAndPopups() {
-    if (!shieldActive || document.hidden) return;
+    if (!shieldActive || isPageActuallyHidden()) return;
 
     const { player, video } = getActivePlayerAndVideo();
     const adShowing = !!(
@@ -724,7 +779,7 @@
   }
 
   function sweepSponsorBlockPlayback() {
-    if (document.hidden) return;
+    if (isPageActuallyHidden()) return;
     checkSponsorBlockVideoChange();
     if (!shieldActive || !sbState.enabled || !sbState.videoId) return;
 
@@ -837,6 +892,7 @@
     if (!root) return;
     let adSweepTimer = null;
     let cachedChatEl = null;
+    let nextChatLookupAt = 0;
     const scheduleAdSweep = () => {
       if (adSweepTimer !== null) return;
       adSweepTimer = setTimeout(() => {
@@ -846,12 +902,17 @@
     };
     const getChatContainer = () => {
       if (cachedChatEl && cachedChatEl.isConnected) return cachedChatEl;
+      const now = Date.now();
+      if (now < nextChatLookupAt) return null;
       cachedChatEl =
         document.querySelector("yt-live-chat-renderer") || document.querySelector("#live-chat");
+      if (!cachedChatEl) {
+        nextChatLookupAt = now + 5000;
+      }
       return cachedChatEl;
     };
     const obs = new MutationObserver((records) => {
-      if (document.hidden) return;
+      if (isPageActuallyHidden()) return;
       // Huge mutation bursts on livestreams come from live-chat/comment floods;
       // defer to the throttled sweep instead of calling contains() hundreds of times.
       if (records.length > 50) {
@@ -880,7 +941,11 @@
     });
     obs.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] });
     const clearDomRefs = () => {
+      if (cachedVideoEl && (adMutedPrev !== null || adRatePrev !== null)) {
+        restoreAdVideoState(cachedVideoEl);
+      }
       cachedChatEl = null;
+      nextChatLookupAt = 0;
       cachedPlayerEl = null;
       cachedVideoEl = null;
     };
@@ -932,7 +997,7 @@
       const p = window.location.pathname || "";
       const want =
         window === window.top &&
-        !document.hidden &&
+        !isPageActuallyHidden() &&
         sbState.enabled &&
         (p === "/watch" || p === "/live" || p.indexOf("/live/") === 0 || p.indexOf("/shorts/") === 0);
       if (want && sbIntervalId === null) {
@@ -949,6 +1014,7 @@
     });
     window.addEventListener("yt-navigate-finish", syncSbPolling);
     window.addEventListener("popstate", syncSbPolling);
+    window.addEventListener("dextop-visibility-change", syncSbPolling);
     document.addEventListener("visibilitychange", syncSbPolling);
     checkSponsorBlockVideoChange();
     syncSbPolling();

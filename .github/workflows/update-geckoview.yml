@@ -17,9 +17,17 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   update-engine:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.bump.outputs.tag }}
+      latest: ${{ steps.gv.outputs.latest }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -70,28 +78,36 @@ jobs:
           artifact = os.environ["ARTIFACT"]
 
           toml_path = "gradle/libs.versions.toml"
-          toml = open(toml_path).read()
+          with open(toml_path) as f:
+              toml = f.read()
           toml = re.sub(r'geckoview\s*=\s*"[^"]+"', f'geckoview = "{latest}"', toml)
           toml = re.sub(r'name\s*=\s*"geckoview(?:-nightly)?-omni"', f'name = "{artifact}"', toml)
-          open(toml_path, "w").write(toml)
+          with open(toml_path, "w") as f:
+              f.write(toml)
 
           gradle_path = "app/build.gradle.kts"
-          gradle = open(gradle_path).read()
+          with open(gradle_path) as f:
+              gradle = f.read()
           vc = int(re.search(r'versionCode\s*=\s*(\d+)', gradle).group(1)) + 1
           vn_match = re.search(r'versionName\s*=\s*"(\d+)\.(\d+)\.(\d+)"', gradle)
           vn = f"{vn_match.group(1)}.{vn_match.group(2)}.{int(vn_match.group(3)) + 1}"
           gradle = re.sub(r'versionCode\s*=\s*\d+', f'versionCode = {vc}', gradle)
           gradle = re.sub(r'versionName\s*=\s*"[^"]+"', f'versionName = "{vn}"', gradle)
-          open(gradle_path, "w").write(gradle)
+          with open(gradle_path, "w") as f:
+              f.write(gradle)
 
           mf_path = "app/src/main/assets/extensions/dextop_adblock/manifest.json"
-          mf = json.load(open(mf_path))
+          with open(mf_path) as f:
+              mf = json.load(f)
           parts = [int(p) for p in str(mf["version"]).split(".")]
           mf["version"] = f"{parts[0]}.{parts[1]}.{parts[2] + 1}" if len(parts) == 3 else vn
-          json.dump(mf, open(mf_path, "w"), indent=2)
+          with open(mf_path, "w") as f:
+              json.dump(mf, f, indent=2)
+              f.write("\n")
 
           vj_path = "version.json"
-          vj = json.load(open(vj_path))
+          with open(vj_path) as f:
+              vj = json.load(f)
           vj["versionName"] = vn
           vj["versionCode"] = vc
           vj["tag"] = f"v{vn}"
@@ -101,62 +117,13 @@ jobs:
           vj["mappingUrl"] = f"https://github.com/dwicao/dextop-rust/releases/download/v{vn}/DextopRust-v{vn}-mapping.txt"
           vj["releaseNotes"] = f"Upgrade GeckoEngine to GeckoView {latest}."
           vj["publishedAt"] = str(date.today())
-          json.dump(vj, open(vj_path, "w"), indent=2)
+          with open(vj_path, "w") as f:
+              json.dump(vj, f, indent=2)
+              f.write("\n")
           print(f"NEXT_TAG=v{vn}")
           PY
           TAG=$(python3 -c 'import json; print(json.load(open("version.json"))["tag"])')
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-
-      - name: Set up JDK 21
-        if: steps.bump.outputs.tag != ''
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: "21"
-          cache: gradle
-
-      - name: Cache Gradle build cache
-        if: steps.bump.outputs.tag != ''
-        uses: actions/cache@v4
-        with:
-          path: ~/.gradle/caches/build-cache-1
-          key: ${{ runner.os }}-gradle-buildcache-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/*.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-gradle-buildcache-
-
-      - name: Set up Android SDK + NDK
-        if: steps.bump.outputs.tag != ''
-        uses: android-actions/setup-android@v3
-        with:
-          packages: 'platform-tools platforms;android-37.2 build-tools;36.0.0 ndk;27.0.12077973'
-
-      - name: Set up Rust (host + aarch64-linux-android)
-        if: steps.bump.outputs.tag != ''
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
-
-      - name: Cache Cargo registry
-        if: steps.bump.outputs.tag != ''
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-reg-${{ runner.os }}-${{ hashFiles('rust/dextop-core/Cargo.lock') }}
-          restore-keys: |
-            cargo-reg-${{ runner.os }}-
-
-      - name: Cache Rust build targets
-        if: steps.bump.outputs.tag != ''
-        uses: actions/cache@v4
-        with:
-          path: |
-            build/rust-host
-            build/rust-android
-          key: cargo-tgt-${{ runner.os }}-${{ hashFiles('rust/dextop-core/Cargo.lock', 'rust/dextop-core/Cargo.toml', 'rust/android-*.sh') }}
-          restore-keys: |
-            cargo-tgt-${{ runner.os }}-
 
       - name: Verify JS extensions & manifests
         if: steps.bump.outputs.tag != ''
@@ -166,17 +133,6 @@ jobs:
           done
           python3 -c "import json; json.load(open('app/src/main/assets/extensions/dextop_adblock/manifest.json')); json.load(open('version.json'))"
           node --test app/src/test/js/*.test.mjs
-
-      - name: Test Rust core
-        if: steps.bump.outputs.tag != ''
-        working-directory: rust/dextop-core
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/build/rust-host
-        run: cargo test
-
-      - name: Run tests & verify build
-        if: steps.bump.outputs.tag != ''
-        run: chmod +x gradlew && chmod +x rust/android-clang.sh && chmod +x rust/android-ar.sh && ./gradlew testDebugUnitTest lintDebug assembleRelease --parallel --build-cache
 
       - name: Commit, push, and tag updated release
         if: steps.bump.outputs.tag != ''
@@ -192,33 +148,14 @@ jobs:
           git tag "$TAG"
           git push origin "$TAG"
 
-      - name: Package release assets and checksum
-        if: steps.bump.outputs.tag != ''
-        env:
-          TAG: ${{ steps.bump.outputs.tag }}
-        run: |
-          APK=app/build/outputs/apk/release/app-release.apk
-          mkdir -p out
-          cp "$APK" "out/DextopRust-${TAG}-release.apk"
-          MAPPING=app/build/outputs/mapping/release/mapping.txt
-          if [ -f "$MAPPING" ]; then cp "$MAPPING" "out/DextopRust-${TAG}-mapping.txt"; fi
-          cp version.json out/version.json
-          ( cd out && sha256sum "DextopRust-${TAG}-release.apk" > "DextopRust-${TAG}-release.apk.sha256" )
-
-      - name: Publish GitHub Release
-        if: steps.bump.outputs.tag != ''
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.bump.outputs.tag }}
-          name: Dextop Rust ${{ steps.bump.outputs.tag }}
-          generate_release_notes: true
-          body: |
-            Automated GeckoView engine bump to `${{ steps.gv.outputs.latest }}`.
-            Signed with the standard AOSP `testkey`.
-          files: |
-            out/DextopRust-${{ steps.bump.outputs.tag }}-release.apk
-            out/DextopRust-${{ steps.bump.outputs.tag }}-release.apk.sha256
-            out/version.json
-            out/DextopRust-*-mapping.txt
-          draft: false
-          prerelease: false
+  build-and-release:
+    needs: update-engine
+    if: needs.update-engine.outputs.tag != ''
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build.yml
+    with:
+      release: true
+      tag: ${{ needs.update-engine.outputs.tag }}
+      ref: ${{ needs.update-engine.outputs.tag }}
+      release_body: "Automated GeckoView engine bump to `${{ needs.update-engine.outputs.latest }}`."

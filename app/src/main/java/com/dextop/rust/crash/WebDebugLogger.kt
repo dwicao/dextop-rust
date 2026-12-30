@@ -7,6 +7,7 @@ import com.dextop.rust.RustCore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import org.json.JSONObject
 import java.util.Locale
 import java.util.TimeZone
@@ -83,9 +84,9 @@ object WebDebugLogger {
                     .put("offset", zoneOffsetMs(nowMs))
                     .put("category", category.uppercase(Locale.ROOT))
                     .put("message", message)
-                    .put("sanitize", _enabled.value)
+                    .put("sanitize", true)
             )
-            _logVersion.value = _logVersion.value + 1L
+            _logVersion.update { it + 1L }
         }
     }
 
@@ -93,7 +94,7 @@ object WebDebugLogger {
         if (RustCore.available) {
             RustCore.callOrNull("log.bufClear", JSONObject())
         }
-        _logVersion.value = _logVersion.value + 1L
+        _logVersion.update { it + 1L }
     }
 
     fun trimOnMemoryPressure(level: Int) {

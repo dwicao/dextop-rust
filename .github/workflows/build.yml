@@ -1,10 +1,11 @@
 name: Build
 
-# Single workflow for CI + release (replaces the former ci.yml + release.yml pair).
+# Single reusable workflow for CI + release.
 #
-# - Push to main / pull request: build + test + lint gate, publish nothing.
-# - Push of a v* tag, or manual dispatch: build once, then publish the GitHub Release
-#   from the SAME job/run — no second rebuild of the identical commit.
+# - Push to main / pull request: build + test + lint gate (read-only permissions), publish nothing.
+# - Push of a v* tag, manual dispatch, or workflow_call with release=true: build once, verify
+#   signature + 16KB ELF alignment + version parity, then publish the GitHub Release from a
+#   least-privilege release job reusing the packaged artifact (no second rebuild).
 #
 # The job id stays "build" so any branch-protection required-check context is unchanged.
 
@@ -25,21 +26,51 @@ on:
         description: "Release tag (e.g. v1.0.0). Leave empty to use v<versionName> from gradle."
         required: false
         default: ""
+  workflow_call:
+    inputs:
+      release:
+        description: "Whether to package and publish a GitHub Release."
+        required: false
+        type: boolean
+        default: false
+      tag:
+        description: "Release tag (e.g. v1.0.0). Leave empty to use v<versionName> from gradle."
+        required: false
+        type: string
+        default: ""
+      ref:
+        description: "Git ref or SHA to check out."
+        required: false
+        type: string
+        default: ""
+      release_body:
+        description: "Optional custom GitHub Release body markdown."
+        required: false
+        type: string
+        default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   # Superseded main/PR runs can be cancelled; a release (tag) run must never be.
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && !inputs.release }}
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      release: ${{ steps.meta.outputs.release }}
+      tag: ${{ steps.pkg.outputs.tag }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || '' }}
 
       - name: Verify JS extensions & manifests
         run: |
@@ -49,10 +80,28 @@ jobs:
           python3 -c "import json; json.load(open('app/src/main/assets/extensions/dextop_adblock/manifest.json')); json.load(open('version.json'))"
           node --test app/src/test/js/*.test.mjs
 
+      - name: Validate version.json parity
+        run: |
+          VERSION=$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"([0-9.]+)".*/\1/')
+          VERSION_CODE=$(grep -m1 'versionCode' app/build.gradle.kts | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+          COMMITTED_NAME=$(python3 -c "import json; print(str(json.load(open('version.json'))['versionName']))")
+          COMMITTED_CODE=$(python3 -c "import json; print(int(json.load(open('version.json'))['versionCode']))")
+          if [ "$COMMITTED_CODE" != "$VERSION_CODE" ]; then
+            echo "::error::Committed version.json versionCode (${COMMITTED_CODE}) != gradle versionCode (${VERSION_CODE}). Update version.json or the in-app updater fallback will not see this release."
+            exit 1
+          fi
+          if [ "$COMMITTED_NAME" != "$VERSION" ]; then
+            echo "::error::Committed version.json versionName (${COMMITTED_NAME}) != gradle versionName (${VERSION}). Update version.json to match app/build.gradle.kts."
+            exit 1
+          fi
+          echo "OK: version parity ${VERSION} (${VERSION_CODE})"
+
       - name: Determine release mode
         id: meta
+        env:
+          INPUT_RELEASE: ${{ inputs.release }}
         run: |
-          if [ "${{ github.ref_type }}" = "tag" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if [ "${{ github.ref_type }}" = "tag" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "$INPUT_RELEASE" = "true" ]; then
             echo "release=true" >> "$GITHUB_OUTPUT"
           else
             echo "release=false" >> "$GITHUB_OUTPUT"
@@ -68,7 +117,7 @@ jobs:
       # setup-java's gradle cache covers dependencies; this caches Gradle's local
       # build cache (populated by --build-cache) so unchanged inputs skip recompilation.
       - name: Cache Gradle build cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.gradle/caches/build-cache-1
           key: ${{ runner.os }}-gradle-buildcache-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/*.toml') }}
@@ -76,7 +125,7 @@ jobs:
             ${{ runner.os }}-gradle-buildcache-
 
       - name: Set up Android SDK + NDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
           packages: 'platform-tools platforms;android-37.2 build-tools;36.0.0 ndk;27.0.12077973'
 
@@ -88,7 +137,7 @@ jobs:
       # Split Cargo registry (changes only when Cargo.lock changes) from target
       # dirs so workflow edits do not force cold ring/rustls rebuilds.
       - name: Cache Cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
@@ -98,7 +147,7 @@ jobs:
             cargo-reg-${{ runner.os }}-
 
       - name: Cache Rust build targets
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             build/rust-host
@@ -135,7 +184,7 @@ jobs:
       # JUnit XML reports carry the full assertion text for debugging.
       - name: Upload test reports on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: unit-test-reports
           path: |
@@ -148,6 +197,10 @@ jobs:
           APK=app/build/outputs/apk/release/app-release.apk
           ls -lh "$APK"
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found under \$ANDROID_HOME/build-tools"
+            exit 1
+          fi
           CERTS=$("$APKSIGNER" verify --print-certs "$APK")
           echo "$CERTS"
           echo "$CERTS" | grep -q "a40da80a59d170caa950cf15c18c454d47a39b26989d8b640ecd745ba71bf5dc"
@@ -158,17 +211,19 @@ jobs:
           unzip -l "$APK" | grep "libdextop_core.so"
           unzip -l "$APK" | grep -q "lib/arm64-v8a/libdextop_core.so"
           TMP_SO=$(mktemp)
+          trap 'rm -f "$TMP_SO"' EXIT
           unzip -p "$APK" "lib/arm64-v8a/libdextop_core.so" > "$TMP_SO"
           READELF=$(find "$ANDROID_HOME/ndk" -name llvm-readelf | sort -V | tail -1)
-          if [ -n "$READELF" ]; then
-            "$READELF" -lW "$TMP_SO" | grep " LOAD "
-            "$READELF" -lW "$TMP_SO" | python3 -c 'import sys; ls=[l.split() for l in sys.stdin if " LOAD " in l]; assert ls; assert all(int(t[-1],16)>=16384 for t in ls), ls; print("OK: 16KB aligned", len(ls))'
+          if [ -z "$READELF" ]; then
+            echo "::error::llvm-readelf not found under \$ANDROID_HOME/ndk"
+            exit 1
           fi
-          rm -f "$TMP_SO"
+          "$READELF" -lW "$TMP_SO" | grep " LOAD "
+          "$READELF" -lW "$TMP_SO" | python3 -c 'import sys; ls=[l.split() for l in sys.stdin if " LOAD " in l]; assert ls; assert all(int(t[-1],16)>=16384 for t in ls), ls; print("OK: 16KB aligned", len(ls))'
 
       - name: Upload release APK artifact
         if: steps.meta.outputs.release != 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: dextoprust-release-apk
           path: app/build/outputs/apk/release/app-release.apk
@@ -187,22 +242,16 @@ jobs:
           VERSION_CODE=$(grep -m1 'versionCode' app/build.gradle.kts | sed -E 's/[^0-9]*([0-9]+).*/\1/')
           GECKOVIEW_VERSION=$(grep -E '^geckoview\s*=' gradle/libs.versions.toml | sed -E 's/.*"([^"]+)".*/\1/')
           TAG="${GITHUB_REF_NAME}"
-          if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
+          if [[ "$GITHUB_REF_TYPE" != "tag" || -n "$INPUT_TAG" ]]; then
             TAG="${INPUT_TAG:-}"
             [[ -n "$TAG" ]] || TAG="v${VERSION}"
           fi
 
           # Guard against silent no-op updater releases: the tag must match the
-          # versionName in gradle, and the committed version.json (the updater's
-          # raw-main fallback source) must carry the same versionCode.
+          # versionName in gradle.
           EXPECTED_TAG="v${VERSION}"
           if [ "$TAG" != "$EXPECTED_TAG" ]; then
             echo "::error::Tag '${TAG}' does not match versionName '${VERSION}' (expected '${EXPECTED_TAG}'). Bump versionName/versionCode in app/build.gradle.kts or retag."
-            exit 1
-          fi
-          COMMITTED_CODE=$(python3 -c "import json; print(int(json.load(open('version.json'))['versionCode']))")
-          if [ "$COMMITTED_CODE" != "$VERSION_CODE" ]; then
-            echo "::error::Committed version.json versionCode (${COMMITTED_CODE}) != gradle versionCode (${VERSION_CODE}). Update version.json or the in-app updater fallback will not see this release."
             exit 1
           fi
 
@@ -254,28 +303,43 @@ jobs:
 
           ls -lh out/
           cat out/version.json
-          echo "apk=$OUT" >> "$GITHUB_OUTPUT"
-          echo "sha=out/DextopRust-${TAG}-release.apk.sha256" >> "$GITHUB_OUTPUT"
-          echo "version_json=out/version.json" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Publish GitHub Release
+      - name: Upload packaged release assets
         if: steps.meta.outputs.release == 'true'
-        uses: softprops/action-gh-release@v2
+        uses: actions/upload-artifact@v6
         with:
-          tag_name: ${{ steps.pkg.outputs.tag }}
-          name: Dextop Rust ${{ steps.pkg.outputs.tag }}
+          name: release-assets
+          path: out/
+          compression-level: 0
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: needs.build.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download packaged release assets
+        uses: actions/download-artifact@v7
+        with:
+          name: release-assets
+          path: out
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.build.outputs.tag }}
+          name: Dextop Rust ${{ needs.build.outputs.tag }}
           generate_release_notes: true
           body: |
-            Desktop-class Android web browser powered by Mozilla GeckoView and a Rust core (`libdextop_core.so`), tailored for Samsung DeX, with default-on AdShield adblocking.
+            ${{ inputs.release_body || 'Desktop-class Android web browser powered by Mozilla GeckoView and a Rust core (`libdextop_core.so`), tailored for Samsung DeX, with default-on AdShield adblocking.' }}
 
             - Signed with the standard AOSP `testkey` (`a40da80a59d170caa950cf15c18c454d47a39b26989d8b640ecd745ba71bf5dc`)
             - Rust core: URL/adblock/SponsorBlock matching, download planning, BitTorrent formats + piece picker, MCP protocol, updater policy, DeX shortcut/state decisions
             - Default-on AdShield WebExtension + Strict Gecko ContentBlocking
-          files: |
-            ${{ steps.pkg.outputs.apk }}
-            ${{ steps.pkg.outputs.sha }}
-            ${{ steps.pkg.outputs.version_json }}
-            out/DextopRust-*-mapping.txt
+          files: out/*
           draft: false
           prerelease: false

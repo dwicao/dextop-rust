@@ -25,9 +25,8 @@ pub fn set_allowlisted_hosts(hosts: Vec<String>) {
             set.insert(lower);
         }
     }
-    if let Ok(mut g) = allowlist_lock().write() {
-        *g = set;
-    }
+    let mut g = allowlist_lock().write().unwrap_or_else(|e| e.into_inner());
+    *g = set;
 }
 
 pub fn is_site_protected_cached(url: Option<&str>, global_enabled: bool) -> bool {
@@ -37,9 +36,7 @@ pub fn is_site_protected_cached(url: Option<&str>, global_enabled: bool) -> bool
     let Some(host) = normalize_host(url) else {
         return true;
     };
-    let Ok(g) = allowlist_lock().read() else {
-        return true;
-    };
+    let g = allowlist_lock().read().unwrap_or_else(|e| e.into_inner());
     !matches_domain_set(Some(&host), &g)
 }
 
@@ -176,7 +173,7 @@ pub fn is_google_sign_in_host(host: Option<&str>) -> bool {
                 && matches!(p2, "co" | "com")
                 && matches!(
                     p3,
-                    "uk" | "jp" | "id" | "in" | "kr" | "th" | "nz" | "za" | "il" | "kr"
+                    "uk" | "jp" | "id" | "in" | "kr" | "th" | "nz" | "za" | "il"
                         | "br" | "au" | "mx" | "ar" | "tr" | "sg" | "my" | "ph" | "vn"
                         | "hk" | "tw" | "eg" | "pk" | "ng" | "ke" | "co" | "pe" | "ua"
                 )

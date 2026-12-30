@@ -22,7 +22,10 @@ function createDarkModeHarness({
   computedFg = "rgb(17, 17, 17)",
   metaColorScheme = null,
   rootAttrs = {},
-  throwOnQuery = false
+  throwOnQuery = false,
+  prefersDark = null,
+  inlineNodes = null,
+  bodyStyle = null
 } = {}) {
   const classes = new Set();
   const styles = new Map();
@@ -70,9 +73,10 @@ function createDarkModeHarness({
     querySelectorAll: () => []
   };
 
-  const bodyEl = body === "create" ? makeEl("BODY") : body;
+  const bodyEl = body === "create" ? makeEl("BODY", bodyStyle ? { style: bodyStyle } : {}) : body;
   if (bodyEl) bodyEl.querySelectorAll = () => [];
 
+  const getAllInlineNodes = () => inlineNodes || (bodyEl ? [bodyEl] : []);
   const doc = {
     documentElement: root,
     head: root,
@@ -94,7 +98,15 @@ function createDarkModeHarness({
       }
       return null;
     },
-    querySelectorAll: () => [],
+    querySelectorAll: (sel) => {
+      if (sel === "[data-dextop-orig-style]") {
+        return getAllInlineNodes().filter((n) => n.hasAttribute && n.hasAttribute("data-dextop-orig-style"));
+      }
+      if (sel.includes('[style*="color"]')) {
+        return getAllInlineNodes().filter((n) => n.getAttribute && n.getAttribute("style"));
+      }
+      return [];
+    },
     addEventListener: (ev, fn) => {
       if (!docListeners.has(ev)) docListeners.set(ev, []);
       docListeners.get(ev).push(fn);
@@ -107,13 +119,14 @@ function createDarkModeHarness({
     innerHeight: 800,
     sessionStorage: {
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
-      setItem: (k, v) => storage.set(k, String(v))
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k)
     },
     addEventListener: (ev, fn) => {
       if (!winListeners.has(ev)) winListeners.set(ev, []);
       winListeners.get(ev).push(fn);
     },
-    matchMedia: () => ({ addEventListener: () => {} })
+    matchMedia: () => ({ matches: prefersDark, addEventListener: () => {} })
   };
   win.top = win;
 
@@ -134,7 +147,10 @@ function createDarkModeHarness({
     document: doc,
     URL,
     MutationObserver: FakeMutationObserver,
-    getComputedStyle: () => ({ backgroundColor: computedBg, color: computedFg }),
+    getComputedStyle: (el) => {
+      if (typeof computedBg === "function") return { backgroundColor: computedBg(el), color: computedFg };
+      return { backgroundColor: computedBg, color: computedFg };
+    },
     requestAnimationFrame: (fn) => { fn(); return 1; },
     setTimeout: () => 1,
     clearTimeout: () => {},
@@ -164,6 +180,8 @@ function createDarkModeHarness({
     winListeners,
     docListeners,
     doc,
+    bodyEl,
+    makeEl,
     get sendMessageCalled() { return sendMessageCalled; },
     get runtimeOnMessage() { return runtimeOnMessage; }
   };
@@ -202,7 +220,12 @@ test("detectSiteTheme detects native dark via meta color-scheme and restores cla
   await new Promise((r) => setImmediate(r));
   assert.equal(darkMeta.classes.has("dextop-dm"), false);
   assert.equal(darkMeta.classes.has("dextop-dm-off"), true);
-  assert.equal(darkMeta.storage.get("__dextop_dm_hint"), "0");
+  assert.deepEqual(JSON.parse(darkMeta.storage.get("__dextop_dm_hint")), {
+    v: "0",
+    p: "ALWAYS_ON",
+    s: true,
+    o: "AUTO"
+  });
 
   // Throwing during querySelector must restore DM_CLASS and not leak DM_OFF_CLASS
   const throwing = createDarkModeHarness({
@@ -298,4 +321,72 @@ test("deactivateDark(NATIVE_DARK) stops root theme observer", async () => {
   await new Promise((r) => setImmediate(r));
   assert.equal(h.classes.has("dextop-dm-off"), true);
   assert.ok(h.observers.length === 0 || h.observers[0].disconnected === true);
+});
+
+test("structured sessionStorage hint invalidates when AUTO system theme flips", () => {
+  const stale = JSON.stringify({ v: "1", p: "AUTO", s: true, o: "AUTO" });
+  const h = createDarkModeHarness({ initialHint: stale, prefersDark: false });
+  assert.equal(h.classes.has("dextop-dm"), false, "stale AUTO dark hint must be ignored when prefers-color-scheme is light");
+  assert.equal(h.storage.has("__dextop_dm_hint"), false);
+});
+
+test("detectSiteTheme temporarily restores inline style so rewritten white body is not misread as NATIVE_DARK", async () => {
+  const h = createDarkModeHarness({
+    readyState: "complete",
+    body: "create",
+    bodyStyle: "background:#ffffff;color:#111111;",
+    computedBg: (el) => {
+      const s = (el && el.getAttribute && el.getAttribute("style")) || "";
+      return s.includes("#ffffff") ? "rgb(255, 255, 255)" : "rgb(21, 23, 28)";
+    },
+    computedFg: "rgb(17, 17, 17)",
+    cfg: { globalPolicy: "ALWAYS_ON", systemIsDark: true, siteOverride: "AUTO", cachedNativeDark: false }
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.classes.has("dextop-dm"), true, "body must be darkened on pass 1");
+  // Trigger a second evaluation (e.g. attribute mutation) while inline style is rewritten dark
+  h.observers[0].cb([]);
+  assert.equal(h.classes.has("dextop-dm"), true, "must NOT poison itself as NATIVE_DARK from rewritten inline style");
+});
+
+test("transient NATIVE_DARK during readyState=interactive keeps observer active and defers dark cache report until load", async () => {
+  const h = createDarkModeHarness({
+    readyState: "interactive",
+    body: "create",
+    computedBg: "rgb(18, 18, 18)",
+    computedFg: "rgb(240, 240, 240)",
+    metaColorScheme: "dark",
+    cfg: { globalPolicy: "ALWAYS_ON", systemIsDark: true, siteOverride: "AUTO", cachedNativeDark: false }
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.ok(h.observers.length >= 1 && !h.observers[0].disconnected, "observer must stay active before load settles");
+  const reports = h.sentMessages.filter((m) => m.type === "reportDarkModeState");
+  assert.ok(reports.every((r) => r.detectedTheme !== "dark"), "must not cache nativeDarkHosts before readyState === complete");
+  assert.ok((h.winListeners.get("load") || []).length >= 1, "load listener must be attached when readyState === interactive");
+
+  h.doc.readyState = "complete";
+  for (const fn of h.winListeners.get("load") || []) fn();
+  const afterLoad = h.sentMessages.filter((m) => m.type === "reportDarkModeState");
+  assert.equal(afterLoad[afterLoad.length - 1].detectedTheme, "dark");
+  assert.equal(h.observers[0].disconnected, true);
+});
+
+test("tightened luminance threshold does not treat #888888 mid-gray as NATIVE_DARK and restoreInlineStyles preserves JS mutations", async () => {
+  const h = createDarkModeHarness({
+    readyState: "complete",
+    body: "create",
+    bodyStyle: "background:#ffffff;color:#111111;",
+    computedBg: "rgb(136, 136, 136)",
+    computedFg: "rgb(17, 17, 17)",
+    cfg: { globalPolicy: "ALWAYS_ON", systemIsDark: true, siteOverride: "AUTO", cachedNativeDark: false }
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.classes.has("dextop-dm"), true, "#888888 must not be treated as NATIVE_DARK");
+
+  // Simulate unrelated page JS mutation (display:none) before toggling OFF
+  h.bodyEl.setAttribute("style", h.bodyEl.getAttribute("style") + ";display:none");
+  h.runtimeOnMessage({ type: "dextopDarkModeConfig", globalPolicy: "OFF", systemIsDark: false, siteOverride: "OFF" });
+  const restored = h.bodyEl.getAttribute("style");
+  assert.ok(restored.includes("display:none"), "restoreInlineStyles must preserve unrelated JS style mutations");
+  assert.ok(restored.includes("#ffffff"), "restoreInlineStyles must restore original background");
 });

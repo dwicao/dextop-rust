@@ -107,12 +107,15 @@ fn split_url_host_path(raw_url: &str) -> (String, String) {
         None => (without_scheme, "/"),
     };
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host = host_port
-        .split(':')
-        .next()
-        .unwrap_or(host_port)
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let raw_host = if let Some(rest) = host_port.strip_prefix('[') {
+        match rest.find(']') {
+            Some(end) => &rest[..end],
+            None => host_port,
+        }
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
     let path = rest
         .split(['?', '#'])
         .next()
@@ -360,5 +363,17 @@ mod tests {
         assert!(low.iter().any(|p| p.name == "network.prefetch-next" && !p.bool_val));
         let high = gecko_perf_prefs_for_ram(12_000);
         assert!(high.iter().any(|p| p.name == "browser.cache.memory.capacity" && p.int_val == 65_536));
+    }
+
+    #[test]
+    fn split_url_host_path_handles_ipv6() {
+        assert_eq!(
+            split_url_host_path("http://[::1]:8080/chat?a=1"),
+            ("::1".to_string(), "/chat".to_string())
+        );
+        assert_eq!(
+            split_url_host_path("https://user@[2001:db8::1]/path#frag"),
+            ("2001:db8::1".to_string(), "/path".to_string())
+        );
     }
 }

@@ -103,17 +103,243 @@ impl<R: Read> LineReader<R> {
         }
     }
 
-    pub fn read_exact_into(&mut self, buf: &mut [u8]) -> usize {
+    pub fn read_exact_result(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let mut read = 0;
         while read < buf.len() {
             match self.read(&mut buf[read..]) {
                 Ok(0) => break,
                 Ok(n) => read += n,
-                Err(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return if read > 0 {
+                        Ok(read)
+                    } else {
+                        Err(e)
+                    };
+                }
             }
         }
-        read
+        Ok(read)
     }
+
+    pub fn read_exact_into(&mut self, buf: &mut [u8]) -> usize {
+        self.read_exact_result(buf).unwrap_or(0)
+    }
+}
+
+pub(crate) fn read_line_unbuffered<R: Read>(reader: &mut R, cap: usize) -> LineRead {
+    let mut out: Vec<u8> = Vec::new();
+    let mut first = true;
+    let mut b = [0u8; 1];
+    loop {
+        match reader.read(&mut b) {
+            Ok(0) => {
+                return if first {
+                    LineRead::Eof
+                } else {
+                    LineRead::Line(lossy(&out))
+                };
+            }
+            Ok(_) => {
+                first = false;
+                if b[0] == b'\n' {
+                    return LineRead::Line(lossy(&out));
+                }
+                if b[0] != b'\r' {
+                    if out.len() >= cap {
+                        return LineRead::Oversize;
+                    }
+                    out.push(b[0]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return LineRead::IoError,
+        }
+    }
+}
+
+pub(crate) const MAX_CHUNK_TRAILERS: usize = 64;
+const MAX_RESPONSE_HEADERS: usize = 100;
+const MAX_INTERIM_RESPONSES: usize = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChunkedReadError {
+    TooLarge,
+    BadFormat(String),
+    Truncated,
+    IoError,
+}
+
+pub(crate) fn parse_chunk_size_strict_u64(line: &str) -> Option<u64> {
+    let hex = line.split(';').next().unwrap_or("").trim();
+    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok()
+}
+
+pub(crate) fn parse_chunk_size_strict(line: &str) -> Option<usize> {
+    parse_chunk_size_strict_u64(line).and_then(|v| usize::try_from(v).ok())
+}
+
+pub(crate) fn read_chunked_body_strict<R: Read>(
+    reader: &mut LineReader<R>,
+    max_body: usize,
+) -> Result<Vec<u8>, ChunkedReadError> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut scratch = [0u8; 8 * 1024];
+    loop {
+        let size_line = match reader.read_line() {
+            LineRead::Line(l) => l,
+            LineRead::Eof => return Err(ChunkedReadError::Truncated),
+            LineRead::Oversize => {
+                return Err(ChunkedReadError::BadFormat("oversized chunk header".to_string()));
+            }
+            LineRead::IoError => return Err(ChunkedReadError::IoError),
+        };
+        let size = parse_chunk_size_strict(&size_line)
+            .ok_or_else(|| ChunkedReadError::BadFormat("bad chunk size".to_string()))?;
+        if size == 0 {
+            let mut trailers = 0usize;
+            loop {
+                match reader.read_line() {
+                    LineRead::Line(trailer) if trailer.is_empty() => return Ok(out),
+                    LineRead::Line(_) => {
+                        trailers += 1;
+                        if trailers > MAX_CHUNK_TRAILERS {
+                            return Err(ChunkedReadError::BadFormat(
+                                "too many chunk trailers".to_string(),
+                            ));
+                        }
+                    }
+                    LineRead::Eof => return Err(ChunkedReadError::Truncated),
+                    LineRead::Oversize => {
+                        return Err(ChunkedReadError::BadFormat(
+                            "oversized chunk trailer".to_string(),
+                        ));
+                    }
+                    LineRead::IoError => return Err(ChunkedReadError::IoError),
+                }
+            }
+        }
+        if size > max_body.saturating_sub(out.len()) {
+            return Err(ChunkedReadError::TooLarge);
+        }
+        let mut remaining = size;
+        while remaining > 0 {
+            let to_read = remaining.min(scratch.len());
+            match reader.read_exact_result(&mut scratch[..to_read]) {
+                Ok(0) => return Err(ChunkedReadError::Truncated),
+                Ok(n) => {
+                    out.extend_from_slice(&scratch[..n]);
+                    remaining -= n;
+                }
+                Err(_) => return Err(ChunkedReadError::IoError),
+            }
+        }
+        match reader.read_line() {
+            LineRead::Line(l) if l.is_empty() => {}
+            LineRead::Line(_) => {
+                return Err(ChunkedReadError::BadFormat(
+                    "missing CRLF after chunk".to_string(),
+                ));
+            }
+            LineRead::Eof => return Err(ChunkedReadError::Truncated),
+            LineRead::Oversize => {
+                return Err(ChunkedReadError::BadFormat(
+                    "oversized chunk terminator".to_string(),
+                ));
+            }
+            LineRead::IoError => return Err(ChunkedReadError::IoError),
+        }
+    }
+}
+
+pub(crate) enum BodyFraming {
+    Chunked,
+    Fixed(u64),
+    CloseDelimited,
+}
+
+pub(crate) fn parse_body_framing(headers: &[(String, String)]) -> Result<BodyFraming, String> {
+    let mut has_chunked = false;
+    let mut has_other_te = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("transfer-encoding") {
+            for tok in v.split(',') {
+                let t = tok.trim().to_ascii_lowercase();
+                if t.is_empty() {
+                    continue;
+                }
+                if t == "chunked" {
+                    has_chunked = true;
+                } else {
+                    has_other_te = true;
+                }
+            }
+        }
+    }
+    let mut content_length: Option<u64> = None;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("content-length") {
+            for part in v.split(',') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("invalid content-length".to_string());
+                }
+                let parsed = trimmed
+                    .parse::<u64>()
+                    .map_err(|_| "invalid content-length".to_string())?;
+                if content_length.is_some() {
+                    return Err("duplicate content-length header".to_string());
+                }
+                content_length = Some(parsed);
+            }
+        }
+    }
+    if (has_chunked || has_other_te) && content_length.is_some() {
+        return Err("conflicting transfer-encoding and content-length".to_string());
+    }
+    if has_other_te && !has_chunked {
+        return Err("unsupported transfer-encoding".to_string());
+    }
+    if has_chunked {
+        Ok(BodyFraming::Chunked)
+    } else if let Some(len) = content_length {
+        Ok(BodyFraming::Fixed(len))
+    } else {
+        Ok(BodyFraming::CloseDelimited)
+    }
+}
+
+pub(crate) fn read_connect_response_unbuffered<S: Read>(
+    stream: &mut S,
+    max_header_line: usize,
+    max_headers: usize,
+) -> Result<(u16, String), String> {
+    let status_line = match read_line_unbuffered(stream, max_header_line) {
+        LineRead::Line(l) => l,
+        LineRead::Eof => return Err("empty proxy CONNECT response".to_string()),
+        LineRead::Oversize => return Err("oversized proxy CONNECT status line".to_string()),
+        LineRead::IoError => return Err("proxy CONNECT status read error".to_string()),
+    };
+    let (code, _) = parse_status_line(&status_line)?;
+    let mut count = 0usize;
+    loop {
+        match read_line_unbuffered(stream, max_header_line) {
+            LineRead::Line(l) if l.is_empty() => break,
+            LineRead::Line(_) => {
+                count += 1;
+                if count > max_headers {
+                    return Err("too many proxy CONNECT headers".to_string());
+                }
+            }
+            LineRead::Eof => return Err("truncated proxy CONNECT headers".to_string()),
+            LineRead::Oversize => return Err("oversized proxy CONNECT header".to_string()),
+            LineRead::IoError => return Err("proxy CONNECT header read error".to_string()),
+        }
+    }
+    Ok((code, status_line))
 }
 
 impl<R: Read> Read for LineReader<R> {
@@ -230,10 +456,10 @@ impl SharedStream {
         SharedStream(self.0.clone())
     }
     pub fn shutdown_handle(&self) -> Option<TcpStream> {
-        self.0.lock().ok()?.shutdown_handle()
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).shutdown_handle()
     }
     fn with<T>(&self, f: impl FnOnce(&mut AnyStream) -> T) -> T {
-        let mut g = self.0.lock().expect("stream lock poisoned");
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut g)
     }
 }
@@ -297,13 +523,21 @@ fn splice_io_inner(mut a: DuplexEnd, mut b: DuplexEnd, idle_limit: Option<std::t
     let bh = b.shutdown.take();
     let ah2 = ah.as_ref().and_then(|s| s.try_clone().ok());
     let bh2 = bh.as_ref().and_then(|s| s.try_clone().ok());
-    let down = std::thread::spawn(move || {
-        match idle_limit {
-            Some(limit) => copy_stream_polling(&mut b.reader, &mut a.writer, limit),
-            None => copy_stream(&mut b.reader, &mut a.writer),
+    let down = match std::thread::Builder::new()
+        .name("dextop-splice".to_string())
+        .spawn(move || {
+            match idle_limit {
+                Some(limit) => copy_stream_polling(&mut b.reader, &mut a.writer, limit),
+                None => copy_stream(&mut b.reader, &mut a.writer),
+            }
+            shutdown_both(&ah, &bh);
+        }) {
+        Ok(h) => h,
+        Err(_) => {
+            shutdown_both(&ah2, &bh2);
+            return;
         }
-        shutdown_both(&ah, &bh);
-    });
+    };
     match idle_limit {
         Some(limit) => copy_stream_polling(&mut a.reader, &mut b.writer, limit),
         None => copy_stream(&mut a.reader, &mut b.writer),
@@ -534,7 +768,8 @@ pub fn dial_http_stream(
 /// Executes one HTTP/1.1 request over an existing `AnyStream` requesting
 /// `Connection: keep-alive`. Returns `(response, Some(stream))` when the
 /// socket is cleanly positioned for reuse (explicit Content-Length or chunked
-/// body and no `Connection: close` header).
+/// body, HTTP/1.1 default keep-alive or HTTP/1.0 explicit keep-alive, and no
+/// `Connection: close` header).
 pub fn http_request_on_stream(
     mut stream: AnyStream,
     method: &str,
@@ -543,31 +778,8 @@ pub fn http_request_on_stream(
     body: &[u8],
     max_body: usize,
 ) -> Result<(HttpResponseData, Option<AnyStream>), String> {
-    use std::fmt::Write as _;
     let parsed = parse_url(url)?;
-    if has_crlf_or_nul(method) || has_crlf_or_nul(&parsed.path_query) || has_crlf_or_nul(&parsed.host) {
-        return Err("invalid control character in request".to_string());
-    }
-    let mut head = String::with_capacity(192);
-    let _ = write!(
-        head,
-        "{method} {} HTTP/1.1\r\nHost: {}\r\n",
-        parsed.path_query,
-        format_host_header(&parsed.host, parsed.port, default_port(parsed.https))
-    );
-    for (k, v) in headers {
-        if has_crlf_or_nul(k) || has_crlf_or_nul(v) {
-            return Err("invalid control character in header".to_string());
-        }
-        if k.eq_ignore_ascii_case("content-length") {
-            continue;
-        }
-        let _ = write!(head, "{k}: {v}\r\n");
-    }
-    if !body.is_empty() || matches!(method, "POST" | "PUT") {
-        let _ = write!(head, "Content-Length: {}\r\n", body.len());
-    }
-    head.push_str("Connection: keep-alive\r\n\r\n");
+    let head = build_request_head(method, &parsed, headers, body, false, "keep-alive")?;
     stream
         .write_all(head.as_bytes())
         .map_err(|e| format!("write request: {e}"))?;
@@ -578,43 +790,21 @@ pub fn http_request_on_stream(
     }
     let _ = stream.flush();
 
-    let (status, reason, resp_headers, resp_body, has_framing) = {
+    let (is_http_1_1, status, reason, resp_headers, resp_body, has_framing) = {
         let mut reader = LineReader::new(&mut stream, 16 * 1024);
-        let status_line = match reader.read_line() {
-            LineRead::Line(l) => l,
-            _ => return Err("empty response".to_string()),
-        };
-        let (status, reason) = parse_status_line(&status_line)?;
-        let mut resp_headers: Vec<(String, String)> = Vec::new();
-        loop {
-            match reader.read_line() {
-                LineRead::Line(l) => {
-                    if l.is_empty() {
-                        break;
-                    }
-                    if let Some((k, v)) = l.split_once(':') {
-                        resp_headers.push((k.trim().to_string(), v.trim().to_string()));
-                    }
-                    if resp_headers.len() > 100 {
-                        return Err("too many response headers".to_string());
-                    }
-                }
-                _ => return Err("truncated response headers".to_string()),
-            }
-        }
-        let has_framing = header_value(&resp_headers, "content-length").is_some()
-            || header_value(&resp_headers, "transfer-encoding")
-                .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-        let resp_body = if method == "HEAD" || matches!(status, 204 | 304) {
+        let (is_http_1_1, status, reason, resp_headers) = read_response_head(&mut reader)?;
+        let framing = parse_body_framing(&resp_headers)?;
+        let has_framing = !matches!(framing, BodyFraming::CloseDelimited);
+        let resp_body = if method == "HEAD" || matches!(status, 204 | 304) || (100..200).contains(&status) {
             Vec::new()
         } else {
-            read_response_body(&mut reader, &resp_headers, max_body)?
+            read_response_body_generic(&mut reader, framing, max_body)?
         };
-        (status, reason, resp_headers, resp_body, has_framing)
+        (is_http_1_1, status, reason, resp_headers, resp_body, has_framing)
     };
-    let wants_close = header_value(&resp_headers, "connection")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
-    let reusable = if has_framing && !wants_close {
+    let (has_close, has_keep_alive) = parse_connection_tokens(&resp_headers);
+    let keep_alive_ok = (is_http_1_1 && !has_close) || (!is_http_1_1 && has_keep_alive && !has_close);
+    let reusable = if has_framing && keep_alive_ok && status != 101 {
         Some(stream)
     } else {
         None
@@ -647,10 +837,15 @@ pub fn http_request(
     for _hop in 0..=5 {
         let current_body: &[u8] = if has_body { body } else { &[] };
         let parsed = parse_url(&current_url)?;
-        if has_crlf_or_nul(&current_method) || has_crlf_or_nul(&parsed.path_query) || has_crlf_or_nul(&parsed.host) {
-            return Err("invalid control character in request".to_string());
-        }
         let cross_origin = !same_origin(&initial_parsed, &parsed);
+        let head = build_request_head(
+            &current_method,
+            &parsed,
+            headers,
+            current_body,
+            cross_origin,
+            "close",
+        )?;
         let tcp = resolve_first(&parsed.host, parsed.port, connect_timeout)?;
         let _ = tcp.set_read_timeout(Some(read_timeout));
         let _ = tcp.set_write_timeout(Some(read_timeout));
@@ -659,68 +854,21 @@ pub fn http_request(
         } else {
             AnyStream::Plain(tcp)
         };
-        let host_header = format_host_header(&parsed.host, parsed.port, default_port(parsed.https));
-        let mut head = format!("{current_method} {} HTTP/1.1\r\nHost: {host_header}\r\n", parsed.path_query);
-        for (k, v) in headers {
-            if has_crlf_or_nul(k) || has_crlf_or_nul(v) {
-                return Err("invalid control character in header".to_string());
-            }
-            if k.eq_ignore_ascii_case("content-length") {
-                continue;
-            }
-            if cross_origin
-                && (k.eq_ignore_ascii_case("authorization")
-                    || k.eq_ignore_ascii_case("cookie")
-                    || k.eq_ignore_ascii_case("proxy-authorization"))
-            {
-                continue;
-            }
-            head.push_str(&format!("{k}: {v}\r\n"));
-        }
-        if !current_body.is_empty() || matches!(current_method.as_str(), "POST" | "PUT") {
-            head.push_str(&format!("Content-Length: {}\r\n", current_body.len()));
-        }
-        head.push_str("Connection: close\r\n\r\n");
         stream
             .write_all(head.as_bytes())
             .map_err(|e| format!("write request: {e}"))?;
         if !current_body.is_empty() {
             stream
-                .write_all(&current_body)
+                .write_all(current_body)
                 .map_err(|e| format!("write body: {e}"))?;
         }
         let _ = stream.flush();
 
         let mut reader = LineReader::new(&mut stream, 16 * 1024);
-        let status_line = match reader.read_line() {
-            LineRead::Line(l) => l,
-            _ => return Err("empty response".to_string()),
-        };
-        let (status, reason) = parse_status_line(&status_line)?;
-        let mut resp_headers: Vec<(String, String)> = Vec::new();
-        loop {
-            match reader.read_line() {
-                LineRead::Line(l) => {
-                    if l.is_empty() {
-                        break;
-                    }
-                    if let Some((k, v)) = l.split_once(':') {
-                        resp_headers.push((k.trim().to_string(), v.trim().to_string()));
-                    }
-                    if resp_headers.len() > 100 {
-                        return Err("too many response headers".to_string());
-                    }
-                }
-                _ => return Err("truncated response headers".to_string()),
-            }
-        }
+        let (_is_http_1_1, status, reason, resp_headers) = read_response_head(&mut reader)?;
 
         if follow_redirects && matches!(status, 301 | 302 | 303 | 307 | 308) {
-            if let Some(location) = resp_headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("location"))
-                .map(|(_, v)| v.clone())
-            {
+            if let Some(location) = header_value(&resp_headers, "location").map(|s| s.to_string()) {
                 current_url = resolve_redirect(&current_url, &location, &parsed)?;
                 if matches!(status, 301 | 302 | 303) {
                     current_method = "GET".to_string();
@@ -733,7 +881,8 @@ pub fn http_request(
         let resp_body = if current_method == "HEAD" || matches!(status, 204 | 304) || (100..200).contains(&status) {
             Vec::new()
         } else {
-            read_response_body(&mut reader, &resp_headers, max_body)?
+            let framing = parse_body_framing(&resp_headers)?;
+            read_response_body_generic(&mut reader, framing, max_body)?
         };
         return Ok(HttpResponseData {
             status,
@@ -743,6 +892,72 @@ pub fn http_request(
         });
     }
     Err("too many redirects".to_string())
+}
+
+fn build_request_head(
+    method: &str,
+    parsed: &ParsedUrl,
+    headers: &[(String, String)],
+    body: &[u8],
+    strip_auth_headers: bool,
+    connection: &str,
+) -> Result<String, String> {
+    use std::fmt::Write as _;
+    let host_header = format_host_header(&parsed.host, parsed.port, default_port(parsed.https));
+    if has_crlf_or_nul(method)
+        || has_crlf_or_nul(&parsed.path_query)
+        || has_crlf_or_nul(&host_header)
+    {
+        return Err("invalid control character in request".to_string());
+    }
+    let mut head = String::with_capacity(192);
+    let _ = write!(
+        head,
+        "{method} {} HTTP/1.1\r\nHost: {host_header}\r\n",
+        parsed.path_query
+    );
+    for (k, v) in headers {
+        if has_crlf_or_nul(k) || has_crlf_or_nul(v) {
+            return Err("invalid control character in header".to_string());
+        }
+        if k.eq_ignore_ascii_case("host")
+            || k.eq_ignore_ascii_case("content-length")
+            || k.eq_ignore_ascii_case("connection")
+        {
+            continue;
+        }
+        if strip_auth_headers
+            && (k.eq_ignore_ascii_case("authorization")
+                || k.eq_ignore_ascii_case("cookie")
+                || k.eq_ignore_ascii_case("proxy-authorization"))
+        {
+            continue;
+        }
+        let _ = write!(head, "{k}: {v}\r\n");
+    }
+    if !body.is_empty() || matches!(method, "POST" | "PUT") {
+        let _ = write!(head, "Content-Length: {}\r\n", body.len());
+    }
+    let _ = write!(head, "Connection: {connection}\r\n\r\n");
+    Ok(head)
+}
+
+fn parse_connection_tokens(headers: &[(String, String)]) -> (bool, bool) {
+    let mut has_close = false;
+    let mut has_keep_alive = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("connection") {
+            for tok in v.split(',') {
+                let t = tok.trim().to_ascii_lowercase();
+                if t == "close" {
+                    has_close = true;
+                } else if t == "keep-alive" {
+                    has_keep_alive = true;
+                }
+            }
+        }
+    }
+    (has_close, has_keep_alive)
 }
 
 fn has_crlf_or_nul(s: &str) -> bool {
@@ -797,16 +1012,66 @@ fn resolve_redirect(current_url: &str, location: &str, parsed: &ParsedUrl) -> Re
     Ok(format!("{scheme}://{authority}{dir}{location}"))
 }
 
-fn parse_status_line(line: &str) -> Result<(u16, String), String> {
+pub(crate) fn parse_status_line_full(line: &str) -> Result<(bool, u16, String), String> {
     // HTTP/1.1 200 OK
     let mut parts = line.splitn(3, ' ');
-    let _version = parts.next().ok_or("bad status line")?;
-    let code: u16 = parts
-        .next()
-        .and_then(|s| s.parse().ok())
-        .ok_or("bad status code")?;
+    let version = parts.next().ok_or("bad status line")?;
+    let is_http_1_1 = match version {
+        "HTTP/1.1" => true,
+        "HTTP/1.0" => false,
+        _ => return Err(format!("unsupported HTTP version: {version}")),
+    };
+    let code_str = parts.next().ok_or("bad status code")?;
+    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("bad status code".to_string());
+    }
+    let code: u16 = code_str.parse().map_err(|_| "bad status code")?;
+    if !(100..=599).contains(&code) {
+        return Err("bad status code".to_string());
+    }
     let reason = parts.next().unwrap_or("").to_string();
+    Ok((is_http_1_1, code, reason))
+}
+
+fn parse_status_line(line: &str) -> Result<(u16, String), String> {
+    let (_, code, reason) = parse_status_line_full(line)?;
     Ok((code, reason))
+}
+
+fn read_response_head<R: Read>(
+    reader: &mut LineReader<R>,
+) -> Result<(bool, u16, String, Vec<(String, String)>), String> {
+    for _ in 0..=MAX_INTERIM_RESPONSES {
+        let status_line = match reader.read_line() {
+            LineRead::Line(l) => l,
+            LineRead::Eof => return Err("empty response".to_string()),
+            LineRead::Oversize => return Err("oversized status line".to_string()),
+            LineRead::IoError => return Err("status line read error".to_string()),
+        };
+        let (is_http_1_1, status, reason) = parse_status_line_full(&status_line)?;
+        let mut resp_headers: Vec<(String, String)> = Vec::new();
+        loop {
+            match reader.read_line() {
+                LineRead::Line(l) => {
+                    if l.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = l.split_once(':') {
+                        resp_headers.push((k.trim().to_string(), v.trim().to_string()));
+                    }
+                    if resp_headers.len() > MAX_RESPONSE_HEADERS {
+                        return Err("too many response headers".to_string());
+                    }
+                }
+                _ => return Err("truncated response headers".to_string()),
+            }
+        }
+        if (100..200).contains(&status) && status != 101 {
+            continue;
+        }
+        return Ok((is_http_1_1, status, reason, resp_headers));
+    }
+    Err("too many interim 1xx responses".to_string())
 }
 
 fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -816,87 +1081,57 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
         .map(|(_, v)| v.as_str())
 }
 
-fn read_response_body(
-    reader: &mut LineReader<&mut AnyStream>,
-    headers: &[(String, String)],
+fn read_response_body_generic<R: Read>(
+    reader: &mut LineReader<R>,
+    framing: BodyFraming,
     max_body: usize,
 ) -> Result<Vec<u8>, String> {
     let cap = if max_body == 0 { 8 * 1024 * 1024 } else { max_body };
-    let chunked = header_value(headers, "transfer-encoding")
-        .map(|v| v.to_ascii_lowercase().contains("chunked"))
-        .unwrap_or(false);
     let mut scratch = [0u8; 8 * 1024];
-    if chunked {
-        let mut out: Vec<u8> = Vec::new();
-        loop {
-            let size_line = match reader.read_line() {
-                LineRead::Line(l) => l,
-                _ => return Err("truncated chunk header".to_string()),
-            };
-            let hex = size_line.split(';').next().unwrap_or("").trim();
-            let size = usize::from_str_radix(hex, 16).map_err(|_| "bad chunk size")?;
-            if size == 0 {
-                loop {
-                    match reader.read_line() {
-                        LineRead::Line(l) if !l.is_empty() => continue,
-                        _ => break,
-                    }
-                }
-                break;
-            }
-            if size > cap.saturating_sub(out.len()) {
+    match framing {
+        BodyFraming::Chunked => read_chunked_body_strict(reader, cap).map_err(|e| match e {
+            ChunkedReadError::TooLarge => "response body exceeds limit".to_string(),
+            ChunkedReadError::BadFormat(m) => m,
+            ChunkedReadError::Truncated => "truncated chunked body".to_string(),
+            ChunkedReadError::IoError => "chunked body read error".to_string(),
+        }),
+        BodyFraming::Fixed(len_u64) => {
+            if len_u64 > cap as u64 {
                 return Err("response body exceeds limit".to_string());
             }
-            let mut remaining = size;
+            let len = len_u64 as usize;
+            let mut out: Vec<u8> = Vec::with_capacity(len.min(16 * 1024));
+            let mut remaining = len;
             while remaining > 0 {
                 let to_read = remaining.min(scratch.len());
-                let n = reader.read_exact_into(&mut scratch[..to_read]);
+                let n = reader
+                    .read_exact_result(&mut scratch[..to_read])
+                    .map_err(|e| format!("response body read error: {e}"))?;
                 if n == 0 {
-                    return Err("truncated chunk body".to_string());
+                    return Err("truncated response body".to_string());
                 }
                 out.extend_from_slice(&scratch[..n]);
                 remaining -= n;
             }
-            // Trailing CRLF line.
-            let _ = reader.read_line();
+            Ok(out)
         }
-        return Ok(out);
-    }
-    if let Some(len_str) = header_value(headers, "content-length") {
-        let len: usize = len_str
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid content-length: {len_str}"))?;
-        if len > cap {
-            return Err("response body exceeds limit".to_string());
-        }
-        // Stream incrementally instead of allocating an untrusted Content-Length upfront.
-        let mut out: Vec<u8> = Vec::with_capacity(len.min(16 * 1024));
-        let mut remaining = len;
-        while remaining > 0 {
-            let to_read = remaining.min(scratch.len());
-            let n = reader.read_exact_into(&mut scratch[..to_read]);
-            if n == 0 {
-                return Err("truncated response body".to_string());
+        BodyFraming::CloseDelimited => {
+            let mut out: Vec<u8> = Vec::new();
+            loop {
+                let n = reader
+                    .read_exact_result(&mut scratch)
+                    .map_err(|e| format!("response body read error: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                if n > cap.saturating_sub(out.len()) {
+                    return Err("response body exceeds limit".to_string());
+                }
+                out.extend_from_slice(&scratch[..n]);
             }
-            out.extend_from_slice(&scratch[..n]);
-            remaining -= n;
+            Ok(out)
         }
-        return Ok(out);
     }
-    // Close-delimited: read to EOF (bounded).
-    let mut out: Vec<u8> = Vec::new();
-    loop {
-        let n = reader.read_exact_into(&mut scratch);
-        if n == 0 {
-            break;
-        }
-        if n > cap.saturating_sub(out.len()) {
-            return Err("response body exceeds limit".to_string());
-        }
-        out.extend_from_slice(&scratch[..n]);
-    }
-    Ok(out)
 }
 
 // --- Unified proxied HTTP/HTTPS client (Wave 2/3) --------------------------
@@ -1151,6 +1386,9 @@ fn socks4a_handshake<S: Read + Write>(
     username: &str,
 ) -> Result<(), String> {
     let req = crate::profile::socks4a_request(target_host, target_port as i64, username);
+    if req.is_empty() {
+        return Err("socks4a invalid request target or credentials".into());
+    }
     stream
         .write_all(&req)
         .map_err(|e| format!("socks4a write: {e}"))?;
@@ -1181,19 +1419,7 @@ fn http_connect_handshake<S: Read + Write>(
         .write_all(&req)
         .map_err(|e| format!("proxy connect write: {e}"))?;
     let _ = stream.flush();
-    let mut reader = LineReader::new(&mut *stream, 16 * 1024);
-    let status_line = match reader.read_line() {
-        LineRead::Line(l) => l,
-        _ => return Err("empty proxy CONNECT response".to_string()),
-    };
-    let (code, _) = parse_status_line(&status_line)?;
-    loop {
-        match reader.read_line() {
-            LineRead::Line(l) if l.is_empty() => break,
-            LineRead::Line(_) => continue,
-            _ => return Err("truncated proxy CONNECT headers".to_string()),
-        }
-    }
+    let (code, _) = read_connect_response_unbuffered(stream, 16 * 1024, MAX_RESPONSE_HEADERS)?;
     if code != 200 {
         return Err(format!("proxy CONNECT HTTP {code}"));
     }
@@ -1276,86 +1502,6 @@ fn open_client_io(
     }
 }
 
-fn read_response_body_io(
-    reader: &mut LineReader<&mut ClientIo>,
-    headers: &[(String, String)],
-    max_body: usize,
-) -> Result<Vec<u8>, String> {
-    let cap = if max_body == 0 { 8 * 1024 * 1024 } else { max_body };
-    let chunked = header_value(headers, "transfer-encoding")
-        .map(|v| v.to_ascii_lowercase().contains("chunked"))
-        .unwrap_or(false);
-    let mut scratch = [0u8; 8 * 1024];
-    if chunked {
-        let mut out: Vec<u8> = Vec::new();
-        loop {
-            let size_line = match reader.read_line() {
-                LineRead::Line(l) => l,
-                _ => return Err("truncated chunk header".to_string()),
-            };
-            let hex = size_line.split(';').next().unwrap_or("").trim();
-            let size = usize::from_str_radix(hex, 16).map_err(|_| "bad chunk size")?;
-            if size == 0 {
-                loop {
-                    match reader.read_line() {
-                        LineRead::Line(l) if !l.is_empty() => continue,
-                        _ => break,
-                    }
-                }
-                break;
-            }
-            if size > cap.saturating_sub(out.len()) {
-                return Err("response body exceeds limit".to_string());
-            }
-            let mut remaining = size;
-            while remaining > 0 {
-                let to_read = remaining.min(scratch.len());
-                let n = reader.read_exact_into(&mut scratch[..to_read]);
-                if n == 0 {
-                    return Err("truncated chunk body".to_string());
-                }
-                out.extend_from_slice(&scratch[..n]);
-                remaining -= n;
-            }
-            let _ = reader.read_line();
-        }
-        return Ok(out);
-    }
-    if let Some(len_str) = header_value(headers, "content-length") {
-        let len: usize = len_str
-            .trim()
-            .parse()
-            .map_err(|_| "invalid content-length".to_string())?;
-        if len > cap {
-            return Err("response body exceeds limit".to_string());
-        }
-        let mut out: Vec<u8> = Vec::with_capacity(len.min(16 * 1024));
-        let mut remaining = len;
-        while remaining > 0 {
-            let to_read = remaining.min(scratch.len());
-            let n = reader.read_exact_into(&mut scratch[..to_read]);
-            if n == 0 {
-                return Err("truncated response body".to_string());
-            }
-            out.extend_from_slice(&scratch[..n]);
-            remaining -= n;
-        }
-        return Ok(out);
-    }
-    let mut out: Vec<u8> = Vec::new();
-    loop {
-        let n = reader.read_exact_into(&mut scratch);
-        if n == 0 {
-            break;
-        }
-        if n > cap.saturating_sub(out.len()) {
-            return Err("response body exceeds limit".to_string());
-        }
-        out.extend_from_slice(&scratch[..n]);
-    }
-    Ok(out)
-}
-
 pub fn http_request_proxied(
     method: &str,
     url: &str,
@@ -1368,6 +1514,7 @@ pub fn http_request_proxied(
     require_https: bool,
     max_body: usize,
 ) -> Result<HttpResponseData, String> {
+    let initial_parsed = parse_url(url)?;
     let mut current_url = url.to_string();
     let mut current_method = method.to_string();
     let mut has_body = !body.is_empty();
@@ -1376,6 +1523,16 @@ pub fn http_request_proxied(
         if require_https && !parsed.https {
             return Err("non-HTTPS URL rejected".to_string());
         }
+        let cross_origin = !same_origin(&initial_parsed, &parsed);
+        let current_body: &[u8] = if has_body { body } else { &[] };
+        let head = build_request_head(
+            &current_method,
+            &parsed,
+            headers,
+            current_body,
+            cross_origin,
+            "close",
+        )?;
         let mut stream = open_client_io(
             &parsed.host,
             parsed.port,
@@ -1384,23 +1541,6 @@ pub fn http_request_proxied(
             connect_timeout,
             read_timeout,
         )?;
-        let current_body: &[u8] = if has_body { body } else { &[] };
-        let host_header = if parsed.port == default_port(parsed.https) {
-            parsed.host.clone()
-        } else {
-            format!("{}:{}", parsed.host, parsed.port)
-        };
-        let mut head = format!(
-            "{current_method} {} HTTP/1.1\r\nHost: {host_header}\r\n",
-            parsed.path_query
-        );
-        for (k, v) in headers {
-            head.push_str(&format!("{k}: {v}\r\n"));
-        }
-        if !current_body.is_empty() || matches!(current_method.as_str(), "POST" | "PUT") {
-            head.push_str(&format!("Content-Length: {}\r\n", current_body.len()));
-        }
-        head.push_str("Connection: close\r\n\r\n");
         stream
             .write_all(head.as_bytes())
             .map_err(|e| format!("write request: {e}"))?;
@@ -1412,28 +1552,7 @@ pub fn http_request_proxied(
         let _ = stream.flush();
 
         let mut reader = LineReader::new(&mut stream, 16 * 1024);
-        let status_line = match reader.read_line() {
-            LineRead::Line(l) => l,
-            _ => return Err("empty response".to_string()),
-        };
-        let (status, reason) = parse_status_line(&status_line)?;
-        let mut resp_headers: Vec<(String, String)> = Vec::new();
-        loop {
-            match reader.read_line() {
-                LineRead::Line(l) => {
-                    if l.is_empty() {
-                        break;
-                    }
-                    if let Some((k, v)) = l.split_once(':') {
-                        resp_headers.push((k.trim().to_string(), v.trim().to_string()));
-                    }
-                    if resp_headers.len() > 100 {
-                        return Err("too many response headers".to_string());
-                    }
-                }
-                _ => return Err("truncated response headers".to_string()),
-            }
-        }
+        let (_is_http_1_1, status, reason, resp_headers) = read_response_head(&mut reader)?;
 
         if max_redirects > 0 && matches!(status, 301 | 302 | 303 | 307 | 308) {
             if let Some(location) = header_value(&resp_headers, "location").map(|s| s.to_string()) {
@@ -1449,7 +1568,8 @@ pub fn http_request_proxied(
         let resp_body = if current_method == "HEAD" || matches!(status, 204 | 304) || (100..200).contains(&status) {
             Vec::new()
         } else {
-            read_response_body_io(&mut reader, &resp_headers, max_body)?
+            let framing = parse_body_framing(&resp_headers)?;
+            read_response_body_generic(&mut reader, framing, max_body)?
         };
         return Ok(HttpResponseData {
             status,
@@ -1574,5 +1694,165 @@ mod tests {
             let _ = handle.join();
             assert!(res.is_err(), "expected error for bad response: {resp}");
         }
+    }
+
+    #[test]
+    fn connect_handshake_preserves_tail_and_caps_headers() {
+        use std::io::Cursor;
+        let raw = b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: test\r\n\r\nTAIL_BYTES";
+        let mut cursor = Cursor::new(raw.as_slice());
+        let (code, _) = read_connect_response_unbuffered(&mut cursor, 1024, 16).unwrap();
+        assert_eq!(code, 200);
+        let mut tail = Vec::new();
+        cursor.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, b"TAIL_BYTES");
+
+        let mut many = b"HTTP/1.1 200 OK\r\n".to_vec();
+        for i in 0..20 {
+            many.extend_from_slice(format!("X-{i}: v\r\n").as_bytes());
+        }
+        many.extend_from_slice(b"\r\n");
+        let mut c2 = Cursor::new(many.as_slice());
+        assert!(read_connect_response_unbuffered(&mut c2, 1024, 16).is_err());
+
+        let mut trunc = Cursor::new(&b"HTTP/1.1 200 OK\r\nX-A: 1\r\n"[..]);
+        assert!(read_connect_response_unbuffered(&mut trunc, 1024, 16).is_err());
+    }
+
+    #[test]
+    fn framing_interim_1xx_http10_and_chunked_strict() {
+        // Duplicate/conflicting Content-Length and TE+CL rejected.
+        assert!(parse_body_framing(&[
+            ("Content-Length".into(), "5".into()),
+            ("Content-Length".into(), "5".into()),
+        ])
+        .is_err());
+        assert!(parse_body_framing(&[
+            ("Transfer-Encoding".into(), "chunked".into()),
+            ("Content-Length".into(), "5".into()),
+        ])
+        .is_err());
+
+        // Strict chunked rejects '+', '-0', missing CRLF, truncated EOF, and excess trailers.
+        for bad in [
+            &b"+5\r\nhello\r\n0\r\n\r\n"[..],
+            &b"-0\r\n\r\n"[..],
+            &b"5\r\nhelloBAD\r\n0\r\n\r\n"[..],
+            &b"5\r\nhello\r\n0\r\n"[..],
+            &b"5\r\nhel"[..],
+        ] {
+            let mut r = LineReader::new(std::io::Cursor::new(bad), 1024);
+            assert!(read_chunked_body_strict(&mut r, 1024).is_err());
+        }
+        let mut trailers = b"0\r\n".to_vec();
+        for i in 0..=MAX_CHUNK_TRAILERS {
+            trailers.extend_from_slice(format!("X-T{i}: v\r\n").as_bytes());
+        }
+        trailers.extend_from_slice(b"\r\n");
+        let mut rt = LineReader::new(std::io::Cursor::new(trailers.as_slice()), 1024);
+        assert!(read_chunked_body_strict(&mut rt, 1024).is_err());
+
+        // Valid chunked + 1xx interim skipped.
+        let mut r1xx = LineReader::new(
+            std::io::Cursor::new(
+                &b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"[..],
+            ),
+            1024,
+        );
+        let (is_11, status, _, hdrs) = read_response_head(&mut r1xx).unwrap();
+        assert!(is_11 && status == 200);
+        let framing = parse_body_framing(&hdrs).unwrap();
+        assert_eq!(read_response_body_generic(&mut r1xx, framing, 1024).unwrap(), b"ok");
+
+        // HTTP/1.0 without keep-alive is not reusable.
+        let srv = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = srv.local_addr().unwrap().port();
+        let th = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = srv.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nhi");
+            }
+        });
+        let stream = dial_http_stream(
+            &format!("http://127.0.0.1:{port}/"),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let (resp, reuse) = http_request_on_stream(
+            stream,
+            "GET",
+            &format!("http://127.0.0.1:{port}/"),
+            &[],
+            &[],
+            1024,
+        )
+        .unwrap();
+        let _ = th.join();
+        assert_eq!(resp.body, b"hi");
+        assert!(reuse.is_none());
+
+        // http_request_proxied rejects CRLF injection and strips auth headers cross-origin.
+        assert!(http_request_proxied(
+            "GET",
+            "http://127.0.0.1:1/",
+            &[("X-Evil".into(), "a\r\nb".into())],
+            &[],
+            &ProxySpec::direct(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            0,
+            false,
+            1024,
+        )
+        .is_err());
+        let l1 = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let p1 = l1.local_addr().unwrap().port();
+        let l2 = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let p2 = l2.local_addr().unwrap().port();
+        let h1 = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = l1.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{p2}/dest\r\nContent-Length: 0\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        let h2 = std::thread::spawn(move || {
+            let mut got = String::new();
+            if let Ok((mut s, _)) = l2.accept() {
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).unwrap_or(0);
+                got = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            }
+            got
+        });
+        let r = http_request_proxied(
+            "GET",
+            &format!("http://127.0.0.1:{p1}/start"),
+            &[
+                ("Authorization".into(), "Bearer secret".into()),
+                ("Cookie".into(), "sid=123".into()),
+                ("Proxy-Authorization".into(), "Basic abc".into()),
+            ],
+            &[],
+            &ProxySpec::direct(),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            2,
+            false,
+            1024,
+        )
+        .unwrap();
+        let _ = h1.join();
+        let dest_req = h2.join().unwrap().to_ascii_lowercase();
+        assert_eq!(r.status, 200);
+        assert!(!dest_req.contains("authorization:"));
+        assert!(!dest_req.contains("cookie:"));
+        assert!(!dest_req.contains("proxy-authorization:"));
     }
 }

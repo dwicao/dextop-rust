@@ -325,7 +325,15 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
                 continue;
             }
             // Ignore extended procedural / scriptlet / CSS injection rules
-            if line.contains("#?#") || line.contains("#$#") || line.contains("#@?#") || line.contains("#@$#") {
+            if line.contains("#?#")
+                || line.contains("#$#")
+                || line.contains("#@?#")
+                || line.contains("#@$#")
+                || line.contains("#%#")
+                || line.contains("#@%#")
+                || line.contains("#$?#")
+                || line.contains("#@$?#")
+            {
                 continue;
             }
 
@@ -460,7 +468,12 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
                     Some(i) => (&after_anchor[..i], &after_anchor[i..]),
                     None => (after_anchor, ""),
                 };
-                if !host_candidate.is_empty() && is_simple_host(host_candidate) {
+                let host_boundary_ok = remainder.is_empty()
+                    || matches!(
+                        remainder.as_bytes().first(),
+                        Some(b'^' | b'/' | b':' | b'?')
+                    );
+                if !host_candidate.is_empty() && is_simple_host(host_candidate) && host_boundary_ok {
                     let is_pure_host = remainder.is_empty() || remainder == "^" || remainder == "^*";
                     let host = host_candidate.to_string();
                     entries.push(NetEntry {
@@ -1119,6 +1132,9 @@ pub fn save_snapshot_cache(revision: &str, snapshot: &CompiledSnapshot) {
         return;
     };
     if let Ok(bytes) = postcard::to_allocvec(snapshot) {
+        if bytes.len() as u64 > MAX_SNAPSHOT_CACHE_BYTES {
+            return;
+        }
         if crate::store::bytes_write(&name, &bytes).unwrap_or(false) {
             if let Ok(entries) = crate::store::list_prefix("abpcache_") {
                 for entry in entries {
@@ -1254,6 +1270,7 @@ struct HeldSnapshot {
     net_matcher: crate::abp_matcher::NetMatcher,
     generic_selectors_text: String,
     generic_is_ascii: bool,
+    generic_utf16_len: OnceLock<usize>,
     cached_generic_css: OnceLock<String>,
     chunk_cursor: Mutex<(usize, usize)>,
     rejected_generic: FxHashSet<String>,
@@ -1295,6 +1312,7 @@ impl HeldSnapshot {
             net_matcher,
             generic_selectors_text: s.generic_selectors_text,
             generic_is_ascii,
+            generic_utf16_len: OnceLock::new(),
             cached_generic_css: OnceLock::new(),
             chunk_cursor: Mutex::new((0, 0)),
             rejected_generic,
@@ -1459,11 +1477,13 @@ pub fn held_chunk(kind: &str, offset: usize, max_chars: usize) -> Option<(String
         let end = start.saturating_add(step).min(total);
         (source[start..end].to_string(), start, total, end >= total)
     } else {
-        let (mut cur_off, mut cur_byte) = h
+        let total_units = *h
+            .generic_utf16_len
+            .get_or_init(|| source.encode_utf16().count());
+        let (mut cur_off, mut cur_byte) = *h
             .chunk_cursor
             .lock()
-            .map(|g| *g)
-            .unwrap_or((0, 0));
+            .unwrap_or_else(|e| e.into_inner());
         if offset < cur_off || cur_byte > source.len() {
             cur_off = 0;
             cur_byte = 0;
@@ -1482,19 +1502,18 @@ pub fn held_chunk(kind: &str, offset: usize, max_chars: usize) -> Option<(String
             if found_start && !found_end && total >= offset.saturating_add(step) {
                 end_byte = byte_idx;
                 found_end = true;
-                if let Ok(mut g) = h.chunk_cursor.lock() {
-                    *g = (total, byte_idx);
-                }
+                *h.chunk_cursor.lock().unwrap_or_else(|e| e.into_inner()) = (total, byte_idx);
+                break;
             }
             total += ch.len_utf16();
         }
-        let safe_off = offset.min(total);
+        let safe_off = offset.min(total_units);
         let slice = if found_start {
             &source[start_byte..end_byte]
         } else {
             ""
         };
-        (slice.to_string(), safe_off, total, !found_end)
+        (slice.to_string(), safe_off, total_units, !found_end)
     };
     Some((h.revision.clone(), data, safe_offset, total_units, done))
 }
@@ -1615,10 +1634,13 @@ pub fn compile_from_store_and_gz_and_hold(
         let text = if bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B {
             let decoder = flate2::read::GzDecoder::new(*bytes);
             let est = bytes.len().saturating_mul(4).min(MAX_LIST_BYTES as usize);
-            let mut out = String::with_capacity(est);
-            match decoder.take(MAX_LIST_BYTES).read_to_string(&mut out) {
-                Ok(_) => out,
-                Err(_) => continue,
+            let mut buf = Vec::with_capacity(est);
+            match decoder.take(MAX_LIST_BYTES + 1).read_to_end(&mut buf) {
+                Ok(_) if (buf.len() as u64) <= MAX_LIST_BYTES => match String::from_utf8(buf) {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                },
+                _ => continue,
             }
         } else {
             match std::str::from_utf8(bytes) {
@@ -1687,6 +1709,7 @@ mod tests {
     fn src(text: &str) -> Vec<(String, String)> {
         vec![("test".to_string(), text.to_string())]
     }
+    static HELD_TEST_LOCK: Mutex<()> = Mutex::new(());
     fn pairs(map: &[(String, Vec<String>)], domain: &str) -> Vec<String> {
         map.iter()
             .find(|(d, _)| d == domain)
@@ -1805,6 +1828,7 @@ mod tests {
 
     #[test]
     fn held_snapshot_resolves_cosmetic_and_chunks() {
+        let _guard = HELD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let sample = "||ads.example.com^\nexample.com##.ad1\nexample.com##.ad2\n~safe.org##.gen\n##.gen\n##.bad-sel\n";
         let compiled = parse_and_compile(&src(sample), "held-test");
         let meta = hold_snapshot("held-test", compiled);
@@ -1829,7 +1853,7 @@ mod tests {
         assert_eq!(off, 0);
         assert_eq!(chunk.len(), total);
         assert!(done);
-        let dir = std::env::temp_dir().join(format!("dextop-store-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("dextop-abp-test-{}", std::process::id()));
         let _ = crate::store::init(&dir.to_string_lossy());
         assert!(held_set_rejected_generic("held-test", vec![".bad-sel".to_string()]));
         let (_, gen_css) = held_generic_css().unwrap();
@@ -1846,7 +1870,8 @@ mod tests {
 
     #[test]
     fn snapshot_cache_round_trip_and_corrupt_miss() {
-        let dir = std::env::temp_dir().join(format!("dextop-store-test-{}", std::process::id()));
+        let _guard = HELD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("dextop-abp-test-{}", std::process::id()));
         let dir_s = dir.to_string_lossy().into_owned();
         assert!(crate::store::init(&dir_s));
         let compiled = parse_and_compile(
@@ -1980,5 +2005,62 @@ mod tests {
         assert!(css.contains(".a,\n.b {"));
         assert!(css.contains(".c {"));
         assert_eq!(build_chunked_cosmetic_css(&[], 150), "");
+    }
+
+    #[test]
+    fn wildcard_after_host_goes_to_tk_and_survives_pass6() {
+        let sample = "||ads.com^\n||ads.com*foo\n||ads.com&bar\n||ads.com=baz\n";
+        let compiled = parse_and_compile(&src(sample), "wc-host-test");
+        let tsv = &compiled.compiled_network_tsv;
+        assert!(tsv.contains("||ads.com*foo"), "tsv: {tsv}");
+        assert!(tsv.contains("||ads.com&bar"), "tsv: {tsv}");
+        assert!(tsv.contains("||ads.com=baz"), "tsv: {tsv}");
+        let m = crate::abp_matcher::NetMatcher::from_tsv(tsv);
+        assert_eq!(
+            m.match_request(
+                "https://ads.company.com/foo",
+                "ads.company.com",
+                "site.org",
+                "script"
+            ),
+            crate::abp_matcher::MATCH_BLOCK
+        );
+    }
+
+    #[test]
+    fn skips_extended_adguard_rules() {
+        let sample = "example.com#%#//scriptlet('abort')\n\
+            example.com#@%#//scriptlet('abort')\n\
+            example.com#$?#.ad { display: none; }\n\
+            example.com#@$?#.ad { display: none; }\n\
+            example.com##.real-ad\n";
+        let compiled = parse_and_compile(&src(sample), "ag-ext-test");
+        assert!(compiled.compiled_network_tsv.trim().ends_with("@TK"));
+        assert_eq!(pairs(&compiled.specific_rules_by_domain, "example.com"), vec![".real-ad"]);
+    }
+
+    #[test]
+    fn oversized_gzip_list_is_rejected_cleanly() {
+        let _guard = HELD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("dextop-abp-test-{}", std::process::id()));
+        let _ = crate::store::init(&dir.to_string_lossy());
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        let chunk = vec![b'!'; 1024 * 1024];
+        for _ in 0..17 {
+            enc.write_all(&chunk).unwrap();
+        }
+        let gz = enc.finish().unwrap();
+        let meta = compile_from_store_and_gz_and_hold(
+            &[],
+            &[("oversized".to_string(), &gz)],
+            &[("ok".to_string(), "||keep.example.com^\n".to_string())],
+            "rev-gz-limit-test",
+        );
+        assert_eq!(meta.network_rule_count, 1);
+        let _ = crate::store::delete("abpcache_rev-gz-limit-test");
+        release_held();
     }
 }

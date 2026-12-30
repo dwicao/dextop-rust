@@ -152,6 +152,10 @@ class MediaPlaybackService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 transport?.stop()
+                if (!isForegroundStarted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    // Satisfy startForegroundService() contract on cold ACTION_STOP before stopping.
+                    startForegroundWithNotification()
+                }
                 shutdown()
                 return START_NOT_STICKY
             }
@@ -222,9 +226,11 @@ class MediaPlaybackService : Service() {
         WebDebugLogger.log("MEDIA_DEBUG", "playback service shutdown", force = true)
         currentPlaying = false
         pausedForFocusLoss = false
-        isForegroundStarted = false
         abandonAudioFocus()
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        if (isForegroundStarted) {
+            isForegroundStarted = false
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        }
         stopSelf()
     }
 
@@ -300,12 +306,12 @@ class MediaPlaybackService : Service() {
 
     private fun mediaPendingIntent(action: String): PendingIntent {
         val intent = Intent(this, MediaPlaybackService::class.java).setAction(action)
-        return PendingIntent.getService(
-            this,
-            action.hashCode(),
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && action == ACTION_PLAY) {
+            PendingIntent.getForegroundService(this, action.hashCode(), intent, flags)
+        } else {
+            PendingIntent.getService(this, action.hashCode(), intent, flags)
+        }
     }
 
     private fun startForegroundWithNotification() {

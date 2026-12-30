@@ -91,6 +91,24 @@ fn with_attached<T>(
     .ok()
 }
 
+pub(crate) fn parse_relay_response_json(text: &str) -> Option<(u16, String, String, Vec<u8>)> {
+    let parsed: Value = serde_json::from_str(text).ok()?;
+    let status = u16::try_from(parsed.get("statusCode")?.as_u64()?).ok()?;
+    let reason = parsed
+        .get("statusMessage")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let ct = parsed
+        .get("contentType")
+        .and_then(Value::as_str)
+        .unwrap_or("message/ohttp-res")
+        .to_string();
+    let body_b64 = parsed.get("bodyB64").and_then(Value::as_str).unwrap_or("");
+    let bytes = crate::b64_decode(body_b64).ok()?;
+    Some((status, reason, ct, bytes))
+}
+
 /// Calls the Kotlin relay connector:
 /// `forwardUpstreamBlockingJson(url, method, contentType, accept,
 /// userAgent, body: byte[]) -> {"statusCode","statusMessage",
@@ -138,21 +156,7 @@ pub fn forward_upstream(
         },
         true,
     )?;
-    let parsed: Value = serde_json::from_str(&text).ok()?;
-    let status = u16::try_from(parsed.get("statusCode")?.as_u64()?).ok()?;
-    let reason = parsed
-        .get("statusMessage")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let ct = parsed
-        .get("contentType")
-        .and_then(Value::as_str)
-        .unwrap_or("message/ohttp-res")
-        .to_string();
-    let body_b64 = parsed.get("bodyB64").and_then(Value::as_str).unwrap_or("");
-    let bytes = crate::b64_decode(body_b64).unwrap_or_default();
-    Some((status, reason, ct, bytes))
+    parse_relay_response_json(&text)
 }
 
 /// Invokes the Kotlin tool executor. Returns (content, isError).
@@ -185,4 +189,30 @@ pub fn execute_tool(name: &str, arguments: &Value) -> Option<(Value, bool)> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     Some((content, is_error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_relay_response_rejects_malformed_base64() {
+        let ok = parse_relay_response_json(
+            r#"{"statusCode":200,"statusMessage":"OK","contentType":"message/ohttp-res","bodyB64":"aGk="}"#,
+        )
+        .unwrap();
+        assert_eq!(ok.0, 200);
+        assert_eq!(ok.3, b"hi");
+
+        let empty = parse_relay_response_json(
+            r#"{"statusCode":204,"statusMessage":"No Content","contentType":"message/ohttp-res","bodyB64":""}"#,
+        )
+        .unwrap();
+        assert_eq!(empty.3, b"");
+
+        assert!(parse_relay_response_json(
+            r#"{"statusCode":200,"statusMessage":"OK","contentType":"message/ohttp-res","bodyB64":"!!!bad!!!"}"#,
+        )
+        .is_none());
+    }
 }

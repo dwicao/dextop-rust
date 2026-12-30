@@ -58,7 +58,7 @@ class ObliviousHttpRelayBridge(
                     .put("firefoxVersion", firefoxVersion)
                     .put("androidVersion", androidVersion)
                     .put("useUpcall", useUpcall)
-            )
+            ).coerceAtLeast(0)
             return localRelayUri
         }
     }
@@ -69,6 +69,7 @@ class ObliviousHttpRelayBridge(
             boundPort = 0
             if (RustCore.available) {
                 runCatching { RustCore.callOrNull("relay.stopListener", JSONObject()) }
+                runCatching { RustCore.nativeRegisterRelayExecutor(null) }
             }
         }
     }

@@ -19,6 +19,9 @@ dependencyResolutionManagement {
         mavenCentral()
         maven {
             url = uri("https://maven.mozilla.org/maven2/")
+            content {
+                includeGroupByRegex("org\\.mozilla\\..*")
+            }
         }
     }
 }

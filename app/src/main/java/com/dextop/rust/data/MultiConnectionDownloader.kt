@@ -79,6 +79,50 @@ class MultiConnectionDownloader(
         // Chunk-meta persistence cadence during active transfer; pause/finish always save.
         // A crash loses at most this much recorded progress (resume re-fetches the tail).
         private const val META_SAVE_INTERVAL_MS = 5_000L
+
+        internal fun effectivePort(uri: java.net.URI): Int = when {
+            uri.port > 0 -> uri.port
+            uri.scheme.equals("https", ignoreCase = true) -> 443
+            uri.scheme.equals("http", ignoreCase = true) -> 80
+            else -> uri.port
+        }
+
+        internal fun sanitizeHeadersForRedirect(
+            headers: Map<String, String>,
+            fromUrl: String,
+            toUrl: String
+        ): Map<String, String> {
+            if (headers.isEmpty()) return headers
+            val fromUri = runCatching { java.net.URI(fromUrl) }.getOrNull() ?: return headers
+            val toUri = runCatching { java.net.URI(toUrl) }.getOrNull() ?: return headers
+            val sameOrigin = fromUri.scheme.equals(toUri.scheme, ignoreCase = true) &&
+                fromUri.host.equals(toUri.host, ignoreCase = true) &&
+                effectivePort(fromUri) == effectivePort(toUri)
+            if (sameOrigin) return headers
+            val isDowngrade = fromUri.scheme.equals("https", ignoreCase = true) &&
+                toUri.scheme.equals("http", ignoreCase = true)
+            val result = LinkedHashMap<String, String>(headers.size)
+            for ((k, v) in headers) {
+                when {
+                    k.equals("Authorization", ignoreCase = true) -> continue
+                    k.equals("Cookie", ignoreCase = true) -> continue
+                    k.equals("Referer", ignoreCase = true) -> {
+                        if (isDowngrade) continue
+                        val refUri = runCatching { java.net.URI(v.trim()) }.getOrNull()
+                        if (refUri != null && refUri.scheme != null && refUri.host != null) {
+                            val refDowngrade = refUri.scheme.equals("https", ignoreCase = true) &&
+                                toUri.scheme.equals("http", ignoreCase = true)
+                            if (!refDowngrade) {
+                                val portPart = if (refUri.port > 0) ":${refUri.port}" else ""
+                                result[k] = "${refUri.scheme}://${refUri.host}$portPart/"
+                            }
+                        }
+                    }
+                    else -> result[k] = v
+                }
+            }
+            return result
+        }
     }
 
     data class InitialStreamSource(
@@ -177,9 +221,26 @@ class MultiConnectionDownloader(
     @Volatile
     var localProxyProvider: (() -> Pair<ProxyConfig, Int>)? = null
 
+    private val privateDownloads = LinkedHashMap<Long, DownloadRecord>()
+    private val downloadProfiles = ConcurrentHashMap<Long, String>()
+
     fun reloadForActiveProfile() {
         synchronized(recordLock) {
-            _downloads.value = repository.downloads.value
+            emitMergedLocked()
+        }
+    }
+
+    private fun emitMergedLocked() {
+        val persisted = repository.downloads.value
+        val priv = if (privateDownloads.isEmpty()) {
+            emptyList()
+        } else {
+            privateDownloads.values.sortedByDescending { it.id }
+        }
+        _downloads.value = if (priv.isEmpty()) {
+            persisted
+        } else {
+            (priv + persisted).distinctBy { it.id }
         }
     }
 
@@ -243,6 +304,9 @@ class MultiConnectionDownloader(
         if (onComplete != null) {
             completionCallbacks[id] = onComplete
         }
+        synchronized(recordLock) {
+            downloadProfiles[id] = repository.activeProfileId
+        }
         persistAndEmit(record)
         startWorker(id)
         return record
@@ -293,13 +357,16 @@ class MultiConnectionDownloader(
         pendingStreams.remove(id)?.let { runCatching { it.stream.close() } }
         completionCallbacks.remove(id)
         synchronized(recordLock) {
-            val existing = _downloads.value.firstOrNull { it.id == id }
+            val existing = privateDownloads.remove(id) ?: _downloads.value.firstOrNull { it.id == id }
             if (existing != null && existing.localPartPath.isNotBlank()) {
                 runCatching { File(existing.localPartPath).delete() }
             }
             runCatching { metaFileFor(id).delete() }
-            repository.removeDownload(id)
-            _downloads.value = _downloads.value.filterNot { it.id == id }
+            val profileId = downloadProfiles.remove(id) ?: repository.activeProfileId
+            if (existing?.isPrivate != true) {
+                repository.removeDownload(id, profileId)
+            }
+            emitMergedLocked()
         }
     }
 
@@ -537,8 +604,9 @@ class MultiConnectionDownloader(
         }
 
         val sessionBytesCounter = AtomicLong(0L)
-        val lastSampleTime = AtomicLong(System.currentTimeMillis())
-        val lastSampleBytes = AtomicLong(0L)
+        val speedLock = Any()
+        var lastSampleTimeMs = System.currentTimeMillis()
+        var lastSampleBytesVal = 0L
         val lastEmitTime = AtomicLong(0L)
         val lastMetaSaveMs = AtomicLong(0L)
 
@@ -555,14 +623,17 @@ class MultiConnectionDownloader(
             val totalDone = synchronized(chunks) {
                 DownloadRangePlanner.sumDownloadedBytes(chunks)
             }
-            val elapsedMs = (now - lastSampleTime.get()).coerceAtLeast(1L)
-            val deltaBytes = sessionBytesCounter.get() - lastSampleBytes.get()
-            val speed = if (elapsedMs >= 500L) {
-                lastSampleTime.set(now)
-                lastSampleBytes.set(sessionBytesCounter.get())
-                (deltaBytes * 1000L) / elapsedMs
-            } else {
-                _downloads.value.firstOrNull { it.id == id }?.speedBytesPerSec ?: 0L
+            val speed = synchronized(speedLock) {
+                val totalSessionBytes = sessionBytesCounter.get()
+                val elapsedMs = (now - lastSampleTimeMs).coerceAtLeast(1L)
+                if (elapsedMs >= 500L) {
+                    val deltaBytes = (totalSessionBytes - lastSampleBytesVal).coerceAtLeast(0L)
+                    lastSampleTimeMs = now
+                    lastSampleBytesVal = totalSessionBytes
+                    (deltaBytes * 1000L) / elapsedMs
+                } else {
+                    _downloads.value.firstOrNull { it.id == id }?.speedBytesPerSec ?: 0L
+                }
             }
 
             if (probe.supportsRange && probe.totalBytes > 0L) {
@@ -785,6 +856,16 @@ class MultiConnectionDownloader(
             // Reclaim terminal Rust job entry immediately once we've read its final state.
             runCatching { RustCore.callOrNull("download.remove", JSONObject().put("id", id)) }
         }
+        if (ctrl.cancelRequested.get()) return
+        if (ctrl.pauseRequested.get()) {
+            updateRecord(id) {
+                it.copy(
+                    status = DownloadStatus.PAUSED,
+                    speedBytesPerSec = 0L
+                )
+            }
+            return
+        }
         val finalSize = partFile.length()
         val finishedRecord = _downloads.value.firstOrNull { it.id == id }
         val activeMime = finishedRecord?.mimeType?.takeIf { it.isNotBlank() }
@@ -962,6 +1043,7 @@ class MultiConnectionDownloader(
                     isPrivate = isPrivate,
                     ctrl = ctrl
                 )
+                ctrl.trackStream(fullResp)
                 return ProbeResult(
                     finalUrl = fullResp.finalUrl,
                     totalBytes = fullResp.contentLength,
@@ -1135,6 +1217,7 @@ class MultiConnectionDownloader(
         rangeHeader: String?
     ): HttpURLConnection {
         var currentUrl = rawUrl
+        var activeHeaders = headers
         var redirects = 0
         while (redirects < MAX_REDIRECTS) {
             val parsed = URL(currentUrl)
@@ -1156,12 +1239,12 @@ class MultiConnectionDownloader(
                 readTimeout = READ_TIMEOUT_MS
                 requestMethod = "GET"
                 setRequestProperty("Accept-Encoding", "identity")
-                headers.forEach { (k, v) ->
+                activeHeaders.forEach { (k, v) ->
                     if (!k.equals("Range", ignoreCase = true)) {
                         setRequestProperty(k, v)
                     }
                 }
-                if (!headers.keys.any { it.equals("User-Agent", ignoreCase = true) }) {
+                if (!activeHeaders.keys.any { it.equals("User-Agent", ignoreCase = true) }) {
                     setRequestProperty(
                         "User-Agent",
                         "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:${com.dextop.rust.BuildConfig.FIREFOX_VERSION}) Gecko/20100101 Firefox/${com.dextop.rust.BuildConfig.FIREFOX_VERSION}"
@@ -1175,9 +1258,9 @@ class MultiConnectionDownloader(
             if (code in 300..399) {
                 val location = conn.getHeaderField("Location")
                 conn.disconnect()
+                val nextUrlResult = runCatching { if (location.isNullOrBlank()) null else URL(parsed, location) }
+                val nextUrl = nextUrlResult.getOrNull()
                 if (RustCore.available) {
-                    val nextUrlResult = runCatching { if (location.isNullOrBlank()) null else URL(parsed, location) }
-                    val nextUrl = nextUrlResult.getOrNull()
                     val args = JSONObject().apply {
                         put("code", code)
                         put("hasLocation", !location.isNullOrBlank())
@@ -1191,15 +1274,32 @@ class MultiConnectionDownloader(
                         when (result.optString("action")) {
                             "error" -> throw IOException(result.optString("message"))
                             "redirect" -> {
-                                currentUrl = nextUrlResult.getOrThrow()?.toString()
+                                val resolved = nextUrlResult.getOrThrow()?.toString()
                                     ?: throw IOException("Redirect without Location ($code)")
+                                activeHeaders = sanitizeHeadersForRedirect(activeHeaders, currentUrl, resolved)
+                                currentUrl = resolved
                                 redirects++
                                 continue
                             }
                         }
                     }
                 }
-                throw IOException("Redirect without Location ($code)")
+                // Fallback redirect handling when Rust core is unavailable.
+                if (location.isNullOrBlank()) {
+                    throw IOException("Redirect without Location ($code)")
+                }
+                val resolvedUrl = nextUrlResult.getOrThrow()
+                    ?: throw IOException("Invalid redirect Location ($code)")
+                if (parsed.protocol.equals("https", ignoreCase = true) &&
+                    resolvedUrl.protocol.equals("http", ignoreCase = true)
+                ) {
+                    throw IOException("Blocked insecure redirect downgrade ($code)")
+                }
+                val resolved = resolvedUrl.toString()
+                activeHeaders = sanitizeHeadersForRedirect(activeHeaders, currentUrl, resolved)
+                currentUrl = resolved
+                redirects++
+                continue
             }
             return conn
         }
@@ -1345,17 +1445,27 @@ class MultiConnectionDownloader(
 
     private fun persistAndEmit(record: DownloadRecord) {
         synchronized(recordLock) {
-            repository.recordDownload(record)
-            _downloads.value = repository.downloads.value
+            val profileId = downloadProfiles.getOrPut(record.id) { repository.activeProfileId }
+            if (record.isPrivate) {
+                privateDownloads[record.id] = record
+            } else {
+                repository.recordDownload(record, profileId)
+            }
+            emitMergedLocked()
         }
     }
 
     private fun updateRecord(id: Long, transform: (DownloadRecord) -> DownloadRecord): DownloadRecord? {
         synchronized(recordLock) {
-            val current = _downloads.value.firstOrNull { it.id == id } ?: return null
+            val current = privateDownloads[id] ?: _downloads.value.firstOrNull { it.id == id } ?: return null
             val updated = transform(current)
-            repository.updateDownload(updated)
-            _downloads.value = repository.downloads.value
+            val profileId = downloadProfiles.getOrPut(id) { repository.activeProfileId }
+            if (updated.isPrivate) {
+                privateDownloads[id] = updated
+            } else {
+                repository.updateDownload(updated, profileId)
+            }
+            emitMergedLocked()
             return updated
         }
     }

@@ -36,7 +36,7 @@ class DexUiController(
             }
         }.toTypedArray()
         val currentIdx = prefEntries.indexOf(app.repository.desktopModePreference)
-        MaterialAlertDialogBuilder(activity)
+        MaterialAlertDialogBuilder(activity.themeContext())
             .setTitle("DeX & Viewport Mode")
             .setSingleChoiceItems(options, currentIdx) { dialog, which ->
                 val chosen = prefEntries[which]
@@ -50,7 +50,10 @@ class DexUiController(
                 val targetDesktop = effectiveDesktopModeProvider()
                 tabManager.applyPreferenceDesktopModeToAllTabs(targetDesktop)
                 tabManager.syncGlobalDesktopPrefs(targetDesktop) {
-                    tabManager.activeTab()?.session?.reload(GeckoSession.LOAD_FLAGS_BYPASS_CACHE)
+                    val activeSession = tabManager.activeTab()?.session
+                    if (activeSession != null && activeSession.isOpen) {
+                        activeSession.reload(GeckoSession.LOAD_FLAGS_BYPASS_CACHE)
+                    }
                 }
                 dialog.dismiss()
             }

@@ -81,4 +81,11 @@ class McpServerTest {
         assertEquals("http://127.0.0.1:38901/mcp", server.getString("url"))
         assertEquals("Bearer abc123token", server.getJSONObject("headers").getString("Authorization"))
     }
+
+    @Test
+    fun defaultState_keepsDefaultPortWhenStopped() {
+        val state = McpServerState(running = false)
+        assertEquals(DextopMcpServer.DEFAULT_PORT, state.port)
+        assertEquals("http://127.0.0.1:${DextopMcpServer.DEFAULT_PORT}/mcp", state.endpointUrl)
+    }
 }

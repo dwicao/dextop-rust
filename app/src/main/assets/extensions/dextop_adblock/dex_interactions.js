@@ -34,15 +34,23 @@
   }
 
   function isEditableTarget(ev) {
-    const t = ev && ev.target;
-    if (!t || t.nodeType !== 1) return false;
-    if (t.isContentEditable) return true;
-    const tag = t.tagName;
-    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+    const checkNode = (t) => {
+      if (!t || t.nodeType !== 1) return false;
+      if (t.isContentEditable) return true;
+      const tag = String(t.tagName || "").toUpperCase();
+      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+    };
+    if (ev && typeof ev.composedPath === "function") {
+      const path = ev.composedPath();
+      for (let i = 0; i < path.length; i++) {
+        if (checkNode(path[i])) return true;
+      }
+    }
+    return checkNode(ev && ev.target);
   }
 
   function openLinkInNewTab(ev) {
-    if (ev.defaultPrevented || isEditableTarget(ev)) return false;
+    if (!ev || !ev.isTrusted || ev.defaultPrevented || isEditableTarget(ev)) return false;
     const link = findLinkFromEvent(ev);
     const url = extractHttpUrl(link);
     if (!url) return false;
@@ -64,7 +72,7 @@
   document.addEventListener(
     "mousedown",
     (ev) => {
-      if (ev.button !== 1 || isEditableTarget(ev)) return;
+      if (!ev || !ev.isTrusted || ev.button !== 1 || isEditableTarget(ev)) return;
       const link = findLinkFromEvent(ev);
       if (extractHttpUrl(link)) {
         ev.preventDefault();

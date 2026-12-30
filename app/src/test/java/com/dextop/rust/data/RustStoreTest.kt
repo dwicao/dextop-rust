@@ -54,4 +54,33 @@ class RustStoreTest {
 
         prefs.unregisterOnSharedPreferenceChangeListener(listener)
     }
+
+    @Test
+    fun cloneJson_producesIndependentDefensiveCopy() {
+        val original = org.json.JSONObject().put("key", "initial").put("nested", org.json.JSONObject().put("n", 1))
+        val copy = RustStore.cloneJson(original)!!
+        copy.put("key", "mutated")
+        copy.getJSONObject("nested").put("n", 99)
+        assertEquals("initial", original.getString("key"))
+        assertEquals(1, original.getJSONObject("nested").getInt("n"))
+    }
+
+    @Test
+    fun duplicateListenerRegistration_firesOnlyOnce() {
+        val prefs = RustSharedPreferences("dedupe_test", emptyMap(), persistent = false)
+        var fireCount = 0
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> fireCount++ }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        prefs.edit().putString("k", "v").commit()
+        assertEquals(1, fireCount)
+        prefs.unregisterOnSharedPreferenceChangeListener(listener)
+    }
+
+    @Test
+    fun writeDocJsonString_rejectsUnreadyOrOversizedDoc() {
+        assertFalse(RustStore.writeDocJsonString("unready_doc.json", "{}", sync = true))
+        val big = "x".repeat(RustStore.MAX_DOC_BYTES + 1)
+        assertFalse(RustStore.writeDocJsonString("too_big.json", big, sync = true))
+    }
 }

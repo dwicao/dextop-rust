@@ -16,6 +16,7 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.dextop.rust.DextopApp
 import com.dextop.rust.R
+import com.dextop.rust.crash.WebDebugLogger
 import com.dextop.rust.data.DownloadRangePlanner
 import com.dextop.rust.ui.BrowserActivity
 
@@ -28,6 +29,7 @@ class TorrentDownloadService : Service() {
     companion object {
         private const val CHANNEL_ID = "dextop_torrent_downloads"
         private const val NOTIF_ID = 4402
+        private const val WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L
 
         fun sync(context: Context, anyActive: Boolean) {
             val appCtx = context.applicationContext
@@ -39,6 +41,8 @@ class TorrentDownloadService : Service() {
                     } else {
                         appCtx.startService(intent)
                     }
+                }.onFailure { err ->
+                    WebDebugLogger.log("TORRENT", "Foreground service start blocked: ${err.message}")
                 }
             } else {
                 runCatching { appCtx.stopService(Intent(appCtx, TorrentDownloadService::class.java)) }
@@ -63,10 +67,10 @@ class TorrentDownloadService : Service() {
             wakeLock = runCatching {
                 pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "dextop:torrent-download")?.apply {
                     setReferenceCounted(false)
-                    acquire()
                 }
             }.getOrNull()
         }
+        runCatching { wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS) }
         if (wifiLock == null) {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             val wifiMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -105,6 +109,8 @@ class TorrentDownloadService : Service() {
                 stopSelf()
                 return
             }
+            // Renew bounded wake lock while active transfers continue.
+            runCatching { wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS) }
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             runCatching {
                 nm?.notify(NOTIF_ID, buildNotification(app, active.first()))

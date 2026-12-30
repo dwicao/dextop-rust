@@ -137,7 +137,12 @@ fn is_localhost_or_ip(s: &str) -> bool {
     }
     let parts: Vec<&str> = host.split('.').collect();
     parts.len() == 4
-        && parts.iter().all(|p| p.parse::<u8>().is_ok())
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && (p.len() == 1 || !p.starts_with('0'))
+                && p.parse::<u8>().is_ok()
+        })
 }
 
 pub fn is_blank_new_tab_url(raw_url: Option<&str>) -> bool {

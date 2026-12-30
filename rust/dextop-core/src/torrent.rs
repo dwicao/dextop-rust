@@ -7,7 +7,11 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 
 use crate::sha1::{hex_to_bytes, sha1, to_hex};
-use crate::url_resolver::url_decode_java;
+use crate::url_resolver::{percent_decode, url_decode_java};
+
+fn lock_ok<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 // --- Bencode ---------------------------------------------------------------
 
@@ -172,7 +176,7 @@ impl Parser<'_> {
     fn parse_dict(&mut self, depth: usize) -> Result<BencodeValue, String> {
         self.pos += 1;
         let mut out = Vec::new();
-        let mut prev_key: Option<Vec<u8>> = None;
+        let mut seen_keys: HashSet<Vec<u8>> = HashSet::new();
         loop {
             if self.pos >= self.data.len() {
                 return Err("Unterminated bencode dict".to_string());
@@ -182,12 +186,9 @@ impl Parser<'_> {
                 return Ok(BencodeValue::Dict(out));
             }
             let key_bytes = self.parse_string()?;
-            if let Some(ref prev) = prev_key {
-                if key_bytes <= *prev {
-                    return Err("Duplicate or unsorted bencode dict key".to_string());
-                }
+            if !seen_keys.insert(key_bytes.clone()) {
+                return Err("Duplicate bencode dict key".to_string());
             }
-            prev_key = Some(key_bytes.clone());
             let key = String::from_utf8_lossy(&key_bytes).into_owned();
             let value = self.parse_value(depth + 1)?;
             out.push((key, value));
@@ -282,20 +283,22 @@ pub fn parse_magnet(raw_uri: &str) -> Result<MagnetLink, String> {
         }
         let key = pair.split('=').next().unwrap_or("").to_lowercase();
         let raw_value = pair.split_once('=').map(|(_, v)| v).unwrap_or("");
-        let value = url_decode_java(raw_value);
         match key.as_str() {
             "xt" => {
+                let value = percent_decode(raw_value);
                 let xt = value.trim();
                 if xt.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("urn:btih:")) {
                     info_hash = parse_btih(&xt[9..]);
                 }
             }
             "dn" => {
+                let value = url_decode_java(raw_value);
                 if !value.trim().is_empty() {
                     display_name = Some(value);
                 }
             }
             "tr" => {
+                let value = percent_decode(raw_value);
                 if !value.trim().is_empty() && !trackers.contains(&value) {
                     trackers.push(value);
                 }
@@ -403,7 +406,7 @@ impl TorrentMetainfo {
         out
     }
     pub fn piece_byte_count(&self, piece_index: i64) -> i64 {
-        if piece_index < 0 {
+        if piece_index < 0 || self.piece_length <= 0 {
             return 0;
         }
         let Some(start) = piece_index.checked_mul(self.piece_length) else {
@@ -411,14 +414,22 @@ impl TorrentMetainfo {
         };
         self.piece_length.min(self.total_length().saturating_sub(start)).max(0)
     }
-    /// (first, last) piece indices; empty file -> (-1, -2) like Kotlin -1..-2.
+    /// (first, last) piece indices; empty/invalid file -> (-1, -2) like Kotlin -1..-2.
     pub fn file_piece_range(&self, file_index: usize) -> (i64, i64) {
-        let file = &self.files[file_index];
-        if file.length <= 0 {
+        if self.piece_length <= 0 {
             return (-1, -2);
         }
+        let Some(file) = self.files.get(file_index) else {
+            return (-1, -2);
+        };
+        if file.length <= 0 || file.offset < 0 {
+            return (-1, -2);
+        }
+        let Some(end_byte) = file.offset.checked_add(file.length - 1) else {
+            return (-1, -2);
+        };
         let first = file.offset / self.piece_length;
-        let last = (file.offset + file.length - 1) / self.piece_length;
+        let last = end_byte / self.piece_length;
         (first, last)
     }
     pub fn encode_metainfo_bytes(&self) -> Vec<u8> {
@@ -791,24 +802,24 @@ impl PiecePicker {
     }
 
     pub fn wanted_count(&self) -> i64 {
-        self.inner.lock().unwrap().wanted_count
+        lock_ok(&self.inner).wanted_count
     }
     pub fn completed_wanted_count(&self) -> i64 {
-        self.inner.lock().unwrap().completed_wanted_count
+        lock_ok(&self.inner).completed_wanted_count
     }
     pub fn is_wanted(&self, piece: usize) -> bool {
-        bit_get(&self.inner.lock().unwrap().wanted, piece)
+        bit_get(&lock_ok(&self.inner).wanted, piece)
     }
     pub fn is_complete(&self, piece: usize) -> bool {
-        bit_get(&self.inner.lock().unwrap().completed, piece)
+        bit_get(&lock_ok(&self.inner).completed, piece)
     }
     pub fn all_wanted_complete(&self) -> bool {
-        let g = self.inner.lock().unwrap();
+        let g = lock_ok(&self.inner);
         g.completed_wanted_count >= g.wanted_count
     }
 
     pub fn set_wanted_pieces(&self, new_wanted: Vec<bool>) -> Result<(), String> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock_ok(&self.inner);
         if new_wanted.len() != g.piece_count {
             return Err("Wanted bitmap size mismatch".to_string());
         }
@@ -836,7 +847,7 @@ impl PiecePicker {
 
     /// Marks `piece` complete and returns `(newly_completed, was_wanted)`.
     pub fn mark_completed_returning(&self, piece: i64) -> (bool, bool) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock_ok(&self.inner);
         if piece >= 0 && (piece as usize) < g.piece_count {
             let p = piece as usize;
             let was_wanted = bit_get(&g.wanted, p);
@@ -854,7 +865,7 @@ impl PiecePicker {
     }
 
     pub fn on_peer_bitfield(&self, bitfield: &[bool]) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock_ok(&self.inner);
         let n = bitfield.len().min(g.piece_count);
         for i in 0..n {
             if bitfield[i] {
@@ -864,7 +875,7 @@ impl PiecePicker {
     }
 
     pub fn on_peer_bitset(&self, bits: &[u8]) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock_ok(&self.inner);
         let n = (bits.len().saturating_mul(8)).min(g.piece_count);
         let full_bytes = n / 8;
         for byte_idx in 0..full_bytes {
@@ -884,7 +895,7 @@ impl PiecePicker {
     }
 
     pub fn on_peer_bitset_gone(&self, bits: &[u8]) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock_ok(&self.inner);
         let n = (bits.len().saturating_mul(8)).min(g.piece_count);
         let full_bytes = n / 8;
         for byte_idx in 0..full_bytes {
@@ -904,7 +915,7 @@ impl PiecePicker {
     }
 
     pub fn on_have(&self, piece: i64) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock_ok(&self.inner);
         if piece >= 0 && (piece as usize) < g.piece_count {
             let p = piece as usize;
             g.availability[p] = g.availability[p].saturating_add(1);
@@ -914,7 +925,7 @@ impl PiecePicker {
     /// Batched HAVE application: identical per-piece accounting to repeated
     /// [`Self::on_have`] calls under one lock acquisition.
     pub fn on_have_batch(&self, pieces: &[i64]) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock_ok(&self.inner);
         for &piece in pieces {
             if piece >= 0 && (piece as usize) < g.piece_count {
                 let p = piece as usize;
@@ -924,7 +935,7 @@ impl PiecePicker {
     }
 
     pub fn on_peer_pieces_gone(&self, pieces: &HashSet<i64>) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock_ok(&self.inner);
         for &piece in pieces {
             if piece >= 0 && (piece as usize) < g.piece_count {
                 let p = piece as usize;
@@ -935,7 +946,7 @@ impl PiecePicker {
 
     pub fn on_peer_gone(&self, bitfield: Option<&[bool]>) {
         let Some(bitfield) = bitfield else { return };
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock_ok(&self.inner);
         let n = bitfield.len().min(g.piece_count);
         for i in 0..n {
             if bitfield[i] {
@@ -945,28 +956,28 @@ impl PiecePicker {
     }
 
     pub fn acquire_in_flight(&self, piece: i64) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock_ok(&self.inner);
         if piece >= 0 && (piece as usize) < g.piece_count {
             let p = piece as usize;
             g.in_flight[p] = g.in_flight[p].saturating_add(1);
         }
     }
     pub fn release_in_flight(&self, piece: i64) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock_ok(&self.inner);
         if piece >= 0 && (piece as usize) < g.piece_count {
             let p = piece as usize;
             g.in_flight[p] = g.in_flight[p].saturating_sub(1);
         }
     }
     pub fn clear_in_flight(&self, piece: i64) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock_ok(&self.inner);
         if piece >= 0 && (piece as usize) < g.piece_count {
             g.in_flight[piece as usize] = 0;
         }
     }
 
     pub fn pick_bitset_acquire(&self, have_bits: &[u8]) -> Option<i64> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock_ok(&self.inner);
         let n = (have_bits.len().saturating_mul(8)).min(g.piece_count);
         let mut best_fresh: i64 = -1;
         let mut best_fresh_avail = u32::MAX;
@@ -1021,7 +1032,7 @@ impl PiecePicker {
     }
 
     pub fn pick_set(&self, have_pieces: &HashSet<i64>) -> Option<i64> {
-        let g = self.inner.lock().unwrap();
+        let g = lock_ok(&self.inner);
         let mut best_fresh: i64 = -1;
         let mut best_fresh_avail = u16::MAX;
         let mut best_any: i64 = -1;
@@ -1054,7 +1065,7 @@ impl PiecePicker {
 
     /// Pick + acquire atomically under one lock.
     pub fn pick_set_acquire(&self, have_pieces: &HashSet<i64>) -> Option<i64> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock_ok(&self.inner);
         let mut best_fresh: i64 = -1;
         let mut best_fresh_avail = u16::MAX;
         let mut best_any: i64 = -1;
@@ -1089,7 +1100,7 @@ impl PiecePicker {
     }
 
     pub fn pick_bitfield(&self, peer_has: &[bool]) -> Option<i64> {
-        let g = self.inner.lock().unwrap();
+        let g = lock_ok(&self.inner);
         let mut best_fresh: i64 = -1;
         let mut best_fresh_avail = u16::MAX;
         let mut best_any: i64 = -1;
@@ -1122,7 +1133,7 @@ impl PiecePicker {
     /// (`pick_bitfield` + `acquire_in_flight` as separate calls leaves a
     /// window where two peers pick the same piece as fresh.)
     pub fn pick_bitfield_acquire(&self, peer_has: &[bool]) -> Option<i64> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock_ok(&self.inner);
         let mut best_fresh: i64 = -1;
         let mut best_fresh_avail = i64::MAX;
         let mut best_any: i64 = -1;
@@ -1154,12 +1165,12 @@ impl PiecePicker {
     }
 
     pub fn completed_bitset_snapshot(&self) -> (usize, Vec<u8>) {
-        let g = self.inner.lock().unwrap();
+        let g = lock_ok(&self.inner);
         (g.piece_count, g.completed.clone())
     }
 
     pub fn completed_wanted_bytes(&self, meta: &TorrentMetainfo) -> i64 {
-        let g = self.inner.lock().unwrap();
+        let g = lock_ok(&self.inner);
         let total_len = meta.total_length();
         let piece_len = meta.piece_length;
         let full_bytes = g.piece_count / 8;
@@ -1187,24 +1198,29 @@ impl PiecePicker {
     }
 
     pub fn completed_snapshot(&self) -> Vec<bool> {
-        let g = self.inner.lock().unwrap();
+        let g = lock_ok(&self.inner);
         (0..g.piece_count).map(|i| bit_get(&g.completed, i)).collect()
     }
 }
 
 pub fn wanted_pieces_for_files(metainfo: &TorrentMetainfo, wanted_files: &HashSet<usize>) -> Vec<bool> {
     let mut wanted = vec![false; metainfo.piece_count()];
+    if metainfo.piece_length <= 0 || wanted.is_empty() {
+        return wanted;
+    }
+    let max_idx = (wanted.len() - 1) as i64;
     for &file_index in wanted_files {
         if file_index >= metainfo.files.len() {
             continue;
         }
         let (first, last) = metainfo.file_piece_range(file_index);
-        let mut piece = first;
-        while piece <= last {
-            if piece >= 0 && (piece as usize) < wanted.len() {
-                wanted[piece as usize] = true;
-            }
-            piece += 1;
+        if first > last || last < 0 || first > max_idx {
+            continue;
+        }
+        let lo = first.max(0) as usize;
+        let hi = last.min(max_idx) as usize;
+        for slot in &mut wanted[lo..=hi] {
+            *slot = true;
         }
     }
     wanted
@@ -1381,7 +1397,6 @@ pub fn parse_http_announce_response(body: &[u8]) -> Result<AnnounceResult, Strin
             return Err(failure);
         }
     }
-    let _ = dict.b_string("failure reason"); // (mirrors failure check above)
     let interval = dict.b_long("interval").unwrap_or(1800).clamp(30, 86_400);
     let mut peers = match dict_get(dict.as_dict().unwrap(), "peers") {
         Some(BencodeValue::Bytes(raw)) => parse_compact_peers(raw),
@@ -1576,11 +1591,7 @@ pub fn snapshot_error_text(
     }
     if peer_count == 0 && (state == "DOWNLOADING" || state == "FETCHING_METADATA") {
         if last_tracker_error.trim().is_empty() {
-            // Kotlin: lastTrackerError.ifBlank { "Looking for peers…" }
-            // (ifBlank checks blank, not only empty)
-            if last_tracker_error.chars().all(|c| c.is_whitespace()) {
-                return "Looking for peers…".to_string();
-            }
+            return "Looking for peers…".to_string();
         }
         return last_tracker_error.to_string();
     }
@@ -1981,9 +1992,9 @@ mod tests {
         assert_eq!(picker3.mark_completed_returning(0), (true, true));
         assert_eq!(picker3.mark_completed_returning(0), (false, true));
 
-        // Reject duplicate/unsorted dict keys and non-canonical integers.
+        // Reject duplicate dict keys and non-canonical integers; allow unsorted keys for interop.
         assert!(bencode_parse(b"d1:ai1e1:ai2ee").is_err());
-        assert!(bencode_parse(b"d1:bi1e1:ai2ee").is_err());
+        assert!(bencode_parse(b"d1:bi1e1:ai2ee").is_ok());
         assert!(bencode_parse(b"i-0e").is_err());
         assert!(bencode_parse(b"i01e").is_err());
         assert!(bencode_parse(b"01:a").is_err());
@@ -2084,5 +2095,59 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(picker.pick_bitfield_acquire(&[true]), Some(0));
         }
+    }
+
+    #[test]
+    fn parse_magnet_preserves_plus_in_tracker_url() {
+        let m = parse_magnet(
+            "magnet:?xt=urn:btih:da39a3ee5e6b4b0d3255bfef95601890afd80709\
+             &dn=Hello+World\
+             &tr=https%3A%2F%2Ftracker.example.com%2Fannounce%3Ftag%3Da+b",
+        )
+        .unwrap();
+        assert_eq!(m.display_name.as_deref(), Some("Hello World"));
+        assert_eq!(
+            m.trackers,
+            vec!["https://tracker.example.com/announce?tag=a+b".to_string()]
+        );
+    }
+
+    #[test]
+    fn file_piece_range_guards_zero_piece_length_and_overflow() {
+        let meta = TorrentMetainfo {
+            info_hash: vec![0u8; 20],
+            name: "bad".to_string(),
+            piece_length: 0,
+            piece_hashes: vec![[0u8; 20]],
+            files: vec![
+                TorrentFileEntry {
+                    path: vec!["a".to_string()],
+                    length: 100,
+                    offset: 0,
+                },
+                TorrentFileEntry {
+                    path: vec!["b".to_string()],
+                    length: 10,
+                    offset: i64::MAX - 2,
+                },
+                TorrentFileEntry {
+                    path: vec!["c".to_string()],
+                    length: 10,
+                    offset: -5,
+                },
+            ],
+            announce: None,
+            announce_list: Vec::new(),
+            info_dict: Vec::new(),
+        };
+        assert_eq!(meta.file_piece_range(0), (-1, -2));
+        assert_eq!(meta.piece_byte_count(0), 0);
+        let mut valid_len = meta.clone();
+        valid_len.piece_length = 16;
+        assert_eq!(valid_len.file_piece_range(1), (-1, -2));
+        assert_eq!(valid_len.file_piece_range(2), (-1, -2));
+        assert_eq!(valid_len.file_piece_range(99), (-1, -2));
+        let wanted = wanted_pieces_for_files(&valid_len, &HashSet::from([0, 1, 2, 99]));
+        assert_eq!(wanted, vec![true]);
     }
 }

@@ -465,7 +465,7 @@ pub fn should_suppress_non_fatal(
     now_ms: i64,
     key: &str,
 ) -> bool {
-    key == last_key && now_ms - last_at_ms < NON_FATAL_DEDUPE_WINDOW_MS
+    key == last_key && now_ms.saturating_sub(last_at_ms) < NON_FATAL_DEDUPE_WINDOW_MS
 }
 
 #[cfg(test)]

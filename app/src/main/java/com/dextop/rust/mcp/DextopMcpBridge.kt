@@ -21,6 +21,7 @@ import java.io.FileOutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.delay
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -243,7 +244,13 @@ class DextopMcpBridge(private val app: DextopApp) {
                       }
                     })();
                 """.trimIndent()
-                val res = app.adblockManager.executeScriptInTab(target.url, wrapped)
+                val preferActive = target.id == host.browserTabManager().activeTab()?.id
+                val res = app.adblockManager.executeScriptInTab(
+                    targetUrl = target.url,
+                    code = wrapped,
+                    preferActive = preferActive,
+                    targetIncognito = target.isPrivate
+                )
                 DextopMcpServer.ToolExecutionResult.json(res, isError = !res.optBoolean("ok", false))
             }
 
@@ -290,7 +297,13 @@ class DextopMcpBridge(private val app: DextopApp) {
                       }
                     })();
                 """.trimIndent()
-                val res = app.adblockManager.executeScriptInTab(target.url, js)
+                val preferActive = target.id == host.browserTabManager().activeTab()?.id
+                val res = app.adblockManager.executeScriptInTab(
+                    targetUrl = target.url,
+                    code = js,
+                    preferActive = preferActive,
+                    targetIncognito = target.isPrivate
+                )
                 DextopMcpServer.ToolExecutionResult.json(res, isError = !res.optBoolean("ok", false))
             }
 
@@ -327,7 +340,13 @@ class DextopMcpBridge(private val app: DextopApp) {
                       }
                     })();
                 """.trimIndent()
-                val res = app.adblockManager.executeScriptInTab(target.url, js)
+                val preferActive = target.id == host.browserTabManager().activeTab()?.id
+                val res = app.adblockManager.executeScriptInTab(
+                    targetUrl = target.url,
+                    code = js,
+                    preferActive = preferActive,
+                    targetIncognito = target.isPrivate
+                )
                 DextopMcpServer.ToolExecutionResult.json(res, isError = !res.optBoolean("ok", false))
             }
 
@@ -376,7 +395,13 @@ class DextopMcpBridge(private val app: DextopApp) {
                       }
                     })();
                 """.trimIndent()
-                val res = app.adblockManager.executeScriptInTab(target.url, js)
+                val preferActive = target.id == host.browserTabManager().activeTab()?.id
+                val res = app.adblockManager.executeScriptInTab(
+                    targetUrl = target.url,
+                    code = js,
+                    preferActive = preferActive,
+                    targetIncognito = target.isPrivate
+                )
                 DextopMcpServer.ToolExecutionResult.json(res, isError = !res.optBoolean("ok", false))
             }
 
@@ -407,7 +432,13 @@ class DextopMcpBridge(private val app: DextopApp) {
                       }
                     })();
                 """.trimIndent()
-                val res = app.adblockManager.executeScriptInTab(target.url, js)
+                val preferActive = target.id == host.browserTabManager().activeTab()?.id
+                val res = app.adblockManager.executeScriptInTab(
+                    targetUrl = target.url,
+                    code = js,
+                    preferActive = preferActive,
+                    targetIncognito = target.isPrivate
+                )
                 DextopMcpServer.ToolExecutionResult.json(res, isError = !res.optBoolean("ok", false))
             }
 
@@ -415,28 +446,42 @@ class DextopMcpBridge(private val app: DextopApp) {
                 if (host == null) return noUiError()
                 val selector = args.optString("selector", "")
                 val text = args.optString("text", "")
+                val requestedTabId = args.optString("tabId", "")
                 val timeoutMs = args.optLong("timeoutMs", 10_000L).coerceIn(200L, 30_000L)
-                val target = resolveTab(host.browserTabManager(), args.optString("tabId", ""))
+                val initialTarget = resolveTab(host.browserTabManager(), requestedTabId)
                     ?: return DextopMcpServer.ToolExecutionResult.text("No active tab", true)
-                if (target.isPrivate) {
+                if (initialTarget.isPrivate) {
                     return DextopMcpServer.ToolExecutionResult.text("Blocked wait on private tab", true)
                 }
                 val deadline = System.currentTimeMillis() + timeoutMs
+                val probeJs = """
+                    (function () {
+                      var sel = ${JSONObject.quote(selector)};
+                      var txt = ${JSONObject.quote(text)};
+                      var matched = true;
+                      if (!sel && !txt) matched = false;
+                      if (sel && !document.querySelector(sel)) matched = false;
+                      if (txt && !(document.body && (document.body.innerText || '').indexOf(txt) !== -1)) matched = false;
+                      return JSON.stringify({ ok: true, matched: matched });
+                    })();
+                """.trimIndent()
                 while (System.currentTimeMillis() < deadline) {
-                    val probeJs = """
-                        (function () {
-                          var sel = ${JSONObject.quote(selector)};
-                          var txt = ${JSONObject.quote(text)};
-                          var matched = false;
-                          if (sel && document.querySelector(sel)) matched = true;
-                          if (!sel && txt && document.body && (document.body.innerText || '').indexOf(txt) !== -1) matched = true;
-                          return JSON.stringify({ ok: true, matched: matched });
-                        })();
-                    """.trimIndent()
-                    val res = app.adblockManager.executeScriptInTab(target.url, probeJs, 2_000L)
+                    val currentTarget = resolveTab(host.browserTabManager(), requestedTabId)
+                        ?: return DextopMcpServer.ToolExecutionResult.text("Target tab closed", true)
+                    if (currentTarget.isPrivate) {
+                        return DextopMcpServer.ToolExecutionResult.text("Blocked wait on private tab", true)
+                    }
+                    val preferActive = currentTarget.id == host.browserTabManager().activeTab()?.id
+                    val res = app.adblockManager.executeScriptInTab(
+                        targetUrl = currentTarget.url,
+                        code = probeJs,
+                        timeoutMs = 2_000L,
+                        preferActive = preferActive,
+                        targetIncognito = currentTarget.isPrivate
+                    )
                     if (res.optBoolean("matched", false)) {
                         return DextopMcpServer.ToolExecutionResult.json(
-                            JSONObject().put("ok", true).put("matched", true).put("url", target.url)
+                            JSONObject().put("ok", true).put("matched", true).put("url", currentTarget.url)
                         )
                     }
                     delay(250L)
@@ -449,6 +494,17 @@ class DextopMcpBridge(private val app: DextopApp) {
 
             "browser_screenshot" -> {
                 if (host == null) return noUiError()
+                val requestedTabId = args.optString("tabId", "")
+                if (requestedTabId.isNotBlank()) {
+                    val target = resolveTab(host.browserTabManager(), requestedTabId)
+                        ?: return DextopMcpServer.ToolExecutionResult.text("Tab not found: $requestedTabId", true)
+                    if (target.isPrivate) {
+                        return DextopMcpServer.ToolExecutionResult.text("Blocked screenshot on private tab", true)
+                    }
+                    if (host.browserTabManager().activeTabId.value != target.id) {
+                        runOnMainSync { host.browserTabManager().selectTab(target.id) }
+                    }
+                }
                 val saveToFile = args.optBoolean("saveToFile", false)
                 val bmp = captureBitmapSync(host)
                     ?: return DextopMcpServer.ToolExecutionResult.text("Screenshot unavailable", true)
@@ -584,22 +640,27 @@ class DextopMcpBridge(private val app: DextopApp) {
         val resultRef = AtomicReference<Bitmap?>(null)
         val latch = CountDownLatch(1)
         mainHandler.post {
-            val gr = host.captureViewportBitmap()
-            if (gr == null) {
+            try {
+                val gr = host.captureViewportBitmap()
+                if (gr == null) {
+                    latch.countDown()
+                } else {
+                    gr.accept(
+                        { bmp ->
+                            resultRef.set(bmp)
+                            latch.countDown()
+                        },
+                        { _ ->
+                            latch.countDown()
+                        }
+                    )
+                }
+            } catch (_: Throwable) {
                 latch.countDown()
-            } else {
-                gr.accept(
-                    { bmp ->
-                        resultRef.set(bmp)
-                        latch.countDown()
-                    },
-                    { _ ->
-                        latch.countDown()
-                    }
-                )
             }
         }
-        latch.await(8, TimeUnit.SECONDS)
+        val completed = latch.await(8, TimeUnit.SECONDS)
+        if (!completed) return null
         return resultRef.get()
     }
 
@@ -608,15 +669,22 @@ class DextopMcpBridge(private val app: DextopApp) {
             return block()
         }
         val ref = AtomicReference<T?>(null)
+        val errorRef = AtomicReference<Throwable?>(null)
         val latch = CountDownLatch(1)
         mainHandler.post {
             try {
                 ref.set(block())
+            } catch (err: Throwable) {
+                errorRef.set(err)
             } finally {
                 latch.countDown()
             }
         }
-        latch.await(5, TimeUnit.SECONDS)
+        val completed = latch.await(5, TimeUnit.SECONDS)
+        if (!completed) {
+            throw TimeoutException("Timed out waiting for main thread action")
+        }
+        errorRef.get()?.let { throw it }
         return ref.get()
     }
 

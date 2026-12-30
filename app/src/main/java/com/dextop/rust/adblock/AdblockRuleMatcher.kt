@@ -28,18 +28,23 @@ object AdblockRuleMatcher {
         )
     }
 
+    private val allowlistSyncLock = Any()
+
     @Volatile
     private var syncedAllowlistRef: Set<String>? = null
 
     fun syncAllowlistedHosts(allowlistedHosts: Set<String>) {
         if (!RustCore.available) return
-        val w = com.dextop.rust.PackedWriter()
-        w.putU32(allowlistedHosts.size)
-        for (h in allowlistedHosts) {
-            w.putStr(h)
-        }
-        if (RustCore.nativeSetAllowlistedHosts(w.toByteArray())) {
-            syncedAllowlistRef = allowlistedHosts
+        val snapshot = allowlistedHosts.toSet()
+        synchronized(allowlistSyncLock) {
+            val w = com.dextop.rust.PackedWriter()
+            w.putU32(snapshot.size)
+            for (h in snapshot) {
+                w.putStr(h)
+            }
+            if (RustCore.nativeSetAllowlistedHosts(w.toByteArray())) {
+                syncedAllowlistRef = allowlistedHosts
+            }
         }
     }
 
@@ -48,11 +53,38 @@ object AdblockRuleMatcher {
         globalEnabled: Boolean,
         allowlistedHosts: Set<String>
     ): Boolean {
-        if (!RustCore.available) return globalEnabled
-        if (syncedAllowlistRef !== allowlistedHosts) {
-            syncAllowlistedHosts(allowlistedHosts)
+        if (!globalEnabled) return false
+        if (!RustCore.available) {
+            val host = fallbackNormalizeHost(url) ?: return true
+            var candidate = host
+            while (candidate.isNotEmpty()) {
+                if (allowlistedHosts.contains(candidate)) return false
+                val dot = candidate.indexOf('.')
+                if (dot < 0) break
+                candidate = candidate.substring(dot + 1)
+            }
+            return true
         }
-        return RustCore.nativeIsSiteProtected(url.orEmpty(), globalEnabled)
+        synchronized(allowlistSyncLock) {
+            if (syncedAllowlistRef !== allowlistedHosts) {
+                syncAllowlistedHosts(allowlistedHosts)
+            }
+            return RustCore.nativeIsSiteProtected(url.orEmpty(), globalEnabled)
+        }
+    }
+
+    private fun fallbackNormalizeHost(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val trimmed = raw.trim().lowercase()
+        return runCatching {
+            val host = if (trimmed.contains("://")) {
+                java.net.URI(trimmed).host?.lowercase()
+            } else {
+                val authority = trimmed.substringBefore('/').substringBefore('?').substringBefore('#')
+                authority.substringAfterLast('@').substringBefore(':')
+            }
+            host?.trimEnd('.')?.takeIf { it.isNotBlank() }
+        }.getOrNull()
     }
 
     fun isYoutubeHost(host: String?): Boolean {

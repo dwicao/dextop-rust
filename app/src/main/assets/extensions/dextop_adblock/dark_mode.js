@@ -25,6 +25,7 @@
   const DYN_STYLE_ID = "dextop-smart-dark-dyn";
   const EXT_STYLE_ID = "dextop-smart-dark-ext";
   const ORIG_STYLE_ATTR = "data-dextop-orig-style";
+  const APPLIED_STYLE_ATTR = "data-dextop-dm-style";
   const DM_BG_ATTR = "data-dextop-dm-bg";
   const DM_FG_ATTR = "data-dextop-dm-fg";
 
@@ -39,6 +40,9 @@
     externalFetched: false,
     lastReportedKey: ""
   };
+
+  const fetchedExternalUrls = new Set();
+  const MAX_EXTERNAL_URLS = 20;
 
   const processedStyleNodes = new WeakSet();
   let attrObserver = null;
@@ -115,18 +119,64 @@
     return false;
   }
 
-  function readHint() {
+  function getSystemPrefersDarkSync() {
     try {
-      return window.sessionStorage ? window.sessionStorage.getItem(HINT_KEY) : null;
+      if (typeof window.matchMedia === "function") {
+        const mq = window.matchMedia("(prefers-color-scheme: dark)");
+        if (mq && typeof mq.matches === "boolean") return mq.matches;
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function readHintEntry() {
+    try {
+      const raw = window.sessionStorage ? window.sessionStorage.getItem(HINT_KEY) : null;
+      if (raw === null || raw === "") return null;
+      if (raw === "1" || raw === "0") return { v: raw, legacy: true };
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && (parsed.v === "1" || parsed.v === "0")) {
+        return parsed;
+      }
+      return null;
     } catch (e) {
       return null;
     }
   }
 
+  function readHint() {
+    const entry = readHintEntry();
+    if (!entry) return null;
+    if (!entry.legacy && entry.p === "AUTO") {
+      const mqDark = getSystemPrefersDarkSync();
+      if (mqDark !== null && Boolean(entry.s) !== mqDark) {
+        clearHint();
+        return null;
+      }
+    }
+    return entry.v;
+  }
+
+  function clearHint() {
+    try {
+      if (window.sessionStorage && typeof window.sessionStorage.removeItem === "function") {
+        window.sessionStorage.removeItem(HINT_KEY);
+      } else if (window.sessionStorage) {
+        window.sessionStorage.setItem(HINT_KEY, "");
+      }
+    } catch (e) {}
+  }
+
   function writeHint(val) {
     try {
       if (window.sessionStorage) {
-        window.sessionStorage.setItem(HINT_KEY, val);
+        const payload = JSON.stringify({
+          v: val === "1" ? "1" : "0",
+          p: state.globalPolicy,
+          s: Boolean(state.systemIsDark),
+          o: state.siteOverride
+        });
+        window.sessionStorage.setItem(HINT_KEY, payload);
       }
     } catch (e) {}
   }
@@ -171,6 +221,18 @@
     if (baseEl) baseEl.disabled = true;
     if (dynEl) dynEl.disabled = true;
     if (extEl) extEl.disabled = true;
+    // Temporarily restore original inline styles so we never measure our own rewrites.
+    const savedInline = [];
+    try {
+      const styledNodes = document.querySelectorAll(`[${ORIG_STYLE_ATTR}]`);
+      for (let i = 0; i < styledNodes.length; i++) {
+        const el = styledNodes[i];
+        const cur = el.getAttribute("style") || "";
+        const orig = el.getAttribute(ORIG_STYLE_ATTR) || "";
+        savedInline.push([el, cur]);
+        el.setAttribute("style", orig);
+      }
+    } catch (e) {}
     measuringTheme = true;
 
     let backdropColor = null;
@@ -247,6 +309,11 @@
     } catch (e) {
       // Leave unknown on error
     } finally {
+      for (let i = 0; i < savedInline.length; i++) {
+        try {
+          savedInline[i][0].setAttribute("style", savedInline[i][1]);
+        } catch (e) {}
+      }
       if (baseEl) baseEl.disabled = baseWasDisabled;
       if (dynEl) dynEl.disabled = dynWasDisabled;
       if (extEl) extEl.disabled = extWasDisabled;
@@ -266,19 +333,19 @@
 
     const bgLum = backdropColor ? engine.relativeLuminance(backdropColor) : null;
 
-    if (metaDarkOnly && (bgLum === null || bgLum < 0.42)) {
+    if (metaDarkOnly && (bgLum === null || bgLum < 0.25)) {
       return "dark";
     }
-    if (bgLum !== null && bgLum < 0.25) {
+    if (bgLum !== null && bgLum < 0.12) {
       return "dark";
     }
-    if (bgLum !== null && bgLum < 0.38 && textLum !== null && textLum > 0.55) {
+    if (bgLum !== null && bgLum < 0.22 && textLum !== null && textLum > 0.55) {
       return "dark";
     }
-    if (attrDark && (bgLum === null || bgLum < 0.35)) {
+    if (attrDark && (bgLum === null || bgLum < 0.22)) {
       return "dark";
     }
-    if (bgLum !== null && bgLum >= 0.50) {
+    if (bgLum !== null && bgLum >= 0.45) {
       return "light";
     }
     if (bgLum === null && textLum !== null && textLum < 0.40) {
@@ -322,8 +389,25 @@
     return false;
   }
 
+  function parseStyleMap(styleStr) {
+    const map = new Map();
+    if (!styleStr) return map;
+    const parts = styleStr.split(";");
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      const colon = part.indexOf(":");
+      if (colon <= 0) continue;
+      const prop = part.slice(0, colon).trim().toLowerCase();
+      const val = part.slice(colon + 1).trim();
+      if (prop) map.set(prop, val);
+    }
+    return map;
+  }
+
   function transformInlineStyles() {
-    const nodes = document.querySelectorAll('[style*="color"], [style*="background"]');
+    const nodes = document.querySelectorAll(
+      '[style*="color"], [style*="background"], [style*="border"], [style*="outline"], [style*="shadow"], [style*="fill"], [style*="stroke"], [style*="--"]'
+    );
     const cap = Math.min(nodes.length, 400);
     for (let i = 0; i < cap; i++) {
       const el = nodes[i];
@@ -334,6 +418,7 @@
       const res = engine.transformInlineStyle(orig);
       if (res.changed) {
         el.setAttribute(ORIG_STYLE_ATTR, orig);
+        el.setAttribute(APPLIED_STYLE_ATTR, res.text);
         el.setAttribute("style", res.text);
       }
     }
@@ -343,8 +428,33 @@
     const nodes = document.querySelectorAll(`[${ORIG_STYLE_ATTR}]`);
     for (let i = 0; i < nodes.length; i++) {
       const el = nodes[i];
-      el.setAttribute("style", el.getAttribute(ORIG_STYLE_ATTR) || "");
+      const orig = el.getAttribute(ORIG_STYLE_ATTR) || "";
+      const applied = el.getAttribute(APPLIED_STYLE_ATTR);
+      const current = el.getAttribute("style") || "";
+      if (applied === null || current === applied) {
+        el.setAttribute("style", orig);
+      } else {
+        // Preserve unrelated JS mutations (e.g. display/transform) while reverting only properties we rewrote.
+        const origMap = parseStyleMap(orig);
+        const appliedMap = parseStyleMap(applied);
+        const curMap = parseStyleMap(current);
+        for (const [prop, appliedVal] of appliedMap.entries()) {
+          if (curMap.get(prop) === appliedVal) {
+            if (origMap.has(prop)) {
+              curMap.set(prop, origMap.get(prop));
+            } else {
+              curMap.delete(prop);
+            }
+          }
+        }
+        const merged = [];
+        for (const [prop, val] of curMap.entries()) {
+          merged.push(`${prop}:${val}`);
+        }
+        el.setAttribute("style", merged.join(";"));
+      }
       el.removeAttribute(ORIG_STYLE_ATTR);
+      el.removeAttribute(APPLIED_STYLE_ATTR);
     }
     document.querySelectorAll(`[${DM_BG_ATTR}]`).forEach((el) => el.removeAttribute(DM_BG_ATTR));
     document.querySelectorAll(`[${DM_FG_ATTR}]`).forEach((el) => el.removeAttribute(DM_FG_ATTR));
@@ -386,12 +496,13 @@
   }
 
   function requestExternalCssFallback() {
-    if (state.externalFetched || typeof browser === "undefined" || !browser.runtime) return;
+    if (typeof browser === "undefined" || !browser.runtime) return;
+    if (fetchedExternalUrls.size >= MAX_EXTERNAL_URLS) return;
     const links = document.querySelectorAll('link[rel~="stylesheet"][href]');
     const urls = [];
-    for (let i = 0; i < links.length && urls.length < 10; i++) {
+    for (let i = 0; i < links.length && urls.length < 10 && fetchedExternalUrls.size + urls.length < MAX_EXTERNAL_URLS; i++) {
       const href = links[i].href;
-      if (!href || !/^https?:\/\//i.test(href)) continue;
+      if (!href || !/^https?:\/\//i.test(href) || fetchedExternalUrls.has(href)) continue;
       // Only fetch cross-origin sheets that we couldn't read via cssRules.
       try {
         const u = new URL(href);
@@ -405,6 +516,7 @@
       state.externalFetched = true;
       return;
     }
+    for (let i = 0; i < urls.length; i++) fetchedExternalUrls.add(urls[i]);
     state.externalFetched = true;
     browser.runtime
       .sendMessage({
@@ -413,7 +525,9 @@
       })
       .then((res) => {
         if (!state.active || !res || typeof res.css !== "string" || !res.css) return;
-        ensureStyleEl(EXT_STYLE_ID, res.css);
+        const existing = document.getElementById(EXT_STYLE_ID);
+        const combined = existing && existing.textContent ? `${existing.textContent}\n${res.css}` : res.css;
+        ensureStyleEl(EXT_STYLE_ID, combined);
         scheduleContrastSafetyNet();
       })
       .catch(() => {});
@@ -421,6 +535,7 @@
 
   // One-shot idle safety net: catches any visible white card or dark-on-dark
   // invisible text produced by CSS-in-JS, Shadow DOM, or dynamic inline colors.
+  // Batches all layout/style reads before any attribute writes to avoid thrashing.
   function runContrastSafetyNet() {
     if (!state.active || !document.body) return;
     const vh = window.innerHeight || 900;
@@ -428,6 +543,8 @@
       "div, section, article, main, aside, header, footer, nav, ul, ol, li, table, tr, th, td, form, p, h1, h2, h3, h4, h5, h6, span, a, label, button, pre, code"
     );
     const limit = Math.min(elements.length, 280);
+    const toMarkBg = [];
+    const toMarkFg = [];
     for (let i = 0; i < limit; i++) {
       const el = elements[i];
       if (!el || el.nodeType !== 1) continue;
@@ -448,7 +565,7 @@
       if (bg && bg.a >= 0.6) {
         const bgLum = engine.relativeLuminance(bg);
         if (bgLum > 0.45 && rect.width >= 60 && rect.height >= 24) {
-          el.setAttribute(DM_BG_ATTR, "1");
+          toMarkBg.push(el);
         }
       }
       const fg = engine.parseColor(cs.color);
@@ -458,9 +575,15 @@
         const fgLum = engine.relativeLuminance(fg);
         // Dark-on-dark invisible text or contrast below WCAG AA floor
         if (bgLum < 0.25 && (fgLum < 0.28 || engine.contrastRatio(fg, effBg) < 3.6)) {
-          el.setAttribute(DM_FG_ATTR, "1");
+          toMarkFg.push(el);
         }
       }
+    }
+    for (let i = 0; i < toMarkBg.length; i++) {
+      toMarkBg[i].setAttribute(DM_BG_ATTR, "1");
+    }
+    for (let i = 0; i < toMarkFg.length; i++) {
+      toMarkFg[i].setAttribute(DM_FG_ATTR, "1");
     }
   }
 
@@ -480,7 +603,13 @@
 
   function reportState() {
     if (typeof browser === "undefined" || !browser.runtime) return;
-    const key = `${state.effectiveState}|${state.detectedTheme}|${host}`;
+    // Defer reporting native "dark" to the 24h cache until document load settles
+    // so transient splash screens / interactive states never poison nativeDarkHosts.
+    const reportTheme =
+      state.detectedTheme === "dark" && document.readyState !== "complete" && state.siteOverride !== "OFF"
+        ? "unknown"
+        : state.detectedTheme;
+    const key = `${state.effectiveState}|${reportTheme}|${host}`;
     if (key === state.lastReportedKey) return;
     state.lastReportedKey = key;
     browser.runtime
@@ -488,7 +617,7 @@
         type: "reportDarkModeState",
         host,
         state: state.effectiveState,
-        detectedTheme: state.detectedTheme
+        detectedTheme: reportTheme
       })
       .catch(() => {});
   }
@@ -524,7 +653,7 @@
     const ext = document.getElementById(EXT_STYLE_ID);
     if (ext) ext.disabled = true;
     restoreInlineStyles();
-    if (reasonState === "NATIVE_DARK" || reasonState === "USER_OFF") {
+    if (reasonState === "USER_OFF" || (reasonState === "NATIVE_DARK" && document.readyState === "complete")) {
       stopRootThemeObserver();
     }
   }
@@ -626,10 +755,21 @@
 
   function applyConfig(cfg, allowFallbackFetch) {
     if (!cfg || typeof cfg !== "object") return;
+    const prevEntry = readHintEntry();
     if (typeof cfg.globalPolicy === "string") state.globalPolicy = cfg.globalPolicy;
     if (typeof cfg.systemIsDark === "boolean") state.systemIsDark = cfg.systemIsDark;
     if (typeof cfg.siteOverride === "string") state.siteOverride = cfg.siteOverride;
     if (typeof cfg.cachedNativeDark === "boolean") state.cachedNativeDark = cfg.cachedNativeDark;
+
+    if (
+      prevEntry &&
+      !prevEntry.legacy &&
+      (prevEntry.p !== state.globalPolicy ||
+        Boolean(prevEntry.s) !== Boolean(state.systemIsDark) ||
+        prevEntry.o !== state.siteOverride)
+    ) {
+      clearHint();
+    }
 
     if (wantsDarkBeforeDetection()) {
       startRootThemeObserver();
@@ -656,14 +796,16 @@
       .sendMessage({ type: "getDarkModeConfig", host })
       .then((cfg) => {
         if (!cfg) return;
-        applyConfig(cfg, false);
+        applyConfig(cfg, document.readyState !== "loading");
         if (document.readyState === "loading") {
           document.addEventListener("DOMContentLoaded", () => {
             if (wantsDarkBeforeDetection()) startRootThemeObserver();
-            evaluate(false);
+            evaluate(true);
           }, { once: true });
+        }
+        if (document.readyState !== "complete") {
           window.addEventListener("load", () => {
-            if (wantsDarkBeforeDetection()) evaluate(false);
+            if (wantsDarkBeforeDetection()) evaluate(true);
           }, { once: true });
         }
       })

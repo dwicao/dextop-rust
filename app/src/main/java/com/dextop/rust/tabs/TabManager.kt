@@ -44,6 +44,7 @@ import org.mozilla.geckoview.WebRequestError
 import org.mozilla.geckoview.WebResponse
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 interface TabSessionCallbacks {
     fun onExternalDownload(response: WebResponse, pageUrl: String? = null, isPrivate: Boolean = false)
@@ -263,6 +264,11 @@ class TabManager(
     private val persistExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "dextop-tab-persist").apply { isDaemon = true }
     }
+    private val persistWriteLock = Any()
+    @Volatile
+    private var persistSeq: Long = 0L
+    @Volatile
+    private var isClosed: Boolean = false
     var persistSessionEnabled: Boolean = true
     @Volatile
     var activeContextId: String? = null
@@ -428,14 +434,19 @@ class TabManager(
     }
 
     fun persistOpenTabsNow() {
-        if (!persistSessionEnabled) return
+        if (!persistSessionEnabled || isClosed) return
         persistHandler.removeCallbacks(persistRunnable)
         val currentTabs = _tabs.value
         if (currentTabs.isEmpty()) return
         val nonPrivateTabs = currentTabs.filterNot { it.isPrivate }
+        val seq = ++persistSeq
         if (nonPrivateTabs.isEmpty()) {
             // Clear saved non-private session if only private tabs remain open.
-            repository.saveOpenTabsSession(SavedSessionSnapshot(tabs = emptyList(), activeIndex = 0))
+            synchronized(persistWriteLock) {
+                if (seq == persistSeq) {
+                    repository.saveOpenTabsSession(SavedSessionSnapshot(tabs = emptyList(), activeIndex = 0))
+                }
+            }
             return
         }
         val activeId = _activeTabId.value
@@ -443,38 +454,56 @@ class TabManager(
         // Marshalling SessionState to JSON can be large; do it off the main thread. Only the
         // active tab keeps its state — background tabs are restored from their URL instead.
         val groupsSnap = _tabGroups.value
-        persistExecutor.execute {
-            val savedRecords = buildSavedTabRecords(nonPrivateTabs, activeId)
-            repository.saveOpenTabsSession(
-                SavedSessionSnapshot(
-                    tabs = savedRecords,
-                    activeIndex = activeIndex,
-                    groups = groupsSnap
-                )
-            )
+        if (isClosed || persistExecutor.isShutdown) return
+        try {
+            persistExecutor.execute {
+                val savedRecords = buildSavedTabRecords(nonPrivateTabs, activeId)
+                synchronized(persistWriteLock) {
+                    if (seq != persistSeq || isClosed) return@synchronized
+                    repository.saveOpenTabsSession(
+                        SavedSessionSnapshot(
+                            tabs = savedRecords,
+                            activeIndex = activeIndex,
+                            groups = groupsSnap
+                        )
+                    )
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            // Executor shut down concurrently during Activity teardown.
         }
     }
 
     fun persistOpenTabsSync() {
-        if (!persistSessionEnabled) return
+        if (!persistSessionEnabled || isClosed) return
         persistHandler.removeCallbacks(persistRunnable)
         val currentTabs = _tabs.value
         if (currentTabs.isEmpty()) return
         val nonPrivateTabs = currentTabs.filterNot { it.isPrivate }
+        val seq = ++persistSeq
         if (nonPrivateTabs.isEmpty()) {
-            repository.saveOpenTabsSessionSync(SavedSessionSnapshot(tabs = emptyList(), activeIndex = 0))
+            synchronized(persistWriteLock) {
+                if (seq == persistSeq) {
+                    repository.saveOpenTabsSessionSync(SavedSessionSnapshot(tabs = emptyList(), activeIndex = 0))
+                }
+            }
             return
         }
         val activeId = _activeTabId.value
         val activeIndex = nonPrivateTabs.indexOfFirst { it.id == activeId }.coerceAtLeast(0)
         val savedRecords = buildSavedTabRecords(nonPrivateTabs, activeId)
-        repository.saveOpenTabsSessionSync(
-            SavedSessionSnapshot(
-                tabs = savedRecords,
-                activeIndex = activeIndex,
-                groups = _tabGroups.value
-            )
-        )
+        val groupsSnap = _tabGroups.value
+        synchronized(persistWriteLock) {
+            if (seq == persistSeq) {
+                repository.saveOpenTabsSessionSync(
+                    SavedSessionSnapshot(
+                        tabs = savedRecords,
+                        activeIndex = activeIndex,
+                        groups = groupsSnap
+                    )
+                )
+            }
+        }
     }
 
     /**
@@ -492,6 +521,7 @@ class TabManager(
             persistOpenTabsSync()
         }
         val oldTabs = _tabs.value
+        ++persistSeq
         persistHandler.removeCallbacks(persistRunnable)
         persistHandler.removeCallbacks(nativeBlockFlushRunnable)
         nativeBlockFlushScheduled = false
@@ -504,7 +534,6 @@ class TabManager(
         pendingPopupTabIds.clear()
         closedTabStack.clear()
         loadRetryAttempts.clear()
-        FaviconLoader.clearMemoryCache()
         _tabs.value = emptyList()
         _activeTabId.value = null
         _tabGroups.value = emptyList()
@@ -623,6 +652,7 @@ class TabManager(
         syncGlobalDesktopPrefs(activeRestored.isDesktopMode)
         _tabs.value = ordered
         _tabGroups.value = snapshot.groups
+        pruneEmptyGroups()
         _activeTabId.value = activeRestored.id
         syncActiveTabForExtensions()
         return true
@@ -851,8 +881,9 @@ class TabManager(
         val currentIds = current.map { it.id }
         // Merge the visible subset order into the full list so hidden tabs inside
         // collapsed groups remain in place instead of moving to the tail.
+        val currentIdSet = currentIds.toHashSet()
         val visibleSet = orderedIds.toHashSet()
-        val orderedQueue = ArrayDeque(orderedIds.filter { it in currentIds.toHashSet() })
+        val orderedQueue = ArrayDeque(orderedIds.filter { it in currentIdSet })
         val mergedIds = currentIds.map { id ->
             if (id in visibleSet && orderedQueue.isNotEmpty()) orderedQueue.removeFirst() else id
         }
@@ -922,6 +953,9 @@ class TabManager(
      */
     fun clearSiteDataForTab(tabId: String, flags: Long, onComplete: (Boolean) -> Unit = {}): Boolean {
         val tab = findTab(tabId) ?: return false
+        // Guard: clearing by base domain on a private tab would wipe normal-profile
+        // cookies/storage for that domain on GeckoRuntime's shared storageController.
+        if (tab.isPrivate) return false
         val host = AdblockRuleMatcher.normalizeHost(tab.url)
         if (host.isNullOrBlank()) return false
         val reloadUrl = tab.url.ifBlank { repository.homeUrl }
@@ -1654,7 +1688,7 @@ class TabManager(
         // otherwise the reload sends the stale UA (e.g. Desktop UA when switching to Mobile)
         // and background.js/desktop_spoof.js trap the tab in the wrong mode.
         syncGlobalDesktopPrefs(next) {
-            if (!tab.session.isOpen) return@syncGlobalDesktopPrefs
+            if (findTab(tab.id)?.session !== tab.session || !tab.session.isOpen) return@syncGlobalDesktopPrefs
             applyDesktopSettings(tab.session, next)
             if (rewritten != currentUrl) {
                 tab.session.loadUri(rewritten)
@@ -1691,7 +1725,7 @@ class TabManager(
         val currentUrl = tab.url
         val rewritten = if (effective) DesktopUrlRewriter.rewriteToDesktopIfNeeded(currentUrl) else currentUrl
         syncGlobalDesktopPrefs(effective) {
-            if (!tab.session.isOpen) return@syncGlobalDesktopPrefs
+            if (findTab(tab.id)?.session !== tab.session || !tab.session.isOpen) return@syncGlobalDesktopPrefs
             applyDesktopSettings(tab.session, effective)
             if (rewritten != currentUrl) {
                 tab.session.loadUri(rewritten)
@@ -1896,7 +1930,42 @@ class TabManager(
         }
     }
 
+    /**
+     * Non-destructive session teardown for active-profile storage wipes.
+     * Closes open GeckoSessions and clears transient per-tab state while keeping
+     * [tabScope], [persistExecutor], and [onMediaVideoInfoChanged] alive for
+     * subsequent [switchToProfileContext] reuse.
+     */
+    fun releaseSessionsForWipe() {
+        ++persistSeq
+        persistHandler.removeCallbacks(persistRunnable)
+        persistHandler.removeCallbacks(nativeBlockFlushRunnable)
+        nativeBlockFlushScheduled = false
+        pendingNativeBlockDeltas.clear()
+        loadRetryAttempts.clear()
+        activeMediaSessions.clear()
+        mediaVideoDims.clear()
+        mediaHasVideoTabs.clear()
+        recentDesktopRewrites.clear()
+        recentPopupTimestamps.clear()
+        pendingPopupTabIds.clear()
+        closedTabStack.clear()
+        val oldTabs = _tabs.value
+        _tabs.value = emptyList()
+        _activeTabId.value = null
+        _tabGroups.value = emptyList()
+        lastNotifiedActiveSession = null
+        lastNotifiedWasOpen = false
+        oldTabs.forEach {
+            clearSessionDelegates(it.session)
+            callbacks.onSessionClosed(it.session)
+            runCatching { it.session.close() }
+        }
+    }
+
     fun closeAllSessions() {
+        isClosed = true
+        ++persistSeq
         persistHandler.removeCallbacks(persistRunnable)
         persistHandler.removeCallbacks(nativeBlockFlushRunnable)
         nativeBlockFlushScheduled = false
@@ -1945,12 +2014,14 @@ class TabManager(
         val tab = findTab(tabId) ?: return
         if (tab.isPrivate && hintIconUrl.isNullOrBlank()) return
         val targetOrigin = FaviconLoader.normalizeOriginKey(pageUrl) ?: return
+        val ctxKey = activeContextId ?: "default"
         tabScope.launch {
             val bmp = FaviconLoader.loadFavicon(
                 pageUrl = pageUrl,
                 iconHintUrl = hintIconUrl,
                 isPrivate = tab.isPrivate,
-                allowThirdPartyFallback = !tab.isPrivate && allowThirdPartyFallback
+                allowThirdPartyFallback = !tab.isPrivate && allowThirdPartyFallback,
+                contextId = ctxKey
             ) ?: return@launch
             updateTab(tabId) { current ->
                 if (FaviconLoader.normalizeOriginKey(current.url) == targetOrigin) {
@@ -2182,6 +2253,7 @@ class TabManager(
 
             override fun onStop(session: GeckoSession, mediaSession: MediaSession) {
                 WebDebugLogger.log("MEDIA_DEBUG", "media stop tab=${tabId.take(8)}", force = true)
+                activeMediaSessions.remove(tabId)
                 mediaVideoDims.remove(tabId)
                 mediaHasVideoTabs.remove(tabId)
                 onMediaVideoInfoChanged?.invoke()
@@ -2204,7 +2276,7 @@ class TabManager(
                 session.settings.useTrackingProtection = adblockManager.isProtectedForUrl(url)
                 val nextOrigin = FaviconLoader.normalizeOriginKey(url)
                 val prevOrigin = FaviconLoader.normalizeOriginKey(tabSnapshot?.url)
-                val cached = FaviconLoader.getCachedForPage(url, isPriv)
+                val cached = FaviconLoader.getCachedForPage(url, isPriv, activeContextId ?: "default")
                 updateTab(tabId) {
                     val keepExisting = prevOrigin != null && prevOrigin == nextOrigin && it.favicon != null
                     it.copy(
@@ -2321,7 +2393,7 @@ class TabManager(
                 session.settings.useTrackingProtection = adblockManager.isProtectedForUrl(cleanUrl)
                 val tabSnapshot = findTab(tabId)
                 val isPriv = tabSnapshot?.isPrivate == true
-                val cachedFavicon = FaviconLoader.getCachedForPage(cleanUrl, isPriv)
+                val cachedFavicon = FaviconLoader.getCachedForPage(cleanUrl, isPriv, activeContextId ?: "default")
                 updateTab(tabId) {
                     val sameOrigin = FaviconLoader.normalizeOriginKey(it.url) ==
                         FaviconLoader.normalizeOriginKey(cleanUrl)
@@ -2588,6 +2660,7 @@ class TabManager(
                 )
             }
             if (!deadSession.isOpen) {
+                applyDesktopSettings(deadSession, tab.isDesktopMode)
                 runCatching { deadSession.open(runtime) }
             }
             if (deadSession.isOpen) {
@@ -2596,6 +2669,8 @@ class TabManager(
                 } else if (tab.url.isNotBlank()) {
                     runCatching { deadSession.loadUri(tab.url) }
                 }
+                applyDesktopSettings(deadSession, tab.isDesktopMode)
+                syncActiveTabForExtensions()
             }
         } else {
             // Circuit breaker tripped after repeated crashes: surface recovery card cleanly.

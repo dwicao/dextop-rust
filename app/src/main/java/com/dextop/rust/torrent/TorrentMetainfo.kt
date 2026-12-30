@@ -158,7 +158,11 @@ class TorrentMetainfo(
         }
 
         internal fun sanitizeSegment(raw: String): String {
-            if (!RustCore.available) return raw.replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001F]"), "_").trim().ifBlank { "torrent" }
+            if (!RustCore.available) {
+                val cleaned = raw.replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001F]"), "_").trim()
+                if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") return "_"
+                return cleaned
+            }
             return RustCore.callString(
                 "torrent.sanitizeSegment",
                 JSONObject().put("raw", raw),

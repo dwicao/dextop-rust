@@ -329,7 +329,7 @@ pub fn should_throttle_popup_burst(
 ) -> bool {
     recent_timestamps_ms
         .iter()
-        .filter(|&&ts| (0..=window_ms).contains(&(now_ms - ts)))
+        .filter(|&&ts| (0..=window_ms).contains(&now_ms.saturating_sub(ts)))
         .count() as i64
         >= max_popups_in_window
 }
@@ -378,7 +378,7 @@ pub fn resolve_effective_desktop_mode_with_site(
     preference: &str,
     is_desktop_env: bool,
     scoped_choice: Option<bool>,
-    record_is_desktop: Option<bool>,
+    _record_is_desktop: Option<bool>,
     site_override: Option<bool>,
 ) -> bool {
     if let Some(site) = site_override {
@@ -393,13 +393,7 @@ pub fn resolve_effective_desktop_mode_with_site(
         // AUTO_DEX: always honor the live environment (DeX monitor => desktop,
         // portrait phone => mobile) rather than a stale saved record from before
         // docking/undocking or updating.
-        _ => {
-            if is_desktop_env {
-                true
-            } else {
-                record_is_desktop.unwrap_or(false) && is_desktop_env
-            }
-        }
+        _ => is_desktop_env,
     }
 }
 

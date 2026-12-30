@@ -67,7 +67,10 @@ pub fn parse_url(raw: &str) -> Option<ParsedUrl> {
             None => (hostport.to_string(), -1),
         }
     };
-    if host.is_empty() || host.contains(' ') || host.contains('/') {
+    if host.is_empty()
+        || host.contains('/')
+        || host.chars().any(|c| c.is_control() || c.is_ascii_whitespace())
+    {
         return None;
     }
 

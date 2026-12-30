@@ -159,7 +159,18 @@ class DownloadsAdapter(
             }
             binding.root.contentDescription = "Download ${item.filename}. $statusLabel. $sizeText"
 
-            val primaryDesc = if (item.torrentKind != null) {
+            val primaryDesc = primaryActionContentDescription(item)
+            binding.btnDownloadPrimary.contentDescription = primaryDesc
+            binding.btnDownloadPrimary.tooltipText = primaryDesc
+
+            binding.btnDownloadRemove.contentDescription = "Remove download ${item.filename}"
+            binding.btnDownloadRemove.tooltipText = "Remove"
+        }
+    }
+
+    internal companion object {
+        internal fun primaryActionContentDescription(item: DownloadRecord): String =
+            if (item.torrentKind) {
                 when (item.torrentState) {
                     "FETCHING_METADATA", "DOWNLOADING", "SEEDING" -> "Pause torrent ${item.filename}"
                     "AWAITING_FILES" -> "Choose files for torrent ${item.filename}"
@@ -175,16 +186,8 @@ class DownloadsAdapter(
                     DownloadStatus.COMPLETED -> "Open download ${item.filename}"
                 }
             }
-            binding.btnDownloadPrimary.contentDescription = primaryDesc
-            binding.btnDownloadPrimary.tooltipText = primaryDesc
 
-            binding.btnDownloadRemove.contentDescription = "Remove download ${item.filename}"
-            binding.btnDownloadRemove.tooltipText = "Remove"
-        }
-    }
-
-    private companion object {
-        val DIFF = object : DiffUtil.ItemCallback<DownloadRecord>() {
+        private val DIFF = object : DiffUtil.ItemCallback<DownloadRecord>() {
             override fun areItemsTheSame(oldItem: DownloadRecord, newItem: DownloadRecord): Boolean =
                 oldItem.id == newItem.id
 

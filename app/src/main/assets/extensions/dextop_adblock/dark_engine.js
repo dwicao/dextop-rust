@@ -9,77 +9,66 @@
   const SCOPE = "html.dextop-dm";
 
   const NAMED_COLORS = {
-    black: [0, 0, 0],
-    white: [255, 255, 255],
-    red: [255, 0, 0],
-    green: [0, 128, 0],
-    blue: [0, 0, 255],
-    yellow: [255, 255, 0],
-    cyan: [0, 255, 255],
-    aqua: [0, 255, 255],
-    magenta: [255, 0, 255],
-    fuchsia: [255, 0, 255],
-    gray: [128, 128, 128],
-    grey: [128, 128, 128],
-    silver: [192, 192, 192],
-    maroon: [128, 0, 0],
-    olive: [128, 128, 0],
-    lime: [0, 255, 0],
-    teal: [0, 128, 128],
-    navy: [0, 0, 128],
-    purple: [128, 0, 128],
-    orange: [255, 165, 0],
-    orangered: [255, 69, 0],
-    crimson: [220, 20, 60],
-    coral: [255, 127, 80],
-    tomato: [255, 99, 71],
-    gold: [255, 215, 0],
-    pink: [255, 192, 203],
-    indigo: [75, 0, 130],
-    violet: [238, 130, 238],
-    brown: [165, 42, 42],
-    tan: [210, 180, 140],
-    beige: [245, 245, 220],
-    ivory: [255, 255, 240],
-    linen: [250, 240, 230],
-    snow: [255, 250, 250],
-    ghostwhite: [248, 248, 255],
-    whitesmoke: [245, 245, 245],
-    gainsboro: [220, 220, 220],
-    lightgray: [211, 211, 211],
-    lightgrey: [211, 211, 211],
-    darkgray: [169, 169, 169],
-    darkgrey: [169, 169, 169],
-    dimgray: [105, 105, 105],
-    dimgrey: [105, 105, 105],
-    slategray: [112, 128, 144],
-    slategrey: [112, 128, 144],
-    darkslategray: [47, 79, 79],
-    darkslategrey: [47, 79, 79],
-    lightslategray: [119, 136, 153],
-    aliceblue: [240, 248, 255],
-    antiquewhite: [250, 235, 215],
-    azure: [240, 255, 255],
-    floralwhite: [255, 250, 240],
-    honeydew: [240, 255, 240],
-    lavender: [230, 230, 250],
-    mintcream: [245, 255, 250],
-    mistyrose: [255, 228, 225],
-    oldlace: [253, 245, 230],
-    seashell: [255, 245, 238],
-    cornsilk: [255, 248, 220],
-    lightyellow: [255, 255, 224],
-    lightblue: [173, 216, 230],
-    lightcyan: [224, 255, 255],
-    skyblue: [135, 206, 235],
-    royalblue: [65, 105, 225],
-    steelblue: [70, 130, 180],
-    darkblue: [0, 0, 139],
-    darkgreen: [0, 100, 0],
-    darkred: [139, 0, 0],
-    midnightblue: [25, 25, 112],
-    wheat: [245, 222, 179]
+    aliceblue: [240, 248, 255], antiquewhite: [250, 235, 215], aqua: [0, 255, 255],
+    aquamarine: [127, 255, 212], azure: [240, 255, 255], beige: [245, 245, 220],
+    bisque: [255, 228, 196], black: [0, 0, 0], blanchedalmond: [255, 235, 205],
+    blue: [0, 0, 255], blueviolet: [138, 43, 226], brown: [165, 42, 42],
+    burlywood: [222, 184, 135], cadetblue: [95, 158, 160], chartreuse: [127, 255, 0],
+    chocolate: [210, 105, 30], coral: [255, 127, 80], cornflowerblue: [100, 149, 237],
+    cornsilk: [255, 248, 220], crimson: [220, 20, 60], cyan: [0, 255, 255],
+    darkblue: [0, 0, 139], darkcyan: [0, 139, 139], darkgoldenrod: [184, 134, 11],
+    darkgray: [169, 169, 169], darkgreen: [0, 100, 0], darkgrey: [169, 169, 169],
+    darkkhaki: [189, 183, 107], darkmagenta: [139, 0, 139], darkolivegreen: [85, 107, 47],
+    darkorange: [255, 140, 0], darkorchid: [153, 50, 204], darkred: [139, 0, 0],
+    darksalmon: [233, 150, 122], darkseagreen: [143, 188, 143], darkslateblue: [72, 61, 139],
+    darkslategray: [47, 79, 79], darkslategrey: [47, 79, 79], darkturquoise: [0, 206, 209],
+    darkviolet: [148, 0, 211], deeppink: [255, 20, 147], deepskyblue: [0, 191, 255],
+    dimgray: [105, 105, 105], dimgrey: [105, 105, 105], dodgerblue: [30, 144, 255],
+    firebrick: [178, 34, 34], floralwhite: [255, 250, 240], forestgreen: [34, 139, 34],
+    fuchsia: [255, 0, 255], gainsboro: [220, 220, 220], ghostwhite: [248, 248, 255],
+    gold: [255, 215, 0], goldenrod: [218, 165, 32], gray: [128, 128, 128],
+    green: [0, 128, 0], greenyellow: [173, 255, 47], grey: [128, 128, 128],
+    honeydew: [240, 255, 240], hotpink: [255, 105, 180], indianred: [205, 92, 92],
+    indigo: [75, 0, 130], ivory: [255, 255, 240], khaki: [240, 230, 140],
+    lavender: [230, 230, 250], lavenderblush: [255, 240, 245], lawngreen: [124, 252, 0],
+    lemonchiffon: [255, 250, 205], lightblue: [173, 216, 230], lightcoral: [240, 128, 128],
+    lightcyan: [224, 255, 255], lightgoldenrodyellow: [250, 250, 210], lightgray: [211, 211, 211],
+    lightgreen: [144, 238, 144], lightgrey: [211, 211, 211], lightpink: [255, 182, 193],
+    lightsalmon: [255, 160, 122], lightseagreen: [32, 178, 170], lightskyblue: [135, 206, 250],
+    lightslategray: [119, 136, 153], lightslategrey: [119, 136, 153], lightsteelblue: [176, 196, 222],
+    lightyellow: [255, 255, 224], lime: [0, 255, 0], limegreen: [50, 205, 50],
+    linen: [250, 240, 230], magenta: [255, 0, 255], maroon: [128, 0, 0],
+    mediumaquamarine: [102, 205, 170], mediumblue: [0, 0, 205], mediumorchid: [186, 85, 211],
+    mediumpurple: [147, 112, 219], mediumseagreen: [60, 179, 113], mediumslateblue: [123, 104, 238],
+    mediumspringgreen: [0, 250, 154], mediumturquoise: [72, 209, 204], mediumvioletred: [199, 21, 133],
+    midnightblue: [25, 25, 112], mintcream: [245, 255, 250], mistyrose: [255, 228, 225],
+    moccasin: [255, 228, 181], navajowhite: [255, 222, 173], navy: [0, 0, 128],
+    oldlace: [253, 245, 230], olive: [128, 128, 0], olivedrab: [107, 142, 35],
+    orange: [255, 165, 0], orangered: [255, 69, 0], orchid: [218, 112, 214],
+    palegoldenrod: [238, 232, 170], palegreen: [152, 251, 152], paleturquoise: [175, 238, 238],
+    palevioletred: [219, 112, 147], papayawhip: [255, 239, 213], peachpuff: [255, 218, 185],
+    peru: [205, 133, 63], pink: [255, 192, 203], plum: [221, 160, 221],
+    powderblue: [176, 224, 230], purple: [128, 0, 128], rebeccapurple: [102, 51, 153],
+    red: [255, 0, 0], rosybrown: [188, 143, 143], royalblue: [65, 105, 225],
+    saddlebrown: [139, 69, 19], salmon: [250, 128, 114], sandybrown: [244, 164, 96],
+    seagreen: [46, 139, 87], seashell: [255, 245, 238], sienna: [160, 82, 45],
+    silver: [192, 192, 192], skyblue: [135, 206, 235], slateblue: [106, 90, 205],
+    slategray: [112, 128, 144], slategrey: [112, 128, 144], snow: [255, 250, 250],
+    springgreen: [0, 255, 127], steelblue: [70, 130, 180], tan: [210, 180, 140],
+    teal: [0, 128, 128], thistle: [216, 191, 216], tomato: [255, 99, 71],
+    turquoise: [64, 224, 208], violet: [238, 130, 238], wheat: [245, 222, 179],
+    white: [255, 255, 255], whitesmoke: [245, 245, 245], yellow: [255, 255, 0],
+    yellowgreen: [154, 205, 50]
   };
+
+  const BAILOUT_RE = new RegExp(
+    "\\b(?:rgb|hsl|oklch|oklab|hwb|color|background|border|outline|shadow|fill|stroke|" +
+      "surface|canvas|card|panel|sheet|modal|backdrop|popover|divider|separator|ring|" +
+      "text|fg|foreground|ink|label|title|heading|muted|caption|placeholder|" +
+      Object.keys(NAMED_COLORS).join("|") +
+      ")\\b",
+    "i"
+  );
 
   function clamp(v, lo, hi) {
     return v < lo ? lo : v > hi ? hi : v;
@@ -232,6 +221,61 @@
       const rgb = hslToRgb(h, sat, lit);
       rgb.a = parts.length >= 4 ? parseAlpha(parts[3]) : 1;
       return rgb;
+    }
+    if (s.startsWith("oklab(")) {
+      const close = s.indexOf(")");
+      if (close < 0) return null;
+      const parts = s.slice(6, close).replace(/\//g, " ").split(/[\s,]+/).filter(Boolean);
+      if (parts.length < 3) return null;
+      const L = parts[0].endsWith("%") ? clamp(parseFloat(parts[0]) / 100, 0, 1) : clamp(parseFloat(parts[0]), 0, 1);
+      const a = parts[1].endsWith("%") ? parseFloat(parts[1]) * 0.004 : parseFloat(parts[1]);
+      const b = parts[2].endsWith("%") ? parseFloat(parts[2]) * 0.004 : parseFloat(parts[2]);
+      if (!Number.isFinite(L) || !Number.isFinite(a) || !Number.isFinite(b)) return null;
+      const rgb = oklabToRgb(L, a, b);
+      rgb.a = parts.length >= 4 ? parseAlpha(parts[3]) : 1;
+      return rgb;
+    }
+    if (s.startsWith("oklch(")) {
+      const close = s.indexOf(")");
+      if (close < 0) return null;
+      const parts = s.slice(6, close).replace(/\//g, " ").split(/[\s,]+/).filter(Boolean);
+      if (parts.length < 3) return null;
+      const L = parts[0].endsWith("%") ? clamp(parseFloat(parts[0]) / 100, 0, 1) : clamp(parseFloat(parts[0]), 0, 1);
+      const C = parts[1].endsWith("%") ? Math.max(0, parseFloat(parts[1]) * 0.004) : Math.max(0, parseFloat(parts[1]));
+      let h = parseFloat(parts[2]);
+      if (parts[2].endsWith("rad")) h = (h * 180) / Math.PI;
+      else if (parts[2].endsWith("turn")) h *= 360;
+      else if (parts[2].endsWith("grad")) h *= 0.9;
+      if (!Number.isFinite(L) || !Number.isFinite(C) || !Number.isFinite(h)) return null;
+      const hRad = (h * Math.PI) / 180;
+      const rgb = oklabToRgb(L, C * Math.cos(hRad), C * Math.sin(hRad));
+      rgb.a = parts.length >= 4 ? parseAlpha(parts[3]) : 1;
+      return rgb;
+    }
+    if (s.startsWith("hwb(")) {
+      const close = s.indexOf(")");
+      if (close < 0) return null;
+      const parts = s.slice(4, close).replace(/\//g, " ").split(/[\s,]+/).filter(Boolean);
+      if (parts.length < 3) return null;
+      let h = parseFloat(parts[0]);
+      if (parts[0].endsWith("rad")) h = (h * 180) / Math.PI;
+      else if (parts[0].endsWith("turn")) h *= 360;
+      else if (parts[0].endsWith("grad")) h *= 0.9;
+      let w = parts[1].endsWith("%") ? clamp(parseFloat(parts[1]) / 100, 0, 1) : clamp(parseFloat(parts[1]), 0, 1);
+      let bk = parts[2].endsWith("%") ? clamp(parseFloat(parts[2]) / 100, 0, 1) : clamp(parseFloat(parts[2]), 0, 1);
+      if (!Number.isFinite(h) || !Number.isFinite(w) || !Number.isFinite(bk)) return null;
+      if (w + bk >= 1) {
+        const g = Math.round((w / (w + bk)) * 255);
+        return { r: g, g, b: g, a: parts.length >= 4 ? parseAlpha(parts[3]) : 1 };
+      }
+      const base = hslToRgb(h, 1, 0.5);
+      const scale = 1 - w - bk;
+      return {
+        r: Math.round((base.r / 255 * scale + w) * 255),
+        g: Math.round((base.g / 255 * scale + w) * 255),
+        b: Math.round((base.b / 255 * scale + w) * 255),
+        a: parts.length >= 4 ? parseAlpha(parts[3]) : 1
+      };
     }
     const named = NAMED_COLORS[s];
     if (named) {
@@ -389,12 +433,13 @@
     while (i < len) {
       const ch = value[i];
 
-      // Hex literal: #rgb, #rgba, #rrggbb, #rrggbbaa
+      // Hex literal: #rgb, #rgba, #rrggbb, #rrggbbaa (require non-ident suffix)
       if (ch === "#") {
         let j = i + 1;
         while (j < len && /[0-9a-fA-F]/.test(value[j])) j++;
         const hexLen = j - i - 1;
-        if (hexLen === 3 || hexLen === 4 || hexLen === 6 || hexLen === 8) {
+        const nextValid = j >= len || !/[a-zA-Z0-9_-]/.test(value[j]);
+        if (nextValid && (hexLen === 3 || hexLen === 4 || hexLen === 6 || hexLen === 8)) {
           const raw = value.slice(i, j);
           const parsed = parseColor(raw);
           const tr = transformColor(parsed, role);
@@ -407,28 +452,48 @@
           }
           if (!sample && parsed) sample = parsed;
         }
+        while (j < len && /[a-zA-Z0-9_-]/.test(value[j])) j++;
         out += value.slice(i, j);
         i = j;
         continue;
       }
 
-      // Function token: rgb(...), rgba(...), hsl(...), hsla(...) or skip url(...) / var(...)
+      // Function token: rgb(...), rgba(...), hsl(...), hsla(...), oklch(...), oklab(...), hwb(...)
       if ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z")) {
         let j = i + 1;
         while (j < len && /[a-zA-Z0-9_-]/.test(value[j])) j++;
         const ident = value.slice(i, j);
         const identLow = ident.toLowerCase();
         if (j < len && value[j] === "(") {
-          // Find matching ')'
+          // Find matching ')' respecting quoted strings
           let depth = 1;
           let k = j + 1;
+          let q = "";
           while (k < len && depth > 0) {
-            if (value[k] === "(") depth++;
-            else if (value[k] === ")") depth--;
+            const c = value[k];
+            if (q) {
+              if (c === "\\" && k + 1 < len) k++;
+              else if (c === q) q = "";
+            } else if (c === '"' || c === "'") {
+              q = c;
+            } else if (c === "(") {
+              depth++;
+            } else if (c === ")") {
+              depth--;
+            }
             k++;
           }
           const callText = value.slice(i, k);
-          if (identLow === "rgb" || identLow === "rgba" || identLow === "hsl" || identLow === "hsla") {
+          const innerEnd = depth === 0 ? k - 1 : k;
+          if (
+            identLow === "rgb" ||
+            identLow === "rgba" ||
+            identLow === "hsl" ||
+            identLow === "hsla" ||
+            identLow === "oklch" ||
+            identLow === "oklab" ||
+            identLow === "hwb"
+          ) {
             const parsed = parseColor(callText);
             const tr = transformColor(parsed, role);
             if (tr) {
@@ -449,23 +514,23 @@
             identLow === "color-mix" ||
             identLow === "light-dark"
           ) {
-            const inner = value.slice(j + 1, k - 1);
+            const inner = value.slice(j + 1, innerEnd);
             const sub = transformValueColors(inner, role);
             if (sub.changed) {
-              out += `${ident}(${sub.text})`;
+              out += `${ident}(${sub.text}${depth === 0 ? ")" : ""}`;
               changed = true;
               if (!sample) sample = sub.sample;
               i = k;
               continue;
             }
           } else if (identLow === "var") {
-            const inner = value.slice(j + 1, k - 1);
+            const inner = value.slice(j + 1, innerEnd);
             const comma = inner.indexOf(",");
             if (comma !== -1) {
               const fb = inner.slice(comma + 1);
               const sub = transformValueColors(fb, role);
               if (sub.changed) {
-                out += `${ident}(${inner.slice(0, comma + 1)}${sub.text})`;
+                out += `${ident}(${inner.slice(0, comma + 1)}${sub.text}${depth === 0 ? ")" : ""}`;
                 changed = true;
                 if (!sample) sample = sub.sample;
                 i = k;
@@ -508,8 +573,19 @@
     return { text: changed ? out : value, changed, sample };
   }
 
-  // Transforms a semicolon-separated declaration list (used for both CSS rules and inline styles).
-  function transformDeclarations(declText) {
+  function compositeOver(fg, bg) {
+    const sa = clamp(fg.a === undefined ? 1 : fg.a, 0, 1);
+    if (sa >= 0.999) return fg;
+    return {
+      r: Math.round(fg.r * sa + bg.r * (1 - sa)),
+      g: Math.round(fg.g * sa + bg.g * (1 - sa)),
+      b: Math.round(fg.b * sa + bg.b * (1 - sa)),
+      a: 1
+    };
+  }
+
+  // Unified declaration transformer used for both CSS rules and inline styles.
+  function transformDeclarationList(declText, keepUnchanged) {
     const decls = [];
     let start = 0;
     let paren = 0;
@@ -536,14 +612,22 @@
     let bgSample = null;
     let fgEntry = null;
     let hasChanged = false;
+    const baseDark = { r: 20, g: 23, b: 29, a: 1 };
 
     for (let i = 0; i < decls.length; i++) {
-      const raw = decls[i];
+      const raw = keepUnchanged ? decls[i].trim() : decls[i];
+      if (keepUnchanged && !raw) continue;
       const colon = raw.indexOf(":");
-      if (colon <= 0) continue;
+      if (colon <= 0) {
+        if (keepUnchanged) out.push(raw);
+        continue;
+      }
       const prop = raw.slice(0, colon).trim();
       const role = classifyProperty(prop);
-      if (!role) continue;
+      if (!role) {
+        if (keepUnchanged) out.push(raw);
+        continue;
+      }
       let val = raw.slice(colon + 1).trim();
       const isImp = /!\s*important\s*$/i.test(val);
       if (isImp) val = val.replace(/!\s*important\s*$/i, "").trim();
@@ -551,25 +635,17 @@
       const res = transformValueColors(val, role);
       const lowerProp = prop.toLowerCase();
       if (role === "bg" && !lowerProp.startsWith("--") && res.sample) {
-        // Composite semi-transparent backgrounds over base dark canvas (#14171d)
-        // so paired contrast checks evaluate the actual visible luminance.
-        const sa = clamp(res.sample.a, 0, 1);
-        bgSample = sa < 0.999
-          ? {
-              r: Math.round(res.sample.r * sa + 20 * (1 - sa)),
-              g: Math.round(res.sample.g * sa + 23 * (1 - sa)),
-              b: Math.round(res.sample.b * sa + 29 * (1 - sa)),
-              a: 1
-            }
-          : res.sample;
+        bgSample = compositeOver(res.sample, baseDark);
       }
       const isTextColorProp = lowerProp === "color" || lowerProp === "-webkit-text-fill-color";
       if (role === "fg" && isTextColorProp && res.sample) {
-        fgEntry = { index: out.length, prop, sample: res.sample, isImp, text: res.text, changed: res.changed };
+        fgEntry = { index: out.length, prop, sample: res.sample, isImp };
       }
       if (res.changed) {
         hasChanged = true;
         out.push(`${prop}:${res.text}${isImp ? "!important" : ""}`);
+      } else if (keepUnchanged) {
+        out.push(raw);
       } else if (role === "fg" && isTextColorProp && res.sample) {
         // Track unchanged color in case paired background requires contrast lift.
         out.push(null);
@@ -578,13 +654,17 @@
 
     // Paired-declaration WCAG 2.1 contrast lock (>= 4.5:1)
     if (bgSample && fgEntry) {
-      if (contrastRatio(fgEntry.sample, bgSample) < 4.5) {
-        const fixed = ensureContrast(fgEntry.sample, bgSample, 4.5);
+      const effFg = compositeOver(fgEntry.sample, bgSample);
+      if (contrastRatio(effFg, bgSample) < 4.5) {
+        const fixed = ensureContrast(effFg, bgSample, 4.5);
         out[fgEntry.index] = `${fgEntry.prop}:${formatColor(fixed, fgEntry.sample.a)}${fgEntry.isImp ? "!important" : ""}`;
         hasChanged = true;
       }
     }
 
+    if (keepUnchanged) {
+      return { text: hasChanged ? out.join(";") : declText, changed: hasChanged };
+    }
     const finalDecls = [];
     for (let i = 0; i < out.length; i++) {
       if (out[i] !== null) finalDecls.push(out[i]);
@@ -592,8 +672,31 @@
     return hasChanged && finalDecls.length > 0 ? finalDecls.join(";") : "";
   }
 
+  function transformDeclarations(declText) {
+    return transformDeclarationList(declText, false);
+  }
+
   function isNativeDarkSelector(sel) {
-    return /(\.dark(?![a-zA-Z0-9_-])|\.dark-mode\b|\.dark-theme\b|\.theme-dark\b|\.night-mode\b|data-theme\s*=\s*["']?dark|data-color-mode\s*=\s*["']?dark|data-bs-theme\s*=\s*["']?dark)/i.test(sel);
+    // Strip :not(...) arguments so negation rules like html:not(.dark) body stay transformed.
+    let cleaned = "";
+    let i = 0;
+    const low = sel.toLowerCase();
+    while (i < sel.length) {
+      if (low.startsWith(":not(", i)) {
+        let depth = 1;
+        let k = i + 5;
+        while (k < sel.length && depth > 0) {
+          if (sel[k] === "(") depth++;
+          else if (sel[k] === ")") depth--;
+          k++;
+        }
+        i = k;
+        continue;
+      }
+      cleaned += sel[i];
+      i++;
+    }
+    return /(\.dark(?![a-zA-Z0-9_-])|\.dark-mode(?![a-zA-Z0-9_-])|\.dark-theme(?![a-zA-Z0-9_-])|\.theme-dark(?![a-zA-Z0-9_-])|\.night-mode(?![a-zA-Z0-9_-])|data-theme\s*=\s*["']?dark|data-color-mode\s*=\s*["']?dark|data-bs-theme\s*=\s*["']?dark)/i.test(cleaned);
   }
 
   function scopeSelectorList(rawSelector) {
@@ -624,6 +727,7 @@
     for (let i = 0; i < parts.length; i++) {
       const sel = parts[i].trim();
       if (!sel || isNativeDarkSelector(sel)) continue;
+      if (/^html\.dextop-dm(?=[\s>+~.#:\[,]|$)/i.test(sel)) continue;
       if (sel === ":root" || sel === "html") {
         scoped.push(SCOPE);
       } else if (/^:root(?=[.#:[])/i.test(sel)) {
@@ -737,7 +841,8 @@
           low.startsWith("@font-face") ||
           low.startsWith("@property") ||
           low.startsWith("@page") ||
-          (low.startsWith("@media") && /prefers-color-scheme\s*:\s*dark/i.test(low))
+          (low.startsWith("@media") && /prefers-color-scheme\s*:\s*dark/i.test(low)) ||
+          (low.startsWith("@media") && /\bprint\b/i.test(low) && !/\b(screen|all)\b/i.test(low))
         ) {
           i = bodyEnd;
           continue;
@@ -772,10 +877,7 @@
   function transformStylesheet(cssText) {
     if (!cssText || typeof cssText !== "string") return "";
     // Quick bail-out when a stylesheet cannot possibly contain color declarations.
-    if (
-      cssText.indexOf("#") === -1 &&
-      !/\b(rgb|hsl|color|background|border|outline|shadow|fill|stroke|black|white|gray|grey|ivory|silver|azure|beige|cornsilk|floralwhite|ghostwhite|honeydew|lavender|linen|mintcream|mistyrose|oldlace|seashell|snow|whitesmoke|navy|maroon|olive|teal|indigo|crimson)\b/i.test(cssText)
-    ) {
+    if (cssText.indexOf("#") === -1 && !BAILOUT_RE.test(cssText)) {
       return "";
     }
     const clean = cssText.indexOf("/*") !== -1 ? stripComments(cssText) : cssText;
@@ -784,74 +886,7 @@
 
   function transformInlineStyle(styleText) {
     if (!styleText || typeof styleText !== "string") return { text: styleText, changed: false };
-    const decls = [];
-    let start = 0;
-    let paren = 0;
-    let quote = "";
-    for (let i = 0; i < styleText.length; i++) {
-      const ch = styleText[i];
-      if (quote) {
-        if (ch === "\\" && i + 1 < styleText.length) i++;
-        else if (ch === quote) quote = "";
-      } else if (ch === '"' || ch === "'") {
-        quote = ch;
-      } else if (ch === "(") paren++;
-      else if (ch === ")" && paren > 0) paren--;
-      else if (ch === ";" && paren === 0) {
-        decls.push(styleText.slice(start, i));
-        start = i + 1;
-      }
-    }
-    if (start < styleText.length) decls.push(styleText.slice(start));
-
-    const out = [];
-    let changed = false;
-    let bgSample = null;
-    let fgIndex = -1;
-    let fgSample = null;
-    let fgProp = "";
-    let fgImp = false;
-
-    for (let i = 0; i < decls.length; i++) {
-      const raw = decls[i].trim();
-      if (!raw) continue;
-      const colon = raw.indexOf(":");
-      if (colon <= 0) {
-        out.push(raw);
-        continue;
-      }
-      const prop = raw.slice(0, colon).trim();
-      const role = classifyProperty(prop);
-      if (!role) {
-        out.push(raw);
-        continue;
-      }
-      let val = raw.slice(colon + 1).trim();
-      const isImp = /!\s*important\s*$/i.test(val);
-      if (isImp) val = val.replace(/!\s*important\s*$/i, "").trim();
-      const res = transformValueColors(val, role);
-      if (role === "bg" && res.sample) bgSample = res.sample;
-      if (role === "fg" && prop.toLowerCase() === "color" && res.sample) {
-        fgIndex = out.length;
-        fgSample = res.sample;
-        fgProp = prop;
-        fgImp = isImp;
-      }
-      if (res.changed) {
-        changed = true;
-        out.push(`${prop}:${res.text}${isImp ? "!important" : ""}`);
-      } else {
-        out.push(raw);
-      }
-    }
-
-    if (bgSample && fgSample && fgIndex >= 0 && contrastRatio(fgSample, bgSample) < 4.5) {
-      const fixed = ensureContrast(fgSample, bgSample, 4.5);
-      out[fgIndex] = `${fgProp}:${formatColor(fixed, fgSample.a)}${fgImp ? "!important" : ""}`;
-      changed = true;
-    }
-
-    return { text: changed ? out.join(";") : styleText, changed };
+    return transformDeclarationList(styleText, true);
   }
 
   const BASE_DARK_CSS = `

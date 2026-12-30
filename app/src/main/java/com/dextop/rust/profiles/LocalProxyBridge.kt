@@ -5,17 +5,6 @@ import com.dextop.rust.adblock.GeckoPrefSpec
 import com.dextop.rust.adblock.GeckoPrefValue
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
-import java.io.EOFException
-import java.io.IOException
-import java.io.InputStream
-import java.net.InetSocketAddress
-import java.net.Socket
-import javax.net.ssl.SNIHostName
-import javax.net.ssl.SSLParameters
-import javax.net.ssl.SSLSocket
-import javax.net.ssl.SSLSocketFactory
 
 /**
  * Dual-protocol loopback proxy bridge (127.0.0.1:<port>) for Dextop's multi-profile antidetect engine.
@@ -105,7 +94,9 @@ class LocalProxyBridge {
                 updateRustListener(proxy)
                 return boundPort
             }
-            boundPort = RustCore.callInt("proxy.configureListener", proxyListenerArgs(proxy))
+            boundPort = runCatching {
+                RustCore.callInt("proxy.configureListener", proxyListenerArgs(proxy))
+            }.getOrDefault(0).coerceAtLeast(0)
             return boundPort
         }
     }
@@ -117,7 +108,9 @@ class LocalProxyBridge {
                 updateRustListener(activeProxy)
                 return boundPort
             }
-            boundPort = RustCore.callInt("proxy.configureListener", proxyListenerArgs(activeProxy))
+            boundPort = runCatching {
+                RustCore.callInt("proxy.configureListener", proxyListenerArgs(activeProxy))
+            }.getOrDefault(0).coerceAtLeast(0)
             return boundPort
         }
     }

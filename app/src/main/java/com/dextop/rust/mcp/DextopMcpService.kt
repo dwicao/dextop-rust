@@ -8,10 +8,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.app.NotificationCompat
 import com.dextop.rust.DextopApp
 import com.dextop.rust.R
+import com.dextop.rust.crash.WebDebugLogger
 import com.dextop.rust.ui.BrowserActivity
 
 /**
@@ -34,6 +37,8 @@ class DextopMcpService : Service() {
                     } else {
                         appCtx.startService(intent)
                     }
+                }.onFailure { err ->
+                    WebDebugLogger.log("MCP", "Foreground service start blocked: ${err.message}")
                 }
             } else {
                 runCatching { appCtx.stopService(Intent(appCtx, DextopMcpService::class.java)) }
@@ -41,17 +46,44 @@ class DextopMcpService : Service() {
         }
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureChannel()
         val app = application as DextopApp
         val state = app.mcpServer.state.value
-        val port = if (state.enabled && state.keepAliveBackground) {
-            app.mcpServer.startIfEnabled()?.takeIf { it in 1..65535 }
-        } else {
-            null
+        val shouldRun = state.enabled && state.keepAliveBackground
+        val startedFg = runCatching {
+            val initialNotif = buildNotification(port = if (state.running && state.port in 1..65535) state.port else null, starting = shouldRun)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIF_ID, initialNotif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIF_ID, initialNotif)
+            }
+        }.onFailure { err ->
+            WebDebugLogger.log("MCP", "startForeground failed: ${err.message}")
+        }.isSuccess
+        if (!startedFg || !shouldRun) {
+            stopSelf()
+            return START_NOT_STICKY
         }
+        Thread({
+            val port = app.mcpServer.startIfEnabled()?.takeIf { it in 1..65535 }
+            mainHandler.post {
+                if (port == null) {
+                    stopSelf()
+                } else {
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    runCatching { nm?.notify(NOTIF_ID, buildNotification(port = port, starting = false)) }
+                }
+            }
+        }, "DextopMcpStart").apply { isDaemon = true }.start()
+        return START_STICKY
+    }
+
+    private fun buildNotification(port: Int?, starting: Boolean): android.app.Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -65,29 +97,25 @@ class DextopMcpService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+        return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_desktop)
-            .setContentTitle(if (port != null) "Dextop MCP Server active" else "Dextop MCP Server")
-            .setContentText(
-                if (port != null) "Listening on 127.0.0.1:$port/mcp for Antigravity Go"
-                else "Stopping…"
+            .setContentTitle(
+                when {
+                    port != null -> "Dextop MCP Server active"
+                    starting -> "Dextop MCP Server starting"
+                    else -> "Dextop MCP Server"
+                }
             )
-            .setOngoing(port != null)
+            .setContentText(
+                when {
+                    port != null -> "Listening on 127.0.0.1:$port/mcp for Antigravity Go"
+                    starting -> "Starting loopback listener…"
+                    else -> "Stopping…"
+                }
+            )
+            .setOngoing(port != null || starting)
             .setContentIntent(openIntent)
             .build()
-
-        val startedFg = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-            } else {
-                startForeground(NOTIF_ID, notification)
-            }
-        }.isSuccess
-        if (!startedFg || port == null) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        return START_STICKY
     }
 
     private fun ensureChannel() {

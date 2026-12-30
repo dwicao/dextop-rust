@@ -100,6 +100,10 @@ class TorrentSession(
         magnetParsed?.displayName?.let { args.put("magnetDisplayName", it) }
         val payload = initialMetainfo?.encodeMetainfoBytes() ?: ByteArray(0)
         runCatching { RustCore.callBinaryJson("torrent.createSession", args, payload) }
+            .onFailure { err ->
+                log("createSession failed for ${infoHashHex.take(8)}: ${err.message ?: err.javaClass.simpleName}")
+                errorMessage = err.message ?: "Failed to create torrent session"
+            }
         val initial = fetchSnapshotJson()
         if (initial != null) {
             applySnapshotFields(initial)
@@ -253,7 +257,7 @@ class TorrentSession(
             val wanted = (0 until wantedCount).map { r.readLong().toInt() }.toSet()
             val key = listOf(
                 state, downloaded, uploaded, downSpeed, upSpeed,
-                peerCount, metainfoReady, errorMessage
+                peerCount, metainfoReady, filesConfirmed, wanted.sorted().joinToString(","), errorMessage
             ).joinToString("|")
             PackedSnapshot(
                 state = state,
@@ -373,8 +377,14 @@ class TorrentSession(
         storage = TorrentStorage(dataRoot, meta)
     }
 
-    private fun snapshotKey(json: JSONObject): String =
-        listOf(
+    private fun snapshotKey(json: JSONObject): String {
+        val wantedArr = json.optJSONArray("wantedFiles")
+        val wantedKey = if (wantedArr == null) {
+            ""
+        } else {
+            (0 until wantedArr.length()).map { wantedArr.optInt(it) }.sorted().joinToString(",")
+        }
+        return listOf(
             json.optString("state"),
             json.optLong("downloadedBytes"),
             json.optLong("uploadedBytes"),
@@ -382,8 +392,11 @@ class TorrentSession(
             json.optLong("uploadSpeedBytesPerSec"),
             json.optInt("peerCount"),
             json.optBoolean("metainfoReady"),
+            json.optBoolean("filesConfirmed"),
+            wantedKey,
             json.optString("errorMessage")
         ).joinToString("|")
+    }
 
     companion object {
         const val LISTEN_PORT = 6881

@@ -11,14 +11,11 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.InputStream
-import java.net.InetAddress
-import java.security.MessageDigest
 import java.security.SecureRandom
-import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
@@ -247,10 +244,11 @@ class DextopMcpServer(
                 .put("version", BuildConfig.VERSION_NAME)
         )?.optInt("result", -1) ?: -1
         if (port !in 1..65535) {
-            _state.value = snap.copy(running = false, port = -1)
+            runCatching { RustCore.nativeRegisterMcpExecutor(null) }
+            _state.update { it.copy(running = false, port = DEFAULT_PORT) }
             return -1
         }
-        _state.value = snap.copy(enabled = true, running = true, port = port)
+        _state.update { it.copy(enabled = true, running = true, port = port) }
         prefs.edit().putBoolean(KEY_ENABLED, true).apply()
         return port
     }
@@ -299,16 +297,19 @@ class DextopMcpServer(
         if (disablePref) {
             prefs.edit().putBoolean(KEY_ENABLED, false).apply()
         }
-        _state.value = _state.value.copy(
-            enabled = if (disablePref) false else _state.value.enabled,
-            running = false
-        )
+        _state.update { cur ->
+            cur.copy(
+                enabled = if (disablePref) false else cur.enabled,
+                running = false,
+                port = DEFAULT_PORT
+            )
+        }
     }
 
 
     fun setRequireAuth(require: Boolean) {
         prefs.edit().putBoolean(KEY_REQUIRE_AUTH, require).apply()
-        _state.value = _state.value.copy(requireAuth = require)
+        _state.update { it.copy(requireAuth = require) }
         if (RustCore.available) {
             runCatching {
                 RustCore.callOrNull(
@@ -321,13 +322,13 @@ class DextopMcpServer(
 
     fun setKeepAliveBackground(keepAlive: Boolean) {
         prefs.edit().putBoolean(KEY_KEEP_ALIVE, keepAlive).apply()
-        _state.value = _state.value.copy(keepAliveBackground = keepAlive)
+        _state.update { it.copy(keepAliveBackground = keepAlive) }
     }
 
     fun regenerateToken(): String {
         val fresh = generateToken()
         prefs.edit().putString(KEY_AUTH_TOKEN, fresh).apply()
-        _state.value = _state.value.copy(authToken = fresh)
+        _state.update { it.copy(authToken = fresh) }
         if (RustCore.available) {
             runCatching {
                 RustCore.callOrNull(

@@ -6,6 +6,7 @@ import com.dextop.rust.RustCore
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
@@ -79,9 +80,17 @@ object RustStore {
 
     private fun createSharedPrefs(context: Context, docName: String, legacyName: String): SharedPreferences {
         if (!isReady()) return RustSharedPreferences(docName, emptyMap(), persistent = false)
-        val existing = readDoc(docName)
-        if (existing != null) {
-            return RustSharedPreferences(docName, jsonToMap(existing), persistent = true)
+        val rawBytes = runCatching { RustCore.nativeReadDocRaw(docName) }.getOrNull()
+        if (rawBytes != null && rawBytes.isNotEmpty()) {
+            val rawText = String(rawBytes, Charsets.UTF_8)
+            val parsed = runCatching { JSONObject(rawText) }.getOrNull()
+            if (parsed != null) {
+                return RustSharedPreferences(docName, jsonToMap(parsed), persistent = true)
+            }
+            // Back up corrupt JSON before falling back so user prefs/profiles are never silently lost.
+            runCatching {
+                writeText("${docName}.corrupt_${System.currentTimeMillis()}.bak", rawText)
+            }
         }
         val legacyAll = runCatching {
             context.applicationContext.getSharedPreferences(legacyName, Context.MODE_PRIVATE).all
@@ -113,16 +122,24 @@ object RustStore {
         return out
     }
 
+    internal fun cloneJson(doc: JSONObject): JSONObject? =
+        runCatching { JSONObject(doc.toString()) }.getOrNull()
+
     fun readDoc(name: String): JSONObject? {
         if (!prefInstances.containsKey(name)) {
-            docCache[name]?.let { return it }
+            synchronized(pendingLock) {
+                docCache[name]?.let { cached -> return cloneJson(cached) }
+            }
         }
         if (!isReady()) return null
         val bytes = runCatching { RustCore.nativeReadDocRaw(name) }.getOrNull() ?: return null
         if (bytes.isEmpty()) return null
         val json = runCatching { JSONObject(String(bytes, Charsets.UTF_8)) }.getOrNull() ?: return null
         if (!prefInstances.containsKey(name)) {
-            docCache[name] = json
+            synchronized(pendingLock) {
+                docCache[name] = json
+            }
+            return cloneJson(json)
         }
         return json
     }
@@ -137,8 +154,7 @@ object RustStore {
             val task = submitWriteDoc(name, doc, sync = true) ?: return false
             return runCatching { task.get() }.getOrDefault(false)
         }
-        submitWriteDoc(name, doc, sync = false)
-        return true
+        return submitWriteDoc(name, doc, sync = false) != null
     }
 
     /** Enqueues [doc] on the single writer thread; returns the Future when [sync].
@@ -150,26 +166,40 @@ object RustStore {
         sync: Boolean
     ): java.util.concurrent.Future<Boolean>? {
         if (!isReady()) return null
-        if (prefInstances.containsKey(name)) {
-            docCache.remove(name)
-        } else {
-            docCache[name] = doc
-        }
+        val serialized = doc.toString()
+        val bytes = serialized.toByteArray(Charsets.UTF_8)
+        if (bytes.size > MAX_DOC_BYTES) return null
+        val cachedCopy = if (prefInstances.containsKey(name)) null else runCatching { JSONObject(serialized) }.getOrNull()
         if (sync) {
-            synchronized(pendingLock) {
+            val myGen = synchronized(pendingLock) {
+                if (cachedCopy != null) {
+                    docCache[name] = cachedCopy
+                } else {
+                    docCache.remove(name)
+                }
                 pendingDocs.remove(name)
-                pendingGenerations[name] = (pendingGenerations[name] ?: 0L) + 1L
+                val g = (pendingGenerations[name] ?: 0L) + 1L
+                pendingGenerations[name] = g
+                g
             }
             return writer.submit<Boolean> {
-                runCatching {
-                    val bytes = doc.toString().toByteArray(Charsets.UTF_8)
-                    if (bytes.size > MAX_DOC_BYTES) false
-                    else RustCore.nativeWriteDocRaw(name, bytes)
-                }.getOrDefault(false)
+                val superseded = synchronized(pendingLock) {
+                    (pendingGenerations[name] ?: 0L) != myGen
+                }
+                if (superseded) {
+                    false
+                } else {
+                    runCatching { RustCore.nativeWriteDocRaw(name, bytes) }.getOrDefault(false)
+                }
             }
         }
         var schedule = false
         synchronized(pendingLock) {
+            if (cachedCopy != null) {
+                docCache[name] = cachedCopy
+            } else {
+                docCache.remove(name)
+            }
             val gen = (pendingGenerations[name] ?: 0L) + 1L
             pendingGenerations[name] = gen
             pendingDocs[name] = doc
@@ -208,12 +238,13 @@ object RustStore {
         if (!isReady()) return false
         val bytes = json.toByteArray(Charsets.UTF_8)
         if (bytes.size > MAX_DOC_BYTES) return false
-        if (doc != null && !prefInstances.containsKey(name)) {
-            docCache[name] = doc
-        } else {
-            docCache.remove(name)
-        }
+        val cachedCopy = if (doc != null && !prefInstances.containsKey(name)) cloneJson(doc) else null
         val myGen = synchronized(pendingLock) {
+            if (cachedCopy != null) {
+                docCache[name] = cachedCopy
+            } else {
+                docCache.remove(name)
+            }
             val g = (pendingGenerations[name] ?: 0L) + 1L
             pendingGenerations[name] = g
             pendingDocs.remove(name)
@@ -224,7 +255,7 @@ object RustStore {
                 val superseded = synchronized(pendingLock) {
                     (pendingGenerations[name] ?: 0L) != myGen
                 }
-                if (superseded) true
+                if (superseded) false
                 else runCatching { RustCore.nativeWriteDocRaw(name, bytes) }.getOrDefault(false)
             }
             return runCatching { task.get() }.getOrDefault(false)
@@ -251,12 +282,16 @@ object RustStore {
 
     fun writeText(name: String, text: String): Boolean {
         if (!isReady()) return false
-        val out = RustCore.callBinaryOrNull(
-            "store.writeText",
-            JSONObject().put("name", name),
-            text.toByteArray(Charsets.UTF_8)
-        )
-        return out != null && out.isNotEmpty() && out[0].toInt() != 0
+        val payload = text.toByteArray(Charsets.UTF_8)
+        val task = writer.submit<Boolean> {
+            val out = RustCore.callBinaryOrNull(
+                "store.writeText",
+                JSONObject().put("name", name),
+                payload
+            )
+            out != null && out.isNotEmpty() && out[0].toInt() != 0
+        }
+        return runCatching { task.get() }.getOrDefault(false)
     }
 
     /** (sizeBytes, mtimeMs) or null when absent. */
@@ -269,14 +304,26 @@ object RustStore {
     }
 
     fun delete(name: String): Boolean {
-        synchronized(pendingLock) {
-            pendingGenerations[name] = (pendingGenerations[name] ?: 0L) + 1L
+        val delGen = synchronized(pendingLock) {
+            val g = (pendingGenerations[name] ?: 0L) + 1L
+            pendingGenerations[name] = g
             pendingDocs.remove(name)
+            docCache.remove(name)
+            g
         }
-        docCache.remove(name)
-        if (!isReady()) return false
+        if (!isReady()) {
+            synchronized(pendingLock) {
+                if (pendingGenerations[name] == delGen) pendingGenerations.remove(name)
+            }
+            return false
+        }
         val task = writer.submit<Boolean> {
             val result = RustCore.callOrNull("store.delete", JSONObject().put("name", name))
+            synchronized(pendingLock) {
+                if (pendingGenerations[name] == delGen) {
+                    pendingGenerations.remove(name)
+                }
+            }
             result?.optBoolean("result") ?: false
         }
         return runCatching { task.get() }.getOrDefault(false)
@@ -301,6 +348,7 @@ object RustStore {
 
     const val STARTUP_PROPS_NAME = "startup_props.properties"
     const val STARTUP_PROPS_FILE_LEGACY = "fingerprint_startup.properties"
+    internal val startupPropsLock = Any()
 
     /**
      * Startup fingerprint properties text (timezone/locale/screen preset),
@@ -330,7 +378,7 @@ class RustSharedPreferences internal constructor(
 
     private val lock = Any()
     private val data = ConcurrentHashMap<String, Any>()
-    private val listeners = CopyOnWriteArrayList<SharedPreferences.OnSharedPreferenceChangeListener>()
+    private val listeners = CopyOnWriteArrayList<WeakReference<SharedPreferences.OnSharedPreferenceChangeListener>>()
 
     init {
         for ((k, v) in initial) {
@@ -381,13 +429,18 @@ class RustSharedPreferences internal constructor(
     override fun registerOnSharedPreferenceChangeListener(
         listener: SharedPreferences.OnSharedPreferenceChangeListener
     ) {
-        listeners.add(listener)
+        synchronized(lock) {
+            listeners.removeAll { it.get() == null || it.get() === listener }
+            listeners.add(WeakReference(listener))
+        }
     }
 
     override fun unregisterOnSharedPreferenceChangeListener(
         listener: SharedPreferences.OnSharedPreferenceChangeListener
     ) {
-        listeners.remove(listener)
+        synchronized(lock) {
+            listeners.removeAll { it.get() == null || it.get() === listener }
+        }
     }
 
     private inner class RustEditor : SharedPreferences.Editor {
@@ -462,7 +515,8 @@ class RustSharedPreferences internal constructor(
                 true
             }
             if (changed.isNotEmpty()) {
-                for (listener in listeners) {
+                val live = listeners.mapNotNull { it.get() }
+                for (listener in live) {
                     for (k in changed) listener.onSharedPreferenceChanged(this@RustSharedPreferences, k)
                 }
             }

@@ -124,6 +124,8 @@ class TabSearchAdapter(
 
             binding.ivSearchTabPin.visibility = if (tab.isPinned) View.VISIBLE else View.GONE
             binding.btnSearchTabPin.alpha = if (tab.isPinned) 1.0f else 0.45f
+            binding.btnSearchTabClose.isEnabled = !tab.isPinned
+            binding.btnSearchTabClose.visibility = if (tab.isPinned) View.INVISIBLE else View.VISIBLE
 
             // Accessibility: contentDescription for TalkBack (unified English)
             val titleText = tab.title.ifBlank { "Untitled" }
@@ -145,7 +147,11 @@ class TabSearchAdapter(
                 "Pin tab $titleText"
             }
 
-            binding.btnSearchTabClose.contentDescription = "Close tab $titleText"
+            binding.btnSearchTabClose.contentDescription = if (tab.isPinned) {
+                "Pinned tab cannot be closed"
+            } else {
+                "Close tab $titleText"
+            }
         }
     }
 

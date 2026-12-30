@@ -38,4 +38,26 @@ class CrashReportFormatTest {
         assertNull(CrashLogger.extractReportVersionCode("Malformed report without app header"))
         assertNull(CrashLogger.extractReportVersionCode(null))
     }
+
+    @Test
+    fun nonFatalReport_doesNotOverwriteFatalCrash() {
+        val fatal = "=== DEXTOP BROWSER REPORT ===\nType: FATAL_CRASH\nApp: com.dextop.rust v1.24.4 (55)"
+        val nonFatal = "=== DEXTOP BROWSER REPORT ===\nType: NON_FATAL (Net)\nApp: com.dextop.rust v1.24.4 (55)"
+        assertFalse(CrashLogger.shouldOverwriteInternalReport(fatal, nextIsFatal = false))
+        assertTrue(CrashLogger.shouldOverwriteInternalReport(fatal, nextIsFatal = true))
+        assertTrue(CrashLogger.shouldOverwriteInternalReport(nonFatal, nextIsFatal = false))
+        assertTrue(CrashLogger.shouldOverwriteInternalReport(null, nextIsFatal = false))
+    }
+
+    @Test
+    fun recordNonFatalDedupe_tracksAlternatingKeysIndependently() {
+        val base = 1_000_000L
+        assertEquals(0, CrashLogger.recordNonFatalDedupe("errA_test", base))
+        assertEquals(0, CrashLogger.recordNonFatalDedupe("errB_test", base + 100L))
+        assertNull(CrashLogger.recordNonFatalDedupe("errA_test", base + 200L))
+        assertNull(CrashLogger.recordNonFatalDedupe("errA_test", base + 300L))
+        // After window expires, errB must report 0 suppressed (not errA's 2).
+        assertEquals(0, CrashLogger.recordNonFatalDedupe("errB_test", base + 61_000L))
+        assertEquals(2, CrashLogger.recordNonFatalDedupe("errA_test", base + 61_000L))
+    }
 }

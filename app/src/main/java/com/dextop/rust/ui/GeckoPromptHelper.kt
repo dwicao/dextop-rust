@@ -42,6 +42,7 @@ import java.util.Collections
 import java.util.Date
 import java.util.Locale
 import java.util.WeakHashMap
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Handles GeckoView JavaScript prompts (with dialog flood protection), popup prompts,
@@ -60,6 +61,8 @@ class GeckoPromptHelper(
         // always complete the prompt the web content is waiting on.
         @Volatile private var pendingFilePrompt: GeckoSession.PromptDelegate.FilePrompt? = null
         @Volatile private var pendingFileResult: GeckoResult<GeckoSession.PromptDelegate.PromptResponse>? = null
+        @Volatile private var pendingFileIsPrivate: Boolean = false
+        @Volatile private var pendingFolderPick: Boolean = false
         @Volatile private var pendingCaptureUri: Uri? = null
         @Volatile private var pendingCaptureFile: File? = null
 
@@ -67,6 +70,116 @@ class GeckoPromptHelper(
         private const val KEY_TREE_URI = "tree_uri"
         private const val MAX_PICKER_ENTRIES = 500
         private const val MAX_STAGE_BYTES = 250L * 1024L * 1024L
+
+        private fun deleteOrphanedCaptureFile() {
+            val orphan = pendingCaptureFile
+            pendingCaptureUri = null
+            pendingCaptureFile = null
+            if (orphan != null) {
+                runCatching { orphan.delete() }
+            }
+        }
+
+        internal data class FlattenedChoice<T>(
+            val item: T?,
+            val displayLabel: String,
+            val isSelectable: Boolean,
+            val isSelected: Boolean,
+            val isSeparator: Boolean,
+            val depth: Int
+        )
+
+        internal fun <T> flattenChoices(
+            choices: List<T>,
+            labelOf: (T) -> String,
+            childrenOf: (T) -> List<T>?,
+            isDisabled: (T) -> Boolean,
+            isSeparator: (T) -> Boolean,
+            isSelected: (T) -> Boolean,
+            depth: Int = 0,
+            out: MutableList<FlattenedChoice<T>> = mutableListOf()
+        ): List<FlattenedChoice<T>> {
+            val indent = "    ".repeat(depth)
+            for (choice in choices) {
+                if (isSeparator(choice)) {
+                    out.add(
+                        FlattenedChoice(
+                            item = null,
+                            displayLabel = "────────",
+                            isSelectable = false,
+                            isSelected = false,
+                            isSeparator = true,
+                            depth = depth
+                        )
+                    )
+                    continue
+                }
+                val children = childrenOf(choice)
+                val isGroup = !children.isNullOrEmpty()
+                if (isGroup) {
+                    out.add(
+                        FlattenedChoice(
+                            item = null,
+                            displayLabel = "$indent${labelOf(choice)}",
+                            isSelectable = false,
+                            isSelected = false,
+                            isSeparator = false,
+                            depth = depth
+                        )
+                    )
+                    flattenChoices(
+                        choices = children,
+                        labelOf = labelOf,
+                        childrenOf = childrenOf,
+                        isDisabled = isDisabled,
+                        isSeparator = isSeparator,
+                        isSelected = isSelected,
+                        depth = depth + 1,
+                        out = out
+                    )
+                } else {
+                    val disabled = isDisabled(choice)
+                    out.add(
+                        FlattenedChoice(
+                            item = choice,
+                            displayLabel = "$indent${labelOf(choice)}",
+                            isSelectable = !disabled,
+                            isSelected = isSelected(choice) && !disabled,
+                            isSeparator = false,
+                            depth = depth
+                        )
+                    )
+                }
+            }
+            return out
+        }
+
+        private val DATA_USER_PREFIX_CACHE = ConcurrentHashMap<String, Regex>()
+
+        internal fun isBlockedAppSandboxPath(
+            rawPath: String,
+            dataDir: String,
+            packageName: String
+        ): Boolean {
+            val norm = runCatching { File(rawPath).canonicalPath }.getOrDefault(rawPath)
+            val normDataDir = runCatching { File(dataDir).canonicalPath }.getOrDefault(dataDir)
+            if (norm == normDataDir || norm.startsWith("$normDataDir/")) return true
+            if (packageName.isBlank()) return false
+            val dataData = "/data/data/$packageName"
+            if (norm == dataData || norm.startsWith("$dataData/")) return true
+            val userRegex = DATA_USER_PREFIX_CACHE.getOrPut(packageName) {
+                Regex("^/data/user(?:_de)?/\\d+/${Regex.escape(packageName)}(?:/|$)")
+            }
+            return userRegex.containsMatchIn(norm)
+        }
+    }
+
+    private fun dialogContext(): Context =
+        (activity as? BrowserActivity)?.themeContext() ?: activity
+
+    private fun logFilePrompt(message: String, isPrivate: Boolean = pendingFileIsPrivate) {
+        if (isPrivate) return
+        WebDebugLogger.log("FILEPROMPT", message)
     }
 
     private data class UploadPromptPlan(
@@ -112,37 +225,37 @@ class GeckoPromptHelper(
 
     private val openFileLauncher: ActivityResultLauncher<Array<String>> =
         activity.registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-            WebDebugLogger.log("FILEPROMPT", "system single result uri=$uri")
+            logFilePrompt("system single result uri=$uri")
             completePickedUris(if (uri != null) listOf(uri) else emptyList(), tryPersist = true)
         }
 
     private val openMultipleFilesLauncher: ActivityResultLauncher<Array<String>> =
         activity.registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
-            WebDebugLogger.log("FILEPROMPT", "system multiple result count=${uris.size}")
+            logFilePrompt("system multiple result count=${uris.size}")
             completePickedUris(uris, tryPersist = true)
         }
 
     private val getContentLauncher: ActivityResultLauncher<String> =
         activity.registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-            WebDebugLogger.log("FILEPROMPT", "getContent single result uri=$uri")
+            logFilePrompt("getContent single result uri=$uri")
             completePickedUris(if (uri != null) listOf(uri) else emptyList(), tryPersist = false)
         }
 
     private val getMultipleContentLauncher: ActivityResultLauncher<String> =
         activity.registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris: List<Uri> ->
-            WebDebugLogger.log("FILEPROMPT", "getContent multiple result count=${uris.size}")
+            logFilePrompt("getContent multiple result count=${uris.size}")
             completePickedUris(uris, tryPersist = false)
         }
 
     private val pickMediaSingleLauncher: ActivityResultLauncher<PickVisualMediaRequest> =
         activity.registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
-            WebDebugLogger.log("FILEPROMPT", "photo picker single uri=$uri")
+            logFilePrompt("photo picker single uri=$uri")
             completePickedUris(if (uri != null) listOf(uri) else emptyList(), tryPersist = false)
         }
 
     private val pickMediaMultipleLauncher: ActivityResultLauncher<PickVisualMediaRequest> =
         activity.registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris: List<Uri> ->
-            WebDebugLogger.log("FILEPROMPT", "photo picker multiple count=${uris.size}")
+            logFilePrompt("photo picker multiple count=${uris.size}")
             completePickedUris(uris, tryPersist = false)
         }
 
@@ -151,7 +264,7 @@ class GeckoPromptHelper(
             val capFile = pendingCaptureFile
             pendingCaptureUri = null
             pendingCaptureFile = null
-            WebDebugLogger.log("FILEPROMPT", "camera picture saved=$saved file=${capFile?.name}")
+            logFilePrompt("camera picture saved=$saved file=${capFile?.name}")
             if (saved && capFile != null && capFile.exists() && capFile.length() > 0L) {
                 completePickedUris(listOf(Uri.fromFile(capFile)), tryPersist = false, alreadyStaged = true)
             } else {
@@ -165,7 +278,7 @@ class GeckoPromptHelper(
             val capFile = pendingCaptureFile
             pendingCaptureUri = null
             pendingCaptureFile = null
-            WebDebugLogger.log("FILEPROMPT", "camera video saved=$saved file=${capFile?.name}")
+            logFilePrompt("camera video saved=$saved file=${capFile?.name}")
             if (saved && capFile != null && capFile.exists() && capFile.length() > 0L) {
                 completePickedUris(listOf(Uri.fromFile(capFile)), tryPersist = false, alreadyStaged = true)
             } else {
@@ -184,7 +297,16 @@ class GeckoPromptHelper(
                     )
                 }
                 treePrefs().edit().putString(KEY_TREE_URI, uri.toString()).apply()
-                WebDebugLogger.log("FILEPROMPT", "tree granted uri=$uri")
+                logFilePrompt("tree granted uri=$uri")
+            }
+            if (pendingFolderPick) {
+                pendingFolderPick = false
+                completePickedUris(
+                    if (uri != null) listOf(uri) else emptyList(),
+                    tryPersist = false,
+                    alreadyStaged = true
+                )
+                return@registerForActivityResult
             }
             val cb = onTreeChosen
             onTreeChosen = null
@@ -194,7 +316,7 @@ class GeckoPromptHelper(
     private val allFilesSettingsLauncher: ActivityResultLauncher<Intent> =
         activity.registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
             val granted = hasAllFilesAccess()
-            WebDebugLogger.log("FILEPROMPT", "all-files access granted=$granted")
+            logFilePrompt("all-files access granted=$granted")
             val cb = onAllFilesChecked
             onAllFilesChecked = null
             if (granted) cb?.invoke()
@@ -229,8 +351,9 @@ class GeckoPromptHelper(
             }
             pendingFilePrompt = null
             pendingFileResult = null
-            pendingCaptureUri = null
-            pendingCaptureFile = null
+            pendingFileIsPrivate = false
+            pendingFolderPick = false
+            deleteOrphanedCaptureFile()
         }
     }
 
@@ -269,7 +392,7 @@ class GeckoPromptHelper(
                 } else {
                     null
                 }
-                MaterialAlertDialogBuilder(activity)
+                MaterialAlertDialogBuilder(dialogContext())
                     .setTitle(prompt.title ?: "Page Alert")
                     .setMessage(prompt.message.orEmpty())
                     .apply { if (container != null) setView(container) }
@@ -310,7 +433,7 @@ class GeckoPromptHelper(
                 } else {
                     null
                 }
-                MaterialAlertDialogBuilder(activity)
+                MaterialAlertDialogBuilder(dialogContext())
                     .setTitle(prompt.title ?: "Confirm")
                     .setMessage(prompt.message.orEmpty())
                     .apply { if (container != null) setView(container) }
@@ -356,7 +479,7 @@ class GeckoPromptHelper(
                         addView(cb)
                     }
                 }
-                MaterialAlertDialogBuilder(activity)
+                MaterialAlertDialogBuilder(dialogContext())
                     .setTitle(prompt.title ?: "Prompt")
                     .setMessage(prompt.message.orEmpty())
                     .setView(container)
@@ -403,7 +526,7 @@ class GeckoPromptHelper(
                     }
                     addView(passField)
                 }
-                MaterialAlertDialogBuilder(activity)
+                MaterialAlertDialogBuilder(dialogContext())
                     .setTitle(prompt.title ?: "Authentication Required")
                     .setMessage(prompt.message.orEmpty())
                     .setView(container)
@@ -435,33 +558,110 @@ class GeckoPromptHelper(
                     res.complete(prompt.dismiss())
                     return res
                 }
-                val items = prompt.choices
-                val labels = items.map { it.label }.toTypedArray()
+                val themeCtx = dialogContext()
+                val flattened = flattenChoices(
+                    choices = prompt.choices.toList(),
+                    labelOf = { it.label },
+                    childrenOf = { it.items?.toList() },
+                    isDisabled = { it.disabled },
+                    isSeparator = { it.separator },
+                    isSelected = { it.selected }
+                )
+                val labels = flattened.map { it.displayLabel }
                 if (prompt.type == GeckoSession.PromptDelegate.ChoicePrompt.Type.MULTIPLE) {
-                    val checked = items.map { it.selected }.toBooleanArray()
-                    MaterialAlertDialogBuilder(activity)
-                        .setTitle(prompt.title ?: "Select options")
-                        .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
-                            checked[which] = isChecked
+                    val checked = flattened.map { it.isSelectable && it.isSelected }.toBooleanArray()
+                    val adapter = object : ArrayAdapter<String>(
+                        themeCtx,
+                        android.R.layout.simple_list_item_multiple_choice,
+                        labels
+                    ) {
+                        override fun areAllItemsEnabled(): Boolean = false
+                        override fun isEnabled(position: Int): Boolean =
+                            flattened.getOrNull(position)?.isSelectable == true
+
+                        override fun getView(
+                            position: Int,
+                            convertView: View?,
+                            parent: android.view.ViewGroup
+                        ): View {
+                            val v = super.getView(position, convertView, parent)
+                            val entry = flattened.getOrNull(position)
+                            val selectable = entry?.isSelectable == true
+                            v.isEnabled = selectable
+                            v.alpha = if (selectable) 1f else 0.55f
+                            if (v is android.widget.CheckedTextView) {
+                                v.isChecked = selectable && checked[position]
+                                if (!selectable) v.checkMarkDrawable = null
+                            }
+                            return v
                         }
+                    }
+                    val listView = ListView(themeCtx).apply {
+                        choiceMode = ListView.CHOICE_MODE_MULTIPLE
+                        this.adapter = adapter
+                        for (i in checked.indices) {
+                            if (flattened[i].isSelectable) setItemChecked(i, checked[i])
+                        }
+                        setOnItemClickListener { _, _, position, _ ->
+                            if (flattened.getOrNull(position)?.isSelectable == true) {
+                                checked[position] = !checked[position]
+                                adapter.notifyDataSetChanged()
+                            }
+                        }
+                    }
+                    MaterialAlertDialogBuilder(themeCtx)
+                        .setTitle(prompt.title ?: "Select options")
+                        .setView(listView)
                         .setPositiveButton("OK") { _, _ ->
-                            val selected = items.filterIndexed { idx, _ -> checked[idx] }.toTypedArray()
+                            val selected = flattened.mapIndexedNotNull { idx, entry ->
+                                if (entry.isSelectable && checked[idx]) entry.item else null
+                            }.toTypedArray()
                             res.complete(prompt.confirm(selected))
                         }
                         .setNegativeButton("Cancel") { _, _ -> res.complete(prompt.dismiss()) }
                         .setOnCancelListener { res.complete(prompt.dismiss()) }
                         .show()
                 } else {
-                    val selectedIdx = items.indexOfFirst { it.selected }
-                    MaterialAlertDialogBuilder(activity)
+                    val selectedIdx = flattened.indexOfFirst { it.isSelectable && it.isSelected }
+                    val adapter = object : ArrayAdapter<String>(
+                        themeCtx,
+                        android.R.layout.simple_list_item_single_choice,
+                        labels
+                    ) {
+                        override fun areAllItemsEnabled(): Boolean = false
+                        override fun isEnabled(position: Int): Boolean =
+                            flattened.getOrNull(position)?.isSelectable == true
+
+                        override fun getView(
+                            position: Int,
+                            convertView: View?,
+                            parent: android.view.ViewGroup
+                        ): View {
+                            val v = super.getView(position, convertView, parent)
+                            val entry = flattened.getOrNull(position)
+                            val selectable = entry?.isSelectable == true
+                            v.isEnabled = selectable
+                            v.alpha = if (selectable) 1f else 0.55f
+                            if (v is android.widget.CheckedTextView) {
+                                v.isChecked = selectable && position == selectedIdx
+                                if (!selectable) v.checkMarkDrawable = null
+                            }
+                            return v
+                        }
+                    }
+                    val dlg = MaterialAlertDialogBuilder(themeCtx)
                         .setTitle(prompt.title ?: "Select")
-                        .setSingleChoiceItems(labels, selectedIdx) { dialog, which ->
+                        .setSingleChoiceItems(adapter, selectedIdx) { dialog, which ->
+                            val entry = flattened.getOrNull(which) ?: return@setSingleChoiceItems
+                            val item = entry.item ?: return@setSingleChoiceItems
+                            if (!entry.isSelectable) return@setSingleChoiceItems
                             dialog.dismiss()
-                            res.complete(prompt.confirm(items[which]))
+                            res.complete(prompt.confirm(item))
                         }
                         .setNegativeButton("Cancel") { _, _ -> res.complete(prompt.dismiss()) }
                         .setOnCancelListener { res.complete(prompt.dismiss()) }
-                        .show()
+                        .create()
+                    dlg.show()
                 }
                 return res
             }
@@ -475,7 +675,7 @@ class GeckoPromptHelper(
                     res.complete(prompt.confirm(AllowOrDeny.ALLOW))
                     return res
                 }
-                MaterialAlertDialogBuilder(activity)
+                MaterialAlertDialogBuilder(dialogContext())
                     .setTitle("Leave site?")
                     .setMessage("Changes you made may not be saved.")
                     .setPositiveButton("Leave") { _, _ -> res.complete(prompt.confirm(AllowOrDeny.ALLOW)) }
@@ -497,7 +697,7 @@ class GeckoPromptHelper(
                 val targetHost = prompt.targetUri?.let { raw ->
                     runCatching { Uri.parse(raw).host }.getOrNull()
                 }?.takeIf { it.isNotBlank() } ?: prompt.targetUri.orEmpty()
-                MaterialAlertDialogBuilder(activity)
+                MaterialAlertDialogBuilder(dialogContext())
                     .setTitle("Popup Blocked")
                     .setMessage("Allow this site to open popup window:\n$targetHost")
                     .setPositiveButton("Allow") { _, _ -> res.complete(prompt.confirm(AllowOrDeny.ALLOW)) }
@@ -517,18 +717,26 @@ class GeckoPromptHelper(
                 if (prevPrompt != null && prevResult != null) {
                     runCatching { prevResult.complete(prevPrompt.dismiss()) }
                 }
+                deleteOrphanedCaptureFile()
+                pendingFolderPick = false
                 if (!canShowDialog()) {
                     res.complete(prompt.dismiss())
                     return res
                 }
+                val isPrivate = session.settings.usePrivateMode
                 pendingFilePrompt = prompt
                 pendingFileResult = res
+                pendingFileIsPrivate = isPrivate
                 val plan = classifyUploadPrompt(prompt)
-                WebDebugLogger.log(
-                    "FILEPROMPT",
-                    "type=${prompt.type} capture=${prompt.capture} mime=${plan.mimeTypes.joinToString(",")} picker=${plan.androidPickerMimes.joinToString(",")}"
+                logFilePrompt(
+                    "type=${prompt.type} capture=${prompt.capture} mime=${plan.mimeTypes.joinToString(",")} picker=${plan.androidPickerMimes.joinToString(",")}",
+                    isPrivate = isPrivate
                 )
-                showUploadChooser(prompt, plan)
+                if (prompt.type == GeckoSession.PromptDelegate.FilePrompt.Type.FOLDER) {
+                    launchFolderPicker()
+                } else {
+                    showUploadChooser(prompt, plan)
+                }
                 return res
             }
         }
@@ -601,8 +809,11 @@ class GeckoPromptHelper(
     ) {
         val prompt = pendingFilePrompt
         val result = pendingFileResult
+        val isPrivate = pendingFileIsPrivate
         pendingFilePrompt = null
         pendingFileResult = null
+        pendingFileIsPrivate = false
+        pendingFolderPick = false
         if (prompt == null || result == null) {
             restorePip()
             return
@@ -623,16 +834,16 @@ class GeckoPromptHelper(
             }
         }
         if (alreadyStaged) {
-            finishConfirmUris(prompt, result, uris)
+            finishConfirmUris(prompt, result, uris, isPrivate)
             return
         }
         // Stage content:// URIs into app-private FileProvider cache off the UI thread
         // so GeckoView's content process can reliably read cloud/Gallery/Samsung/Telegram
         // URIs and sites checking file extensions never reject the upload.
         Thread {
-            val staged = uris.mapNotNull { uri -> stageContentUriIfPossible(uri) ?: uri }
+            val staged = uris.mapNotNull { uri -> stageContentUriIfPossible(uri, isPrivate) ?: uri }
             activity.runOnUiThread {
-                finishConfirmUris(prompt, result, staged)
+                finishConfirmUris(prompt, result, staged, isPrivate)
             }
         }.apply {
             isDaemon = true
@@ -644,16 +855,17 @@ class GeckoPromptHelper(
     private fun finishConfirmUris(
         prompt: GeckoSession.PromptDelegate.FilePrompt,
         result: GeckoResult<GeckoSession.PromptDelegate.PromptResponse>,
-        uris: List<Uri>
+        uris: List<Uri>,
+        isPrivate: Boolean
     ) {
         restorePip()
         if (uris.isEmpty()) {
             runCatching { result.complete(prompt.dismiss()) }
             return
         }
-        WebDebugLogger.log(
-            "FILEPROMPT",
-            "confirming ${uris.size} uri(s): ${uris.joinToString(",") { "${it.scheme}:${it.path?.substringAfterLast('/') ?: it.lastPathSegment}" }}"
+        logFilePrompt(
+            "confirming ${uris.size} uri(s): ${uris.joinToString(",") { "${it.scheme}:${it.path?.substringAfterLast('/') ?: it.lastPathSegment}" }}",
+            isPrivate = isPrivate
         )
         val confirmed = runCatching {
             if (uris.size == 1) {
@@ -662,7 +874,7 @@ class GeckoPromptHelper(
                 prompt.confirm(activity, uris.toTypedArray())
             }
         }.onFailure { err ->
-            WebDebugLogger.log("FILEPROMPT", "prompt.confirm failed: ${err.message}")
+            logFilePrompt("prompt.confirm failed: ${err.message}", isPrivate = isPrivate)
             Toast.makeText(activity, "Could not attach selected file(s)", Toast.LENGTH_SHORT).show()
         }.getOrNull()
         runCatching {
@@ -670,7 +882,7 @@ class GeckoPromptHelper(
         }
     }
 
-    private fun stageContentUriIfPossible(uri: Uri): Uri? {
+    private fun stageContentUriIfPossible(uri: Uri, isPrivate: Boolean): Uri? {
         if (uri.scheme == "file") return uri
         if (uri.scheme != "content") return null
         val resolver = activity.contentResolver
@@ -699,7 +911,7 @@ class GeckoPromptHelper(
         }
         if (reportedSize > MAX_STAGE_BYTES) {
             // Very large video/archive: avoid duplicating hundreds of MB into cache.
-            WebDebugLogger.log("FILEPROMPT", "skip staging large file bytes=$reportedSize uri=$uri")
+            logFilePrompt("skip staging large file bytes=$reportedSize uri=$uri", isPrivate = isPrivate)
             return null
         }
         val safeName = sanitizeUploadFilename(
@@ -730,7 +942,7 @@ class GeckoPromptHelper(
                 f
             }
             val input = resolver.openInputStream(uri) ?: run {
-                WebDebugLogger.log("FILEPROMPT", "openInputStream returned null for $uri")
+                logFilePrompt("openInputStream returned null for $uri", isPrivate = isPrivate)
                 return null
             }
             var total = 0L
@@ -751,7 +963,7 @@ class GeckoPromptHelper(
             }
             if (total == 0L) {
                 runCatching { dest.delete() }
-                WebDebugLogger.log("FILEPROMPT", "staged file empty (0 bytes) for $uri")
+                logFilePrompt("staged file empty (0 bytes) for $uri", isPrivate = isPrivate)
                 return null
             }
             // CRITICAL: GeckoView's FilePrompt.confirm() only resolves:
@@ -761,10 +973,10 @@ class GeckoPromptHelper(
             // Returning Uri.fromFile(dest) avoids silent null resolution in
             // IntentUtils.resolveContentUri() and works reliably across all
             // Android pickers (Photo Picker, SAF, Downloads, Gallery, cloud).
-            WebDebugLogger.log("FILEPROMPT", "staged $total bytes -> ${dest.name}")
+            logFilePrompt("staged $total bytes -> ${dest.name}", isPrivate = isPrivate)
             Uri.fromFile(dest)
         }.onFailure { err ->
-            WebDebugLogger.log("FILEPROMPT", "stageContentUri failed for $uri: ${err.message}")
+            logFilePrompt("stageContentUri failed for $uri: ${err.message}", isPrivate = isPrivate)
         }.getOrNull()
     }
 
@@ -955,7 +1167,7 @@ class GeckoPromptHelper(
             }
             .onFailure { err ->
                 onAllFilesChecked = null
-                WebDebugLogger.log("FILEPROMPT", "all-files settings launch failed: ${err.message}")
+                logFilePrompt("all-files settings launch failed: ${err.message}")
                 Toast.makeText(activity, "Could not open all-files access settings", Toast.LENGTH_SHORT).show()
             }
     }
@@ -1002,14 +1214,12 @@ class GeckoPromptHelper(
             normalized?.optJSONArray("candidates")?.let { arr ->
                 (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotEmpty() }
             }.orEmpty().ifEmpty { listOf(pathText) }
-        fun isBlockedInternalPath(rawPath: String): Boolean {
-            val norm = runCatching { File(rawPath).canonicalPath }.getOrDefault(rawPath)
-            val dataDir = runCatching { File(activity.applicationInfo.dataDir).canonicalPath }
-                .getOrDefault(activity.applicationInfo.dataDir)
-            if (norm == dataDir || norm.startsWith("$dataDir/")) return true
-            return norm.startsWith("/data/data/${activity.packageName}")
-                || norm.contains("/${activity.packageName}/")
-        }
+        fun isBlockedInternalPath(rawPath: String): Boolean =
+            isBlockedAppSandboxPath(
+                rawPath = rawPath,
+                dataDir = activity.applicationInfo.dataDir,
+                packageName = activity.packageName
+            )
         var sawDirectory = false
         var sawPermission = false
         for (candidate in candidates) {
@@ -1038,7 +1248,7 @@ class GeckoPromptHelper(
             if (imported.isEmpty()) continue
             val importedFile = File(imported)
             if (importedFile.exists() && importedFile.isFile) {
-                WebDebugLogger.log("FILEPROMPT", "paste resolved via direct path: $candidate -> ${importedFile.name}")
+                logFilePrompt("paste resolved via direct path: $candidate -> ${importedFile.name}")
                 // Use file:// so GeckoView FilePrompt.confirm() gets the path directly
                 // (FileProvider lacks the _data column IntentUtils.resolveContentUri queries).
                 return Uri.fromFile(importedFile) to null
@@ -1049,7 +1259,7 @@ class GeckoPromptHelper(
             sawPermission -> "No permission to read: $pathText"
             else -> "File not found: $pathText"
         }
-        WebDebugLogger.log("FILEPROMPT", "paste direct resolution failed: $message")
+        logFilePrompt("paste direct resolution failed: $message")
         return null to message
     }
 
@@ -1059,6 +1269,18 @@ class GeckoPromptHelper(
 
     private fun restorePip() {
         (activity as? BrowserActivity)?.restorePipAutoEnter()
+    }
+
+    private fun launchFolderPicker() {
+        suppressPip()
+        pendingFolderPick = true
+        runCatching { openTreeLauncher.launch(null) }
+            .onFailure { err ->
+                pendingFolderPick = false
+                logFilePrompt("folder picker launch failed: ${err.message}")
+                Toast.makeText(activity, "Could not open folder picker", Toast.LENGTH_SHORT).show()
+                completePickedUris(emptyList(), tryPersist = false)
+            }
     }
 
     private fun launchPhotoPicker(plan: UploadPromptPlan, alreadySuppressed: Boolean = false) {
@@ -1077,7 +1299,7 @@ class GeckoPromptHelper(
                 pickMediaSingleLauncher.launch(req)
             }
         }.onFailure { err ->
-            WebDebugLogger.log("FILEPROMPT", "photo picker failed, falling back to system picker: ${err.message}")
+            logFilePrompt("photo picker failed, falling back to system picker: ${err.message}")
             launchSystemPicker(plan, alreadySuppressed = true)
         }
     }
@@ -1096,6 +1318,7 @@ class GeckoPromptHelper(
             completePickedUris(emptyList(), tryPersist = false)
             return
         }
+        deleteOrphanedCaptureFile()
         pendingCaptureFile = file
         pendingCaptureUri = uri
         runCatching {
@@ -1108,7 +1331,7 @@ class GeckoPromptHelper(
             pendingCaptureFile = null
             pendingCaptureUri = null
             runCatching { file.delete() }
-            WebDebugLogger.log("FILEPROMPT", "camera launch failed: ${err.message}")
+            logFilePrompt("camera launch failed: ${err.message}")
             Toast.makeText(activity, "No camera app available", Toast.LENGTH_SHORT).show()
             completePickedUris(emptyList(), tryPersist = false)
         }
@@ -1132,7 +1355,7 @@ class GeckoPromptHelper(
                 getContentLauncher.launch(fallbackType)
             }
         }.onFailure { err ->
-            WebDebugLogger.log("FILEPROMPT", "system launch failed: ${err.message}")
+            logFilePrompt("system launch failed: ${err.message}")
             Toast.makeText(activity, "Could not open file picker", Toast.LENGTH_SHORT).show()
             completePickedUris(emptyList(), tryPersist = false)
         }
@@ -1169,7 +1392,7 @@ class GeckoPromptHelper(
         var handingOff = false
         val labels = options.map { it.first }.toTypedArray()
         suppressPip()
-        val dialog = MaterialAlertDialogBuilder(activity)
+        val dialog = MaterialAlertDialogBuilder(dialogContext())
             .setTitle(if (plan.isMultiple) "Upload files" else "Upload file")
             .setItems(labels) { _, which ->
                 handingOff = true
@@ -1188,7 +1411,7 @@ class GeckoPromptHelper(
             if (!handingOff) restorePip()
         }
         runCatching { dialog.show() }.onFailure { err ->
-            WebDebugLogger.log("FILEPROMPT", "chooser show failed: ${err.message}")
+            logFilePrompt("chooser show failed: ${err.message}")
             launchSystemPicker(plan, alreadySuppressed = true)
         }
     }
@@ -1218,7 +1441,14 @@ class GeckoPromptHelper(
         }
         container.addView(searchBox)
         container.addView(statusView)
-        container.addView(listView)
+        container.addView(
+            listView,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        )
         container.addView(pasteBox)
 
         var allEntries: List<PickerEntry> = emptyList()
@@ -1312,7 +1542,7 @@ class GeckoPromptHelper(
             runCatching { openTreeLauncher.launch(null) }
                 .onFailure { err ->
                     onTreeChosen = null
-                    WebDebugLogger.log("FILEPROMPT", "tree launch failed: ${err.message}")
+                    logFilePrompt("tree launch failed: ${err.message}")
                     Toast.makeText(activity, "Could not open folder picker", Toast.LENGTH_SHORT).show()
                 }
         }
@@ -1335,7 +1565,7 @@ class GeckoPromptHelper(
                     return
                 }
                 if (uri != null) {
-                    WebDebugLogger.log("FILEPROMPT", "paste resolved via content URI")
+                    logFilePrompt("paste resolved via content URI")
                     completeWith(listOf(uri), stage = true)
                     return
                 }
@@ -1344,14 +1574,14 @@ class GeckoPromptHelper(
                 val treeUri = resolvePastedToUri(raw)
                 if (treeUri != null) {
                     activity.runOnUiThread {
-                        WebDebugLogger.log("FILEPROMPT", "paste resolved via tree path")
+                        logFilePrompt("paste resolved via tree path")
                         completeWith(listOf(treeUri), stage = true)
                     }
                     return@Thread
                 }
                 if (!hasAllFilesAccess()) {
                     activity.runOnUiThread {
-                        WebDebugLogger.log("FILEPROMPT", "paste needs all-files access or tree grant")
+                        logFilePrompt("paste needs all-files access or tree grant")
                         Toast.makeText(
                             activity,
                             "Grant all-files access (button above) or Browse folder so this path can be opened.",
@@ -1400,7 +1630,7 @@ class GeckoPromptHelper(
             }
         }
 
-        val built = MaterialAlertDialogBuilder(activity)
+        val built = MaterialAlertDialogBuilder(dialogContext())
             .setTitle(if (multiple) "Choose files" else "Choose a file")
             .setView(container)
             .setNegativeButton("Cancel") { _, _ -> completeWith(emptyList()) }
@@ -1418,7 +1648,7 @@ class GeckoPromptHelper(
         if (!alreadySuppressed) suppressPip()
         runCatching { built.show() }.onFailure { err ->
             // Dialog never shown: no dismiss event will fire.
-            WebDebugLogger.log("FILEPROMPT", "picker show failed: ${err.message}")
+            logFilePrompt("picker show failed: ${err.message}")
             launchSystemPicker(plan, alreadySuppressed = true)
         }
         if (grantedTreeUri() != null) {
@@ -1501,7 +1731,7 @@ class GeckoPromptHelper(
                     }
                 }
                 val hostLabel = runCatching { Uri.parse(uri).host }.getOrNull().orEmpty().ifBlank { uri }
-                MaterialAlertDialogBuilder(activity)
+                MaterialAlertDialogBuilder(dialogContext())
                     .setTitle("Camera / Microphone Access")
                     .setMessage("$hostLabel wants to $requestText.")
                     .apply { if (container != null) setView(container) }
@@ -1610,7 +1840,7 @@ class GeckoPromptHelper(
                     }
                 }
                 val hostLabel = runCatching { Uri.parse(perm.uri).host }.getOrNull().orEmpty().ifBlank { perm.uri }
-                MaterialAlertDialogBuilder(activity)
+                MaterialAlertDialogBuilder(dialogContext())
                     .setTitle("Site Permission")
                     .setMessage("$hostLabel wants to $label.")
                     .apply { if (container != null) setView(container) }

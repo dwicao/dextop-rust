@@ -136,7 +136,7 @@ object DownloadHelper {
             .ifBlank { "download.bin" }
     }
 
-    private fun buildOriginRefererHeaders(refererUrl: String?, targetUrl: String): Map<String, String> {
+    internal fun buildOriginRefererHeaders(refererUrl: String?, targetUrl: String): Map<String, String> {
         val clean = refererUrl?.trim()?.takeIf {
             it.startsWith("http://", ignoreCase = true) ||
                 it.startsWith("https://", ignoreCase = true)
@@ -144,6 +144,12 @@ object DownloadHelper {
         return runCatching {
             val refUri = java.net.URI(clean)
             val tgtUri = java.net.URI(targetUrl)
+            // Never leak an HTTPS Referer across an HTTPS->HTTP downgrade.
+            if (refUri.scheme.equals("https", ignoreCase = true) &&
+                tgtUri.scheme.equals("http", ignoreCase = true)
+            ) {
+                return@runCatching emptyMap()
+            }
             // Trim cross-origin Referer to origin (scheme://host[:port]/) to avoid leaking paths/queries.
             val sameOrigin = refUri.scheme.equals(tgtUri.scheme, ignoreCase = true) &&
                 refUri.host.equals(tgtUri.host, ignoreCase = true) &&

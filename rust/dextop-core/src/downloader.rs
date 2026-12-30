@@ -10,16 +10,19 @@
 
 use crate::download_planner::{
     compute_chunks, header_ignore_case, is_unexpected_html_response, is_valid_resume_chunk_set,
-    parse_content_range_total, redirect_decision, sum_downloaded_bytes, DownloadChunk,
-    RedirectDecision, DEFAULT_MAX_CONNECTIONS, MIN_CHUNK_SIZE_BYTES,
+    parse_content_range_strict, parse_content_range_total, redirect_decision, sum_downloaded_bytes,
+    DownloadChunk, RedirectDecision, DEFAULT_MAX_CONNECTIONS, MIN_CHUNK_SIZE_BYTES,
 };
-use crate::http_io::{parse_url, resolve_first, wrap_tls, AnyStream, LineRead, LineReader};
+use crate::http_io::{
+    parse_body_framing, parse_chunk_size_strict_u64, parse_url, read_connect_response_unbuffered,
+    resolve_first, wrap_tls, AnyStream, BodyFraming, LineRead, LineReader, MAX_CHUNK_TRAILERS,
+};
 use rustc_hash::FxHashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -30,6 +33,11 @@ const MAX_REDIRECTS: i64 = 6;
 const MAX_META_BYTES: u64 = 256 * 1024;
 const MAX_TERMINAL_JOBS: usize = 16;
 const META_SAVE_INTERVAL_MS: i64 = 5_000;
+const MAX_INTERIM_RESPONSES: usize = 5;
+
+fn lock_ok<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 const CTRL_RUN: u8 = 0;
 const CTRL_PAUSE: u8 = 1;
@@ -141,15 +149,17 @@ pub struct Job {
     last_meta_save_ms: AtomicI64,
     next_socket_id: AtomicU64,
     sockets: Mutex<FxHashMap<u64, TcpStream>>,
+    finished: (Mutex<bool>, Condvar),
 }
 
 // Plain AtomicBool alias kept local to avoid a second import group above.
 type AtomicBool2 = std::sync::atomic::AtomicBool;
 
 static JOBS: Mutex<Option<FxHashMap<i64, Arc<Job>>>> = Mutex::new(None);
+static META_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn with_jobs<R>(f: impl FnOnce(&mut FxHashMap<i64, Arc<Job>>) -> R) -> R {
-    let mut g = JOBS.lock().unwrap();
+    let mut g = lock_ok(&JOBS);
     if g.is_none() {
         *g = Some(FxHashMap::default());
     }
@@ -159,7 +169,7 @@ fn with_jobs<R>(f: impl FnOnce(&mut FxHashMap<i64, Arc<Job>>) -> R) -> R {
 fn prune_terminal_jobs(m: &mut FxHashMap<i64, Arc<Job>>) {
     let terminal_ids: Vec<i64> = m
         .iter()
-        .filter(|(_, job)| !matches!(*job.state.lock().unwrap(), JobState::Running))
+        .filter(|(_, job)| !matches!(*lock_ok(&job.state), JobState::Running))
         .map(|(id, _)| *id)
         .collect();
     if terminal_ids.len() > MAX_TERMINAL_JOBS {
@@ -208,9 +218,9 @@ impl Job {
             return None;
         }
         let id = self.next_socket_id.fetch_add(1, Ordering::Relaxed);
-        self.sockets.lock().unwrap().insert(id, s);
+        lock_ok(&self.sockets).insert(id, s);
         if !self.is_running() {
-            if let Some(s) = self.sockets.lock().unwrap().remove(&id) {
+            if let Some(s) = lock_ok(&self.sockets).remove(&id) {
                 let _ = s.shutdown(std::net::Shutdown::Both);
             }
             return None;
@@ -219,17 +229,16 @@ impl Job {
     }
     fn unregister_socket(&self, id: Option<u64>) {
         if let Some(id) = id {
-            if let Ok(mut g) = self.sockets.lock() {
-                g.remove(&id);
-                if g.is_empty() && g.capacity() > 8 {
-                    g.shrink_to_fit();
-                }
+            let mut g = lock_ok(&self.sockets);
+            g.remove(&id);
+            if g.is_empty() && g.capacity() > 8 {
+                g.shrink_to_fit();
             }
         }
     }
     fn shutdown_sockets(&self) {
         let handles: FxHashMap<u64, TcpStream> = {
-            let mut g = self.sockets.lock().unwrap();
+            let mut g = lock_ok(&self.sockets);
             let taken = std::mem::take(&mut *g);
             g.shrink_to_fit();
             taken
@@ -238,9 +247,33 @@ impl Job {
             let _ = s.shutdown(std::net::Shutdown::Both);
         }
     }
+    fn mark_finished(&self) {
+        let (lock, cvar) = &self.finished;
+        let mut done = lock_ok(lock);
+        *done = true;
+        cvar.notify_all();
+    }
+    fn wait_finished(&self, timeout: Duration) {
+        let (lock, cvar) = &self.finished;
+        let deadline = Instant::now() + timeout;
+        let mut done = lock_ok(lock);
+        while !*done {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (guard, wait_res) = cvar
+                .wait_timeout(done, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            done = guard;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+    }
     fn set_error(&self, err: DlError) {
         {
-            let mut slot = self.error.lock().unwrap();
+            let mut slot = lock_ok(&self.error);
             if slot.is_none() {
                 *slot = Some(err);
             }
@@ -251,11 +284,11 @@ impl Job {
         self.shutdown_sockets();
     }
     fn progress_downloaded(&self) -> i64 {
-        let chunks = self.chunks.lock().unwrap();
+        let chunks = lock_ok(&self.chunks);
         sum_downloaded_bytes(&chunks)
     }
     fn sample_speed(&self) -> i64 {
-        let mut sample = self.sample.lock().unwrap();
+        let mut sample = lock_ok(&self.sample);
         let (t, bytes_at_sample, last_speed) = &mut *sample;
         let elapsed_ms = t.elapsed().as_millis() as i64;
         if elapsed_ms >= 500 {
@@ -269,12 +302,10 @@ impl Job {
 }
 
 pub fn start(args: StartArgs) -> Result<(), String> {
-    if let Some(old) = get_job(args.id) {
+    if let Some(old) = with_jobs(|m| m.remove(&args.id)) {
         old.control.store(CTRL_CANCEL, Ordering::SeqCst);
         old.shutdown_sockets();
-        with_jobs(|m| {
-            m.remove(&args.id);
-        });
+        old.wait_finished(Duration::from_secs(5));
     }
     let job = Arc::new(Job {
         id: args.id,
@@ -305,6 +336,7 @@ pub fn start(args: StartArgs) -> Result<(), String> {
         last_meta_save_ms: AtomicI64::new(0),
         next_socket_id: AtomicU64::new(1),
         sockets: Mutex::new(FxHashMap::default()),
+        finished: (Mutex::new(false), Condvar::new()),
     });
     with_jobs(|m| {
         prune_terminal_jobs(m);
@@ -346,8 +378,8 @@ pub fn cancel(id: i64) -> bool {
 
 pub fn status(id: i64) -> Option<serde_json::Value> {
     let job = get_job(id)?;
-    let state = *job.state.lock().unwrap();
-    let (error, error_kind) = match job.error.lock().unwrap().clone() {
+    let state = *lock_ok(&job.state);
+    let (error, error_kind) = match lock_ok(&job.error).clone() {
         Some(e) => (e.message, e.kind.to_string()),
         None => (String::new(), String::new()),
     };
@@ -358,9 +390,9 @@ pub fn status(id: i64) -> Option<serde_json::Value> {
         "speedBytesPerSec": job.sample_speed(),
         "connections": job.connections.load(Ordering::SeqCst),
         "supportsRange": job.supports_range.load(Ordering::SeqCst),
-        "contentType": job.content_type.lock().unwrap().clone(),
-        "finalUrl": job.final_url.lock().unwrap().clone(),
-        "etag": job.etag.lock().unwrap().clone(),
+        "contentType": lock_ok(&job.content_type).clone(),
+        "finalUrl": lock_ok(&job.final_url).clone(),
+        "etag": lock_ok(&job.etag).clone(),
         "error": error,
         "errorKind": error_kind,
     }))
@@ -453,26 +485,8 @@ fn http_connect_tunnel(tcp: &mut TcpStream, host: &str, port: u16) -> Result<(),
     };
     let head = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
     tcp.write_all(head.as_bytes()).map_err(|e| DlError::io(&e))?;
-    let status = {
-        let mut reader = LineReader::new(&mut *tcp, 16 * 1024);
-        let status_line = match reader.read_line() {
-            LineRead::Line(l) => l,
-            _ => return Err(DlError::new("Empty proxy CONNECT response", "socket")),
-        };
-        let code = parse_status_code(&status_line)
-            .ok_or_else(|| DlError::new("Bad proxy CONNECT response", "protocol"))?;
-        loop {
-            match reader.read_line() {
-                LineRead::Line(l) => {
-                    if l.is_empty() {
-                        break;
-                    }
-                }
-                _ => return Err(DlError::new("Truncated proxy CONNECT response", "socket")),
-            }
-        }
-        code
-    };
+    let (status, _) = read_connect_response_unbuffered(&mut *tcp, 16 * 1024, 100)
+        .map_err(|m| DlError::new(m, "protocol"))?;
     if status != 200 {
         return Err(DlError::new(format!("HTTP CONNECT {status}"), "connect"));
     }
@@ -686,30 +700,45 @@ fn open_stream(
                 .map_err(|e| DlError::io(&e))?;
             let _ = stream.flush();
             let mut reader = LineReader::new(stream, 16 * 1024);
-            let status_line = match reader.read_line() {
-                LineRead::Line(l) => l,
-                LineRead::Eof => return Err(DlError::new("EOF", "eof")),
-                _ => return Err(DlError::new("empty response", "protocol")),
-            };
-            let status = parse_status_code(&status_line)
-                .ok_or_else(|| DlError::new("Bad response status line", "protocol"))?;
+            let mut status = 0u16;
             let mut headers: Vec<(String, String)> = Vec::new();
-            loop {
-                match reader.read_line() {
-                    LineRead::Line(l) => {
-                        if l.is_empty() {
-                            break;
+            let mut got_final = false;
+            for _ in 0..=MAX_INTERIM_RESPONSES {
+                let status_line = match reader.read_line() {
+                    LineRead::Line(l) => l,
+                    LineRead::Eof => return Err(DlError::new("EOF", "eof")),
+                    _ => return Err(DlError::new("empty response", "protocol")),
+                };
+                status = parse_status_code(&status_line)
+                    .ok_or_else(|| DlError::new("Bad response status line", "protocol"))?;
+                headers.clear();
+                loop {
+                    match reader.read_line() {
+                        LineRead::Line(l) => {
+                            if l.is_empty() {
+                                break;
+                            }
+                            if let Some((k, v)) = l.split_once(':') {
+                                headers.push((k.trim().to_string(), v.trim().to_string()));
+                            }
+                            if headers.len() > 100 {
+                                return Err(DlError::new("too many response headers", "protocol"));
+                            }
                         }
-                        if let Some((k, v)) = l.split_once(':') {
-                            headers.push((k.trim().to_string(), v.trim().to_string()));
-                        }
-                        if headers.len() > 100 {
-                            return Err(DlError::new("too many response headers", "protocol"));
-                        }
+                        _ => return Err(DlError::new("truncated response headers", "protocol")),
                     }
-                    _ => return Err(DlError::new("truncated response headers", "protocol")),
                 }
+                if (100..200).contains(&status) && status != 101 {
+                    continue;
+                }
+                got_final = true;
+                break;
             }
+            if !got_final {
+                return Err(DlError::new("too many interim 1xx responses", "protocol"));
+            }
+            // Validate framing strictly (reject duplicate/conflicting Content-Length and TE+CL).
+            parse_body_framing(&headers).map_err(|m| DlError::new(m, "protocol"))?;
             if (300..=399).contains(&(status as i64)) {
                 let location = header_ignore_case(&headers, "location");
                 let next_url = location.as_deref().map(|loc| resolve_redirect(&current_url, loc));
@@ -774,22 +803,22 @@ pub struct BodyReader {
     mode: BodyMode,
     chunk_state: u8, // 0=size 1=data 2=after-data 3=trailers 4=done
     chunk_remaining: u64,
+    trailer_count: usize,
 }
 
 impl BodyReader {
     pub fn new(opened: Opened) -> Self {
-        let mode = if opened.is_chunked() {
-            BodyMode::Chunked
-        } else if opened.content_length() >= 0 {
-            BodyMode::Length(opened.content_length() as u64)
-        } else {
-            BodyMode::Eof
+        let mode = match parse_body_framing(&opened.headers) {
+            Ok(BodyFraming::Chunked) => BodyMode::Chunked,
+            Ok(BodyFraming::Fixed(len)) => BodyMode::Length(len),
+            _ => BodyMode::Eof,
         };
         BodyReader {
             reader: opened.reader,
             mode,
             chunk_state: 0,
             chunk_remaining: 0,
+            trailer_count: 0,
         }
     }
 
@@ -808,7 +837,7 @@ impl BodyReader {
                 if *remaining == 0 {
                     return Ok(0);
                 }
-                let want = (*remaining as usize).min(buf.len());
+                let want = (*remaining).min(buf.len() as u64) as usize;
                 let n = self
                     .reader
                     .read(&mut buf[..want])
@@ -822,33 +851,33 @@ impl BodyReader {
                     4 => return Ok(0),
                     0 => {
                         let line = self.read_line()?;
-                        let size_text = line.split(';').next().unwrap_or("").trim();
-                        let size = u64::from_str_radix(size_text, 16).map_err(|_| {
+                        let size = parse_chunk_size_strict_u64(&line).ok_or_else(|| {
                             DlError::new("invalid chunk size", "protocol")
                         })?;
                         if size == 0 {
                             self.chunk_state = 3;
+                            self.trailer_count = 0;
                         } else {
                             self.chunk_remaining = size;
                             self.chunk_state = 1;
                         }
                     }
                     3 => {
-                        match self.reader.read_line() {
-                            LineRead::Line(l) => {
-                                if l.is_empty() {
-                                    self.chunk_state = 4;
-                                    return Ok(0);
-                                }
-                            }
-                            _ => {
-                                self.chunk_state = 4;
-                                return Ok(0);
-                            }
+                        let trailer = self.read_line()?;
+                        if trailer.is_empty() {
+                            self.chunk_state = 4;
+                            return Ok(0);
+                        }
+                        self.trailer_count += 1;
+                        if self.trailer_count > MAX_CHUNK_TRAILERS {
+                            return Err(DlError::new("too many chunk trailers", "protocol"));
                         }
                     }
                     2 => {
-                        self.read_line()?;
+                        let after = self.read_line()?;
+                        if !after.is_empty() {
+                            return Err(DlError::new("missing CRLF after chunk", "protocol"));
+                        }
                         self.chunk_state = 0;
                     }
                     _ => {
@@ -856,7 +885,7 @@ impl BodyReader {
                             self.chunk_state = 2;
                             continue;
                         }
-                        let want = (self.chunk_remaining as usize).min(buf.len());
+                        let want = self.chunk_remaining.min(buf.len() as u64) as usize;
                         let n = self
                             .reader
                             .read(&mut buf[..want])
@@ -925,7 +954,7 @@ fn stream_to_file(
                 if left <= 0 {
                     break;
                 }
-                (left as usize).min(buf.len())
+                left.min(buf.len() as i64) as usize
             }
             None => buf.len(),
         };
@@ -943,7 +972,7 @@ fn stream_to_file(
             flush_stage(file, &mut stage, &mut stage_start_offset, written_total)?;
             last_progress_sync = written_total;
             {
-                let mut chunks = job.chunks.lock().unwrap();
+                let mut chunks = lock_ok(&job.chunks);
                 if let Some(c) = chunks.iter_mut().find(|c| c.index == chunk_index) {
                     c.current_byte = start_offset + written_total;
                 }
@@ -953,9 +982,19 @@ fn stream_to_file(
     }
     flush_stage(file, &mut stage, &mut stage_start_offset, written_total)?;
     {
-        let mut chunks = job.chunks.lock().unwrap();
+        let mut chunks = lock_ok(&job.chunks);
         if let Some(c) = chunks.iter_mut().find(|c| c.index == chunk_index) {
             c.current_byte = start_offset + written_total;
+        }
+    }
+    if job.is_running() {
+        if let Some(limit) = max_bytes {
+            if written_total < limit {
+                return Err(DlError::new(
+                    format!("Incomplete chunk ({written_total} / {limit} bytes)"),
+                    "eof",
+                ));
+            }
         }
     }
     Ok(())
@@ -981,14 +1020,23 @@ impl Job {
 
 // --- chunk meta persistence (same JSON shape as the Kotlin files) -------------
 
+fn meta_tmp_path(meta_path: &Path) -> PathBuf {
+    let name = meta_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let seq = META_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    meta_path.with_file_name(format!("{name}.{}.{seq}.tmp", now_ms()))
+}
+
 fn save_meta(job: &Job, sync: bool) {
     if job.control() == CTRL_CANCEL {
         return;
     }
-    let snapshot: Vec<DownloadChunk> = job.chunks.lock().unwrap().clone();
+    let snapshot: Vec<DownloadChunk> = lock_ok(&job.chunks).clone();
     let obj = serde_json::json!({
-        "finalUrl": job.final_url.lock().unwrap().clone(),
-        "etag": job.etag.lock().unwrap().clone(),
+        "finalUrl": lock_ok(&job.final_url).clone(),
+        "etag": lock_ok(&job.etag).clone(),
         "chunks": snapshot.iter().map(|c| serde_json::json!({
             "index": c.index,
             "start": c.start_byte,
@@ -998,13 +1046,7 @@ fn save_meta(job: &Job, sync: bool) {
     });
     let text = obj.to_string();
     let meta_path = &job.meta_path;
-    let tmp_path = {
-        let name = meta_path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        meta_path.with_file_name(format!("{name}.{}.tmp", now_ms()))
-    };
+    let tmp_path = meta_tmp_path(meta_path);
     let write_tmp = |path: &Path| -> std::io::Result<()> {
         let mut f = std::fs::File::create(path)?;
         f.write_all(text.as_bytes())?;
@@ -1020,6 +1062,9 @@ fn save_meta(job: &Job, sync: bool) {
 }
 
 fn load_meta(path: &Path, expected_final_url: &str, expected_etag: &str) -> Vec<DownloadChunk> {
+    if expected_etag.trim().is_empty() {
+        return Vec::new();
+    }
     if std::fs::metadata(path).map(|m| m.len() > MAX_META_BYTES).unwrap_or(true) {
         return Vec::new();
     }
@@ -1032,7 +1077,7 @@ fn load_meta(path: &Path, expected_final_url: &str, expected_etag: &str) -> Vec<
         Err(_) => return Vec::new(),
     };
     let saved_etag = obj.get("etag").and_then(|v| v.as_str()).unwrap_or("");
-    if saved_etag != expected_etag {
+    if saved_etag.trim().is_empty() || saved_etag != expected_etag {
         return Vec::new();
     }
     let saved_final = obj.get("finalUrl").and_then(|v| v.as_str()).unwrap_or("");
@@ -1079,9 +1124,9 @@ fn set_probe_fields(
     total: i64,
     supports_range: bool,
 ) {
-    *job.final_url.lock().unwrap() = final_url.to_string();
-    *job.etag.lock().unwrap() = etag.to_string();
-    *job.content_type.lock().unwrap() = content_type.to_string();
+    *lock_ok(&job.final_url) = final_url.to_string();
+    *lock_ok(&job.etag) = etag.to_string();
+    *lock_ok(&job.content_type) = content_type.to_string();
     let active_mime = if !job.expected_mime.trim().is_empty()
         && job.expected_mime != "application/octet-stream"
     {
@@ -1089,7 +1134,7 @@ fn set_probe_fields(
     } else {
         content_type.to_string()
     };
-    *job.active_mime.lock().unwrap() = active_mime;
+    *lock_ok(&job.active_mime) = active_mime;
     job.total_bytes.store(total, Ordering::SeqCst);
     job.supports_range.store(supports_range, Ordering::SeqCst);
 }
@@ -1097,10 +1142,16 @@ fn set_probe_fields(
 fn probe(job: &Job) -> Result<(ProbeOutcome, Option<Opened>), DlError> {
     let mut opened = open_stream(job, &job.url, Some("bytes=0-0"))?;
     if opened.status == 416 {
+        let s = opened.sock_id;
+        drop(opened);
+        job.unregister_socket(s);
         opened = open_stream(job, &job.url, None)?;
     }
     let code = opened.status;
     if !(200..300).contains(&code) {
+        let s = opened.sock_id;
+        drop(opened);
+        job.unregister_socket(s);
         return Err(DlError::http(code));
     }
     let content_type = opened.content_type();
@@ -1109,6 +1160,9 @@ fn probe(job: &Job) -> Result<(ProbeOutcome, Option<Opened>), DlError> {
         Some(&job.expected_mime),
         Some(&content_type),
     ) {
+        let s = opened.sock_id;
+        drop(opened);
+        job.unregister_socket(s);
         return Err(DlError::new(
             "Server returned HTML instead of downloadable file",
             "",
@@ -1188,8 +1242,8 @@ fn decide_chunks(job: &Job, probe: &ProbeOutcome) -> (Vec<DownloadChunk>, bool) 
     } else {
         -1
     };
-    let final_url = job.final_url.lock().unwrap().clone();
-    let etag = job.etag.lock().unwrap().clone();
+    let final_url = lock_ok(&job.final_url).clone();
+    let etag = lock_ok(&job.etag).clone();
     let existing = load_meta(&job.meta_path, &final_url, &etag);
     let resuming = !probe.has_stream
         && probe.supports_range
@@ -1244,7 +1298,7 @@ fn run_chunk(job: &Arc<Job>, seed: &DownloadChunk) -> Result<(), DlError> {
         None
     };
     let final_url = {
-        let f = job.final_url.lock().unwrap();
+        let f = lock_ok(&job.final_url);
         if f.is_empty() {
             job.url.clone()
         } else {
@@ -1254,18 +1308,27 @@ fn run_chunk(job: &Arc<Job>, seed: &DownloadChunk) -> Result<(), DlError> {
     let opened = open_stream(job, &final_url, range.as_deref())?;
     let code = opened.status;
     if supports && code != 206 && code != 200 {
+        let s = opened.sock_id;
+        drop(opened);
+        job.unregister_socket(s);
         return Err(DlError::http(code));
     }
     if !supports && !(200..300).contains(&code) {
+        let s = opened.sock_id;
+        drop(opened);
+        job.unregister_socket(s);
         return Err(DlError::http(code));
     }
     let content_type = opened.content_type();
-    let active_mime = job.active_mime.lock().unwrap().clone();
+    let active_mime = lock_ok(&job.active_mime).clone();
     if is_unexpected_html_response(
         &job.expected_filename,
         Some(&active_mime),
         Some(&content_type),
     ) {
+        let s = opened.sock_id;
+        drop(opened);
+        job.unregister_socket(s);
         return Err(DlError::new(
             "Server returned HTML instead of downloadable file",
             "",
@@ -1282,18 +1345,21 @@ fn run_chunk(job: &Arc<Job>, seed: &DownloadChunk) -> Result<(), DlError> {
         ));
     }
     if supports {
-        let cr = opened.header("content-range").unwrap_or_default();
-        let cr_start = cr
-            .split_whitespace()
-            .nth(1)
-            .and_then(|r| r.split('/').next())
-            .and_then(|span| span.split('-').next())
-            .and_then(|v| v.parse::<i64>().ok());
-        if cr_start != Some(seed.current_byte) {
+        let cr = opened.header("content-range");
+        let job_total = job.total_bytes.load(Ordering::SeqCst);
+        let valid = match parse_content_range_strict(cr.as_deref()) {
+            Some((start, end, total)) => {
+                start == seed.current_byte
+                    && end >= start
+                    && (job_total <= 0 || total == Some(job_total))
+            }
+            None => false,
+        };
+        if !valid {
             let s = opened.sock_id;
             drop(opened);
             job.unregister_socket(s);
-            return Err(DlError::new("Server returned mismatched Content-Range start", ""));
+            return Err(DlError::new("Server returned invalid Content-Range", "protocol"));
         }
     }
     let chunk_sock = opened.sock_id;
@@ -1311,11 +1377,18 @@ fn run_chunk(job: &Arc<Job>, seed: &DownloadChunk) -> Result<(), DlError> {
 }
 
 fn run_job(job: Arc<Job>) {
+    struct FinishGuard<'a>(&'a Job);
+    impl Drop for FinishGuard<'_> {
+        fn drop(&mut self) {
+            self.0.mark_finished();
+        }
+    }
+    let _finish = FinishGuard(&job);
     let mut transfer_started = false;
     let result: Result<(), DlError> = (|| {
         let (probe_outcome, stream) = probe(&job)?;
         let (chunks, resuming) = decide_chunks(&job, &probe_outcome);
-        *job.chunks.lock().unwrap() = chunks.clone();
+        *lock_ok(&job.chunks) = chunks.clone();
         job.connections.store(chunks.len() as i64, Ordering::SeqCst);
         job.meta_decided.store(true, Ordering::SeqCst);
         if !resuming && stream.is_none() && probe_outcome.total > 0 {
@@ -1339,13 +1412,14 @@ fn run_job(job: Arc<Job>) {
             }
             None => {
                 let mut handles = Vec::new();
+                let mut spawn_err: Option<DlError> = None;
                 for chunk in &chunks {
                     if chunk.is_complete() {
                         continue;
                     }
                     let worker_job = job.clone();
                     let seed = chunk.clone();
-                    if let Ok(handle) = std::thread::Builder::new()
+                    match std::thread::Builder::new()
                         .name(format!("dextop-download-{}-chunk", job.id))
                         .spawn(move || {
                             if let Err(e) = run_chunk(&worker_job, &seed) {
@@ -1353,9 +1427,17 @@ fn run_job(job: Arc<Job>) {
                                     worker_job.set_error(e);
                                 }
                             }
-                        })
-                    {
-                        handles.push(handle);
+                        }) {
+                        Ok(handle) => handles.push(handle),
+                        Err(e) => {
+                            let err = DlError::new(
+                                format!("failed to spawn chunk worker: {e}"),
+                                "socket",
+                            );
+                            job.set_error(err.clone());
+                            spawn_err = Some(err);
+                            break;
+                        }
                     }
                 }
                 for h in handles {
@@ -1364,6 +1446,9 @@ fn run_job(job: Arc<Job>) {
                 // Single fdatasync barrier after all chunk workers exit instead of 4 parallel syncs.
                 if let Ok(f) = open_part_file(&job.part_path) {
                     let _ = f.sync_data();
+                }
+                if let Some(err) = spawn_err {
+                    return Err(err);
                 }
             }
         }
@@ -1383,42 +1468,42 @@ fn finalize(job: &Job, result: Result<(), DlError>, transfer_started: bool) {
         if meta_save {
             save_meta(job, true);
         }
-        *job.state.lock().unwrap() = JobState::Paused;
+        *lock_ok(&job.state) = JobState::Paused;
         return;
     }
     if control == CTRL_CANCEL {
-        *job.state.lock().unwrap() = JobState::Failed;
+        *lock_ok(&job.state) = JobState::Failed;
         return;
     }
     if meta_save {
         save_meta(job, true);
     }
     if let Err(e) = result {
-        let mut slot = job.error.lock().unwrap();
+        let mut slot = lock_ok(&job.error);
         if slot.is_none() {
             *slot = Some(e);
         }
-        *job.state.lock().unwrap() = JobState::Failed;
+        *lock_ok(&job.state) = JobState::Failed;
         return;
     }
-    if job.error.lock().unwrap().is_some() {
-        *job.state.lock().unwrap() = JobState::Failed;
+    if lock_ok(&job.error).is_some() {
+        *lock_ok(&job.state) = JobState::Failed;
         return;
     }
     let total = job.total_bytes.load(Ordering::SeqCst);
     let done = job.progress_downloaded();
     if total > 0 && done < total {
-        let mut slot = job.error.lock().unwrap();
+        let mut slot = lock_ok(&job.error);
         if slot.is_none() {
             *slot = Some(DlError::new(
                 format!("Incomplete download ({done} / {total} bytes)"),
                 "",
             ));
         }
-        *job.state.lock().unwrap() = JobState::Failed;
+        *lock_ok(&job.state) = JobState::Failed;
         return;
     }
-    *job.state.lock().unwrap() = JobState::Done;
+    *lock_ok(&job.state) = JobState::Done;
 }
 
 #[cfg(test)]
@@ -1642,5 +1727,67 @@ mod tests {
         assert!(cancel(910_005));
         assert!(status(910_005).is_none());
         let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[test]
+    fn meta_rejects_empty_etag_and_generates_unique_tmp() {
+        let dir = std::env::temp_dir().join(format!("dextop-dl-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta = dir.join("1.meta.json");
+        std::fs::write(
+            &meta,
+            r#"{"finalUrl":"https://example.com/a","etag":"","chunks":[{"index":0,"start":0,"end":99,"current":50}]}"#,
+        )
+        .unwrap();
+        assert!(load_meta(&meta, "https://example.com/a", "").is_empty());
+
+        std::fs::write(
+            &meta,
+            r#"{"finalUrl":"https://example.com/a","etag":"\"v1\"","chunks":[{"index":0,"start":0,"end":99,"current":50}]}"#,
+        )
+        .unwrap();
+        assert!(load_meta(&meta, "https://example.com/a", "").is_empty());
+        assert_eq!(load_meta(&meta, "https://example.com/a", "\"v1\"").len(), 1);
+
+        let t1 = meta_tmp_path(&meta);
+        let t2 = meta_tmp_path(&meta);
+        assert_ne!(t1, t2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunk_rejects_mismatched_content_range_and_short_206() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            for i in 0..2 {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let _ = read_head(&mut s);
+                    if i == 0 {
+                        // Bad probe total? No, return valid 206 for probe.
+                        let _ = s.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/10\r\nContent-Length: 1\r\nETag: \"e\"\r\n\r\na");
+                    } else {
+                        // Return mismatched total on chunk download.
+                        let _ = s.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/99\r\nContent-Length: 10\r\n\r\n0123456789");
+                    }
+                }
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("dextop-dl-cr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fx = Fixture {
+            port,
+            dir: dir.clone(),
+            part: dir.join("f.part"),
+            meta: dir.join("f.meta.json"),
+        };
+        start_fixture(&fx, 910_006).unwrap();
+        let st = wait_terminal(910_006, Duration::from_secs(10));
+        let _ = srv.join();
+        assert_eq!(st["state"], serde_json::json!("FAILED"), "status: {st}");
+        cancel(910_006);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

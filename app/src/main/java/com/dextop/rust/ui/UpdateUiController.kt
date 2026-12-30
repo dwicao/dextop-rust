@@ -1,6 +1,8 @@
 package com.dextop.rust.ui
 
+import android.net.Uri
 import android.os.Build
+import android.view.LayoutInflater
 import android.view.View
 import android.widget.Toast
 import androidx.lifecycle.LifecycleCoroutineScope
@@ -54,7 +56,8 @@ class UpdateUiController(
     }
 
     fun showEngineUpdaterDialog() {
-        val updBinding = DialogEngineUpdaterBinding.inflate(activity.layoutInflater)
+        val themeCtx = activity.themeContext()
+        val updBinding = DialogEngineUpdaterBinding.inflate(LayoutInflater.from(themeCtx))
         lateinit var dialog: androidx.appcompat.app.AlertDialog
         var latestReport: EngineUpdateReport? = null
 
@@ -134,7 +137,7 @@ class UpdateUiController(
             )
         }
 
-        dialog = MaterialAlertDialogBuilder(activity)
+        dialog = MaterialAlertDialogBuilder(themeCtx)
             .setTitle("GeckoEngine & Browser Updater")
             .setView(updBinding.root)
             .setPositiveButton("Close", null)
@@ -160,7 +163,7 @@ class UpdateUiController(
                 append("A new Dextop APK release is available.")
             }
         }
-        MaterialAlertDialogBuilder(activity)
+        val dlg = MaterialAlertDialogBuilder(activity.themeContext())
             .setTitle("Update Available (${info.tag})")
             .setMessage(message)
             .setNegativeButton("Later", null)
@@ -168,6 +171,7 @@ class UpdateUiController(
                 startUpdateDownload(info)
             }
             .show()
+        ResponsiveDialog.apply(dlg)
     }
 
     fun startUpdateDownload(info: RemoteVersionInfo) {
@@ -180,9 +184,28 @@ class UpdateUiController(
             mimeType = "application/vnd.android.package-archive"
         ) { completed ->
             lifecycleScope.launch {
-                val apkFile = File(completed.savedPathOrUri)
-                val exists = withContext(Dispatchers.IO) { apkFile.exists() }
-                if (!exists) {
+                val target = completed.savedPathOrUri
+                var stagedTempFile: File? = null
+                val apkFile: File? = if (target.startsWith("content://")) {
+                    withContext(Dispatchers.IO) {
+                        val tmp = File(appCtx.cacheDir, "update-${System.nanoTime()}.apk")
+                        runCatching {
+                            val input = appCtx.contentResolver.openInputStream(Uri.parse(target))
+                                ?: return@runCatching null
+                            input.use { src ->
+                                tmp.outputStream().use { out -> src.copyTo(out) }
+                            }
+                            if (tmp.exists() && tmp.length() > 0L) tmp else null
+                        }.getOrElse {
+                            runCatching { tmp.delete() }
+                            null
+                        }
+                    }.also { stagedTempFile = it }
+                } else {
+                    val f = File(target)
+                    if (withContext(Dispatchers.IO) { f.exists() }) f else null
+                }
+                if (apkFile == null) {
                     withContext(Dispatchers.Main) {
                         Toast.makeText(
                             appCtx,
@@ -214,6 +237,8 @@ class UpdateUiController(
                     ) {
                         runCatching {
                             appCtx.startActivity(UpdateChecker.buildApkInstallIntent(appCtx, apkFile))
+                        }.onFailure {
+                            stagedTempFile?.let { tmp -> runCatching { tmp.delete() } }
                         }
                     } else {
                         Toast.makeText(

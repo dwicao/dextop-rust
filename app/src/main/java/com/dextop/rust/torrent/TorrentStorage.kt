@@ -14,11 +14,24 @@ class TorrentStorage(
     val rootDir: File,
     val metainfo: TorrentMetainfo
 ) {
-    val torrentDir: File = File(rootDir, metainfo.name).apply { mkdirs() }
+    val torrentDir: File = File(rootDir, metainfo.name).also { candidate ->
+        val rootPath = rootDir.canonicalPath
+        val candPath = candidate.canonicalPath
+        require(candPath == rootPath || candPath.startsWith(rootPath + File.separator)) {
+            "Torrent directory escapes root"
+        }
+        candidate.mkdirs()
+    }
 
     fun fileForIndex(index: Int): File {
         val entry = metainfo.files[index]
-        return File(torrentDir, entry.path.joinToString(File.separator))
+        val candidate = File(torrentDir, entry.path.joinToString(File.separator))
+        val dirPath = torrentDir.canonicalPath
+        val candPath = candidate.canonicalPath
+        require(candPath == dirPath || candPath.startsWith(dirPath + File.separator)) {
+            "Torrent file path escapes torrent directory"
+        }
+        return candidate
     }
 
     fun allFiles(): List<File> = metainfo.files.indices.map { fileForIndex(it) }

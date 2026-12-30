@@ -304,8 +304,46 @@ struct CacheEntry {
 
 static SB_CACHE: Mutex<Option<HashMap<String, CacheEntry>>> = Mutex::new(None);
 
+fn lock_cache() -> std::sync::MutexGuard<'static, Option<HashMap<String, CacheEntry>>> {
+    SB_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn proxy_cache_scope(proxy: &crate::http_io::ProxySpec) -> String {
+    let kind = match proxy.kind {
+        crate::http_io::ProxyKind::Direct => "direct",
+        crate::http_io::ProxyKind::Http => "http",
+        crate::http_io::ProxyKind::Https => "https",
+        crate::http_io::ProxyKind::Socks5 => "socks5",
+        crate::http_io::ProxyKind::Socks4a => "socks4a",
+    };
+    let user_hash = if proxy.username.is_empty() {
+        String::new()
+    } else {
+        to_hex(&sha256(proxy.username.as_bytes())[..4])
+    };
+    format!(
+        "{kind}:{}:{}:{user_hash}",
+        proxy.host.trim().to_ascii_lowercase(),
+        proxy.port
+    )
+}
+
+fn build_cache_key(
+    vid: &str,
+    cats: &[String],
+    acts: &[String],
+    proxy: &crate::http_io::ProxySpec,
+) -> String {
+    format!(
+        "{}|{vid}|{}|{}",
+        proxy_cache_scope(proxy),
+        cats.join(","),
+        acts.join(",")
+    )
+}
+
 fn cache_get(key: &str, now: Instant) -> Option<Vec<SponsorSegment>> {
-    let mut g = SB_CACHE.lock().ok()?;
+    let mut g = lock_cache();
     let map = g.as_mut()?;
     if let Some(entry) = map.get(key) {
         if now < entry.expires_at {
@@ -317,26 +355,25 @@ fn cache_get(key: &str, now: Instant) -> Option<Vec<SponsorSegment>> {
 }
 
 fn cache_put(key: String, segs: Vec<SponsorSegment>, ttl: Duration, now: Instant) {
-    if let Ok(mut g) = SB_CACHE.lock() {
-        let map = g.get_or_insert_with(HashMap::new);
-        map.retain(|_, v| now < v.expires_at);
-        if map.len() >= MAX_CACHE_ENTRIES {
-            if let Some(oldest_key) = map
-                .iter()
-                .min_by_key(|(_, v)| v.expires_at)
-                .map(|(k, _)| k.clone())
-            {
-                map.remove(&oldest_key);
-            }
+    let mut g = lock_cache();
+    let map = g.get_or_insert_with(HashMap::new);
+    map.retain(|_, v| now < v.expires_at);
+    if map.len() >= MAX_CACHE_ENTRIES {
+        if let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, v)| v.expires_at)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
         }
-        map.insert(
-            key,
-            CacheEntry {
-                segments: segs,
-                expires_at: now + ttl,
-            },
-        );
     }
+    map.insert(
+        key,
+        CacheEntry {
+            segments: segs,
+            expires_at: now + ttl,
+        },
+    );
 }
 
 #[derive(Debug, Clone)]
@@ -372,7 +409,7 @@ pub fn fetch_segments_cached(
     let cats = normalize_categories(categories);
     let acts = normalize_action_types(action_types);
     let prefix = sha256_prefix4(vid);
-    let cache_key = format!("{vid}|{}|{}", cats.join(","), acts.join(","));
+    let cache_key = build_cache_key(vid, &cats, &acts, proxy);
     let now = Instant::now();
     if let Some(hit) = cache_get(&cache_key, now) {
         return Ok(FetchResult {
@@ -485,5 +522,42 @@ mod tests {
         assert_eq!(category_color("sponsor"), "#00D400");
         assert_eq!(category_color("poi_highlight"), "#FF1684");
         assert_eq!(category_color("filler"), "#7300FF");
+    }
+
+    #[test]
+    fn cache_key_isolates_proxies() {
+        use crate::http_io::{ProxyKind, ProxySpec};
+        let cats = vec!["sponsor".to_string()];
+        let acts = vec!["skip".to_string()];
+        let direct = ProxySpec::direct();
+        let p1 = ProxySpec {
+            kind: ProxyKind::Http,
+            host: "1.2.3.4".to_string(),
+            port: 8080,
+            username: String::new(),
+            password: String::new(),
+        };
+        let p2 = ProxySpec {
+            kind: ProxyKind::Http,
+            host: "1.2.3.4".to_string(),
+            port: 8080,
+            username: "alice".to_string(),
+            password: String::new(),
+        };
+        let p3 = ProxySpec {
+            kind: ProxyKind::Socks5,
+            host: "1.2.3.4".to_string(),
+            port: 8080,
+            username: String::new(),
+            password: String::new(),
+        };
+        let k_direct = build_cache_key("abcDEF12345", &cats, &acts, &direct);
+        let k_p1 = build_cache_key("abcDEF12345", &cats, &acts, &p1);
+        let k_p2 = build_cache_key("abcDEF12345", &cats, &acts, &p2);
+        let k_p3 = build_cache_key("abcDEF12345", &cats, &acts, &p3);
+        assert_ne!(k_direct, k_p1);
+        assert_ne!(k_p1, k_p2);
+        assert_ne!(k_p1, k_p3);
+        assert!(!k_p2.contains("alice"));
     }
 }

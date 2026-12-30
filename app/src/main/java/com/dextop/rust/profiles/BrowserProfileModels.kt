@@ -321,7 +321,7 @@ data class BrowserProfile(
     val isDefault: Boolean get() = id == DEFAULT_PROFILE_ID
 
     val effectiveHardwareConcurrency: Int
-        get() = if (hardwareConcurrencyOverride <= 0) 8 else hardwareConcurrencyOverride.coerceIn(2, 64)
+        get() = if (hardwareConcurrencyOverride <= 0) 8 else hardwareConcurrencyOverride.coerceIn(2, 32)
 
     val effectiveGpuLabel: String
         get() = if (!spoofWebGlEnabled) "Native GPU"

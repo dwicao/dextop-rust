@@ -27,15 +27,26 @@ object CrashLogger {
 
     private const val TAG = "DextopCrashLogger"
     private const val LAST_CRASH_FILE = "last_crash_report.txt"
+    private const val LAST_NONFATAL_FILE = "last_nonfatal_report.txt"
     private const val LAST_CRASH_VERSION_FILE = "last_crash_version.txt"
+    private const val NON_FATAL_DEDUPE_MAX_KEYS = 32
+    private const val NON_FATAL_DEDUPE_WINDOW_MS = 60_000L
     private var installed = false
 
-    // Repeated identical non-fatal errors (e.g. a flapping network call) otherwise
-    // write a fresh internal report + MediaStore file per occurrence.
+    private data class DedupeEntry(val lastAtMs: Long, val suppressedCount: Int)
+
+    // Bounded per-key dedupe map so alternating A/B errors don't leak suppressed counts
+    // across unrelated errors or write a fresh report per flapping occurrence.
     private val nonFatalDedupeLock = Any()
-    private var lastNonFatalKey: String = ""
-    private var lastNonFatalAtMs: Long = 0L
-    private var suppressedNonFatalCount: Int = 0
+    private val nonFatalDedupeMap = object : LinkedHashMap<String, DedupeEntry>(NON_FATAL_DEDUPE_MAX_KEYS, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DedupeEntry>?): Boolean =
+            size > NON_FATAL_DEDUPE_MAX_KEYS
+    }
+
+    internal fun shouldOverwriteInternalReport(existingReport: String?, nextIsFatal: Boolean): Boolean {
+        if (nextIsFatal) return true
+        return existingReport.isNullOrBlank() || !existingReport.contains("FATAL_CRASH")
+    }
 
     fun currentProcessName(context: Context): String? {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -102,8 +113,17 @@ object CrashLogger {
         }
     }
 
-    private fun shouldSuppressNonFatal(key: String, nowMs: Long): Boolean =
-        key == lastNonFatalKey && (nowMs - lastNonFatalAtMs) < 60_000L
+    internal fun recordNonFatalDedupe(key: String, nowMs: Long): Int? =
+        synchronized(nonFatalDedupeLock) {
+            val existing = nonFatalDedupeMap[key]
+            if (existing != null && (nowMs - existing.lastAtMs) < NON_FATAL_DEDUPE_WINDOW_MS) {
+                nonFatalDedupeMap[key] = existing.copy(suppressedCount = existing.suppressedCount + 1)
+                return null
+            }
+            val pending = existing?.suppressedCount ?: 0
+            nonFatalDedupeMap[key] = DedupeEntry(lastAtMs = nowMs, suppressedCount = 0)
+            pending
+        }
 
     fun logNonFatal(context: Context, tag: String, throwable: Throwable?, message: String? = null) {
         if (isIsolatedProcess()) return
@@ -119,18 +139,7 @@ object CrashLogger {
         } else {
             tag
         }
-        val suppressedCount = synchronized(nonFatalDedupeLock) {
-            val now = System.currentTimeMillis()
-            if (shouldSuppressNonFatal(dedupeKey, now)) {
-                suppressedNonFatalCount++
-                return
-            }
-            lastNonFatalKey = dedupeKey
-            lastNonFatalAtMs = now
-            val pending = suppressedNonFatalCount
-            suppressedNonFatalCount = 0
-            pending
-        }
+        val suppressedCount = recordNonFatalDedupe(dedupeKey, System.currentTimeMillis()) ?: return
         runCatching {
             val report = buildCrashReport(
                 context = context,
@@ -143,7 +152,7 @@ object CrashLogger {
                     message
                 }
             )
-            saveInternalCrashReport(context, report)
+            saveInternalNonFatalReport(context, report)
             saveToDownloadsFolder(
                 context = context,
                 fileName = "dextop-error-${timestampForFilename()}.txt",
@@ -279,6 +288,17 @@ object CrashLogger {
         runCatching {
             File(context.filesDir, LAST_CRASH_FILE).writeText(content)
             File(context.filesDir, LAST_CRASH_VERSION_FILE).writeText(BuildConfig.VERSION_CODE.toString())
+        }
+    }
+
+    private fun saveInternalNonFatalReport(context: Context, content: String) {
+        runCatching {
+            File(context.filesDir, LAST_NONFATAL_FILE).writeText(content)
+            val mainFile = File(context.filesDir, LAST_CRASH_FILE)
+            val existing = if (mainFile.exists()) runCatching { mainFile.readText() }.getOrNull() else null
+            if (shouldOverwriteInternalReport(existing, nextIsFatal = false)) {
+                saveInternalCrashReport(context, content)
+            }
         }
     }
 

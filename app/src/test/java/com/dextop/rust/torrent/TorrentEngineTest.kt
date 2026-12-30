@@ -151,6 +151,57 @@ class TorrentEngineTest {
         }
     }
 
+    @Test
+    fun metainfo_sanitizeSegment_rejectsDotSegmentsAndBlank() {
+        assertEquals("_", TorrentMetainfo.sanitizeSegment("."))
+        assertEquals("_", TorrentMetainfo.sanitizeSegment(".."))
+        assertEquals("_", TorrentMetainfo.sanitizeSegment("   "))
+        assertTrue(!TorrentMetainfo.sanitizeSegment("a/b\\c").contains('/'))
+    }
+
+    @Test
+    fun torrentStorage_rejectsEscapingTorrentNameOrFilePath() {
+        val dir = Files.createTempDirectory("dextop-storage-escape").toFile()
+        try {
+            val badMeta = TorrentMetainfo(
+                infoHash = ByteArray(20),
+                name = "../escape",
+                pieceLength = 16_384L,
+                pieceHashes = emptyList(),
+                files = listOf(TorrentFileEntry(listOf("ok.bin"), 10L, 0L)),
+                announce = null,
+                announceList = emptyList(),
+                infoDict = emptyMap()
+            )
+            try {
+                TorrentStorage(dir, badMeta)
+                fail("Expected TorrentStorage to reject escaping torrent name")
+            } catch (expected: IllegalArgumentException) {
+                // expected
+            }
+
+            val badFileMeta = TorrentMetainfo(
+                infoHash = ByteArray(20),
+                name = "valid_torrent",
+                pieceLength = 16_384L,
+                pieceHashes = emptyList(),
+                files = listOf(TorrentFileEntry(listOf("..", "..", "evil.bin"), 10L, 0L)),
+                announce = null,
+                announceList = emptyList(),
+                infoDict = emptyMap()
+            )
+            val storage = TorrentStorage(dir, badFileMeta)
+            try {
+                storage.fileForIndex(0)
+                fail("Expected fileForIndex to reject escaping file path")
+            } catch (expected: IllegalArgumentException) {
+                // expected
+            }
+        } finally {
+            runCatching { dir.deleteRecursively() }
+        }
+    }
+
     // --- piece picker ------------------------------------------------------------
 
     @Test

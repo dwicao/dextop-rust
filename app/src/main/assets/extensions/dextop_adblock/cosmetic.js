@@ -13,6 +13,14 @@
     }
   })();
 
+  // Signal Private Browsing synchronously at document_start before any async IPC
+  // so MAIN-world noise hooks never emit persistent per-profile noise in PBM.
+  if (typeof browser !== "undefined" && browser.extension && browser.extension.inIncognitoContext) {
+    try {
+      window.dispatchEvent(new CustomEvent("dextop-pbm-disable-noise"));
+    } catch (e) {}
+  }
+
   function isLiveChatPath() {
     const p = (window.location.pathname || "").toLowerCase();
     return (
@@ -518,11 +526,14 @@
       if (rel.includes("icon") && !rel.includes("apple")) score += 20;
       if (cleanPath.endsWith(".png") || href.startsWith("data:image/png")) score += 15;
       const sizes = link.getAttribute("sizes") || "";
-      const m = sizes.match(/(\d+)\s*x\s*(\d+)/i);
-      if (m) {
+      const sizeMatches = sizes.matchAll(/(\d+)\s*x\s*(\d+)/gi);
+      let bestPxBonus = 0;
+      for (const m of sizeMatches) {
         const px = Number(m[1]) || 0;
-        score += px >= 32 && px <= 128 ? 25 : 5;
+        const bonus = px >= 32 && px <= 128 ? 25 : 5;
+        if (bonus > bestPxBonus) bestPxBonus = bonus;
       }
+      score += bestPxBonus;
       if (score > bestScore) {
         bestScore = score;
         bestHref = href;
@@ -696,7 +707,7 @@
     try {
       window.dispatchEvent(
         new CustomEvent("dextop-pip-state", {
-          detail: JSON.stringify({ active: pipModeActive })
+          detail: JSON.stringify({ active: pipModeActive, debug: Boolean(debugLoggingEnabled) })
         })
       );
     } catch (e) {}
@@ -745,19 +756,43 @@
     document.addEventListener("loadedmetadata", onVideoEvent, true);
     document.addEventListener("resize", onVideoEvent, true);
 
+    window.addEventListener("pagehide", (ev) => {
+      if (!ev || !ev.persisted) {
+        clearPipIsolation();
+      }
+    });
+
     window.addEventListener("message", (ev) => {
       if (!pipModeActive || !ev || !ev.data || ev.data.__dextopPipFrame !== true) return;
+      if (!ev.source || ev.source === window) return;
       const iframes = document.querySelectorAll("iframe");
       for (const frame of iframes) {
-        if (frame.contentWindow === ev.source) {
-          applyPipIsolationToElement(frame);
-          if (!isTopFrame) {
-            try {
-              window.parent.postMessage({ __dextopPipFrame: true }, "*");
-            } catch (e) {}
+        if (frame.contentWindow !== ev.source) continue;
+        // Guard against arbitrary 0x0 ad/tracker iframes hijacking PiP isolation.
+        let allowed = false;
+        try {
+          if (ev.origin && ev.origin === window.location.origin) {
+            allowed = true;
+          } else if (frame.src && ev.origin && ev.origin !== "null") {
+            const frameOrigin = new URL(frame.src, window.location.href).origin;
+            if (frameOrigin === ev.origin) {
+              const hasAllow = frame.hasAttribute("allowfullscreen") ||
+                /fullscreen|picture-in-picture|autoplay/i.test(frame.getAttribute("allow") || "");
+              const isVideoHost = /(youtube|youtube-nocookie|vimeo|dailymotion|player|embed)/i.test(frame.src);
+              allowed = hasAllow || isVideoHost;
+            }
           }
-          break;
+        } catch (e) {
+          allowed = false;
         }
+        if (!allowed) break;
+        applyPipIsolationToElement(frame);
+        if (!isTopFrame) {
+          try {
+            window.parent.postMessage({ __dextopPipFrame: true }, "*");
+          } catch (e) {}
+        }
+        break;
       }
     });
 

@@ -93,12 +93,9 @@ pub fn resolve_effective_dark_mode(
     site_override: SiteDarkOverride,
     detected_theme: DetectedSiteTheme,
 ) -> EffectiveDarkState {
-    if site_override == SiteDarkOverride::Off {
-        return EffectiveDarkState::UserOff;
-    }
     let wants_dark = match site_override {
+        SiteDarkOverride::Off => return EffectiveDarkState::UserOff,
         SiteDarkOverride::On => true,
-        SiteDarkOverride::Off => false,
         SiteDarkOverride::Auto => match global_policy {
             GlobalDarkModePolicy::AlwaysOn => true,
             GlobalDarkModePolicy::Off => false,
@@ -127,12 +124,12 @@ pub fn should_rewrite_stylesheet(
     site_override: SiteDarkOverride,
     cached_native_dark: bool,
 ) -> bool {
-    if cached_native_dark || site_override == SiteDarkOverride::Off {
+    if cached_native_dark {
         return false;
     }
     match site_override {
-        SiteDarkOverride::On => true,
         SiteDarkOverride::Off => false,
+        SiteDarkOverride::On => true,
         SiteDarkOverride::Auto => match global_policy {
             GlobalDarkModePolicy::AlwaysOn => true,
             GlobalDarkModePolicy::Off => false,

@@ -18,17 +18,42 @@
     if (window.__dextopBgPlayFixInstalled) return;
     window.__dextopBgPlayFixInstalled = true;
 
+    const docProto = Document.prototype;
+    const origHiddenDesc = Object.getOwnPropertyDescriptor(docProto, "hidden");
+    const origHiddenGet = origHiddenDesc && typeof origHiddenDesc.get === "function"
+      ? origHiddenDesc.get
+      : null;
+    const REAL_HIDDEN_SYM = Symbol.for("dextop.realHidden");
+    try {
+      Object.defineProperty(window, REAL_HIDDEN_SYM, {
+        configurable: true,
+        enumerable: false,
+        writable: false,
+        value: () => {
+          try {
+            return origHiddenGet ? Boolean(origHiddenGet.call(document)) : false;
+          } catch (e) {
+            return false;
+          }
+        }
+      });
+    } catch (e) {}
+
     const defineVisible = (target, prop, value) => {
       try {
+        const getter = Object.getOwnPropertyDescriptor({
+          get [prop]() {
+            return value;
+          }
+        }, prop).get;
         Object.defineProperty(target, prop, {
           configurable: true,
           enumerable: true,
-          get: () => value
+          get: getter
         });
       } catch (e) {}
     };
 
-    const docProto = Document.prototype;
     defineVisible(docProto, "hidden", false);
     defineVisible(docProto, "visibilityState", "visible");
     defineVisible(docProto, "webkitHidden", false);
@@ -36,10 +61,53 @@
     defineVisible(docProto, "mozHidden", false);
 
     let pipActive = false;
+    let pipDebugEnabled = false;
     let userPausedInPip = false;
     let allowPauseUntil = 0;
+    let lastUserGestureAt = 0;
+
+    const recordUserGesture = (ev) => {
+      if (!ev || !ev.isTrusted) return;
+      if (ev.type === "keydown") {
+        const k = String(ev.key || "").toLowerCase();
+        if (k !== " " && k !== "k" && k !== "mediaplaypause") return;
+      }
+      lastUserGestureAt = Date.now();
+    };
+    for (const evt of ["pointerdown", "click", "keydown"]) {
+      window.addEventListener(evt, recordUserGesture, true);
+    }
+
+    function isMediaPagePath() {
+      const p = (window.location.pathname || "").toLowerCase();
+      return (
+        p === "/watch" ||
+        p === "/live" ||
+        p.indexOf("/live/") === 0 ||
+        p.indexOf("/shorts/") === 0 ||
+        p.indexOf("/embed/") === 0 ||
+        p.indexOf("/video/") === 0
+      );
+    }
+
+    function hasActiveMediaElement() {
+      try {
+        const media = document.querySelectorAll("video, audio");
+        for (let i = 0; i < media.length; i++) {
+          const el = media[i];
+          if (el && (!el.paused || el.readyState >= 2)) return true;
+        }
+      } catch (e) {}
+      return false;
+    }
 
     const stopVisibility = (ev) => {
+      // Notify cooperative same-world scripts (e.g. yt_scriptlets SponsorBlock polling)
+      // even when suppressing visibilitychange for media pages.
+      try {
+        window.dispatchEvent(new CustomEvent("dextop-visibility-change"));
+      } catch (e) {}
+      if (!pipActive && !isMediaPagePath() && !hasActiveMediaElement()) return;
       try {
         ev.stopImmediatePropagation();
       } catch (e) {}
@@ -52,6 +120,8 @@
 
     const stopPipLifecycleBlur = (ev) => {
       if (!pipActive) return;
+      // Never block real page unloads / tab closes — only bfcache/focus blurs.
+      if (ev && ev.type === "pagehide" && !ev.persisted) return;
       try {
         ev.stopImmediatePropagation();
       } catch (e) {}
@@ -63,36 +133,43 @@
 
     const origPause = HTMLMediaElement.prototype.pause;
     let blockedLogCount = 0;
-    HTMLMediaElement.prototype.pause = function () {
-      if (
-        pipActive &&
-        !userPausedInPip &&
-        Date.now() > allowPauseUntil &&
-        this.tagName === "VIDEO" &&
-        !this.paused &&
-        !this.ended &&
-        (Number(this.videoWidth) || 0) > 0 &&
-        this.readyState >= 2
-      ) {
-        if (blockedLogCount < 10) {
-          blockedLogCount++;
-          try {
-            const stack = String((new Error("pip-auto-pause")).stack || "").slice(0, 400);
-            window.dispatchEvent(
-              new CustomEvent("dextop-pip-debug", {
-                detail: JSON.stringify({
-                  reason: "blocked-pause",
-                  vis: document.visibilityState,
-                  stack
-                })
-              })
-            );
-          } catch (e) {}
+    HTMLMediaElement.prototype.pause = ({
+      pause() {
+        const recentUserAction = Date.now() - lastUserGestureAt < 500;
+        if (pipActive && recentUserAction) {
+          userPausedInPip = true;
+          return origPause.apply(this, arguments);
         }
-        return undefined;
+        if (
+          pipActive &&
+          !userPausedInPip &&
+          Date.now() > allowPauseUntil &&
+          this.tagName === "VIDEO" &&
+          !this.paused &&
+          !this.ended &&
+          (Number(this.videoWidth) || 0) > 0 &&
+          this.readyState >= 2
+        ) {
+          if (pipDebugEnabled && blockedLogCount < 10) {
+            blockedLogCount++;
+            try {
+              const stack = String((new Error("pip-auto-pause")).stack || "").slice(0, 400);
+              window.dispatchEvent(
+                new CustomEvent("dextop-pip-debug", {
+                  detail: JSON.stringify({
+                    reason: "blocked-pause",
+                    vis: document.visibilityState,
+                    stack
+                  })
+                })
+              );
+            } catch (e) {}
+          }
+          return undefined;
+        }
+        return origPause.apply(this, arguments);
       }
-      return origPause.apply(this, arguments);
-    };
+    }).pause;
 
     function pickActiveVideo() {
       const videos = Array.from(document.querySelectorAll("video"));
@@ -121,6 +198,9 @@
         const detail = typeof raw === "string" ? JSON.parse(raw) : raw;
         if (!detail || typeof detail !== "object") return;
         const nextActive = Boolean(detail.active);
+        if (typeof detail.debug === "boolean") {
+          pipDebugEnabled = detail.debug;
+        }
         if (nextActive && !pipActive) {
           userPausedInPip = false;
           allowPauseUntil = 0;

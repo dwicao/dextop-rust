@@ -83,12 +83,14 @@
       // Stealth function masking: preserve native-looking Function.prototype.toString()
       const nativeStringMap = new WeakMap();
       const origFnToString = Function.prototype.toString;
-      const wrappedToString = function toString() {
-        if (nativeStringMap.has(this)) {
-          return nativeStringMap.get(this);
+      const wrappedToString = ({
+        toString() {
+          if (nativeStringMap.has(this)) {
+            return nativeStringMap.get(this);
+          }
+          return origFnToString.call(this);
         }
-        return origFnToString.call(this);
-      };
+      }).toString;
       nativeStringMap.set(wrappedToString, "function toString() { [native code] }");
       try {
         Object.defineProperty(Function.prototype, "toString", {
@@ -99,12 +101,33 @@
         });
       } catch (e) {}
 
-      function wrapMethod(proto, methodName, factory) {
+      function asNativeMethod(name, impl, length) {
+        const fn = ({
+          [name]() {
+            return impl.apply(this, arguments);
+          }
+        })[name];
+        if (typeof length === "number" && Number.isFinite(length) && length >= 0) {
+          try {
+            Object.defineProperty(fn, "length", {
+              value: length,
+              writable: false,
+              enumerable: false,
+              configurable: true
+            });
+          } catch (e) {}
+        }
+        return fn;
+      }
+
+      function wrapMethod(proto, methodName, factory, expectedLength) {
         if (!proto || typeof proto[methodName] !== "function") return;
         const orig = proto[methodName];
         const desc = Object.getOwnPropertyDescriptor(proto, methodName);
         if (desc && desc.configurable === false) return;
-        const wrapped = factory(orig);
+        const rawWrapped = factory(orig);
+        const len = typeof expectedLength === "number" ? expectedLength : orig.length;
+        const wrapped = asNativeMethod(methodName, rawWrapped, len);
         nativeStringMap.set(wrapped, "function " + methodName + "() { [native code] }");
         try {
           Object.defineProperty(proto, methodName, {
@@ -116,11 +139,20 @@
         } catch (e) {}
       }
 
-      function defineGetter(obj, prop, getter, fnName) {
+      function defineGetter(obj, prop, getterImpl, fnName, brandCtor) {
         if (!obj) return;
         const desc = Object.getOwnPropertyDescriptor(obj, prop);
         if (desc && desc.configurable === false) return;
-        nativeStringMap.set(getter, "function get " + (fnName || prop) + "() { [native code] }");
+        const gName = fnName || prop;
+        const getter = Object.getOwnPropertyDescriptor({
+          get [gName]() {
+            if (brandCtor && !(this instanceof brandCtor)) {
+              throw new TypeError("Illegal invocation");
+            }
+            return getterImpl.call(this);
+          }
+        }, gName).get;
+        nativeStringMap.set(getter, "function get " + gName + "() { [native code] }");
         try {
           Object.defineProperty(obj, prop, {
             configurable: true,
@@ -203,7 +235,25 @@
               } catch (e) {}
               return img;
             };
-          });
+          }, 4);
+        }
+
+        const origOffscreenGetImgRaw =
+          typeof OffscreenCanvasRenderingContext2D !== "undefined"
+            ? OffscreenCanvasRenderingContext2D.prototype.getImageData
+            : null;
+        if (typeof OffscreenCanvasRenderingContext2D !== "undefined" && origOffscreenGetImgRaw) {
+          wrapMethod(OffscreenCanvasRenderingContext2D.prototype, "getImageData", () => {
+            return function getImageData(sx, sy, sw, sh, settings) {
+              const img = origOffscreenGetImgRaw.apply(this, arguments);
+              try {
+                if (!noiseDisabledForPbm && img && img.data) {
+                  perturbRgbaBuffer(img.data, img.width | 0, img.height | 0);
+                }
+              } catch (e) {}
+              return img;
+            };
+          }, 4);
         }
 
         if (typeof HTMLCanvasElement !== "undefined") {
@@ -259,52 +309,81 @@
         }
 
         if (typeof OffscreenCanvas !== "undefined") {
+          const offscreenCtxModes = new WeakMap();
+          const origOffscreenGetCtx = OffscreenCanvas.prototype.getContext;
+          wrapMethod(OffscreenCanvas.prototype, "getContext", (orig) => {
+            return function getContext(contextType) {
+              const ctx = orig.apply(this, arguments);
+              if (ctx && typeof contextType === "string") {
+                offscreenCtxModes.set(this, contextType.toLowerCase());
+              }
+              return ctx;
+            };
+          }, 1);
+
           wrapMethod(OffscreenCanvas.prototype, "convertToBlob", (orig) => {
             return function convertToBlob() {
-              try {
+              if (!noiseDisabledForPbm && offscreenCtxModes.get(this) === "2d" && origOffscreenGetImgRaw && origOffscreenGetCtx) {
                 const w = this.width | 0;
                 const h = this.height | 0;
-                const ctx = this.getContext && this.getContext("2d");
-                if (ctx && w > 0 && h > 0 && typeof OffscreenCanvas === "function") {
-                  const tmp = new OffscreenCanvas(w, h);
-                  const tctx = tmp.getContext("2d");
-                  if (tctx) {
-                    tctx.drawImage(this, 0, 0);
-                    const img = tctx.getImageData(0, 0, w, h);
-                    if (perturbRgbaBuffer(img.data, w, h)) {
-                      tctx.putImageData(img, 0, 0);
-                      const p = orig.apply(tmp, arguments);
-                      if (p && typeof p.finally === "function") {
-                        return p.finally(() => {
-                          tmp.width = 0;
-                          tmp.height = 0;
-                        });
+                if (w > 0 && h > 0 && typeof OffscreenCanvas === "function") {
+                  let tmp = null;
+                  let deferRelease = false;
+                  try {
+                    tmp = new OffscreenCanvas(w, h);
+                    const tctx = origOffscreenGetCtx.call(tmp, "2d");
+                    if (tctx) {
+                      tctx.drawImage(this, 0, 0);
+                      const img = origOffscreenGetImgRaw.call(tctx, 0, 0, w, h);
+                      if (img && img.data && perturbRgbaBuffer(img.data, w, h)) {
+                        tctx.putImageData(img, 0, 0);
+                        const p = orig.apply(tmp, arguments);
+                        if (p && typeof p.finally === "function") {
+                          deferRelease = true;
+                          return p.finally(() => {
+                            if (tmp) {
+                              tmp.width = 0;
+                              tmp.height = 0;
+                            }
+                          });
+                        }
+                        return p;
                       }
-                      tmp.width = 0;
-                      tmp.height = 0;
-                      return p;
+                    }
+                  } catch (e) {
+                  } finally {
+                    if (tmp && !deferRelease) {
+                      try {
+                        tmp.width = 0;
+                        tmp.height = 0;
+                      } catch (e) {}
                     }
                   }
-                  tmp.width = 0;
-                  tmp.height = 0;
                 }
-              } catch (e) {}
+              }
               return orig.apply(this, arguments);
             };
-          });
+          }, 0);
         }
 
         // --- 03. WebGL Readback Deterministic Perturbation ---
+        function isFloat32ArrayCrossRealm(buf) {
+          return (
+            buf instanceof Float32Array ||
+            (ArrayBuffer.isView(buf) && Object.prototype.toString.call(buf) === "[object Float32Array]")
+          );
+        }
+
         function wrapWebglReadPixels(proto, label) {
           if (!proto) return;
           wrapMethod(proto, "readPixels", (orig) => {
             return function readPixels(x, y, width, height, format, type, pixels) {
               const res = orig.apply(this, arguments);
               try {
-                if (pixels && pixels.length >= 16) {
+                if (!noiseDisabledForPbm && pixels && pixels.length >= 16) {
                   const rand = prngFor("webgl:" + label + ":" + width + "x" + height + ":" + format);
                   const count = Math.min(12, Math.floor(pixels.length / 4));
-                  const isFloat = pixels instanceof Float32Array;
+                  const isFloat = isFloat32ArrayCrossRealm(pixels);
                   for (let i = 0; i < count; i++) {
                     const base = Math.floor(rand() * Math.floor(pixels.length / 4)) * 4;
                     const ch = Math.floor(rand() * 3);
@@ -320,7 +399,7 @@
               } catch (e) {}
               return res;
             };
-          });
+          }, 7);
         }
         if (typeof WebGLRenderingContext !== "undefined") {
           wrapWebglReadPixels(WebGLRenderingContext.prototype, "gl1");
@@ -330,15 +409,25 @@
         }
 
         // --- 05. Audio Signature Deterministic Noise ---
-        const perturbedAudioBuffers = new WeakSet();
+        const perturbedAudioChannels = new WeakMap();
+        function getAudioChannelSet(buf) {
+          let s = perturbedAudioChannels.get(buf);
+          if (!s) {
+            s = new Set();
+            perturbedAudioChannels.set(buf, s);
+          }
+          return s;
+        }
         if (typeof AudioBuffer !== "undefined") {
           wrapMethod(AudioBuffer.prototype, "getChannelData", (orig) => {
             return function getChannelData(channel) {
               const arr = orig.apply(this, arguments);
               try {
-                if (!noiseDisabledForPbm && arr && arr.length > 0 && !perturbedAudioBuffers.has(this)) {
-                  perturbedAudioBuffers.add(this);
-                  const rand = prngFor("audio:" + channel + ":" + arr.length + ":" + (this.sampleRate || 48000));
+                const ch = Number(channel) | 0;
+                const chSet = getAudioChannelSet(this);
+                if (!noiseDisabledForPbm && arr && arr.length > 0 && !chSet.has(ch)) {
+                  chSet.add(ch);
+                  const rand = prngFor("audio:" + ch + ":" + arr.length + ":" + (this.sampleRate || 48000));
                   const step = Math.max(1, Math.floor(arr.length / 64));
                   for (let i = 0; i < arr.length; i += step) {
                     const d = (rand() - 0.5) * 2e-7;
@@ -350,27 +439,39 @@
               } catch (e) {}
               return arr;
             };
-          });
+          }, 1);
 
           wrapMethod(AudioBuffer.prototype, "copyFromChannel", (orig) => {
             return function copyFromChannel(dest, channelNumber, bufferOffset) {
               orig.apply(this, arguments);
               try {
-                if (!noiseDisabledForPbm && dest && dest.length > 0 && !perturbedAudioBuffers.has(this)) {
-                  const rand = prngFor("audio:" + channelNumber + ":" + this.length + ":" + (this.sampleRate || 48000));
-                  const step = Math.max(1, Math.floor(this.length / 64));
-                  const start = bufferOffset >>> 0;
-                  for (let i = 0; i < this.length; i += step) {
-                    const d = (rand() - 0.5) * 2e-7;
-                    const destIdx = i - start;
-                    if (destIdx >= 0 && destIdx < dest.length && dest[destIdx] !== 0) {
-                      dest[destIdx] += d;
+                const ch = Number(channelNumber) | 0;
+                const chSet = getAudioChannelSet(this);
+                const start = bufferOffset === undefined ? 0 : Math.floor(Number(bufferOffset));
+                if (
+                  !noiseDisabledForPbm &&
+                  dest &&
+                  dest.length > 0 &&
+                  !chSet.has(ch) &&
+                  Number.isFinite(start) &&
+                  start >= 0
+                ) {
+                  const len = Number(this.length) || 0;
+                  if (len > 0) {
+                    const rand = prngFor("audio:" + ch + ":" + len + ":" + (this.sampleRate || 48000));
+                    const step = Math.max(1, Math.floor(len / 64));
+                    for (let i = 0; i < len; i += step) {
+                      const d = (rand() - 0.5) * 2e-7;
+                      const destIdx = i - start;
+                      if (destIdx >= 0 && destIdx < dest.length && dest[destIdx] !== 0) {
+                        dest[destIdx] += d;
+                      }
                     }
                   }
                 }
               } catch (e) {}
             };
-          });
+          }, 2);
         }
 
         if (typeof AnalyserNode !== "undefined") {
@@ -378,7 +479,7 @@
             return function getFloatFrequencyData(array) {
               const res = orig.apply(this, arguments);
               try {
-                if (array && array.length > 0) {
+                if (!noiseDisabledForPbm && array && array.length > 0) {
                   const rand = prngFor("analyser:" + array.length + ":" + this.fftSize);
                   const step = Math.max(1, Math.floor(array.length / 32));
                   for (let i = 0; i < array.length; i += step) {
@@ -390,7 +491,7 @@
               } catch (e) {}
               return res;
             };
-          });
+          }, 1);
         }
 
         // --- 10. Text Metrics Deterministic Sub-Pixel Perturbation ---
@@ -399,7 +500,7 @@
             return function measureText(text) {
               const metrics = orig.apply(this, arguments);
               try {
-                if (!metrics || typeof metrics !== "object") return metrics;
+                if (noiseDisabledForPbm || !metrics || typeof metrics !== "object") return metrics;
                 const key = (this.font || "") + "|" + String(text || "").slice(0, 64);
                 const rand = prngFor("text:" + key);
                 const eps = (rand() - 0.5) * 0.0004;
@@ -419,7 +520,7 @@
                 return metrics;
               }
             };
-          });
+          }, 1);
         }
 
         // --- 11. Client Rects Deterministic Coherent Sub-Pixel Geometry ---
@@ -439,18 +540,19 @@
             return function getBoundingClientRect() {
               const rect = orig.apply(this, arguments);
               try {
+                if (noiseDisabledForPbm) return rect;
                 const tag = tagPrefix + (this && this.tagName ? this.tagName : "");
                 return jitterDomRect(rect, tag);
               } catch (e) {
                 return rect;
               }
             };
-          });
+          }, 0);
           wrapMethod(proto, "getClientRects", (orig) => {
             return function getClientRects() {
               const list = orig.apply(this, arguments);
               try {
-                if (!list || list.length === 0) return list;
+                if (noiseDisabledForPbm || !list || list.length === 0) return list;
                 const tag = tagPrefix + (this && this.tagName ? this.tagName : "");
                 const mapped = [];
                 for (let i = 0; i < list.length; i++) {
@@ -473,7 +575,7 @@
                 return list;
               }
             };
-          });
+          }, 0);
         }
         if (typeof Element !== "undefined") wrapRectMethods(Element.prototype, "el:");
         if (typeof Range !== "undefined") wrapRectMethods(Range.prototype, "rg:");
@@ -483,14 +585,15 @@
       if (!cfg.stealth) {
         const rawNavProto = Object.getPrototypeOf(navigator);
         const navProto = rawNavProto && rawNavProto !== Object.prototype ? rawNavProto : navigator;
-        defineGetter(navProto, "maxTouchPoints", () => cfg.maxTouchPoints, "maxTouchPoints");
-        defineGetter(navProto, "hardwareConcurrency", () => cfg.hwConcurrency, "hardwareConcurrency");
+        const navBrand = typeof Navigator === "function" ? Navigator : null;
+        defineGetter(navProto, "maxTouchPoints", () => cfg.maxTouchPoints, "maxTouchPoints", navBrand);
+        defineGetter(navProto, "hardwareConcurrency", () => cfg.hwConcurrency, "hardwareConcurrency", navBrand);
 
         if (cfg.preventLangFp && cfg.effectiveLocale) {
           const lang = cfg.effectiveLocale;
           const frozenLangs = Object.freeze([lang]);
-          defineGetter(navProto, "language", () => lang, "language");
-          defineGetter(navProto, "languages", () => frozenLangs, "languages");
+          defineGetter(navProto, "language", () => lang, "language", navBrand);
+          defineGetter(navProto, "languages", () => frozenLangs, "languages", navBrand);
         }
 
         const rawW = Number(window.screen && window.screen.width) || 0;
@@ -500,10 +603,11 @@
         if (targetW > 0 && targetH > 0) {
           const rawScreenProto = Object.getPrototypeOf(window.screen);
           const screenProto = rawScreenProto && rawScreenProto !== Object.prototype ? rawScreenProto : window.screen;
-          defineGetter(screenProto, "width", () => targetW, "width");
-          defineGetter(screenProto, "availWidth", () => targetW, "availWidth");
-          defineGetter(screenProto, "height", () => targetH, "height");
-          defineGetter(screenProto, "availHeight", () => targetH - 40, "availHeight");
+          const screenBrand = typeof Screen === "function" ? Screen : null;
+          defineGetter(screenProto, "width", () => targetW, "width", screenBrand);
+          defineGetter(screenProto, "availWidth", () => targetW, "availWidth", screenBrand);
+          defineGetter(screenProto, "height", () => targetH, "height", screenBrand);
+          defineGetter(screenProto, "availHeight", () => Math.max(0, targetH - 40), "availHeight", screenBrand);
         }
 
         if (typeof window.matchMedia === "function") {

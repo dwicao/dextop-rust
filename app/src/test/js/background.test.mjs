@@ -13,26 +13,41 @@ const require = createRequire(import.meta.url);
 const darkEngine = require(path.join(extDir, "dark_engine.js"));
 const noiseBuilder = require(path.join(extDir, "noise_builder.js"));
 
-function loadBackgroundHarness() {
+function loadBackgroundHarness({ fetchImpl, tabsQueryImpl } = {}) {
   const registeredPrepaint = [];
+  const sentNativeMessages = [];
   let nativeReplyImpl = () => Promise.resolve("{}");
   let activeTimers = 0;
 
-  const fakeEvent = () => ({ addListener() {}, removeListener() {}, hasListener: () => false });
+  const fakeEvent = () => {
+    const listeners = [];
+    return {
+      listeners,
+      addListener(fn) { listeners.push(fn); },
+      removeListener(fn) {
+        const idx = listeners.indexOf(fn);
+        if (idx >= 0) listeners.splice(idx, 1);
+      },
+      hasListener: (fn) => listeners.includes(fn)
+    };
+  };
+  const nativeOnMessage = fakeEvent();
+  const runtimeOnMessage = fakeEvent();
+  const onBeforeRequest = fakeEvent();
   const browser = {
     runtime: {
-      onMessage: fakeEvent(),
+      onMessage: runtimeOnMessage,
       onInstalled: fakeEvent(),
       onStartup: fakeEvent(),
       connectNative: () => ({
-        onMessage: fakeEvent(),
+        onMessage: nativeOnMessage,
         onDisconnect: fakeEvent(),
-        postMessage() {}
+        postMessage(m) { sentNativeMessages.push(m); }
       }),
       sendNativeMessage: (app, payload) => nativeReplyImpl(app, payload)
     },
     webRequest: {
-      onBeforeRequest: fakeEvent(),
+      onBeforeRequest,
       onBeforeSendHeaders: fakeEvent(),
       onCompleted: fakeEvent(),
       onErrorOccurred: fakeEvent(),
@@ -47,9 +62,9 @@ function loadBackgroundHarness() {
       }
     },
     tabs: {
-      query: async () => [],
+      query: tabsQueryImpl || (async () => []),
       sendMessage: async () => {},
-      executeScript: async () => {},
+      executeScript: async (_tabId, opts) => [`{"ran":true,"code":${JSON.stringify(opts.code)}}`],
       onCreated: fakeEvent(),
       onUpdated: fakeEvent(),
       onRemoved: fakeEvent()
@@ -62,15 +77,18 @@ function loadBackgroundHarness() {
     browser,
     console: { log() {}, warn() {}, error() {} },
     URL,
+    URLSearchParams,
+    AbortController,
     TextEncoder,
     TextDecoder,
     Uint8Array,
     Map,
     Set,
+    WeakSet,
     Promise,
     DextopDarkEngine: darkEngine,
     DextopPrivacyBuilder: noiseBuilder,
-    fetch: async () => ({ ok: false, text: async () => "" }),
+    fetch: fetchImpl || (async () => ({ ok: false, headers: { get: () => "" }, text: async () => "" })),
     setTimeout: (fn, ms) => {
       activeTimers++;
       const id = setTimeout(() => {
@@ -89,6 +107,10 @@ function loadBackgroundHarness() {
   return {
     ctx,
     registeredPrepaint,
+    sentNativeMessages,
+    nativeOnMessage,
+    runtimeOnMessage,
+    onBeforeRequest,
     setNativeReplyImpl: (fn) => { nativeReplyImpl = fn; },
     getActiveTimers: () => activeTimers
   };
@@ -250,4 +272,191 @@ test("syncDarkModePrepaintScript does not exclude wildcard parent when child sub
   assert.ok(last, "expected prepaint registration");
   assert.ok(last.opts.excludeMatches.includes("*://example.com/*"));
   assert.ok(!last.opts.excludeMatches.includes("*://*.example.com/*"), "must not shadow sub.example.com ON override");
+});
+
+test("syncDynamicPrivacyScript handles non-empty allowlistedHosts and config updates allowlistedHosts before syncing", async () => {
+  const h = loadBackgroundHarness();
+  for (const fn of h.nativeOnMessage.listeners) {
+    fn({
+      type: "config",
+      enabled: true,
+      stealthMode: false,
+      deterministicNoiseEnabled: true,
+      fingerprintingMode: "STANDARD",
+      allowlistedHosts: ["Example.COM.", "localhost", "bad*host/path"]
+    });
+  }
+  await vm.runInContext("dynamicPrivacySyncQueue", h.ctx);
+  const shieldReg = h.registeredPrepaint.find((r) => Array.isArray(r.opts.js));
+  assert.ok(shieldReg, "expected dynamic privacy script registration without ReferenceError");
+  assert.ok(shieldReg.opts.excludeMatches.includes("*://example.com/*"));
+  assert.ok(shieldReg.opts.excludeMatches.includes("*://*.example.com/*"));
+  assert.ok(shieldReg.opts.excludeMatches.includes("*://localhost/*"));
+  assert.ok(!shieldReg.opts.excludeMatches.some((p) => p.includes("bad*host")));
+});
+
+test("runMcpExec honors tabId, preferActive, targetIncognito, and rejects empty targetUrl with no active tab", async () => {
+  const tabs = [
+    { id: 1, url: "https://dup.test/", active: false, incognito: false },
+    { id: 2, url: "https://dup.test/", active: true, incognito: false },
+    { id: 3, url: "https://dup.test/", active: true, incognito: true }
+  ];
+  const h = loadBackgroundHarness({ tabsQueryImpl: async () => tabs });
+
+  const byId = await h.ctx.runMcpExec("", "1+1", true, { tabId: 3 });
+  assert.equal(byId.ok, true);
+  assert.equal(byId.tabUrl, "https://dup.test/");
+
+  const byIdBlocked = await h.ctx.runMcpExec("", "1+1", false, { tabId: 3 });
+  assert.equal(byIdBlocked.ok, false);
+
+  const byTargetIncog = await h.ctx.runMcpExec("https://dup.test/", "1+1", true, { targetIncognito: true });
+  assert.equal(byTargetIncog.ok, true);
+
+  const preferInactive = await h.ctx.runMcpExec("https://dup.test/", "1+1", false, { preferActive: false });
+  assert.equal(preferInactive.ok, true);
+
+  const noActive = loadBackgroundHarness({
+    tabsQueryImpl: async () => [{ id: 10, url: "https://bg.test/", active: false, incognito: false }]
+  });
+  const emptyRes = await noActive.ctx.runMcpExec("", "1+1", false, {});
+  assert.equal(emptyRes.ok, false, "must NOT fall back to candidateTabs[0] when no tab is active");
+});
+
+test("transformExternalCssUrls enforces private/allowlist, Content-Type, and streaming byte cap", async () => {
+  let cancelled = false;
+  const h = loadBackgroundHarness({
+    fetchImpl: async (url) => {
+      if (url.includes("html")) {
+        return {
+          ok: true,
+          headers: { get: (k) => (k === "content-type" ? "text/html" : "") },
+          body: { cancel: async () => { cancelled = true; } }
+        };
+      }
+      if (url.includes("huge")) {
+        let pulls = 0;
+        return {
+          ok: true,
+          headers: { get: (k) => (k === "content-type" ? "text/css" : "") },
+          body: {
+            getReader: () => ({
+              read: async () => {
+                pulls++;
+                return pulls === 1
+                  ? { done: false, value: new Uint8Array(2 * 1024 * 1024 + 10) }
+                  : { done: true };
+              },
+              cancel: async () => { cancelled = true; }
+            })
+          }
+        };
+      }
+      return {
+        ok: true,
+        headers: { get: (k) => (k === "content-type" ? "text/css; charset=utf-8" : "") },
+        body: {
+          getReader: () => {
+            let sent = false;
+            return {
+              read: async () => {
+                if (sent) return { done: true };
+                sent = true;
+                return { done: false, value: new TextEncoder().encode(".card{background:#fff;color:#111;}") };
+              },
+              cancel: async () => {}
+            };
+          }
+        }
+      };
+    }
+  });
+
+  assert.equal(await h.ctx.transformExternalCssUrls(["https://cdn.test/a.css"], { isPrivate: true }), "");
+  assert.equal(await h.ctx.transformExternalCssUrls(["https://cdn.test/a.css"], { allowlisted: true }), "");
+  assert.equal(await h.ctx.transformExternalCssUrls(["https://cdn.test/page.html"]), "");
+  assert.equal(cancelled, true);
+
+  cancelled = false;
+  assert.equal(await h.ctx.transformExternalCssUrls(["https://cdn.test/huge.css"]), "");
+  assert.equal(cancelled, true, "streaming cap must cancel oversized CSS body");
+
+  const valid = await h.ctx.transformExternalCssUrls(["https://cdn.test/ok.css"]);
+  assert.ok(valid.includes("html.dextop-dm .card"));
+});
+
+test("syncSharedGenericCssRegistration serializes concurrent calls without leaking handles", async () => {
+  const h = loadBackgroundHarness();
+  let callCount = 0;
+  h.setNativeReplyImpl(async () => {
+    callCount++;
+    await new Promise((r) => setTimeout(r, callCount === 1 ? 20 : 5));
+    return JSON.stringify({ css: `.ad-${callCount}{display:none}`, revision: vm.runInContext("filterRevision", h.ctx) });
+  });
+  vm.runInContext(`
+    state.enabled = true;
+    state.cosmeticEnabled = true;
+    filterRevision = "rev1";
+    syncSharedGenericCssRegistration();
+    filterRevision = "rev2";
+    syncSharedGenericCssRegistration();
+  `, h.ctx);
+  await vm.runInContext("sharedGenericCssSyncQueue", h.ctx);
+  assert.equal(h.registeredPrepaint.length, 1, "serialized queue deduplicates identical pending signature");
+  assert.equal(h.registeredPrepaint[0].unregistered, false);
+  vm.runInContext(`filterRevision = "rev3"; syncSharedGenericCssRegistration();`, h.ctx);
+  await vm.runInContext("sharedGenericCssSyncQueue", h.ctx);
+  assert.equal(h.registeredPrepaint.length, 2);
+  assert.equal(h.registeredPrepaint[0].unregistered, true, "superseded registration must be unregistered");
+  assert.equal(h.registeredPrepaint[1].unregistered, false);
+});
+
+test("pruneYoutubeAdsInObject preserves items with empty ad arrays and handles cycles", () => {
+  const { ctx } = loadBackgroundHarness();
+  const payload = {
+    contents: [
+      { keep: true, adSlots: [] },
+      { keep: true, adBreakParams: null },
+      { drop: true, adSlots: [{ id: 1 }] }
+    ]
+  };
+  payload.self = payload;
+  const removed = ctx.pruneYoutubeAdsInObject(payload, 0);
+  assert.equal(removed, 2, "deletes adBreakParams key and splices non-empty adSlots item");
+  assert.equal(payload.contents.length, 2, "must not splice items with empty/falsy ad keys");
+  assert.equal(payload.contents[0].keep, true);
+  assert.equal(payload.contents[1].keep, true);
+});
+
+test("Shorts redirect skips youtube-nocookie.com and preserves query params on youtube.com", () => {
+  const h = loadBackgroundHarness();
+  vm.runInContext(`state.enabled = true; state.blockYoutubeShorts = true;`, h.ctx);
+  const handler = h.onBeforeRequest.listeners[0];
+  const yt = handler({ url: "https://www.youtube.com/shorts/abcdefghijk?t=42&si=xyz", type: "main_frame", tabId: 1 });
+  assert.equal(yt.redirectUrl, "https://www.youtube.com/watch?v=abcdefghijk&t=42&si=xyz");
+  const nocookie = handler({ url: "https://www.youtube-nocookie.com/shorts/abcdefghijk", type: "main_frame", tabId: 2 });
+  assert.equal(nocookie.redirectUrl, undefined, "must not rewrite youtube-nocookie.com/shorts/ to /watch?v=");
+});
+
+test("attachYoutubeJsonFilter calls disconnect when exceeding MAX_YT_JSON_FILTER_BYTES and videoDimensions checks active/top/non-private", () => {
+  const h = loadBackgroundHarness();
+  let disconnected = false;
+  const filterObj = {
+    ondata: null, onstop: null, onerror: null,
+    write() {}, close() {}, disconnect() { disconnected = true; }
+  };
+  vm.runInContext(`browser.webRequest.filterResponseData = () => __ytFilter;`, Object.assign(h.ctx, { __ytFilter: filterObj }));
+  h.ctx.attachYoutubeJsonFilter({ requestId: "9", tabId: 1, url: "https://www.youtube.com/youtubei/v1/player" });
+  filterObj.ondata({ data: new Uint8Array(4 * 1024 * 1024 + 100).buffer });
+  assert.equal(disconnected, true);
+
+  const msgHandler = h.runtimeOnMessage.listeners[0];
+  msgHandler({ type: "videoDimensions", width: 100, height: 100 }, { tab: { active: false, incognito: false }, frameId: 0 });
+  msgHandler({ type: "videoDimensions", width: 100, height: 100 }, { tab: { active: true, incognito: true }, frameId: 0 });
+  msgHandler({ type: "videoDimensions", width: 100, height: 100 }, { tab: { active: true, incognito: false }, frameId: 2 });
+  assert.equal(h.sentNativeMessages.filter((m) => m.type === "videoDimensions").length, 0);
+  msgHandler({ type: "videoDimensions", width: 1920, height: 1080 }, { tab: { active: true, incognito: false }, frameId: 0 });
+  assert.equal(h.sentNativeMessages.filter((m) => m.type === "videoDimensions").length, 1);
+
+  assert.equal(h.ctx.buildDesktopUaHeader("Mozilla/5.0 Firefox/160.0"), "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0");
 });
