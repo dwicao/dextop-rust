@@ -1125,22 +1125,8 @@ class MultiConnectionDownloader(
         )
     }
 
-    private fun headerIgnoreCase(headers: Map<String, String>, target: String): String? {
-        if (RustCore.available) {
-            val pairs = JSONArray().apply {
-                headers.entries.forEach { (k, v) -> put(JSONArray().apply { put(k); put(v) }) }
-            }
-            val args = JSONObject().apply {
-                put("headers", pairs)
-                put("target", target)
-            }
-            val result = RustCore.callOrNull("download.headerIgnoreCase", args)
-            if (result != null) {
-                return if (result.has("value") && !result.isNull("value")) result.optString("value") else null
-            }
-        }
-        return headers.entries.firstOrNull { it.key.equals(target, ignoreCase = true) }?.value
-    }
+    private fun headerIgnoreCase(headers: Map<String, String>, target: String): String? =
+        headers.entries.firstOrNull { it.key.equals(target, ignoreCase = true) }?.value
 
     private fun openConnectionWithRedirects(
         rawUrl: String,
@@ -1368,17 +1354,7 @@ class MultiConnectionDownloader(
     private fun generateUniqueId(): Long {
         while (true) {
             val prev = lastId.get()
-            val nowMs = System.currentTimeMillis()
-            val candidate = if (RustCore.available) {
-                val args = JSONObject().apply {
-                    put("prev", prev)
-                    put("now", nowMs)
-                }
-                val result = RustCore.callOrNull("download.nextUniqueId", args)
-                result?.optLong("result") ?: maxOf(prev + 1L, nowMs)
-            } else {
-                maxOf(prev + 1L, nowMs)
-            }
+            val candidate = maxOf(prev + 1L, System.currentTimeMillis())
             if (lastId.compareAndSet(prev, candidate)) return candidate
         }
     }

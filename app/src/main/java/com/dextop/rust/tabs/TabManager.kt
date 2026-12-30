@@ -969,21 +969,6 @@ class TabManager(
     }
 
     /**
-     * Resolves a tab's effective desktop/mobile mode through Rust, keeping
-     * Samsung DeX and phone manual overrides strictly separate.
-     */
-    private fun resolveTabDesktopMode(
-        isDesktopEnv: Boolean,
-        recordIsDesktop: Boolean? = null,
-        url: String? = null
-    ): Boolean {
-        val pref = repository.desktopModePreference
-        val scopedChoice = repository.desktopSiteChoiceFor(isDesktopEnv)
-        val siteOverride = repository.getSiteDesktopOverride(url)
-        return resolveEffectiveDesktopMode(pref, isDesktopEnv, scopedChoice, recordIsDesktop, siteOverride)
-    }
-
-    /**
      * Keeps BOTH AdblockManager's fingerprint prefs AND TabManager's global
      * Gecko identity prefs (`general.useragent.override`, `platform`, `oscpu`,
      * `appversion`) strictly synchronized with the active tab's mode.

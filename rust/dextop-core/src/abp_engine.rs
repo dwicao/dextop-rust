@@ -27,6 +27,30 @@ pub const TYPE_DOCUMENT: i64 = 1 << 9;
 pub const TYPE_OTHER: i64 = 1 << 10;
 pub const TYPE_POPUP: i64 = 1 << 11;
 
+pub const BUNDLED_EXTRA_GLOBAL_RULES: &str = "\
+||velvetloom.net^\n\
+||clickcandy2.com^\n\
+||spicybox-generations.b-cdn.net^\n\
+/^https?:\\/\\/[^\\/]+\\.googlevideo\\.com\\/videoplayback\\?[^#]*[&?](oad|adformat)=/$domain=youtube.com|youtube-nocookie.com\n\
+/^https?:\\/\\/[^\\/]+\\.googlevideo\\.com\\/videoplayback\\?[^#]*[&?]ctier=L(&|$)/$domain=youtube.com|youtube-nocookie.com\n\
+##.ad-event\n\
+##.banner-ad\n\
+##.banner-ad-container\n\
+##div:has(> a[rel~=\"sponsored\"])\n\
+##aside:has(> a[rel~=\"sponsored\"])\n\
+youtube.com,youtube-nocookie.com##ytd-enforcement-message-view-model\n\
+youtube.com,youtube-nocookie.com##.ytp-ad-overlay-container\n\
+youtube.com,youtube-nocookie.com##.ytp-ad-text-overlay\n\
+youtube.com,youtube-nocookie.com##.ytp-ad-module";
+
+pub const BUNDLED_EXTRA_ABPINDO_RULES: &str = "\
+||ads.desustream.com^\n\
+##.bloxkln\n\
+otakudesu.*##.box_item_ads\n\
+otakudesu.*##.box_item_ads_popup\n\
+otakudesu.*##.ads-460\n\
+otakudesu.*##.ads-720";
+
 const UNSUPPORTED_BLOCK_OPTIONS: &[&str] = &[
     "csp",
     "redirect",

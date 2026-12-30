@@ -242,51 +242,7 @@ object FaviconLoader {
             val bytes = RustCore.callBinaryOrNull("http.fetchBytes", args) ?: return null
             return decodeIconBytes(bytes)
         }
-
-        var conn: HttpURLConnection? = null
-        return try {
-            val proxyPair = localProxyProvider?.invoke()
-            val activeProxy = proxyPair?.first
-            val localPort = proxyPair?.second ?: 0
-            val urlObj = URL(rawUrl)
-            val rawConn = if (activeProxy?.isEnabled == true) {
-                if (localPort !in 1..65535) return null // Fail-closed: never leak real IP
-                val jProxyType = if (activeProxy.type.isSocks) Proxy.Type.SOCKS else Proxy.Type.HTTP
-                val jProxy = Proxy(jProxyType, InetSocketAddress("127.0.0.1", localPort))
-                urlObj.openConnection(jProxy)
-            } else {
-                urlObj.openConnection()
-            }
-            conn = (rawConn as HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                connectTimeout = TIMEOUT_MS
-                readTimeout = TIMEOUT_MS
-                setRequestProperty(
-                    "User-Agent",
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:${com.dextop.rust.BuildConfig.FIREFOX_VERSION}) Gecko/20100101 Firefox/${com.dextop.rust.BuildConfig.FIREFOX_VERSION}"
-                )
-            }
-            if (conn.responseCode !in 200..299) return null
-            val ct = conn.contentType.orEmpty()
-            if (ct.contains("svg", ignoreCase = true) || ct.contains("html", ignoreCase = true)) {
-                return null
-            }
-            val bytes = conn.inputStream.use { input ->
-                val raw = ByteArray(minOf(conn.contentLength.takeIf { it > 0 } ?: MAX_ICON_BYTES, MAX_ICON_BYTES))
-                var total = 0
-                while (total < raw.size) {
-                    val read = input.read(raw, total, raw.size - total)
-                    if (read <= 0) break
-                    total += read
-                }
-                raw.copyOf(total)
-            }
-            decodeIconBytes(bytes)
-        } catch (_: Throwable) {
-            null
-        } finally {
-            runCatching { conn?.disconnect() }
-        }
+        return null
     }
 
     fun decodeIconBytes(bytes: ByteArray): Bitmap? {

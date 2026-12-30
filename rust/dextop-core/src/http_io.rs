@@ -862,8 +862,20 @@ impl ProxySpec {
     }
 
     pub fn from_json(v: Option<&serde_json::Value>) -> Self {
-        let Some(obj) = v.and_then(|x| x.as_object()) else {
-            return Self::direct();
+        Self::from_json_checked(v).unwrap_or_else(|_| Self::direct())
+    }
+
+    /// Fail-closed proxy parser: returns `Err` when a proxy object is present
+    /// with a non-DIRECT type and invalid/missing host, port, or unknown type.
+    pub fn from_json_checked(v: Option<&serde_json::Value>) -> Result<Self, String> {
+        let Some(v) = v else {
+            return Ok(Self::direct());
+        };
+        if v.is_null() {
+            return Ok(Self::direct());
+        }
+        let Some(obj) = v.as_object() else {
+            return Err("Invalid proxy configuration".to_string());
         };
         let host = obj
             .get("host")
@@ -876,18 +888,23 @@ impl ProxySpec {
             .get("type")
             .and_then(|x| x.as_str())
             .unwrap_or("DIRECT")
+            .trim()
             .to_ascii_uppercase();
         let kind = match kind_str.as_str() {
+            "" | "DIRECT" | "NONE" => ProxyKind::Direct,
             "HTTP" => ProxyKind::Http,
             "HTTPS" => ProxyKind::Https,
             "SOCKS5" => ProxyKind::Socks5,
             "SOCKS4A" => ProxyKind::Socks4a,
-            _ => ProxyKind::Direct,
+            other => return Err(format!("Unsupported proxy type: {other}")),
         };
-        if matches!(kind, ProxyKind::Direct) || host.is_empty() || !(1..=65535).contains(&port) {
-            return Self::direct();
+        if matches!(kind, ProxyKind::Direct) {
+            return Ok(Self::direct());
         }
-        Self {
+        if host.is_empty() || !(1..=65535).contains(&port) {
+            return Err("Invalid proxy host or port".to_string());
+        }
+        Ok(Self {
             kind,
             host,
             port: port as u16,
@@ -901,7 +918,7 @@ impl ProxySpec {
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string(),
-        }
+        })
     }
 }
 
@@ -1406,5 +1423,31 @@ mod tests {
         assert_eq!(resp.status, 200);
         assert_eq!(resp.header("etag").as_deref(), Some("\"abc\""));
         assert_eq!(resp.body, b"hello");
+    }
+
+    #[test]
+    fn proxy_spec_from_json_checked_fails_closed() {
+        assert!(ProxySpec::from_json_checked(None).is_ok());
+        assert!(ProxySpec::from_json_checked(Some(&serde_json::json!({"type": "DIRECT"}))).is_ok());
+        assert!(ProxySpec::from_json_checked(Some(&serde_json::json!({
+            "type": "SOCKS5",
+            "host": "127.0.0.1",
+            "port": 1080
+        }))).is_ok());
+        assert!(ProxySpec::from_json_checked(Some(&serde_json::json!({
+            "type": "SOCKS5",
+            "host": "",
+            "port": 1080
+        }))).is_err());
+        assert!(ProxySpec::from_json_checked(Some(&serde_json::json!({
+            "type": "HTTP",
+            "host": "127.0.0.1",
+            "port": 0
+        }))).is_err());
+        assert!(ProxySpec::from_json_checked(Some(&serde_json::json!({
+            "type": "BOGUS",
+            "host": "127.0.0.1",
+            "port": 8080
+        }))).is_err());
     }
 }

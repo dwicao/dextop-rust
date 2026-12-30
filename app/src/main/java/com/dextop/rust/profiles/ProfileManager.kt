@@ -180,12 +180,63 @@ class ProfileManager(
         synchronized(lock) {
             val workingProxies = _savedProxies.value.toMutableList()
             val workingProfiles = _profiles.value.toMutableList()
-            for (proxy in parsed) {
-                if (proxy.isEnabled) {
+            val enabledProxies = parsed.filter { it.isEnabled }
+            if (enabledProxies.isNotEmpty() && RustCore.available) {
+                val existingArr = JSONArray().apply {
+                    workingProxies.forEach { item ->
+                        put(
+                            JSONObject()
+                                .put("type", item.proxy.type.name)
+                                .put("host", item.proxy.host)
+                                .put("port", item.proxy.port)
+                                .put("username", item.proxy.username)
+                                .put("label", item.label)
+                        )
+                    }
+                }
+                val incomingArr = JSONArray().apply {
+                    enabledProxies.forEach { p ->
+                        put(
+                            JSONObject()
+                                .put("type", p.type.name)
+                                .put("host", p.host)
+                                .put("port", p.port)
+                                .put("username", p.username)
+                                .put("label", "")
+                        )
+                    }
+                }
+                val decisions = RustCore.callOrNull(
+                    "repo.savedProxyUpsertBatch",
+                    JSONObject().put("existing", existingArr).put("incoming", incomingArr)
+                )?.optJSONArray("decisions")
+                if (decisions != null && decisions.length() == enabledProxies.size) {
+                    for (i in enabledProxies.indices) {
+                        val proxy = enabledProxies[i]
+                        val d = decisions.optJSONObject(i) ?: continue
+                        val idx = d.optInt("index", -1)
+                        val resolvedLabel = d.optString("label")
+                        if (idx in workingProxies.indices) {
+                            workingProxies[idx] = workingProxies[idx].copy(label = resolvedLabel, proxy = proxy)
+                        } else {
+                            workingProxies.add(0, SavedProxyItem(label = resolvedLabel, proxy = proxy))
+                        }
+                        savedCount++
+                    }
+                } else {
+                    for (proxy in enabledProxies) {
+                        upsertSavedProxyLocked(workingProxies, proxy, "")
+                        savedCount++
+                    }
+                }
+            } else {
+                for (proxy in enabledProxies) {
                     upsertSavedProxyLocked(workingProxies, proxy, "")
                     savedCount++
                 }
-                if (createProfiles) {
+            }
+            if (createProfiles) {
+                for (proxy in parsed) {
                     val idx = workingProfiles.size + 1
                     val prof = BrowserProfileGenerator.generateStealthProfile(
                         name = "Proxy #$idx (${proxy.host})",

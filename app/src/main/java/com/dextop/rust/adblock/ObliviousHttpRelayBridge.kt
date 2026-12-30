@@ -27,36 +27,7 @@ class ObliviousHttpRelayBridge(
         val body: ByteArray
     )
 
-    companion object {
-        private const val MAX_HEADER_LINE_BYTES = 16_384
-        private const val MAX_BODY_BYTES = 65_536
-        private const val SOCKET_TIMEOUT_MS = 30_000
-        private const val CONNECT_TIMEOUT_MS = 8_000
-        private const val READ_TIMEOUT_MS = 8_000
-
-        fun buildRelayUserAgent(firefoxVersion: String, androidVersion: String): String {
-            if (RustCore.available) {
-                return RustCore.callString(
-                    "relay.userAgent",
-                    JSONObject()
-                        .put("firefoxVersion", firefoxVersion)
-                        .put("androidVersion", androidVersion),
-                    "result"
-                )
-            }
-            val cleanAndroid = androidVersion.trim().ifEmpty { "16" }
-            val cleanFf = firefoxVersion.trim().ifEmpty { "161.0" }
-            return "Mozilla/5.0 (Android $cleanAndroid; Mobile; rv:$cleanFf) Gecko/$cleanFf Firefox/$cleanFf"
-        }
-    }
-
     private val lock = Any()
-
-    @Volatile
-    private var upstreamRelayUrl: String = ""
-
-
-
 
     @Volatile
     var boundPort: Int = 0
@@ -75,7 +46,6 @@ class ObliviousHttpRelayBridge(
             return ""
         }
         synchronized(lock) {
-            upstreamRelayUrl = cleanUpstream
             if (!RustCore.available) return ""
             val useUpcall = upstreamConnector != null
             if (useUpcall) {
@@ -96,7 +66,6 @@ class ObliviousHttpRelayBridge(
 
     fun stop() {
         synchronized(lock) {
-            upstreamRelayUrl = ""
             boundPort = 0
             if (RustCore.available) {
                 runCatching { RustCore.callOrNull("relay.stopListener", JSONObject()) }

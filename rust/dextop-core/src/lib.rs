@@ -461,6 +461,17 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             let dest = files::import_to_cache(&path, &cache_dir)?;
             Ok(json!({"path": dest}))
         }
+        "files.cleanupCache" => {
+            let dir = arg_str(args, "dir")?;
+            let max_age_ms = arg_i64_default(args, "maxAgeMs", files::STAGE_MAX_AGE_MS as i64).max(0) as u64;
+            let max_bytes = arg_i64_default(args, "maxBytes", files::MAX_STAGE_BYTES as i64).max(0) as u64;
+            Ok(json!({"removed": files::cleanup_cache(&dir, max_age_ms, max_bytes) as i64}))
+        }
+        "files.uniqueDestPath" => {
+            let dir = arg_str(args, "dir")?;
+            let name = arg_str(args, "name")?;
+            Ok(json!({"path": files::unique_dest_path(&dir, &name)}))
+        }
         "files.normalizeUploadMimes" => {
             let raw = arg_str_vec(args, "mimeTypes");
             let (mimes, fallback_any) = files::normalize_upload_mime_types(&raw);
@@ -811,6 +822,24 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 })).collect::<Vec<_>>()
             }))
         }
+        "sponsor.fetchSegments" => {
+            let video_id = arg_str(args, "videoId")?;
+            let categories = arg_str_vec(args, "categories");
+            let proxy = http_io::ProxySpec::from_json_checked(args.get("proxy"))?;
+            let segs = sponsorblock::fetch_segments_cached(&video_id, &categories, &proxy)?;
+            let out: Vec<Value> = segs
+                .into_iter()
+                .map(|s| {
+                    json!({
+                        "uuid": s.uuid,
+                        "category": s.category,
+                        "actionType": s.action_type,
+                        "segment": [s.start_seconds, s.end_seconds],
+                    })
+                })
+                .collect();
+            Ok(json!({"segments": out}))
+        }
         "sponsor.findSkipTarget" => {
             let segments = parse_sponsor_segments(&arg_obj(args, "segments")?);
             let skipped: HashSet<String> = args
@@ -915,6 +944,13 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 arg_opt_str(args, "dataString").as_deref(),
             ))
         })),
+        "dex.pipAspectRational" => {
+            let (w, h) = dex::pip_aspect_rational(
+                arg_i64_default(args, "w", 0),
+                arg_i64_default(args, "h", 0),
+            );
+            Ok(json!({"w": w, "h": h}))
+        }
         "dex.shortcutsHelpText" => Ok(json!({
             "text": dex::format_shortcuts_help()
         })),
@@ -1031,6 +1067,12 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         "update.parseExpectedSha256" => Ok(json!({
             "result": opt_str_value(update::parse_expected_sha256(&arg_str(args, "text")?))
         })),
+        "update.verifyFileSha256" => {
+            let path = arg_str(args, "path")?;
+            let expected = arg_str(args, "expectedText")?;
+            let (ok, actual) = update::verify_file_sha256(&path, &expected)?;
+            Ok(json!({"ok": ok, "sha256": actual}))
+        }
         "update.parseMavenLatestVersion" => Ok(json!({
             "result": opt_str_value(update::parse_maven_latest_version(&arg_str(args, "xml")?))
         })),
@@ -1765,6 +1807,40 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             let entries = parse_log_entries(args);
             Ok(json!({"result": logging::format_entries(&entries)}))
         }
+        "log.bufPush" => {
+            let ts = arg_i64(args, "ts")?;
+            let offset = arg_i64_default(args, "offset", 0);
+            let category = arg_str(args, "category")?;
+            let message = arg_str(args, "message")?;
+            let sanitize = args.get("sanitize").and_then(|v| v.as_bool()).unwrap_or(true);
+            logging::buf_push(ts, offset, &category, &message, sanitize);
+            Ok(json!({"result": true}))
+        }
+        "log.bufClear" => {
+            logging::buf_clear();
+            Ok(json!({"result": true}))
+        }
+        "log.bufTrim" => {
+            let target = arg_i64_default(args, "target", 0).max(0) as usize;
+            logging::buf_trim(target);
+            Ok(json!({"result": true}))
+        }
+        "log.bufSnapshot" => Ok(json!({"entries": logging::buf_snapshot_json()})),
+        "log.bufFormat" => Ok(json!({"result": logging::buf_format()})),
+        "log.bufBuildReport" => Ok(json!({
+            "result": logging::buf_build_report(
+                arg_i64(args, "nowMs")?,
+                arg_i64(args, "nowOffsetMs")?,
+                &arg_str(args, "applicationId")?,
+                &arg_str(args, "versionName")?,
+                arg_i64(args, "versionCode")?,
+                &arg_str(args, "geckviewVersion")?,
+                arg_bool(args, "captureEnabled"),
+                arg_opt_str(args, "activeUrl").as_deref(),
+                arg_bool(args, "isDesktopMode"),
+                &arg_str(args, "envSummary").unwrap_or_default(),
+            )
+        })),
         "log.buildWebDebugReport" => {
             let entries = parse_log_entries(args);
             Ok(json!({
@@ -2015,6 +2091,14 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         }
 
         // Workspace tools & agent/filter-repo helpers
+        "ws.executeTool" => {
+            let root = arg_str(args, "root")?;
+            let tool = arg_str(args, "tool")?;
+            let empty = json!({});
+            let tool_args = args.get("args").unwrap_or(&empty);
+            let (ok, output) = workspace::execute_tool(&root, &tool, tool_args);
+            Ok(json!({"ok": ok, "output": output}))
+        }
         "ws.capOutput" => Ok(json!({
             "result": workspace::cap_output(&arg_str(args, "raw")?)
         })),
@@ -2071,7 +2155,10 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 .clamp(1024, 16 * 1024 * 1024) as usize;
             let connect_ms = arg_i64_default(args, "connectTimeoutMs", 12_000).clamp(1_000, 60_000) as u64;
             let read_ms = arg_i64_default(args, "readTimeoutMs", 25_000).clamp(1_000, 120_000) as u64;
-            let proxy = http_io::ProxySpec::from_json(args.get("proxy"));
+            let proxy = match http_io::ProxySpec::from_json_checked(args.get("proxy")) {
+                Ok(p) => p,
+                Err(e) => return Ok(json!({"status": "failed", "error": e})),
+            };
             let mut req_headers = vec![
                 ("User-Agent".to_string(), "DextopBrowser/1.0".to_string()),
                 ("Accept".to_string(), "text/plain,*/*;q=0.8".to_string()),
@@ -2126,7 +2213,10 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             let read_ms = arg_i64_default(args, "readTimeoutMs", 12_000).clamp(1_000, 120_000) as u64;
             let max_redirects = arg_i64_default(args, "maxRedirects", 4).clamp(0, 8) as usize;
             let require_https = args.get("requireHttps").and_then(|v| v.as_bool()).unwrap_or(false);
-            let proxy = http_io::ProxySpec::from_json(args.get("proxy"));
+            let proxy = match http_io::ProxySpec::from_json_checked(args.get("proxy")) {
+                Ok(p) => p,
+                Err(e) => return Ok(json!({"ok": false, "status": 0, "error": e})),
+            };
             let req_headers: Vec<(String, String)> = args
                 .get("headers")
                 .and_then(|v| v.as_object())
@@ -2226,14 +2316,21 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         })),
 
         // MCP server dispatch core & header guards
+        "mcpserver.toolDefinitions" => Ok(json!({
+            "tools": mcp_listener::default_tools()
+        })),
         "mcpserver.startListener" => {
             let preferred = arg_i64_default(args, "preferredPort", 0);
+            let tools = match args.get("tools") {
+                Some(t) if t.is_array() && !t.as_array().map(|a| a.is_empty()).unwrap_or(true) => t.clone(),
+                _ => mcp_listener::default_tools(),
+            };
             let cfg = mcp_listener::McpConfig {
                 token: arg_str(args, "token")?,
                 require_auth: arg_bool(args, "requireAuth"),
                 session_id: arg_str(args, "sessionId")?,
                 version: arg_str(args, "version")?,
-                tools: args.get("tools").cloned().unwrap_or(json!([])),
+                tools,
             };
             let port = mcp_listener::start(preferred.max(0) as u16, cfg)?;
             Ok(json!({"result": port}))
@@ -2273,10 +2370,13 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         })),
         "mcpserver.classify" => {
             let req = args.get("req").ok_or_else(|| "missing arg: req".to_string())?;
-            let empty_tools = json!([]);
+            let default_tools_val;
             let tools_ref = match args.get("tools") {
                 Some(t) if !t.is_null() => t,
-                _ => &empty_tools,
+                _ => {
+                    default_tools_val = mcp_listener::default_tools();
+                    &default_tools_val
+                }
             };
             match mcp::dispatch_classify(
                 req,
@@ -2395,6 +2495,32 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             );
             Ok(json!({"index": index, "label": label}))
         }
+        "repo.savedProxyUpsertBatch" => {
+            let to_tuples = |key: &str| -> Vec<(String, String, i64, String, String)> {
+                args.get(key)
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|o| {
+                                (
+                                    o.get("type").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                    o.get("host").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                    o.get("port").and_then(|x| x.as_i64()).unwrap_or(0),
+                                    o.get("username").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                    o.get("label").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let existing = to_tuples("existing");
+            let incoming = to_tuples("incoming");
+            let decisions = repo::saved_proxy_upsert_batch(&existing, &incoming);
+            Ok(json!({
+                "decisions": decisions.into_iter().map(|(i, l)| json!({"index": i, "label": l})).collect::<Vec<_>>()
+            }))
+        }
         "repo.desktopMigration" => Ok(json!({
             "result": repo::resolve_desktop_mode_migration(
                 arg_opt_str(args, "stored").as_deref(),
@@ -2458,6 +2584,18 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 .collect();
             Ok(json!({"items": items}))
         }
+        "repo.importBookmarksMerge" => {
+            let html = arg_str(args, "html")?;
+            let existing = arg_str_vec(args, "existingUrls");
+            let max_items = arg_i64_default(args, "maxItems", 2000).clamp(1, 5000) as usize;
+            let max_total = arg_i64_default(args, "maxTotal", 5000).clamp(1, 10000) as usize;
+            let now_ms = arg_i64_default(args, "nowMs", 0);
+            let items: Vec<Value> = repo::import_bookmarks_merge(&html, &existing, max_items, max_total, now_ms)
+                .into_iter()
+                .map(|(url, title, created_at)| json!({"url": url, "title": title, "createdAt": created_at}))
+                .collect();
+            Ok(json!({"items": items}))
+        }
         "ext.isXpiDownload" => Ok(json!({
             "result": repo::is_xpi_download(&arg_str(args, "url")?, arg_opt_str(args, "mime").as_deref())
         })),
@@ -2467,6 +2605,13 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 arg_opt_str(args, "base").as_deref()
             )
         })),
+        "ext.resolveAmoXpiUrl" => {
+            let proxy = http_io::ProxySpec::from_json_checked(args.get("proxy"))?;
+            let url = arg_str(args, "slugOrUrl")?;
+            Ok(json!({
+                "url": repo::resolve_amo_xpi_url(&url, &proxy)
+            }))
+        }
         "favicon.originKey" => Ok(json!({
             "result": repo::favicon_origin_key(arg_opt_str(args, "url").as_deref())
         })),
@@ -3047,7 +3192,7 @@ pub fn dispatch_binary(method: &str, args: &Value, payload: &[u8]) -> Result<Vec
             .into_bytes()),
         "abp.compileFromGzAndHold" => {
             let store_keys = arg_str_vec(args, "storeKeys");
-            let inline_sources: Vec<(String, String)> = args
+            let mut inline_sources: Vec<(String, String)> = args
                 .get("sources")
                 .and_then(|v| v.as_array())
                 .map(|arr| {
@@ -3061,6 +3206,18 @@ pub fn dispatch_binary(method: &str, args: &Value, payload: &[u8]) -> Result<Vec
                         .collect()
                 })
                 .unwrap_or_default();
+            if args.get("extraGlobal").and_then(|v| v.as_bool()).unwrap_or(false) {
+                inline_sources.push((
+                    "dextop_extra_global".to_string(),
+                    abp_engine::BUNDLED_EXTRA_GLOBAL_RULES.to_string(),
+                ));
+            }
+            if args.get("extraAbpindo").and_then(|v| v.as_bool()).unwrap_or(false) {
+                inline_sources.push((
+                    "dextop_extra_abpindo".to_string(),
+                    abp_engine::BUNDLED_EXTRA_ABPINDO_RULES.to_string(),
+                ));
+            }
             let revision = arg_str(args, "revision").unwrap_or_default();
             let mut raw_sources: Vec<(String, &[u8])> = Vec::new();
             let mut pos = 0usize;
@@ -3108,7 +3265,7 @@ pub fn dispatch_binary(method: &str, args: &Value, payload: &[u8]) -> Result<Vec
             let read_ms = arg_i64_default(args, "readTimeoutMs", 12_000).clamp(1_000, 120_000) as u64;
             let max_redirects = arg_i64_default(args, "maxRedirects", 4).clamp(0, 8) as usize;
             let require_https = args.get("requireHttps").and_then(|v| v.as_bool()).unwrap_or(false);
-            let proxy = http_io::ProxySpec::from_json(args.get("proxy"));
+            let proxy = http_io::ProxySpec::from_json_checked(args.get("proxy"))?;
             let req_headers: Vec<(String, String)> = args
                 .get("headers")
                 .and_then(|v| v.as_object())

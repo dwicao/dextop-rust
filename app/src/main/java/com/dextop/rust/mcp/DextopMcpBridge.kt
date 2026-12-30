@@ -560,20 +560,8 @@ class DextopMcpBridge(private val app: DextopApp) {
     }
 
     private fun resolveTab(tabManager: TabManager, tabId: String): BrowserTab? {
-        if (RustCore.available) {
-            val tabs = tabManager.tabs.value
-            val ids = JSONArray().apply { tabs.forEach { put(it.id) } }
-            val args = JSONObject().apply {
-                put("ids", ids)
-                val activeId = tabManager.activeTab()?.id
-                if (activeId != null) put("activeId", activeId)
-                put("requested", tabId)
-            }
-            val result = RustCore.callOrNull("mcpbridge.resolveTabIndex", args)
-            if (result != null) {
-                val idx = result.optInt("index", -1)
-                return tabs.getOrNull(idx)
-            }
+        if (tabId.isNotBlank()) {
+            return tabManager.tabs.value.firstOrNull { it.id == tabId }
         }
         return tabManager.activeTab()
     }

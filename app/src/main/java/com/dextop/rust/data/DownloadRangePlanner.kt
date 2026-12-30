@@ -81,41 +81,28 @@ object DownloadRangePlanner {
         )
     }
 
-    fun sumDownloadedBytes(chunks: List<DownloadChunk>): Long {
-        if (!RustCore.available) return chunks.sumOf { it.bytesCompleted }
-        return RustCore.callLong(
-            "download.sumDownloadedBytes",
-            JSONObject().put("chunks", chunksToJson(chunks))
-        )
-    }
+    fun sumDownloadedBytes(chunks: List<DownloadChunk>): Long =
+        chunks.sumOf { it.bytesCompleted }
 
     fun formatBytes(bytes: Long): String {
-        if (!RustCore.available) return "Unknown"
-        return RustCore.callString(
-            "download.formatBytes",
-            JSONObject().put("bytes", bytes),
-            "result"
-        )
+        if (bytes < 0L) return "Unknown"
+        if (bytes < 1024L) return "$bytes B"
+        val kb = bytes.toDouble() / 1024.0
+        if (kb < 1024.0) return String.format(java.util.Locale.US, "%.1f KB", kb)
+        val mb = kb / 1024.0
+        if (mb < 1024.0) return String.format(java.util.Locale.US, "%.1f MB", mb)
+        return String.format(java.util.Locale.US, "%.2f GB", mb / 1024.0)
     }
 
-    fun formatSpeed(bytesPerSec: Long): String {
-        if (!RustCore.available) return ""
-        return RustCore.callString(
-            "download.formatSpeed",
-            JSONObject().put("bytesPerSec", bytesPerSec),
-            "result"
-        )
-    }
+    fun formatSpeed(bytesPerSec: Long): String =
+        if (bytesPerSec <= 0L) "" else "${formatBytes(bytesPerSec)}/s"
 
     fun formatEta(remainingBytes: Long, speedBytesPerSec: Long): String {
-        if (!RustCore.available) return ""
-        return RustCore.callString(
-            "download.formatEta",
-            JSONObject()
-                .put("remainingBytes", remainingBytes)
-                .put("speedBytesPerSec", speedBytesPerSec),
-            "result"
-        )
+        if (remainingBytes <= 0L || speedBytesPerSec <= 0L) return ""
+        val sec = remainingBytes / speedBytesPerSec
+        val m = sec / 60L
+        val s = sec % 60L
+        return if (m > 0L) "${m}m ${s}s" else "${s}s"
     }
 
     fun parseContentRangeTotal(contentRangeHeader: String?): Long {

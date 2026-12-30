@@ -321,14 +321,7 @@ data class BrowserProfile(
     val isDefault: Boolean get() = id == DEFAULT_PROFILE_ID
 
     val effectiveHardwareConcurrency: Int
-        get() = if (RustCore.available) {
-            RustCore.callInt(
-                "profile.effectiveCores",
-                JSONObject().put("override", hardwareConcurrencyOverride)
-            )
-        } else {
-            8
-        }
+        get() = if (hardwareConcurrencyOverride <= 0) 8 else hardwareConcurrencyOverride.coerceIn(2, 64)
 
     val effectiveGpuLabel: String
         get() = if (!spoofWebGlEnabled) "Native GPU"

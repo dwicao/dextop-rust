@@ -598,6 +598,85 @@ pub fn stat_path(path: &str) -> serde_json::Value {
 /// then hands that app-private copy to GeckoView through the app's
 /// FileProvider, which works under scoped storage for any source path
 /// the app may read (all-files access).
+pub const MAX_STAGE_BYTES: u64 = 250 * 1024 * 1024;
+pub const STAGE_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Deletes staged upload cache files older than `max_age_ms`, then evicts
+/// oldest files until total size is <= `max_bytes`. Returns removed file count.
+pub fn cleanup_cache(dir_path: &str, max_age_ms: u64, max_bytes: u64) -> usize {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let dir = std::path::Path::new(dir_path);
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let cutoff_ms = now_ms.saturating_sub(max_age_ms);
+    let mut removed = 0usize;
+    let mut remaining: Vec<(std::path::PathBuf, u64, u64)> = Vec::new();
+    let mut total_bytes = 0u64;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(now_ms);
+        let len = meta.len();
+        if mtime_ms < cutoff_ms {
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        } else {
+            total_bytes = total_bytes.saturating_add(len);
+            remaining.push((path, mtime_ms, len));
+        }
+    }
+    if total_bytes > max_bytes {
+        remaining.sort_unstable_by_key(|(_, mtime, _)| *mtime);
+        for (path, _, len) in remaining {
+            if total_bytes <= max_bytes {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total_bytes = total_bytes.saturating_sub(len);
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Returns a collision-free path inside `dir_path` using `stem-N.ext` suffixes.
+pub fn unique_dest_path(dir_path: &str, safe_name: &str) -> String {
+    let dir = std::path::Path::new(dir_path);
+    let base_name = if safe_name.is_empty() {
+        "imported-file"
+    } else {
+        safe_name
+    };
+    let (stem, ext) = match base_name.rfind('.') {
+        Some(i) if i > 0 => (&base_name[..i], &base_name[i..]),
+        _ => (base_name, ""),
+    };
+    let mut dest = dir.join(base_name);
+    let mut n = 1u32;
+    while dest.exists() {
+        dest = dir.join(format!("{stem}-{n}{ext}"));
+        n += 1;
+    }
+    dest.to_string_lossy().into_owned()
+}
+
 pub fn import_to_cache(path: &str, cache_dir: &str) -> Result<String, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("stat failed: {e}"))?;
     if !meta.is_file() {
@@ -605,24 +684,12 @@ pub fn import_to_cache(path: &str, cache_dir: &str) -> Result<String, String> {
     }
     let dir = std::path::Path::new(cache_dir).join("picker-imports");
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    let dir_s = dir.to_string_lossy();
+    let _ = cleanup_cache(&dir_s, STAGE_MAX_AGE_MS, MAX_STAGE_BYTES);
     let name = basename(path);
-    let safe_name = if name.is_empty() {
-        "imported-file".to_string()
-    } else {
-        name
-    };
-    let (stem, ext) = match safe_name.rfind('.') {
-        Some(i) if i > 0 => (safe_name[..i].to_string(), safe_name[i..].to_string()),
-        _ => (safe_name.clone(), String::new()),
-    };
-    let mut dest = dir.join(&safe_name);
-    let mut n = 1u32;
-    while dest.exists() {
-        dest = dir.join(format!("{stem}-{n}{ext}"));
-        n += 1;
-    }
+    let dest = unique_dest_path(&dir_s, &name);
     std::fs::copy(path, &dest).map_err(|e| format!("copy failed: {e}"))?;
-    Ok(dest.to_string_lossy().into_owned())
+    Ok(dest)
 }
 
 #[cfg(test)]
@@ -820,5 +887,28 @@ mod tests {
         assert!(multi.offer_photo_picker);
         assert!(multi.offer_camera);
         assert!(multi.is_multiple);
+    }
+
+    #[test]
+    fn cleanup_cache_and_unique_dest() {
+        let root = temp_root("cleanup-lru");
+        let f1 = root.join("a.bin");
+        let f2 = root.join("b.bin");
+        let f3 = root.join("c.bin");
+        std::fs::write(&f1, vec![0u8; 60]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&f2, vec![1u8; 60]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&f3, vec![2u8; 60]).unwrap();
+
+        let root_s = root.to_str().unwrap();
+        let removed = cleanup_cache(root_s, 3_600_000, 120);
+        assert_eq!(removed, 1);
+        assert!(!f1.exists());
+        assert!(f2.exists() && f3.exists());
+
+        let u1 = unique_dest_path(root_s, "b.bin");
+        assert!(u1.ends_with("b-1.bin"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

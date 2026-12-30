@@ -657,4 +657,415 @@ mod tests {
         assert_eq!(scoped_key("abc123", "bookmarks_json"), "p_abc123_bookmarks_json");
         assert_eq!(scoped_key("default", "bookmarks_json"), "bookmarks_json");
     }
+
+    #[test]
+    fn execute_tool_round_trip_and_traversal_block() {
+        let root = std::env::temp_dir().join(format!("dextop-ws-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root_s = root.to_str().unwrap();
+
+        let (ok, _) = execute_tool(
+            root_s,
+            "workspace_write_file",
+            &serde_json::json!({"path": "hello.txt", "content": "line1\nline2\nline3\n"}),
+        );
+        assert!(ok);
+
+        let (ok, list) = execute_tool(root_s, "workspace_list_dir", &serde_json::json!({}));
+        assert!(ok && list.contains("hello.txt"));
+
+        let (ok, read) = execute_tool(
+            root_s,
+            "workspace_read_file",
+            &serde_json::json!({"path": "hello.txt", "startLine": 2, "endLine": 2}),
+        );
+        assert!(ok && read.contains("2: line2"));
+
+        let (ok, edit) = execute_tool(
+            root_s,
+            "workspace_edit_file",
+            &serde_json::json!({"path": "hello.txt", "old_text": "line2", "new_text": "LINE_TWO"}),
+        );
+        assert!(ok && edit.contains("Updated"));
+
+        let (ok, search) = execute_tool(
+            root_s,
+            "workspace_search_files",
+            &serde_json::json!({"query": "line_two"}),
+        );
+        assert!(ok && search.contains("hello.txt:2:"));
+
+        let (ok, err) = execute_tool(
+            root_s,
+            "workspace_read_file",
+            &serde_json::json!({"path": "../etc/passwd"}),
+        );
+        assert!(!ok && err.contains("escapes workspace root"));
+
+        let (ok, blocked) = execute_tool(
+            root_s,
+            "workspace_run_command",
+            &serde_json::json!({"command": "rm -rf /"}),
+        );
+        assert!(!ok && blocked.contains("destructive"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+pub fn execute_tool(root_raw: &str, tool_name: &str, args: &serde_json::Value) -> (bool, String) {
+    let root_in = if root_raw.trim().is_empty() {
+        "/sdcard/Projects"
+    } else {
+        root_raw.trim()
+    };
+    let root_dir = match std::fs::canonicalize(root_in) {
+        Ok(p) => p,
+        Err(_) => std::path::PathBuf::from(root_in),
+    };
+    match tool_name {
+        "workspace_list_dir" => ws_list_dir(&root_dir, args),
+        "workspace_read_file" => ws_read_file(&root_dir, args),
+        "workspace_edit_file" => ws_edit_file(&root_dir, args),
+        "workspace_write_file" => ws_write_file(&root_dir, args),
+        "workspace_search_files" => ws_search_files(&root_dir, args),
+        "workspace_run_command" => ws_run_command(&root_dir, args),
+        _ => (false, format!("Unknown built-in tool: {tool_name}")),
+    }
+}
+
+fn ws_resolve_safe_path(root_dir: &std::path::Path, raw_path: &str) -> Result<std::path::PathBuf, String> {
+    let cleaned = raw_path.trim();
+    if cleaned.is_empty() || cleaned == "." {
+        return Ok(root_dir.to_path_buf());
+    }
+    let joined = if cleaned.starts_with('/') {
+        std::path::PathBuf::from(cleaned)
+    } else {
+        root_dir.join(cleaned)
+    };
+    let target = match std::fs::canonicalize(&joined) {
+        Ok(p) => p,
+        Err(_) => {
+            // For write_file on new paths, canonicalize nearest existing ancestor and normalize remainder.
+            let mut cur = joined.as_path();
+            let mut tail: Vec<std::ffi::OsString> = Vec::new();
+            let base = loop {
+                if let Ok(c) = std::fs::canonicalize(cur) {
+                    break c;
+                }
+                match cur.file_name() {
+                    Some(n) => {
+                        tail.push(n.to_os_string());
+                        match cur.parent() {
+                            Some(p) if !p.as_os_str().is_empty() => cur = p,
+                            _ => break std::path::PathBuf::from("/"),
+                        }
+                    }
+                    None => break std::path::PathBuf::from("/"),
+                }
+            };
+            let mut out = base;
+            for seg in tail.into_iter().rev() {
+                if seg == "." {
+                    continue;
+                } else if seg == ".." {
+                    out.pop();
+                } else {
+                    out.push(seg);
+                }
+            }
+            out
+        }
+    };
+    let root_s = root_dir.to_string_lossy();
+    let target_s = target.to_string_lossy();
+    if !path_within_root(&root_s, &target_s) {
+        return Err(format!("Path escapes workspace root ({root_s}): {cleaned}"));
+    }
+    Ok(target)
+}
+
+fn ws_list_dir(root_dir: &std::path::Path, args: &serde_json::Value) -> (bool, String) {
+    let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let dir = match ws_resolve_safe_path(root_dir, raw) {
+        Ok(d) => d,
+        Err(e) => return (false, e),
+    };
+    if !dir.exists() {
+        return (false, format!("Directory does not exist: {}", dir.display()));
+    }
+    if !dir.is_dir() {
+        return (false, format!("Not a directory: {}", dir.display()));
+    }
+    let max_depth = args.get("maxDepth").and_then(|v| v.as_i64()).unwrap_or(2).clamp(1, 5) as usize;
+    let mut entries = Vec::new();
+    fn walk(root: &std::path::Path, current: &std::path::Path, depth: usize, max_depth: usize, entries: &mut Vec<String>) {
+        if entries.len() >= 250 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(current) else {
+            return;
+        };
+        let mut children: Vec<(bool, String, std::path::PathBuf, u64)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                let name = p.file_name()?.to_str()?.to_string();
+                if matches!(name.as_str(), ".git" | "node_modules" | "build" | ".gradle") {
+                    return None;
+                }
+                let meta = std::fs::metadata(&p).ok()?;
+                Some((meta.is_dir(), name, p, meta.len()))
+            })
+            .collect();
+        children.sort_by(|a, b| (!a.0).cmp(&(!b.0)).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+        for (is_dir, name, p, len) in children {
+            let rel = p
+                .strip_prefix(root)
+                .ok()
+                .and_then(|r| r.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&name);
+            if is_dir {
+                entries.push(format!("{rel}/"));
+            } else {
+                entries.push(format!("{rel} ({len} B)"));
+            }
+            if entries.len() >= 250 {
+                return;
+            }
+            if is_dir && depth < max_depth {
+                walk(root, &p, depth + 1, max_depth, entries);
+            }
+        }
+    }
+    walk(root_dir, &dir, 1, max_depth, &mut entries);
+    let text = if entries.is_empty() {
+        "(empty directory)".to_string()
+    } else {
+        entries.join("\n")
+    };
+    (true, cap_output(&text))
+}
+
+fn ws_read_file(root_dir: &std::path::Path, args: &serde_json::Value) -> (bool, String) {
+    let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if raw_path.is_empty() {
+        return (false, "Missing required argument: path".to_string());
+    }
+    let file = match ws_resolve_safe_path(root_dir, raw_path) {
+        Ok(f) => f,
+        Err(e) => return (false, e),
+    };
+    let Ok(meta) = std::fs::metadata(&file) else {
+        return (false, format!("File not found: {}", file.display()));
+    };
+    if !meta.is_file() {
+        return (false, format!("File not found: {}", file.display()));
+    }
+    if meta.len() > 2 * 1024 * 1024 {
+        return (false, format!("File too large ({} bytes); inspect specific range or command.", meta.len()));
+    }
+    let bytes = match std::fs::read(&file) {
+        Ok(b) => b,
+        Err(e) => return (false, format!("Read failed: {e}")),
+    };
+    if is_binary_bytes(&bytes) {
+        return (false, format!("Binary file skipped: {} ({} bytes)", file.display(), bytes.len()));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let start_line = args.get("startLine").and_then(|v| v.as_i64()).unwrap_or(1).max(1);
+    let explicit_end = args.get("endLine").and_then(|v| v.as_i64()).unwrap_or(-1);
+    let path_s = file.to_string_lossy();
+    (true, cap_output(&format_read_slice(&path_s, &text, start_line, explicit_end)))
+}
+
+fn ws_edit_file(root_dir: &std::path::Path, args: &serde_json::Value) -> (bool, String) {
+    let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let old_text = args.get("old_text").and_then(|v| v.as_str()).unwrap_or("");
+    let new_text = args.get("new_text").and_then(|v| v.as_str()).unwrap_or("");
+    if raw_path.is_empty() || old_text.is_empty() {
+        return (false, "Missing required arguments: path and old_text".to_string());
+    }
+    let file = match ws_resolve_safe_path(root_dir, raw_path) {
+        Ok(f) => f,
+        Err(e) => return (false, e),
+    };
+    let Ok(meta) = std::fs::metadata(&file) else {
+        return (false, format!("File not found: {}", file.display()));
+    };
+    if !meta.is_file() {
+        return (false, format!("File not found: {}", file.display()));
+    }
+    if meta.len() > 2 * 1024 * 1024 {
+        return (false, format!("File too large ({} bytes); edit aborted.", meta.len()));
+    }
+    let original = match std::fs::read_to_string(&file) {
+        Ok(s) => s,
+        Err(e) => return (false, format!("Read failed: {e}")),
+    };
+    let Some(first) = original.find(old_text) else {
+        return (false, format!("old_text not found in {}. Re-read target lines.", file.display()));
+    };
+    if original[first + old_text.len()..].contains(old_text) {
+        return (false, format!("old_text matched multiple locations in {}; include more context.", file.display()));
+    }
+    let mut updated = String::with_capacity(original.len() - old_text.len() + new_text.len());
+    updated.push_str(&original[..first]);
+    updated.push_str(new_text);
+    updated.push_str(&original[first + old_text.len()..]);
+    if let Err(e) = std::fs::write(&file, updated.as_bytes()) {
+        return (false, format!("Write failed: {e}"));
+    }
+    (true, format!("Updated {} (-{} / +{} lines)", file.display(), kotlin_line_count(old_text), kotlin_line_count(new_text)))
+}
+
+fn ws_write_file(root_dir: &std::path::Path, args: &serde_json::Value) -> (bool, String) {
+    let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if raw_path.is_empty() || args.get("content").is_none() {
+        return (false, "Missing required arguments: path and content".to_string());
+    }
+    let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+    let file = match ws_resolve_safe_path(root_dir, raw_path) {
+        Ok(f) => f,
+        Err(e) => return (false, e),
+    };
+    if let Some(parent) = file.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            return (false, format!("mkdir failed: {e}"));
+        }
+    }
+    if let Err(e) = std::fs::write(&file, content.as_bytes()) {
+        return (false, format!("Write failed: {e}"));
+    }
+    (true, format!("Wrote {} chars to {}", content.chars().count(), file.display()))
+}
+
+fn ws_search_files(root_dir: &std::path::Path, args: &serde_json::Value) -> (bool, String) {
+    let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if query.is_empty() {
+        return (false, "Missing required argument: query".to_string());
+    }
+    let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let dir = match ws_resolve_safe_path(root_dir, raw) {
+        Ok(d) => d,
+        Err(e) => return (false, e),
+    };
+    if !dir.exists() {
+        return (false, format!("Path not found: {}", dir.display()));
+    }
+    (true, search_files(&root_dir.to_string_lossy(), &dir.to_string_lossy(), query))
+}
+
+fn ws_run_command(root_dir: &std::path::Path, args: &serde_json::Value) -> (bool, String) {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if cmd.is_empty() {
+        return (false, "Missing required argument: command".to_string());
+    }
+    if is_destructive_command(cmd) {
+        return (false, "Blocked destructive command by Dextop safety guard.".to_string());
+    }
+    let raw_cwd = args.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+    let cwd = match ws_resolve_safe_path(root_dir, raw_cwd) {
+        Ok(d) => d,
+        Err(e) => return (false, e),
+    };
+    if !cwd.exists() {
+        return (false, format!("Working directory not found: {}", cwd.display()));
+    }
+    let shell = if std::path::Path::new("/system/bin/sh").exists() {
+        "/system/bin/sh"
+    } else {
+        "/bin/sh"
+    };
+    let mut child = match Command::new(shell)
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(&cwd)
+        .env_remove("LD_PRELOAD")
+        .env_remove("LD_LIBRARY_PATH")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return (false, format!("Failed to spawn shell: {e}")),
+    };
+    let max_bytes = MAX_WORKSPACE_OUTPUT_CHARS * 4;
+    let read_pipe = |pipe: Option<std::process::ChildStdout>| -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            if let Some(mut r) = pipe {
+                let mut buf = [0u8; 2048];
+                while let Ok(n) = r.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if out.len() < max_bytes {
+                        let keep = n.min(max_bytes - out.len());
+                        out.extend_from_slice(&buf[..keep]);
+                    }
+                }
+            }
+            out
+        })
+    };
+    let stdout_h = read_pipe(child.stdout.take());
+    let stderr_pipe = child.stderr.take();
+    let stderr_h = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let mut buf = [0u8; 2048];
+            while let Ok(n) = r.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if out.len() < max_bytes {
+                    let keep = n.min(max_bytes - out.len());
+                    out.extend_from_slice(&buf[..keep]);
+                }
+            }
+        }
+        out
+    });
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let mut timed_out = false;
+    let exit_code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code().unwrap_or(-1),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break -1;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => break -1,
+        }
+    };
+    let mut merged = stdout_h.join().unwrap_or_default();
+    let err_b = stderr_h.join().unwrap_or_default();
+    if !err_b.is_empty() && merged.len() < max_bytes {
+        let keep = err_b.len().min(max_bytes - merged.len());
+        merged.extend_from_slice(&err_b[..keep]);
+    }
+    let output = String::from_utf8_lossy(&merged);
+    if timed_out {
+        return (false, cap_output(&format!("Timed out after 25s\n{output}")));
+    }
+    let body = if output.trim().is_empty() {
+        "(no output)"
+    } else {
+        output.as_ref()
+    };
+    (exit_code == 0, cap_output(&format!("[exit={exit_code}]\n{body}")))
 }

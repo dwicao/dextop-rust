@@ -709,14 +709,25 @@ class GeckoPromptHelper(
         return runCatching {
             val importDir = File(activity.cacheDir, "picker-imports").apply { mkdirs() }
             cleanupOldImports(importDir)
-            var dest = File(importDir, safeName)
-            val dot = safeName.lastIndexOf('.')
-            val stem = if (dot > 0) safeName.substring(0, dot) else safeName
-            val ext = if (dot > 0) safeName.substring(dot) else ""
-            var idx = 1
-            while (dest.exists()) {
-                dest = File(importDir, "$stem-$idx$ext")
-                idx++
+            val destPath = if (RustCore.available) {
+                RustCore.callOrNull(
+                    "files.uniqueDestPath",
+                    JSONObject().put("dir", importDir.absolutePath).put("name", safeName)
+                )?.optString("path", "").takeIf { !it.isNullOrBlank() }
+            } else null
+            var dest = if (destPath != null) {
+                File(destPath)
+            } else {
+                var f = File(importDir, safeName)
+                val dot = safeName.lastIndexOf('.')
+                val stem = if (dot > 0) safeName.substring(0, dot) else safeName
+                val ext = if (dot > 0) safeName.substring(dot) else ""
+                var idx = 1
+                while (f.exists()) {
+                    f = File(importDir, "$stem-$idx$ext")
+                    idx++
+                }
+                f
             }
             val input = resolver.openInputStream(uri) ?: run {
                 WebDebugLogger.log("FILEPROMPT", "openInputStream returned null for $uri")
@@ -758,6 +769,16 @@ class GeckoPromptHelper(
     }
 
     private fun cleanupOldImports(dir: File) {
+        if (RustCore.available) {
+            RustCore.callOrNull(
+                "files.cleanupCache",
+                JSONObject()
+                    .put("dir", dir.absolutePath)
+                    .put("maxAgeMs", 24L * 60L * 60L * 1000L)
+                    .put("maxBytes", MAX_STAGE_BYTES)
+            )
+            return
+        }
         val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
         val files = dir.listFiles()?.filter { it.isFile }.orEmpty()
         val remaining = ArrayList<File>(files.size)

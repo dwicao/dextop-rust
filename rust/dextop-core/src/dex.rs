@@ -277,6 +277,32 @@ Navigation & View
 • F11 : Fullscreen  |  Esc : Exit / Dismiss"
 }
 
+/// Reduces and clamps video dimensions into a valid Android PiP rational (0.5..=2.39).
+pub fn pip_aspect_rational(raw_w: i64, raw_h: i64) -> (i64, i64) {
+    if raw_w <= 0 || raw_h <= 0 {
+        return (16, 9);
+    }
+    let ratio = raw_w as f64 / raw_h as f64;
+    let (mut w, mut h) = if ratio > 2.39 {
+        (239i64, 100i64)
+    } else if ratio < 0.5 {
+        (1i64, 2i64)
+    } else {
+        (raw_w, raw_h)
+    };
+    let (mut a, mut b) = (w.abs(), h.abs());
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    if a > 1 {
+        w /= a;
+        h /= a;
+    }
+    (w.max(1), h.max(1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,6 +337,14 @@ mod tests {
     fn always_desktop_stays_desktop_on_compact_phone() {
         let s = compute_dex_state(false, false, false, false, false, 384, "ALWAYS_DESKTOP");
         assert!(s.effective_desktop_layout && s.effective_desktop_user_agent);
+    }
+
+    #[test]
+    fn pip_aspect_rational_reduces_and_clamps() {
+        assert_eq!(pip_aspect_rational(1920, 1080), (16, 9));
+        assert_eq!(pip_aspect_rational(0, 100), (16, 9));
+        assert_eq!(pip_aspect_rational(3000, 1000), (239, 100));
+        assert_eq!(pip_aspect_rational(400, 1000), (1, 2));
     }
 
     #[test]

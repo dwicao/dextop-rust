@@ -147,8 +147,8 @@ object UpdateChecker {
     }
 
     /**
-     * Streams a file through SHA-256. This stays in the shell: it is file
-     * IO over arbitrarily large APKs, not policy logic.
+     * Streams a file through `ring`-backed hardware-accelerated SHA-256 in Rust
+     * (when available), falling back to JVM `MessageDigest` if native lib is absent.
      */
     fun computeFileSha256(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
@@ -161,6 +161,17 @@ object UpdateChecker {
             }
         }
         return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun verifyFileSha256(file: File, expectedRawText: String): Pair<Boolean, String>? {
+        if (!RustCore.available) return null
+        val res = RustCore.callOrNull(
+            "update.verifyFileSha256",
+            JSONObject()
+                .put("path", file.absolutePath)
+                .put("expectedText", expectedRawText)
+        ) ?: return null
+        return res.optBoolean("ok", false) to res.optString("sha256", "")
     }
 
     fun shouldRunPeriodicCheck(context: Context, nowMs: Long = System.currentTimeMillis()): Boolean {
@@ -220,6 +231,7 @@ object UpdateChecker {
     suspend fun verifyDownloadedApk(apkFile: File, sha256Url: String): Boolean = withContext(Dispatchers.IO) {
         if (!isTrustedUpdateUrl(sha256Url)) return@withContext false
         val rawSha = fetchText(sha256Url) ?: return@withContext false
+        verifyFileSha256(apkFile, rawSha)?.let { (ok, _) -> return@withContext ok }
         val expected = parseExpectedSha256(rawSha) ?: return@withContext false
         val actual = runCatching { computeFileSha256(apkFile) }.getOrNull() ?: return@withContext false
         actual.equals(expected, ignoreCase = true)
@@ -238,56 +250,23 @@ object UpdateChecker {
     }
 
     private fun fetchText(rawUrl: String): String? {
-        if (RustCore.available) {
-            val res = RustCore.callOrNull(
-                "http.fetch",
-                JSONObject()
-                    .put("url", rawUrl)
-                    .put("connectTimeoutMs", 10_000)
-                    .put("readTimeoutMs", 10_000)
-                    .put("maxRedirects", 4)
-                    .put("maxBytes", 1024 * 1024)
-                    .put(
-                        "headers",
-                        JSONObject()
-                            .put("Accept", "application/vnd.github+json,application/json,text/plain,*/*")
-                            .put("Cache-Control", "no-cache")
-                            .put("User-Agent", "DextopRust-Updater/${BuildConfig.VERSION_NAME}")
-                    )
-            )
-            if (res != null) {
-                return if (res.optBoolean("ok", false)) res.optString("body") else null
-            }
-        }
-        return runCatching {
-            val conn = (URL(rawUrl).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                connectTimeout = 10_000
-                readTimeout = 10_000
-                setRequestProperty("Accept", "application/vnd.github+json,application/json,text/plain,*/*")
-                setRequestProperty("Cache-Control", "no-cache")
-                setRequestProperty("User-Agent", "DextopRust-Updater/${BuildConfig.VERSION_NAME}")
-            }
-            if (conn.responseCode !in 200..299) {
-                runCatching { conn.errorStream?.close() }
-                conn.disconnect()
-                return@runCatching null
-            }
-            // Closing the stream returns the connection to the pool for reuse;
-            // disconnect() would force a fresh TCP+TLS handshake on the next fetch.
-            conn.inputStream.use { input ->
-                val out = java.io.ByteArrayOutputStream()
-                val buf = ByteArray(8 * 1024)
-                val maxBytes = 1024 * 1024
-                while (true) {
-                    val rem = maxBytes - out.size()
-                    if (rem <= 0) break
-                    val n = input.read(buf, 0, minOf(buf.size, rem))
-                    if (n <= 0) break
-                    out.write(buf, 0, n)
-                }
-                out.toString(Charsets.UTF_8.name())
-            }
-        }.getOrNull()
+        if (!RustCore.available) return null
+        val res = RustCore.callOrNull(
+            "http.fetch",
+            JSONObject()
+                .put("url", rawUrl)
+                .put("connectTimeoutMs", 10_000)
+                .put("readTimeoutMs", 10_000)
+                .put("maxRedirects", 4)
+                .put("maxBytes", 1024 * 1024)
+                .put(
+                    "headers",
+                    JSONObject()
+                        .put("Accept", "application/vnd.github+json,application/json,text/plain,*/*")
+                        .put("Cache-Control", "no-cache")
+                        .put("User-Agent", "DextopRust-Updater/${BuildConfig.VERSION_NAME}")
+                )
+        ) ?: return null
+        return if (res.optBoolean("ok", false)) res.optString("body") else null
     }
 }

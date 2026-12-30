@@ -5,6 +5,106 @@
 
 pub const NON_FATAL_DEDUPE_WINDOW_MS: i64 = 60_000;
 pub const MAX_LOG_MESSAGE_CHARS: usize = 1200;
+pub const MAX_WEB_DEBUG_ENTRIES: usize = 500;
+
+static WEB_DEBUG_BUF: std::sync::Mutex<std::collections::VecDeque<LogEntry>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+pub fn buf_push(timestamp_ms: i64, offset_ms: i64, category: &str, raw_message: &str, sanitize: bool) {
+    let message = if sanitize {
+        clean_message(raw_message, MAX_LOG_MESSAGE_CHARS)
+    } else {
+        truncate_chars(raw_message, MAX_LOG_MESSAGE_CHARS)
+    };
+    let entry = LogEntry {
+        timestamp_ms,
+        offset_ms,
+        category: category.to_ascii_uppercase(),
+        message,
+    };
+    if let Ok(mut buf) = WEB_DEBUG_BUF.lock() {
+        while buf.len() >= MAX_WEB_DEBUG_ENTRIES {
+            buf.pop_front();
+        }
+        buf.push_back(entry);
+    }
+}
+
+pub fn buf_clear() {
+    if let Ok(mut buf) = WEB_DEBUG_BUF.lock() {
+        buf.clear();
+    }
+}
+
+pub fn buf_trim(target: usize) {
+    if let Ok(mut buf) = WEB_DEBUG_BUF.lock() {
+        while buf.len() > target {
+            buf.pop_front();
+        }
+    }
+}
+
+pub fn buf_len() -> usize {
+    WEB_DEBUG_BUF.lock().map(|b| b.len()).unwrap_or(0)
+}
+
+pub fn buf_snapshot_json() -> serde_json::Value {
+    let items: Vec<serde_json::Value> = match WEB_DEBUG_BUF.lock() {
+        Ok(buf) => buf
+            .iter()
+            .map(|e| {
+                serde_json::json!({
+                    "ts": e.timestamp_ms,
+                    "offset": e.offset_ms,
+                    "category": e.category,
+                    "message": e.message,
+                })
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    serde_json::Value::Array(items)
+}
+
+pub fn buf_format() -> String {
+    let snapshot: Vec<LogEntry> = match WEB_DEBUG_BUF.lock() {
+        Ok(buf) => buf.iter().cloned().collect(),
+        Err(_) => return "(log buffer unavailable)".to_string(),
+    };
+    format_entries(&snapshot)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn buf_build_report(
+    now_ms: i64,
+    now_offset_ms: i64,
+    application_id: &str,
+    version_name: &str,
+    version_code: i64,
+    geckview_version: &str,
+    capture_enabled: bool,
+    active_url: Option<&str>,
+    is_desktop_mode: bool,
+    env_summary: &str,
+) -> String {
+    let snapshot: Vec<LogEntry> = match WEB_DEBUG_BUF.lock() {
+        Ok(buf) => buf.iter().cloned().collect(),
+        Err(_) => Vec::new(),
+    };
+    build_webdebug_report(
+        now_ms,
+        now_offset_ms,
+        application_id,
+        version_name,
+        version_code,
+        geckview_version,
+        capture_enabled,
+        active_url,
+        is_desktop_mode,
+        env_summary,
+        &snapshot,
+    )
+}
 
 // --- sensitive query-token redaction -----------------------------------------
 // ([?&](?:access_token|id_token|refresh_token|token|auth|sap?isid|code)=)[^&\s]+
@@ -453,5 +553,22 @@ mod tests {
         assert!(!should_suppress_non_fatal("k", 1_000, 61_001, "k"));
         assert!(!should_suppress_non_fatal("k", 1_000, 5_000, "other"));
         assert_eq!(build_dedupe_key("T", None, "m"), "T||m");
+    }
+
+    #[test]
+    fn ring_buffer_push_trim_and_format() {
+        buf_clear();
+        for i in 0..505 {
+            buf_push(1_000 + i, 0, "net", &format!("GET /x?token=s{i}"), true);
+        }
+        assert_eq!(buf_len(), MAX_WEB_DEBUG_ENTRIES);
+        let fmt = buf_format();
+        assert!(!fmt.contains("s504"));
+        assert!(fmt.contains("[REDACTED]"));
+        assert!(fmt.contains("[NET]"));
+        buf_trim(100);
+        assert_eq!(buf_len(), 100);
+        buf_clear();
+        assert_eq!(buf_len(), 0);
     }
 }

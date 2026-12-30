@@ -50,16 +50,12 @@ data class TorrentRecord(
             0
         }
 
-    fun toDownloadState(): DownloadStatus {
-        if (RustCore.available) {
-            val args = JSONObject().put("label", stateLabel)
-            val result = RustCore.callOrNull("torrent.downloadStatus", args)
-            if (result != null) {
-                return runCatching { DownloadStatus.valueOf(result.optString("result")) }
-                    .getOrDefault(DownloadStatus.QUEUED)
-            }
-        }
-        return DownloadStatus.QUEUED
+    fun toDownloadState(): DownloadStatus = when (stateLabel) {
+        "DOWNLOADING", "SEEDING" -> DownloadStatus.RUNNING
+        "PAUSED" -> DownloadStatus.PAUSED
+        "COMPLETED" -> DownloadStatus.COMPLETED
+        "ERROR" -> DownloadStatus.FAILED
+        else -> DownloadStatus.QUEUED
     }
 
     fun detailLine(): String {
@@ -80,14 +76,8 @@ data class TorrentRecord(
     }
 
     /** Stable negative id so torrent rows never collide with HTTP download ids. */
-    fun syntheticDownloadId(): Long {
-        if (RustCore.available) {
-            val args = JSONObject().put("infoHashHex", infoHashHex)
-            val result = RustCore.callOrNull("torrent.syntheticId", args)
-            if (result != null) return result.optLong("result")
-        }
-        return -((infoHashHex.hashCode().toLong() and 0x7FFFFFFFL) + 1L)
-    }
+    fun syntheticDownloadId(): Long =
+        -((infoHashHex.hashCode().toLong() and 0x7FFFFFFFL) + 1L)
 
     fun toDownloadRecord(): DownloadRecord = DownloadRecord(
         id = syntheticDownloadId(),

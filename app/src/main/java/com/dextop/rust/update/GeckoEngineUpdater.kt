@@ -82,55 +82,24 @@ object GeckoEngineUpdater {
 
     suspend fun fetchUpstreamGeckoVersion(channel: GeckoEngineChannel): String? =
         withContext(Dispatchers.IO) {
-            if (RustCore.available) {
-                val res = RustCore.callOrNull(
-                    "http.fetch",
-                    JSONObject()
-                        .put("url", channel.metadataUrl)
-                        .put("connectTimeoutMs", 10_000)
-                        .put("readTimeoutMs", 10_000)
-                        .put("maxRedirects", 4)
-                        .put("maxBytes", 1024 * 1024)
-                        .put(
-                            "headers",
-                            JSONObject()
-                                .put("Accept", "application/xml,text/xml,*/*")
-                                .put("Cache-Control", "no-cache")
-                        )
-                )
-                if (res != null) {
-                    if (!res.optBoolean("ok", false)) return@withContext null
-                    return@withContext parseMavenLatestVersion(res.optString("body"))
-                }
-            }
-            runCatching {
-                val conn = (URL(channel.metadataUrl).openConnection() as HttpURLConnection).apply {
-                    instanceFollowRedirects = true
-                    connectTimeout = 10_000
-                    readTimeout = 10_000
-                    setRequestProperty("Accept", "application/xml,text/xml,*/*")
-                    setRequestProperty("Cache-Control", "no-cache")
-                }
-                if (conn.responseCode !in 200..299) {
-                    runCatching { conn.errorStream?.close() }
-                    conn.disconnect()
-                    return@runCatching null
-                }
-                val xml = conn.inputStream.use { input ->
-                    val out = java.io.ByteArrayOutputStream()
-                    val buf = ByteArray(8 * 1024)
-                    val maxBytes = 1024 * 1024
-                    while (true) {
-                        val rem = maxBytes - out.size()
-                        if (rem <= 0) break
-                        val n = input.read(buf, 0, minOf(buf.size, rem))
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
-                    }
-                    out.toString(Charsets.UTF_8.name())
-                }
-                parseMavenLatestVersion(xml)
-            }.getOrNull()
+            if (!RustCore.available) return@withContext null
+            val res = RustCore.callOrNull(
+                "http.fetch",
+                JSONObject()
+                    .put("url", channel.metadataUrl)
+                    .put("connectTimeoutMs", 10_000)
+                    .put("readTimeoutMs", 10_000)
+                    .put("maxRedirects", 4)
+                    .put("maxBytes", 1024 * 1024)
+                    .put(
+                        "headers",
+                        JSONObject()
+                            .put("Accept", "application/xml,text/xml,*/*")
+                            .put("Cache-Control", "no-cache")
+                    )
+            ) ?: return@withContext null
+            if (!res.optBoolean("ok", false)) return@withContext null
+            parseMavenLatestVersion(res.optString("body"))
         }
 
     suspend fun checkEngineAndAppStatus(context: Context): EngineUpdateReport {

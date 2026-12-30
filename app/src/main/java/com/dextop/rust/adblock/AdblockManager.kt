@@ -561,6 +561,9 @@ class AdblockManager(context: Context) {
     private val fontSyncExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread(r, "DextopFontSync").apply { isDaemon = true }
     }
+    private val sponsorBlockExecutor = java.util.concurrent.Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "DextopSponsorBlock").apply { isDaemon = true }
+    }
     private val ohttpRelayBridge = ObliviousHttpRelayBridge(
         firefoxVersion = BuildConfig.FIREFOX_VERSION,
         androidVersion = Build.VERSION.RELEASE ?: "16"
@@ -920,7 +923,7 @@ class AdblockManager(context: Context) {
 
         return AdblockStatus(
             globalEnabled = prefs.getBoolean(KEY_GLOBAL_ENABLED, true),
-            cosmeticEnabled = true,
+            cosmeticEnabled = prefs.getBoolean(KEY_COSMETIC_ENABLED, true),
             indonesianEnabled = prefs.getBoolean(KEY_INDONESIAN_ENABLED, true),
             sponsorBlockEnabled = prefs.getBoolean(KEY_SPONSORBLOCK_ENABLED, true),
             blockYoutubeShortsEnabled = prefs.getBoolean(KEY_BLOCK_YOUTUBE_SHORTS, false),
@@ -1266,6 +1269,42 @@ class AdblockManager(context: Context) {
                                     reqType = json.optString("t", "other")
                                 )
                                 GeckoResult.fromValue(code as Any)
+                            }
+                            "fetchSponsorBlock" -> {
+                                val out = GeckoResult<Any>()
+                                if (!RustCore.available) {
+                                    out.complete(JSONObject().put("segments", JSONArray()))
+                                    return out
+                                }
+                                val videoId = json.optString("videoId")
+                                val categories = json.optJSONArray("categories") ?: JSONArray()
+                                val proxy = _status.value.activeProxy
+                                sponsorBlockExecutor.execute {
+                                    val segs = runCatching {
+                                        val args = JSONObject()
+                                            .put("videoId", videoId)
+                                            .put("categories", categories)
+                                        if (proxy.isEnabled) {
+                                            if (proxy.host.isBlank() || proxy.port !in 1..65535) {
+                                                return@runCatching JSONArray()
+                                            }
+                                            args.put(
+                                                "proxy",
+                                                JSONObject()
+                                                    .put("type", proxy.type.name)
+                                                    .put("host", proxy.host)
+                                                    .put("port", proxy.port)
+                                                    .put("username", proxy.username)
+                                                    .put("password", proxy.password)
+                                            )
+                                        }
+                                        RustCore.callOrNull("sponsor.fetchSegments", args)
+                                            ?.optJSONArray("segments")
+                                            ?: JSONArray()
+                                    }.getOrDefault(JSONArray())
+                                    out.complete(JSONObject().put("segments", segs))
+                                }
+                                out
                             }
                             "getGenericCss" -> {
                                 if (!filterListRepository.rustHeldActive || !RustCore.available) {

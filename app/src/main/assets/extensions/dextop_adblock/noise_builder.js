@@ -527,18 +527,9 @@
     }
   }
 
-  /**
-   * Zero-Tamper Web Debug Capture relies on background webRequest + isolated-world DOM event
-   * listeners instead of patching MAIN-world prototypes (Function.prototype.toString, fetch, XHR).
-   */
-  function buildDebugCaptureCode() {
-    return "";
-  }
-
   const exported = {
     shouldInjectDynamicShield,
-    buildDynamicPrivacyCode,
-    buildDebugCaptureCode
+    buildDynamicPrivacyCode
   };
 
   if (typeof module !== "undefined" && module.exports) {

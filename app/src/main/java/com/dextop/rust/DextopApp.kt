@@ -128,6 +128,9 @@ class DextopApp : Application() {
             activeContextIdProvider = {
                 profileManager.activeProfile.value.geckoContextId
             }
+            localProxyProvider = {
+                localProxyBridge.currentProxy() to localProxyBridge.boundPort
+            }
         }
         torrentManager = TorrentManager(this) {
             adblockManager.status.value.activeProxy.isEnabled
@@ -350,58 +353,9 @@ class DextopApp : Application() {
                     }
                 }
             }
-            if (prefsToSet.isEmpty()) {
-                prefsToSet.addAll(
-                    listOf(
-                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setIntPref(
-                            "browser.cache.disk.capacity", 262144, branch
-                        ),
-                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setIntPref(
-                            "browser.cache.memory.capacity", 49152, branch
-                        ),
-                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setIntPref(
-                            "browser.sessionhistory.max_total_viewers", 2, branch
-                        ),
-                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setIntPref(
-                            "media.cache_size", 98304, branch
-                        ),
-                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setIntPref(
-                            "image.cache.size", 8388608, branch
-                        ),
-                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
-                            "layout.css.content-visibility.enabled", true, branch
-                        ),
-                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
-                            "network.http.http2.enabled", true, branch
-                        ),
-                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
-                            "network.http.spdy.enabled", true, branch
-                        ),
-                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setIntPref(
-                            "browser.cache.check_doc_frequency", 0, branch
-                        ),
-                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
-                            "network.dns.disablePrefetch", false, branch
-                        ),
-                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
-                            "network.prefetch-next", false, branch
-                        ),
-                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
-                            "browser.cache.use_new_backend", true, branch
-                        ),
-                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
-                            "toolkit.telemetry.enabled", false, branch
-                        ),
-                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
-                            "datareporting.healthreport.uploadEnabled", false, branch
-                        ),
-                        org.mozilla.geckoview.GeckoPreferenceController.SetGeckoPreference.setBoolPref(
-                            "experiments.enabled", false, branch
-                        )
-                    )
-                )
+            if (prefsToSet.isNotEmpty()) {
+                org.mozilla.geckoview.GeckoPreferenceController.setGeckoPrefs(prefsToSet)
             }
-            org.mozilla.geckoview.GeckoPreferenceController.setGeckoPrefs(prefsToSet)
         }
     }
 }

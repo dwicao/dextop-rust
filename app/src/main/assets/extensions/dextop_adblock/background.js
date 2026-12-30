@@ -224,9 +224,6 @@ let receivedNativeConfig = false;
   } catch (e) {}
 })();
 
-const sponsorBlockCache = new Map();
-const MAX_SB_CACHE = 100;
-
 function buildDesktopUaHeader(rawUaValue) {
   if (state.desktopUserAgent) {
     return state.desktopUserAgent;
@@ -1077,7 +1074,6 @@ function connectNativeBridge() {
         syncDynamicPrivacyScript();
         if (Array.isArray(msg.sponsorBlockCategories) && msg.sponsorBlockCategories.length > 0) {
           state.sponsorBlockCategories = msg.sponsorBlockCategories.map((c) => String(c));
-          sponsorBlockCache.clear();
         }
         if (Array.isArray(msg.allowlistedHosts)) {
           state.allowlistedHosts = new Set(
@@ -1370,9 +1366,7 @@ async function handleImportCookies(rawJson) {
           httpOnly: Boolean(item.httpOnly),
           storeId
         };
-        if (!item.hostOnly && rawDomain.startsWith(".")) {
-          details.domain = rawDomain;
-        } else if (!item.hostOnly && rawDomain) {
+        if (!item.hostOnly && rawDomain) {
           details.domain = rawDomain;
         }
         const ss = String(item.sameSite || "").toLowerCase();
@@ -1591,62 +1585,21 @@ browser.webRequest.onBeforeRequest.addListener(
   ["blocking"]
 );
 
-async function sha256Prefix4(input) {
-  const bytes = new TextEncoder().encode(input);
-  const hashBuffer = await crypto.subtle.digest("SHA-256", bytes);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  const hex = hashArray.map((b) => b.toString(16).padStart(2, "0")).join("");
-  return hex.slice(0, 4);
-}
-
 async function fetchSponsorBlockSegments(videoId, isPrivate = false) {
-  if (!videoId || !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return [];
-  if (!isPrivate && sponsorBlockCache.has(videoId)) {
-    return sponsorBlockCache.get(videoId);
-  }
-  const controller = typeof AbortController === "function" ? new AbortController() : null;
-  const timeoutId = controller ? setTimeout(() => controller.abort(), 8000) : null;
+  if (isPrivate || !videoId || !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return [];
+  const categories =
+    Array.isArray(state.sponsorBlockCategories) && state.sponsorBlockCategories.length > 0
+      ? state.sponsorBlockCategories
+      : ["sponsor", "selfpromo", "interaction", "intro", "outro", "music_offtopic"];
   try {
-    const prefix = await sha256Prefix4(videoId);
-    const categories =
-      Array.isArray(state.sponsorBlockCategories) && state.sponsorBlockCategories.length > 0
-        ? state.sponsorBlockCategories
-        : ["sponsor", "selfpromo", "interaction", "intro", "outro", "music_offtopic"];
-    const categoriesParam = encodeURIComponent(JSON.stringify(categories));
-    const apiUrl = `https://sponsor.ajay.app/api/skipSegments/${prefix}?categories=${categoriesParam}`;
-    const res = await fetch(apiUrl, {
-      method: "GET",
-      credentials: "omit",
-      signal: controller ? controller.signal : undefined
+    const res = await browser.runtime.sendNativeMessage("dextopAdblock", {
+      type: "fetchSponsorBlock",
+      videoId,
+      categories
     });
-    if (!res.ok && res.status !== 404) {
-      // Transient HTTP/network error: do not poison cache with empty result
-      return [];
-    }
-    let matched = [];
-    if (res.ok) {
-      const payload = await res.json();
-      if (Array.isArray(payload)) {
-        const entry = payload.find((item) => item && item.videoID === videoId);
-        if (entry && Array.isArray(entry.segments)) {
-          matched = entry.segments.filter(
-            (s) => s && Array.isArray(s.segment) && s.segment.length >= 2 && Number(s.segment[1]) > Number(s.segment[0])
-          );
-        }
-      }
-    }
-    if (!isPrivate) {
-      if (sponsorBlockCache.size >= MAX_SB_CACHE) {
-        const oldestKey = sponsorBlockCache.keys().next().value;
-        if (oldestKey !== undefined) sponsorBlockCache.delete(oldestKey);
-      }
-      sponsorBlockCache.set(videoId, matched);
-    }
-    return matched;
+    return res && Array.isArray(res.segments) ? res.segments : [];
   } catch (e) {
     return [];
-  } finally {
-    if (timeoutId !== null) clearTimeout(timeoutId);
   }
 }
 

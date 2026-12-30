@@ -95,6 +95,98 @@ pub fn find_skip_target<'a>(
     })
 }
 
+const MAX_CACHE_ENTRIES: usize = 100;
+static SB_CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, Vec<SponsorSegment>>>> =
+    std::sync::Mutex::new(None);
+
+fn cache_get(key: &str) -> Option<Vec<SponsorSegment>> {
+    SB_CACHE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|m| m.get(key).cloned()))
+}
+
+fn cache_put(key: String, segs: Vec<SponsorSegment>) {
+    if let Ok(mut g) = SB_CACHE.lock() {
+        let map = g.get_or_insert_with(std::collections::HashMap::new);
+        if map.len() >= MAX_CACHE_ENTRIES {
+            if let Some(first) = map.keys().next().cloned() {
+                map.remove(&first);
+            }
+        }
+        map.insert(key, segs);
+    }
+}
+
+/// Fetches SponsorBlock segments for a YouTube `video_id` through `http_io`
+/// (honoring the active profile proxy with fail-closed validation) and caches
+/// up to 100 results inside Rust.
+pub fn fetch_segments_cached(
+    video_id: &str,
+    categories: &[String],
+    proxy: &crate::http_io::ProxySpec,
+) -> Result<Vec<SponsorSegment>, String> {
+    let vid = video_id.trim();
+    if vid.len() != 11
+        || !vid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Ok(Vec::new());
+    }
+    let mut cats: Vec<String> = categories
+        .iter()
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .collect();
+    if cats.is_empty() {
+        cats = vec![
+            "sponsor".to_string(),
+            "selfpromo".to_string(),
+            "interaction".to_string(),
+            "intro".to_string(),
+            "outro".to_string(),
+            "preview".to_string(),
+        ];
+    }
+    cats.sort();
+    cats.dedup();
+    let cache_key = format!("{vid}|{}", cats.join(","));
+    if let Some(hit) = cache_get(&cache_key) {
+        return Ok(hit);
+    }
+    let prefix = sha256_prefix4(vid);
+    let cats_json = serde_json::to_string(&cats).unwrap_or_else(|_| "[\"sponsor\"]".to_string());
+    let cats_enc = crate::url_resolver::url_encode_java(&cats_json);
+    let url = format!("https://sponsor.ajay.app/api/skipSegments/{prefix}?categories={cats_enc}");
+    let headers = vec![
+        ("Accept".to_string(), "application/json".to_string()),
+        ("User-Agent".to_string(), "DextopBrowser/1.0".to_string()),
+    ];
+    let resp = crate::http_io::http_request_proxied(
+        "GET",
+        &url,
+        &headers,
+        &[],
+        proxy,
+        std::time::Duration::from_secs(8),
+        std::time::Duration::from_secs(8),
+        2,
+        true,
+        512 * 1024,
+    )?;
+    let segments = if resp.status == 404 {
+        Vec::new()
+    } else if (200..=299).contains(&resp.status) {
+        let body = std::str::from_utf8(&resp.body).unwrap_or("");
+        parse_segments_response(body, vid)
+    } else {
+        return Err(format!("SponsorBlock HTTP {}", resp.status));
+    };
+    cache_put(cache_key, segments.clone());
+    Ok(segments)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

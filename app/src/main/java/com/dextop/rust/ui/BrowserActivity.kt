@@ -3120,26 +3120,17 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
 
     /** Aspect from real video dims when known; 16:9 for inline video. */
     private fun pipAspectRational(dims: Pair<Int, Int>?): Rational {
-        if (dims == null) return Rational(16, 9)
-        var w = dims.first
-        var h = dims.second
-        if (w <= 0 || h <= 0) return Rational(16, 9)
-        var a = w
-        var b = h
-        while (b != 0) {
-            val t = a % b
-            a = b
-            b = t
+        if (dims == null || dims.first <= 0 || dims.second <= 0) return Rational(16, 9)
+        if (RustCore.available) {
+            val res = RustCore.callOrNull(
+                "dex.pipAspectRational",
+                JSONObject().put("w", dims.first).put("h", dims.second)
+            )
+            if (res != null) {
+                return Rational(res.optInt("w", 16).coerceAtLeast(1), res.optInt("h", 9).coerceAtLeast(1))
+            }
         }
-        val g = a.coerceAtLeast(1)
-        w /= g
-        h /= g
-        val v = w.toDouble() / h.coerceAtLeast(1)
-        return when {
-            v > 2.39 -> Rational(239, 100)
-            v < 0.5 -> Rational(1, 2)
-            else -> Rational(w, h)
-        }
+        return Rational(dims.first.coerceAtLeast(1), dims.second.coerceAtLeast(1))
     }
 
     /** Suppress PiP auto-enter while an overlay/foreground flow runs. */

@@ -50,6 +50,208 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 static BOUND_PORT: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
+/// Returns the canonical 23 MCP tool definitions owned by Rust (avoids
+/// shipping/rebuilding the static schema array over JNI).
+pub fn default_tools() -> Value {
+    fn prop(kind: &str, desc: &str) -> Value {
+        json!({"type": kind, "description": desc})
+    }
+    fn schema(props: Value, required: &[&str]) -> Value {
+        if required.is_empty() {
+            json!({"type": "object", "properties": props})
+        } else {
+            json!({"type": "object", "properties": props, "required": required})
+        }
+    }
+    fn tool(name: &str, desc: &str, input_schema: Value) -> Value {
+        json!({"name": name, "description": desc, "inputSchema": input_schema})
+    }
+    json!([
+        tool(
+            "browser_list_tabs",
+            "List all open browser tabs in Dextop (tabId, title, url, isActive, isPrivate, isDesktopMode, isLoading).",
+            schema(json!({}), &[])
+        ),
+        tool(
+            "browser_open_tab",
+            "Open a new browser tab in Dextop and optionally wait for it to finish loading.",
+            schema(json!({
+                "url": prop("string", "URL or search query to open (defaults to home page)"),
+                "isPrivate": prop("boolean", "Open in private browsing mode (default false)"),
+                "desktopMode": prop("boolean", "Use Desktop mode (default true)"),
+                "select": prop("boolean", "Focus this tab immediately (default true)"),
+                "waitForLoad": prop("boolean", "Wait for page load completion (default true)"),
+                "timeoutMs": prop("integer", "Load wait timeout in milliseconds (default 15000)")
+            }), &[])
+        ),
+        tool(
+            "browser_select_tab",
+            "Switch active browser tab by tabId.",
+            schema(json!({"tabId": prop("string", "Target tab ID")}), &["tabId"])
+        ),
+        tool(
+            "browser_close_tab",
+            "Close a browser tab by tabId (defaults to active tab).",
+            schema(json!({"tabId": prop("string", "Optional tab ID")}), &[])
+        ),
+        tool(
+            "browser_navigate",
+            "Navigate the active or specified tab to a URL or search query.",
+            schema(json!({
+                "url": prop("string", "Target URL or search query"),
+                "tabId": prop("string", "Optional tab ID (defaults to active tab)"),
+                "waitForLoad": prop("boolean", "Wait for page stop (default true)"),
+                "timeoutMs": prop("integer", "Timeout in ms (default 15000)")
+            }), &["url"])
+        ),
+        tool(
+            "browser_back",
+            "Navigate backward in tab history.",
+            schema(json!({"tabId": prop("string", "Optional tab ID")}), &[])
+        ),
+        tool(
+            "browser_forward",
+            "Navigate forward in tab history.",
+            schema(json!({"tabId": prop("string", "Optional tab ID")}), &[])
+        ),
+        tool(
+            "browser_reload",
+            "Reload the active or specified tab.",
+            schema(json!({
+                "tabId": prop("string", "Optional tab ID"),
+                "bypassCache": prop("boolean", "Hard reload bypassing cache (default false)")
+            }), &[])
+        ),
+        tool(
+            "browser_get_page_snapshot",
+            "Extract structured page title, URL, headings, visible text, links, and interactive form fields/buttons from the live tab.",
+            schema(json!({
+                "tabId": prop("string", "Optional tab ID"),
+                "maxChars": prop("integer", "Maximum visible text characters (default 12000)")
+            }), &[])
+        ),
+        tool(
+            "browser_eval_js",
+            "Execute JavaScript inside the live page content context (CSP-safe via GeckoView WebExtension) and return JSON result.",
+            schema(json!({
+                "script": prop("string", "JavaScript expression or body returning a JSON-serializable value"),
+                "tabId": prop("string", "Optional tab ID")
+            }), &["script"])
+        ),
+        tool(
+            "browser_click",
+            "Click a DOM element in the live tab by CSS selector or visible text.",
+            schema(json!({
+                "selector": prop("string", "CSS selector of the element to click"),
+                "text": prop("string", "Fallback visible text match when selector is omitted"),
+                "tabId": prop("string", "Optional tab ID")
+            }), &[])
+        ),
+        tool(
+            "browser_type",
+            "Fill an input or textarea in the live tab and optionally submit the form/press Enter.",
+            schema(json!({
+                "selector": prop("string", "CSS selector of the input/textarea/contenteditable"),
+                "text": prop("string", "Text to type"),
+                "clearFirst": prop("boolean", "Replace existing value (default true)"),
+                "submit": prop("boolean", "Submit parent form or dispatch Enter (default false)"),
+                "tabId": prop("string", "Optional tab ID")
+            }), &["selector", "text"])
+        ),
+        tool(
+            "browser_scroll",
+            "Scroll the live page by delta/absolute coordinates or scroll a CSS selector into view.",
+            schema(json!({
+                "x": prop("integer", "Horizontal delta or X coordinate"),
+                "y": prop("integer", "Vertical delta (e.g. 600)"),
+                "selector": prop("string", "Optional CSS selector to scroll into view"),
+                "tabId": prop("string", "Optional tab ID")
+            }), &[])
+        ),
+        tool(
+            "browser_wait_for",
+            "Wait up to timeoutMs for a CSS selector or text to appear in the live tab.",
+            schema(json!({
+                "selector": prop("string", "CSS selector to wait for"),
+                "text": prop("string", "Substring to wait for in document text"),
+                "timeoutMs": prop("integer", "Timeout in ms (default 10000)"),
+                "tabId": prop("string", "Optional tab ID")
+            }), &[])
+        ),
+        tool(
+            "browser_screenshot",
+            "Capture a PNG screenshot of the live GeckoView viewport.",
+            schema(json!({
+                "saveToFile": prop("boolean", "Also save PNG file in cache/mcp_screenshots (default false)")
+            }), &[])
+        ),
+        tool(
+            "browser_adshield_status",
+            "Inspect or update Dextop AdShield (global blocking, SponsorBlock, Indonesian filters, or site allowlist).",
+            schema(json!({
+                "action": prop("string", "status | set_global | set_sponsorblock | set_indonesian | toggle_site"),
+                "enabled": prop("boolean", "Boolean value for set_* actions"),
+                "url": prop("string", "Target URL for site protection check/toggle")
+            }), &[])
+        ),
+        tool(
+            "browser_extensions_list",
+            "List installed user Firefox WebExtensions (.xpi / AMO add-ons) in Dextop.",
+            schema(json!({}), &[])
+        ),
+        tool(
+            "workspace_list_dir",
+            "List files and folders inside Dextop agent workspaceRoot.",
+            schema(json!({
+                "path": prop("string", "Relative or absolute directory path (default workspaceRoot)"),
+                "maxDepth": prop("integer", "Traversal depth 1..5 (default 2)")
+            }), &[])
+        ),
+        tool(
+            "workspace_read_file",
+            "Read bounded 1-based line range from a workspace file.",
+            schema(json!({
+                "path": prop("string", "File path"),
+                "startLine": prop("integer", "Start line (1-based)"),
+                "endLine": prop("integer", "End line (1-based, inclusive)")
+            }), &["path"])
+        ),
+        tool(
+            "workspace_edit_file",
+            "Surgical str_replace edit matching unique old_text in a workspace file.",
+            schema(json!({
+                "path": prop("string", "File path"),
+                "old_text": prop("string", "Exact existing text to replace"),
+                "new_text": prop("string", "Replacement text")
+            }), &["path", "old_text", "new_text"])
+        ),
+        tool(
+            "workspace_write_file",
+            "Create or overwrite a file in workspace.",
+            schema(json!({
+                "path": prop("string", "File path"),
+                "content": prop("string", "Full file content")
+            }), &["path", "content"])
+        ),
+        tool(
+            "workspace_search_files",
+            "Search text across workspace files.",
+            schema(json!({
+                "query": prop("string", "Search substring (case-insensitive)"),
+                "path": prop("string", "Optional subdirectory")
+            }), &["query"])
+        ),
+        tool(
+            "workspace_run_command",
+            "Run a short shell command inside workspaceRoot (25s cap).",
+            schema(json!({
+                "command": prop("string", "Shell command to execute"),
+                "cwd": prop("string", "Optional working directory")
+            }), &["command"])
+        )
+    ])
+}
+
 pub fn port() -> u16 {
     BOUND_PORT.load(Ordering::SeqCst) as u16
 }
@@ -491,5 +693,13 @@ mod tests {
         stop();
         std::thread::sleep(Duration::from_millis(200));
         assert!(!is_running());
+    }
+
+    #[test]
+    fn default_tools_contains_all_23_schemas() {
+        let tools = default_tools();
+        let arr = tools.as_array().unwrap();
+        assert_eq!(arr.len(), 23);
+        assert!(arr.iter().all(|t| t["name"].is_string() && t["inputSchema"]["type"] == "object"));
     }
 }

@@ -7,6 +7,7 @@ import android.os.Looper
 import com.dextop.rust.RustCore
 import com.dextop.rust.adblock.AdblockManager
 import com.dextop.rust.crash.CrashLogger
+import com.dextop.rust.profiles.ProxyConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -24,8 +25,6 @@ import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebExtensionController
 import java.io.File
 import java.io.FileOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.Collections
 import java.util.WeakHashMap
 
@@ -40,6 +39,8 @@ data class RecommendedAddon(
  * permission prompts, global + per-session extension actions/popups, and dashboard/options pages.
  */
 class ExtensionManager(context: Context) {
+
+    var localProxyProvider: (() -> Pair<ProxyConfig?, Int>)? = null
 
     interface UiHost {
         fun showExtensionInstallPrompt(
@@ -562,40 +563,25 @@ class ExtensionManager(context: Context) {
 
     suspend fun resolveAmoXpiUrl(slugOrUrl: String): String? = withContext(Dispatchers.IO) {
         val trimmed = slugOrUrl.trim()
-        if (trimmed.isEmpty()) return@withContext null
-        if (trimmed.startsWith("http://", ignoreCase = true) ||
-            trimmed.startsWith("https://", ignoreCase = true)
-        ) {
-            if (trimmed.substringBefore('?').endsWith(".xpi", ignoreCase = true)) {
-                return@withContext trimmed
+        if (trimmed.isEmpty() || !RustCore.available) return@withContext null
+        val activeProxy = localProxyProvider?.invoke()?.first
+        val args = JSONObject().put("slugOrUrl", trimmed)
+        if (activeProxy?.isEnabled == true) {
+            if (activeProxy.host.isBlank() || activeProxy.port !in 1..65535) {
+                return@withContext null
             }
-            val amoSlug = Regex("addons\\.mozilla\\.org/(?:[^/]+/)?firefox/addon/([^/?#]+)")
-                .find(trimmed)?.groupValues?.getOrNull(1)
-            if (amoSlug.isNullOrBlank()) return@withContext trimmed
-            return@withContext fetchAmoLatestXpiUrl(amoSlug)
+            args.put(
+                "proxy",
+                JSONObject()
+                    .put("type", activeProxy.type.name)
+                    .put("host", activeProxy.host)
+                    .put("port", activeProxy.port)
+                    .put("username", activeProxy.username)
+                    .put("password", activeProxy.password)
+            )
         }
-        fetchAmoLatestXpiUrl(trimmed)
-    }
-
-    private fun fetchAmoLatestXpiUrl(slug: String): String? {
-        var conn: HttpURLConnection? = null
-        return runCatching {
-            val api = URL("https://addons.mozilla.org/api/v5/addons/addon/$slug/")
-            conn = (api.openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                connectTimeout = 10_000
-                readTimeout = 10_000
-                setRequestProperty("Accept", "application/json")
-            }
-            if (conn.responseCode !in 200..299) return@runCatching null
-            val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
-            json.optJSONObject("current_version")
-                ?.optJSONObject("file")
-                ?.optString("url")
-                ?.takeIf { it.isNotBlank() }
-        }.getOrNull().also {
-            runCatching { conn?.disconnect() }
-        }
+        val res = RustCore.callOrNull("ext.resolveAmoXpiUrl", args) ?: return@withContext null
+        res.optString("url", "").takeIf { it.isNotBlank() && it != "null" }
     }
 
     fun setEnabled(extension: WebExtension, enabled: Boolean, onDone: (Boolean) -> Unit = {}) {

@@ -430,13 +430,6 @@
   let debugLoggingEnabled = null;
   const pendingDebugEvents = [];
   const debugHost = window.location.hostname || "";
-  const debugIsTop = (() => {
-    try {
-      return window === window.top;
-    } catch (e) {
-      return false;
-    }
-  })();
 
   function sendIsolatedWebDebug(category, message) {
     try {
@@ -452,7 +445,7 @@
 
   function emitIsolatedWebDebug(category, message) {
     if (debugLoggingEnabled === false) return;
-    const formatted = `[${debugHost}${debugIsTop ? "" : ":frame"}] ${String(message || "").slice(0, 1000)}`;
+    const formatted = `[${debugHost}${isTopFrame ? "" : ":frame"}] ${String(message || "").slice(0, 1000)}`;
     if (debugLoggingEnabled === null) {
       if (pendingDebugEvents.length < 30) {
         pendingDebugEvents.push({ category, message: formatted });

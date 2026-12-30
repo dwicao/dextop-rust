@@ -499,7 +499,6 @@ class FilterListRepository(
             // cache stats (+ bundled asset lengths) without reading list
             // bodies, so a Rust-side cached snapshot can be reused.
             val revBuilder = StringBuilder()
-            val bundledTexts = mutableMapOf<String, String>()
             var anyEnabled = false
             var abpindoEnabled = false
             var hasListText = false
@@ -513,13 +512,15 @@ class FilterListRepository(
                 if (stat != null && stat.first > 0L) {
                     hasListText = true
                     revBuilder.append(item.id).append(':').append(stat.first).append(':').append(stat.second).append(';')
-                } else if (item.isBuiltin) {
-                    val text = readBundledAssetText(item.id)
-                    if (!text.isNullOrBlank()) {
-                        bundledTexts[item.id] = text
-                        hasListText = true
-                        revBuilder.append(item.id).append(":bundled:").append(text.length).append(';')
-                    }
+                } else if (item.isBuiltin && hasBundledAsset(item.id)) {
+                    // Use versionCode + byte hint so cold starts skip gunzipping bundled .txt.gz assets.
+                    hasListText = true
+                    revBuilder.append(item.id)
+                        .append(":bundled:")
+                        .append(com.dextop.rust.BuildConfig.VERSION_CODE)
+                        .append(':')
+                        .append(bundledAssetByteHint(item.id))
+                        .append(';')
                 }
             }
             if (anyEnabled) {
@@ -553,7 +554,6 @@ class FilterListRepository(
                     loadRes.optJSONObject("meta")
                 } else {
                     val storeKeys = JSONArray()
-                    val inlineSources = JSONArray()
                     val rawEntries = ArrayList<Pair<String, ByteArray>>()
                     for (item in items) {
                         if (!item.enabled) continue
@@ -567,21 +567,6 @@ class FilterListRepository(
                             }
                         }
                     }
-                    if (anyEnabled) {
-                        inlineSources.put(
-                            JSONObject()
-                                .put("id", "dextop_extra_global")
-                                .put("rawText", AbpFilterEngine.BUNDLED_EXTRA_GLOBAL_RULES)
-                        )
-                    }
-                    if (abpindoEnabled) {
-                        inlineSources.put(
-                            JSONObject()
-                                .put("id", "dextop_extra_abpindo")
-                                .put("rawText", AbpFilterEngine.BUNDLED_EXTRA_ABPINDO_RULES)
-                        )
-                    }
-                    bundledTexts.clear()
                     val packed = com.dextop.rust.PackedWriter().apply {
                         putU32(rawEntries.size)
                         for ((id, bytes) in rawEntries) {
@@ -595,7 +580,8 @@ class FilterListRepository(
                         "abp.compileFromGzAndHold",
                         JSONObject()
                             .put("storeKeys", storeKeys)
-                            .put("sources", inlineSources)
+                            .put("extraGlobal", anyEnabled)
+                            .put("extraAbpindo", abpindoEnabled)
                             .put("revision", rev),
                         packed
                     )?.optJSONObject("meta")
@@ -629,8 +615,7 @@ class FilterListRepository(
                 val sources = ArrayList<AbpFilterEngine.FilterListSource>()
                 for (item in items) {
                     if (!item.enabled) continue
-                    val text = bundledTexts[item.id]
-                        ?: runCatching { cacheReadText(item.id) }.getOrNull()
+                    val text = runCatching { cacheReadText(item.id) }.getOrNull()
                         ?: if (item.isBuiltin) readBundledAssetText(item.id) else null
                     if (text.isNullOrBlank()) continue
                     sources.add(AbpFilterEngine.FilterListSource(item.id, text))
@@ -737,15 +722,6 @@ class FilterListRepository(
                         )
                         anyChanged = true
                     }
-                    is DownloadOutcome.Updated -> {
-                        RustStore.writeText(cacheStoreName(item.id), outcome.text)
-                        meta[item.id] = ListCacheMeta(
-                            lastUpdatedMs = now,
-                            etag = outcome.etag,
-                            lastError = null
-                        )
-                        anyChanged = true
-                    }
                     is DownloadOutcome.NotModified -> {
                         val prev = meta[item.id]
                         meta[item.id] = ListCacheMeta(
@@ -781,7 +757,6 @@ class FilterListRepository(
 
     private sealed class DownloadOutcome {
         data class UpdatedInStore(val etag: String) : DownloadOutcome()
-        data class Updated(val text: String, val etag: String) : DownloadOutcome()
         data object NotModified : DownloadOutcome()
         data class Failed(val reason: String) : DownloadOutcome()
     }
@@ -790,108 +765,38 @@ class FilterListRepository(
         if (!AdblockManager.isValidHttpsEndpoint(url)) {
             return DownloadOutcome.Failed("Invalid HTTPS URL")
         }
-        if (RustCore.available) {
-            val proxyPair = localProxyProvider?.invoke()
-            val activeProxy = proxyPair?.first
-            val args = JSONObject()
-                .put("url", url)
-                .put("storeKey", cacheStoreName(itemId))
-                .put("etag", etag)
-                .put("maxBytes", MAX_FILTER_BYTES)
-                .put("connectTimeoutMs", CONNECT_TIMEOUT_MS)
-                .put("readTimeoutMs", READ_TIMEOUT_MS)
-            if (activeProxy?.isEnabled == true) {
-                args.put(
-                    "proxy",
-                    JSONObject()
-                        .put("type", activeProxy.type.name)
-                        .put("host", activeProxy.host)
-                        .put("port", activeProxy.port)
-                        .put("username", activeProxy.username)
-                        .put("password", activeProxy.password)
-                )
-            }
-            val res = RustCore.callOrNull("filterrepo.downloadToStore", args)
-            if (res != null) {
-                return when (res.optString("status")) {
-                    "updated" -> DownloadOutcome.UpdatedInStore(res.optString("etag"))
-                    "not_modified" -> DownloadOutcome.NotModified
-                    else -> DownloadOutcome.Failed(res.optString("error", "Download failed"))
-                }
-            }
+        if (!RustCore.available) {
+            return DownloadOutcome.Failed("Rust core unavailable")
         }
-        var currentUrl = url
-        var hops = 0
-        var conn: HttpURLConnection? = null
-        try {
-            while (hops <= MAX_REDIRECTS) {
-                if (!AdblockManager.isValidHttpsEndpoint(currentUrl)) {
-                    return DownloadOutcome.Failed("Redirected to non-HTTPS URL")
-                }
-                val targetUrl = URL(currentUrl)
-                val proxyPair = localProxyProvider?.invoke()
-                val activeProxy = proxyPair?.first
-                val localPort = proxyPair?.second ?: 0
-                val rawConn = if (activeProxy?.isEnabled == true) {
-                    if (localPort !in 1..65535) {
-                        throw IOException("Active profile proxy bridge unavailable")
-                    }
-                    val jType = if (activeProxy.type.isSocks) Proxy.Type.SOCKS else Proxy.Type.HTTP
-                    targetUrl.openConnection(Proxy(jType, InetSocketAddress("127.0.0.1", localPort)))
-                } else {
-                    targetUrl.openConnection()
-                }
-                conn = (rawConn as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    instanceFollowRedirects = false
-                    connectTimeout = CONNECT_TIMEOUT_MS
-                    readTimeout = READ_TIMEOUT_MS
-                    setRequestProperty("User-Agent", "DextopBrowser/1.0")
-                    setRequestProperty("Accept", "text/plain,*/*;q=0.8")
-                    if (etag.isNotBlank()) {
-                        setRequestProperty("If-None-Match", etag)
-                    }
-                }
-                val code = conn.responseCode
-                if (code == HttpURLConnection.HTTP_NOT_MODIFIED) {
-                    return DownloadOutcome.NotModified
-                }
-                if (code in 300..399) {
-                    val location = conn.getHeaderField("Location")?.trim().orEmpty()
-                    conn.disconnect()
-                    if (location.isEmpty()) return DownloadOutcome.Failed("Empty redirect ($code)")
-                    currentUrl = URL(URL(currentUrl), location).toString()
-                    hops++
-                    continue
-                }
-                if (code !in 200..299) {
-                    return DownloadOutcome.Failed("HTTP $code")
-                }
-                val respEtag = conn.getHeaderField("ETag")?.trim().orEmpty()
-                val text = BufferedInputStream(conn.inputStream).use { input ->
-                    val out = ByteArrayOutputStream()
-                    val buf = ByteArray(16 * 1024)
-                    var total = 0
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        total += n
-                        if (total > MAX_FILTER_BYTES) {
-                            return DownloadOutcome.Failed("Filter list exceeds 12 MB limit")
-                        }
-                        out.write(buf, 0, n)
-                    }
-                    out.toString(Charsets.UTF_8.name())
-                }
-                if (text.isBlank()) return DownloadOutcome.Failed("Empty filter list")
-                if (looksLikeHtmlErrorPage(text)) return DownloadOutcome.Failed("Unexpected HTML response")
-                return DownloadOutcome.Updated(text = text, etag = respEtag)
+        val proxyPair = localProxyProvider?.invoke()
+        val activeProxy = proxyPair?.first
+        val args = JSONObject()
+            .put("url", url)
+            .put("storeKey", cacheStoreName(itemId))
+            .put("etag", etag)
+            .put("maxBytes", MAX_FILTER_BYTES)
+            .put("connectTimeoutMs", CONNECT_TIMEOUT_MS)
+            .put("readTimeoutMs", READ_TIMEOUT_MS)
+        if (activeProxy?.isEnabled == true) {
+            if (activeProxy.host.isBlank() || activeProxy.port !in 1..65535) {
+                return DownloadOutcome.Failed("Invalid active profile proxy")
             }
-            return DownloadOutcome.Failed("Too many redirects")
-        } catch (err: Throwable) {
-            return DownloadOutcome.Failed(err.message ?: err.javaClass.simpleName)
-        } finally {
-            conn?.disconnect()
+            args.put(
+                "proxy",
+                JSONObject()
+                    .put("type", activeProxy.type.name)
+                    .put("host", activeProxy.host)
+                    .put("port", activeProxy.port)
+                    .put("username", activeProxy.username)
+                    .put("password", activeProxy.password)
+            )
+        }
+        val res = RustCore.callOrNull("filterrepo.downloadToStore", args)
+            ?: return DownloadOutcome.Failed("Download failed")
+        return when (res.optString("status")) {
+            "updated" -> DownloadOutcome.UpdatedInStore(res.optString("etag"))
+            "not_modified" -> DownloadOutcome.NotModified
+            else -> DownloadOutcome.Failed(res.optString("error", "Download failed"))
         }
     }
 

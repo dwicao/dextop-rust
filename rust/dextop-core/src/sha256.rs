@@ -12,6 +12,23 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
+/// Streaming SHA-256 digest of a file on disk using hardware-accelerated `ring`.
+pub fn sha256_file_hex(path: &str) -> Result<String, String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("open failed: {e}"))?;
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("read failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+    }
+    let digest = ctx.finish();
+    Ok(crate::sha1::to_hex(digest.as_ref()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -916,29 +916,27 @@ class BrowserRepository(
         if (html.isBlank() || !RustCore.available) return 0
         if (html.toByteArray(Charsets.UTF_8).size > MAX_BOOKMARK_IMPORT_BYTES) return 0
         val targetProfile = activeProfileId
-        val args = JSONObject()
-            .put("html", html)
-            .put("maxItems", 2000)
-        val result = RustCore.callOrNull("repo.importBookmarks", args) ?: return 0
-        val arr = result.optJSONArray("items") ?: return 0
-        if (arr.length() == 0) return 0
         synchronized(bookmarksLock) {
             if (targetProfile != activeProfileId) return 0
             val current = _bookmarks.value.toMutableList()
             if (current.size >= MAX_TOTAL_BOOKMARKS) return 0
-            val existing = HashSet<String>(current.size * 2)
-            current.forEach { existing.add(it.url.trim().trimEnd('/').lowercase()) }
+            val now = System.currentTimeMillis()
+            val args = JSONObject()
+                .put("html", html)
+                .put("existingUrls", JSONArray(current.map { it.url }))
+                .put("maxItems", 2000)
+                .put("maxTotal", MAX_TOTAL_BOOKMARKS)
+                .put("nowMs", now)
+            val result = RustCore.callOrNull("repo.importBookmarksMerge", args) ?: return 0
+            val arr = result.optJSONArray("items") ?: return 0
+            if (arr.length() == 0) return 0
             var added = 0
             for (i in 0 until arr.length()) {
-                if (current.size >= MAX_TOTAL_BOOKMARKS) break
                 val obj = arr.optJSONObject(i) ?: continue
                 val url = obj.optString("url", "").trim()
                 if (url.isBlank()) continue
-                val key = url.trimEnd('/').lowercase()
-                if (!existing.add(key)) continue
-                val title = obj.optString("title", "").ifBlank { UrlResolver.displayHost(url).ifBlank { url } }
-                val createdAt = obj.optLong("createdAt", System.currentTimeMillis())
-                    .let { if (it > 0L) it else System.currentTimeMillis() }
+                val title = obj.optString("title", "").ifBlank { url }
+                val createdAt = obj.optLong("createdAt", now).let { if (it > 0L) it else now }
                 current.add(
                     BookmarkItem(
                         id = UUID.randomUUID().toString(),

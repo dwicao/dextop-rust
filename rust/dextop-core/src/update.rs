@@ -207,6 +207,15 @@ pub fn is_update_available(
     semver_cmp > 0
 }
 
+/// Streams a local file through `ring`-backed SHA-256 and compares against
+/// `expected_text` (parsed with `parse_expected_sha256`).
+pub fn verify_file_sha256(path: &str, expected_text: &str) -> Result<(bool, String), String> {
+    let expected = parse_expected_sha256(expected_text)
+        .ok_or_else(|| "Invalid expected SHA-256 checksum".to_string())?;
+    let actual = crate::sha256::sha256_file_hex(path)?;
+    Ok((actual.eq_ignore_ascii_case(&expected), actual))
+}
+
 /// `\b([a-fA-F0-9]{64})\b`: a maximal hex run of exactly 64 chars.
 pub fn parse_expected_sha256(raw_text: &str) -> Option<String> {
     let bytes = raw_text.as_bytes();

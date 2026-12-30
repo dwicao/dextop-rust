@@ -112,14 +112,10 @@ class TorrentSession(
     fun trackers(): List<String> =
         metainfo?.trackers ?: magnetParsed?.trackers.orEmpty()
 
-    fun isActiveDownloading(): Boolean {
-        if (RustCore.available) {
-            val args = JSONObject().put("state", state.name)
-            val result = RustCore.callOrNull("torrent.isActiveDownloading", args)
-            if (result != null) return result.optBoolean("result")
-        }
-        return false
-    }
+    fun isActiveDownloading(): Boolean =
+        state == TorrentState.DOWNLOADING ||
+            state == TorrentState.SEEDING ||
+            state == TorrentState.FETCHING_METADATA
 
     fun start() {
         if (disposed) return

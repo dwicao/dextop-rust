@@ -122,6 +122,93 @@ pub fn saved_proxy_upsert_decision(
     }
 }
 
+/// Batched proxy upsert decision across N imported proxies in a single Rust pass,
+/// eliminating the O(N²) JSON serialization loop in `ProfileManager.bulkImportProxies`.
+/// Returns `(index_or_neg1, resolved_label)` per input item; updates the running
+/// working table in-place so duplicates within the same batch collapse cleanly.
+pub fn saved_proxy_upsert_batch(
+    existing: &[(String, String, i64, String, String)], // (type, host, port, username, label)
+    incoming: &[(String, String, i64, String, String)],
+) -> Vec<(i64, String)> {
+    let mut work: Vec<(String, String, i64, String, String)> = existing.to_vec();
+    let mut out = Vec::with_capacity(incoming.len());
+    for (p_type, p_host, p_port, p_user, label) in incoming {
+        let idx = work.iter().position(|(t, h, p, u, _)| {
+            t == p_type && h.eq_ignore_ascii_case(p_host) && p == p_port && u == p_user
+        });
+        let trimmed = label.trim();
+        match idx {
+            Some(i) => {
+                let resolved = if trimmed.is_empty() {
+                    work[i].4.clone()
+                } else {
+                    trimmed.to_string()
+                };
+                work[i].4 = resolved.clone();
+                out.push((i as i64, resolved));
+            }
+            None => {
+                let resolved = trimmed.to_string();
+                work.insert(
+                    0,
+                    (p_type.clone(), p_host.clone(), *p_port, p_user.clone(), resolved.clone()),
+                );
+                out.push((-1, resolved));
+            }
+        }
+    }
+    out
+}
+
+/// Parses Netscape bookmark HTML and merges against `existing_urls` inside Rust,
+/// filling empty titles with `url_resolver::display_host` so Kotlin skips up to
+/// 2,000 per-item JNI calls during import.
+pub fn import_bookmarks_merge(
+    html: &str,
+    existing_urls: &[String],
+    max_items: usize,
+    max_total: usize,
+    now_ms: i64,
+) -> Vec<(String, String, i64)> {
+    use rustc_hash::FxHashSet;
+    let remaining_cap = max_total.saturating_sub(existing_urls.len()).min(max_items);
+    if remaining_cap == 0 {
+        return Vec::new();
+    }
+    let mut seen: FxHashSet<String> = existing_urls
+        .iter()
+        .map(|u| u.trim().trim_end_matches('/').to_lowercase())
+        .collect();
+    let parsed = import_bookmarks_netscape(html, max_items);
+    let mut out = Vec::new();
+    for (url, title, created_at) in parsed {
+        if out.len() >= remaining_cap {
+            break;
+        }
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.trim_end_matches('/').to_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let final_title = if title.trim().is_empty() || title.trim() == trimmed {
+            let host = crate::url_resolver::display_host(Some(trimmed));
+            if host.is_empty() {
+                trimmed.to_string()
+            } else {
+                host
+            }
+        } else {
+            title
+        };
+        let ts = if created_at > 0 { created_at } else { now_ms };
+        out.push((trimmed.to_string(), final_title, ts));
+    }
+    out
+}
+
 // --- BrowserRepository ---------------------------------------------------------
 
 pub fn resolve_desktop_mode_migration(stored_raw: Option<&str>, already_migrated: bool) -> &'static str {
@@ -400,6 +487,109 @@ pub fn resolve_extension_page_uri(raw_uri: Option<&str>, base_url: Option<&str>)
     };
     let rel = candidate.trim_start_matches('/');
     Some(format!("{normalized_root}{rel}"))
+}
+
+/// Classifies an AMO addon page URL, direct `.xpi` URL, or bare slug.
+/// Returns `Ok(Some(direct_xpi_url))` if already a direct URL,
+/// `Ok(None)` if empty/invalid, or `Err(slug)` when AMO v5 API lookup is needed.
+pub fn parse_amo_target(slug_or_url: &str) -> Result<Option<String>, String> {
+    let trimmed = slug_or_url.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let before_q = trimmed.split('?').next().unwrap_or(trimmed);
+        if before_q.to_ascii_lowercase().ends_with(".xpi") {
+            return Ok(Some(trimmed.to_string()));
+        }
+        if let Some(slug) = extract_amo_slug(trimmed) {
+            return Err(slug);
+        }
+        return Ok(Some(trimmed.to_string()));
+    }
+    Err(trimmed.to_string())
+}
+
+pub fn extract_amo_slug(url: &str) -> Option<String> {
+    let marker = "addons.mozilla.org/";
+    let lower = url.to_ascii_lowercase();
+    let idx = lower.find(marker)?;
+    let rest = &url[idx + marker.len()..];
+    let addon_marker = "firefox/addon/";
+    let rest_lower = rest.to_ascii_lowercase();
+    let addon_idx = rest_lower.find(addon_marker)?;
+    // Allow either directly "firefox/addon/" or a single locale segment "<loc>/firefox/addon/".
+    let prefix = &rest[..addon_idx];
+    if !prefix.is_empty() {
+        let trimmed_prefix = prefix.strip_suffix('/')?;
+        if trimmed_prefix.is_empty() || trimmed_prefix.contains('/') {
+            return None;
+        }
+    }
+    let slug = rest[addon_idx + addon_marker.len()..]
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if slug.is_empty() {
+        None
+    } else {
+        Some(slug.to_string())
+    }
+}
+
+pub fn parse_amo_api_xpi_url(json_body: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json_body).ok()?;
+    let url = v
+        .get("current_version")?
+        .get("file")?
+        .get("url")?
+        .as_str()?
+        .trim();
+    if url.is_empty() {
+        None
+    } else {
+        Some(url.to_string())
+    }
+}
+
+/// Resolves an AMO slug or URL to a downloadable `.xpi` URL using `http_io`
+/// with fail-closed proxy enforcement (never falls back to direct on proxy error).
+pub fn resolve_amo_xpi_url(
+    slug_or_url: &str,
+    proxy: &crate::http_io::ProxySpec,
+) -> Option<String> {
+    let slug = match parse_amo_target(slug_or_url) {
+        Ok(direct) => return direct,
+        Err(s) => s,
+    };
+    if slug.contains(['/', '?', '#', ' ', '\r', '\n']) {
+        return None;
+    }
+    let api_url = format!("https://addons.mozilla.org/api/v5/addons/addon/{slug}/");
+    let headers = vec![
+        ("Accept".to_string(), "application/json".to_string()),
+        ("User-Agent".to_string(), "DextopBrowser/1.0".to_string()),
+    ];
+    let resp = crate::http_io::http_request_proxied(
+        "GET",
+        &api_url,
+        &headers,
+        &[],
+        proxy,
+        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(10),
+        4,
+        true,
+        512 * 1024,
+    )
+    .ok()?;
+    if !(200..=299).contains(&resp.status) {
+        return None;
+    }
+    let body = std::str::from_utf8(&resp.body).ok()?;
+    parse_amo_api_xpi_url(body)
 }
 
 // --- FaviconLoader ---------------------------------------------------------------
@@ -844,5 +1034,64 @@ mod tests {
             bookmark_action(&urls, "ABOUT:blank"),
             BookmarkAction::Ignore
         );
+    }
+
+    #[test]
+    fn amo_slug_and_api_extraction() {
+        assert_eq!(
+            extract_amo_slug("https://addons.mozilla.org/en-US/firefox/addon/ublock-origin/?utm_source=x"),
+            Some("ublock-origin".to_string())
+        );
+        assert_eq!(
+            extract_amo_slug("https://addons.mozilla.org/firefox/addon/darkreader/"),
+            Some("darkreader".to_string())
+        );
+        assert_eq!(
+            parse_amo_target("https://example.com/test.xpi?v=1"),
+            Ok(Some("https://example.com/test.xpi?v=1".to_string()))
+        );
+        assert_eq!(
+            parse_amo_target("ublock-origin"),
+            Err("ublock-origin".to_string())
+        );
+        assert_eq!(
+            parse_amo_api_xpi_url(r#"{"current_version":{"file":{"url":"https://addons.mozilla.org/dl/ublock.xpi"}}}"#),
+            Some("https://addons.mozilla.org/dl/ublock.xpi".to_string())
+        );
+    }
+
+    #[test]
+    fn import_bookmarks_merge_dedups_and_fills_host_title() {
+        let html = r#"
+          <A HREF="https://dup.example/">Dup</A>
+          <A HREF="https://new.example/path"></A>
+        "#;
+        let existing = vec!["https://dup.example".to_string()];
+        let merged = import_bookmarks_merge(html, &existing, 50, 5000, 12345);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].0, "https://new.example/path");
+        assert_eq!(merged[0].1, "new.example");
+        assert_eq!(merged[0].2, 12345);
+    }
+
+    #[test]
+    fn saved_proxy_upsert_batch_collapses_duplicates() {
+        let existing = vec![(
+            "SOCKS5".to_string(),
+            "1.2.3.4".to_string(),
+            1080,
+            "".to_string(),
+            "Home".to_string(),
+        )];
+        let incoming = vec![
+            ("SOCKS5".to_string(), "1.2.3.4".to_string(), 1080, "".to_string(), "".to_string()),
+            ("HTTP".to_string(), "5.6.7.8".to_string(), 8080, "".to_string(), "Work".to_string()),
+            ("HTTP".to_string(), "5.6.7.8".to_string(), 8080, "".to_string(), "".to_string()),
+        ];
+        let res = saved_proxy_upsert_batch(&existing, &incoming);
+        assert_eq!(res.len(), 3);
+        assert_eq!(res[0], (0, "Home".to_string()));
+        assert_eq!(res[1], (-1, "Work".to_string()));
+        assert_eq!(res[2], (0, "Work".to_string()));
     }
 }

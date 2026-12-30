@@ -102,19 +102,8 @@ object CrashLogger {
         }
     }
 
-    private fun shouldSuppressNonFatal(key: String, nowMs: Long): Boolean {
-        if (RustCore.available) {
-            return RustCore.callBool(
-                "log.shouldSuppressNonFatal",
-                JSONObject()
-                    .put("lastKey", lastNonFatalKey)
-                    .put("lastAtMs", lastNonFatalAtMs)
-                    .put("nowMs", nowMs)
-                    .put("key", key)
-            )
-        }
-        return false
-    }
+    private fun shouldSuppressNonFatal(key: String, nowMs: Long): Boolean =
+        key == lastNonFatalKey && (nowMs - lastNonFatalAtMs) < 60_000L
 
     fun logNonFatal(context: Context, tag: String, throwable: Throwable?, message: String? = null) {
         if (isIsolatedProcess()) return
