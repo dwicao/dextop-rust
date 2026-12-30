@@ -1,11 +1,11 @@
 {
-  "versionName": "1.23.2",
-  "versionCode": 48,
-  "tag": "v1.23.2",
+  "versionName": "1.23.3",
+  "versionCode": 49,
+  "tag": "v1.23.3",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.23.2/DextopRust-v1.23.2-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.23.2/DextopRust-v1.23.2-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.23.2/DextopRust-v1.23.2-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.23.2 — Fix SponsorBlock & shared generic cosmetic CSS GeckoView 162 callback serialization. Live logcat from v1.23.1 showed Rust's SponsorBlock fetch/cache succeeded (~0.95s network, 1-3ms cache hit), but GeckoView 162's EventDispatcher rejected raw org.json.JSONObject responses from WebExtension.MessageDelegate.onMessage with 'Error: Invalid event data for callback', hanging both fetchSponsorBlock and getGenericCss promises indefinitely until navigation. AdblockManager.kt now returns serialized JSON strings (native EventDispatcher primitives) for both handlers, and background.js (AdShield 1.0.84) decodes replies safely via parseNativeJsonReply() with bounded timeouts (12s for SponsorBlock, 10s for getGenericCss). Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.23.3/DextopRust-v1.23.3-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.23.3/DextopRust-v1.23.3-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.23.3/DextopRust-v1.23.3-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.23.3 — Fix SponsorBlock seek-bar markers shrinking on YouTube playback. Anchored #dextop-sb-previewbar directly on the full-width .ytp-progress-bar (instead of .ytp-progress-list, which sits inside per-chapter containers and gets shrunk/rebuilt when YouTube initializes playback), vertically centered a crisp 5px strip on padded hit-target containers, added min-height:3px / min-width:3px safeguards, verified parentNode ownership on every sweep, and refreshed markers on loadeddata, play, playing, and seeked events (AdShield 1.0.85). Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-30"
 }

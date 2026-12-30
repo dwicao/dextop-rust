@@ -532,9 +532,14 @@
   }
 
   function getProgressBarElement() {
+    // Anchor on the full-width timeline bar (.ytp-progress-bar), NOT .ytp-progress-list
+    // (which lives inside each chapter box on chaptered videos and shrinks to chapter 1
+    // or gets scaled/rebuilt when playback starts).
     return (
-      document.querySelector(".ytp-progress-list") ||
+      document.querySelector("#movie_player .ytp-progress-bar") ||
+      document.querySelector(".html5-video-player .ytp-progress-bar") ||
       document.querySelector(".ytp-progress-bar") ||
+      document.querySelector(".ytp-progress-bar-container") ||
       document.querySelector(".ytPlayerProgressBarHost") ||
       document.querySelector(".progress-bar-line") ||
       document.querySelector(".progress-bar-background") ||
@@ -553,7 +558,14 @@
 
     const dur = video.duration;
     const renderKey = `${sbState.videoId}|${dur.toFixed(1)}|${sbState.segments.length}`;
-    if (!force && sbState.renderedKey === renderKey && bar.querySelector("#dextop-sb-previewbar")) {
+    const existing = bar.querySelector("#dextop-sb-previewbar");
+    if (
+      !force &&
+      existing &&
+      existing.parentNode === bar &&
+      existing.childNodes.length > 0 &&
+      sbState.renderedKey === renderKey
+    ) {
       return;
     }
 
@@ -564,16 +576,22 @@
       }
     } catch (e) {}
 
+    // Hit-target containers (e.g. .ytPlayerProgressBarHost / padded bars) can be taller
+    // than the visible track; center a crisp 5px strip inside those instead of filling them.
+    const barHeight = Number(bar.offsetHeight) || 0;
+    const verticalStyle =
+      barHeight > 10
+        ? ["top:50%", "height:5px", "transform:translateY(-50%)"]
+        : ["top:0", "bottom:0", "height:100%", "min-height:3px"];
+
     const list = document.createElement("ul");
     list.id = "dextop-sb-previewbar";
     list.style.cssText = [
       "position:absolute",
       "left:0",
       "right:0",
-      "top:0",
-      "bottom:0",
       "width:100%",
-      "height:100%",
+      ...verticalStyle,
       "margin:0",
       "padding:0",
       "list-style:none",
@@ -621,10 +639,11 @@
           "top:0",
           "bottom:0",
           "height:100%",
+          "min-width:3px",
           `left:${leftPct.toFixed(3)}%`,
           `width:${widthPct.toFixed(3)}%`,
           `background:${color}`,
-          `opacity:${actionType === "mute" ? "0.68" : "0.86"}`,
+          `opacity:${actionType === "mute" ? "0.72" : "0.90"}`,
           "border-radius:1px",
           "pointer-events:none"
         ].join(";");
@@ -696,7 +715,8 @@
     if (!video || !Number.isFinite(video.duration) || video.duration <= 0) return;
 
     const bar = getProgressBarElement();
-    if (bar && !bar.querySelector("#dextop-sb-previewbar")) {
+    const existingBar = bar && bar.querySelector("#dextop-sb-previewbar");
+    if (bar && (!existingBar || existingBar.parentNode !== bar)) {
       renderSponsorBarMarkers(true);
     }
 
@@ -873,7 +893,11 @@
       }
     });
     document.addEventListener("loadedmetadata", () => renderSponsorBarMarkers(false), true);
+    document.addEventListener("loadeddata", () => renderSponsorBarMarkers(false), true);
     document.addEventListener("durationchange", () => renderSponsorBarMarkers(false), true);
+    document.addEventListener("play", () => renderSponsorBarMarkers(false), true);
+    document.addEventListener("playing", () => renderSponsorBarMarkers(false), true);
+    document.addEventListener("seeked", () => renderSponsorBarMarkers(false), true);
     // Only poll SponsorBlock in the top frame when actively watching a video.
     let sbIntervalId = null;
     const syncSbPolling = () => {
