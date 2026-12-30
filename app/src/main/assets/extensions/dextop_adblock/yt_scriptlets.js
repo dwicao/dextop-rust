@@ -49,8 +49,26 @@
     fetchAttempts: 0,
     segments: [],
     skippedUuids: new Set(),
+    mutedBySbUuid: "",
+    wasMutedBeforeSb: false,
+    poiShownVideoId: "",
+    fullWarnedVideoId: "",
+    renderedKey: "",
     toastTimeout: null
   };
+  let refreshSbPolling = null;
+
+  function releaseSbMute(videoEl) {
+    if (!sbState.mutedBySbUuid) return;
+    const { video } = videoEl ? { video: videoEl } : getActivePlayerAndVideo();
+    if (video) {
+      try {
+        video.muted = sbState.wasMutedBeforeSb;
+      } catch (e) {}
+    }
+    sbState.mutedBySbUuid = "";
+    sbState.wasMutedBeforeSb = false;
+  }
 
   window.addEventListener("dextop-adshield-state", (ev) => {
     const detail = parseEventDetail(ev);
@@ -62,8 +80,13 @@
       sbState.enabled = detail.sponsorBlockEnabled;
       if (!sbState.enabled) {
         sbState.segments = [];
+        sbState.renderedKey = "";
+        releaseSbMute();
         clearSponsorBarMarkers();
       }
+    }
+    if (typeof refreshSbPolling === "function") {
+      refreshSbPolling();
     }
     if (shieldActive && sbState.enabled && sbState.videoId && sbState.confirmedVideoId !== sbState.videoId) {
       sbState.fetchAttempts = 0;
@@ -324,12 +347,18 @@
     return { player, video };
   }
 
+  const SB_RETRY_BACKOFF_MS = [0, 1500, 3000, 6000, 12000];
+  const SB_MAX_FETCH_ATTEMPTS = 5;
+
   function requestSponsorBlockSegments(force) {
     if (!shieldActive || !sbState.enabled || !sbState.videoId) return;
     if (!force && sbState.confirmedVideoId === sbState.videoId) return;
     const now = Date.now();
-    if (!force && sbState.fetchAttempts > 0 && now - sbState.lastFetchAt < 1200) return;
-    if (!force && sbState.fetchAttempts >= 6) return;
+    if (!force) {
+      if (sbState.fetchAttempts >= SB_MAX_FETCH_ATTEMPTS) return;
+      const delay = SB_RETRY_BACKOFF_MS[Math.min(sbState.fetchAttempts, SB_RETRY_BACKOFF_MS.length - 1)] || 12000;
+      if (sbState.fetchAttempts > 0 && now - sbState.lastFetchAt < delay) return;
+    }
     sbState.lastFetchAt = now;
     sbState.fetchAttempts += 1;
     dispatchBridgeEvent("dextop-sb-fetch", { videoId: sbState.videoId });
@@ -343,11 +372,29 @@
       sbState.videoId = currentUrlVid;
     }
     if (detail.videoId !== sbState.videoId) return;
+    if (detail.enabled === false) {
+      sbState.enabled = false;
+      sbState.confirmedVideoId = detail.videoId;
+      sbState.segments = [];
+      sbState.renderedKey = "";
+      releaseSbMute();
+      clearSponsorBarMarkers();
+      return;
+    }
+    if (detail.ok === false) {
+      // Transient error / native bridge not ready: keep confirmedVideoId empty so
+      // sweepSponsorBlockPlayback retries with bounded exponential backoff.
+      return;
+    }
     sbState.confirmedVideoId = detail.videoId;
-    sbState.enabled = detail.enabled !== false;
+    sbState.enabled = true;
     sbState.segments = Array.isArray(detail.segments) ? detail.segments : [];
     sbState.skippedUuids.clear();
-    renderSponsorBarMarkers();
+    sbState.poiShownVideoId = "";
+    sbState.fullWarnedVideoId = "";
+    sbState.renderedKey = "";
+    releaseSbMute();
+    renderSponsorBarMarkers(true);
     sweepSponsorBlockPlayback();
   });
 
@@ -369,35 +416,42 @@
     return `${m}:${s < 10 ? "0" : ""}${s}`;
   }
 
-  function sbCategoryLabel(cat) {
+  function sbCategoryLabel(cat, seg) {
+    if (seg && typeof seg.label === "string" && seg.label) return seg.label;
     const map = {
       sponsor: "Sponsor",
-      selfpromo: "Self-Promo",
+      selfpromo: "Unpaid/Self Promotion",
       interaction: "Interaction Reminder",
-      intro: "Intro",
-      outro: "Outro / Credits",
+      intro: "Intermission/Intro Animation",
+      outro: "Endcards/Credits",
       music_offtopic: "Non-Music Section",
-      preview: "Preview / Recap",
-      filler: "Filler"
+      preview: "Preview/Recap",
+      filler: "Filler Tangent/Jokes",
+      poi_highlight: "Highlight"
     };
     return map[cat] || "Sponsor Segment";
   }
 
-  function sbCategoryColor(cat) {
+  function sbCategoryColor(cat, seg) {
+    if (seg && typeof seg.color === "string" && seg.color) return seg.color;
     const map = {
-      sponsor: "#22c55e",
-      selfpromo: "#eab308",
-      interaction: "#ec4899",
-      intro: "#06b6d4",
-      outro: "#3b82f6",
-      music_offtopic: "#f97316",
-      preview: "#38bdf8",
-      filler: "#a855f7"
+      sponsor: "#00D400",
+      selfpromo: "#FFFF00",
+      interaction: "#CC00FF",
+      intro: "#00FFFF",
+      outro: "#0202ED",
+      music_offtopic: "#FF9900",
+      preview: "#008FD6",
+      filler: "#7300FF",
+      poi_highlight: "#FF1684"
     };
-    return map[cat] || "#22c55e";
+    return map[cat] || "#00D400";
   }
 
-  function showSponsorToast(text) {
+  function showSponsorToast(text, options) {
+    const opts = options || {};
+    const accent = opts.color || "#00D400";
+    const durationMs = opts.durationMs || (opts.actionLabel ? 5200 : 3200);
     const player =
       document.querySelector("#movie_player") ||
       document.querySelector(".html5-video-player");
@@ -412,15 +466,17 @@
         "top:14px",
         "right:14px",
         "z-index:2147483647",
-        "background:rgba(15,23,42,0.88)",
+        "display:flex",
+        "align-items:center",
+        "gap:8px",
+        "background:rgba(15,23,42,0.92)",
         "color:#f8fafc",
-        "border:1px solid rgba(34,197,94,0.6)",
+        `border:1px solid ${accent}`,
         "border-radius:999px",
         "padding:6px 12px",
         "font-size:12px",
         "font-family:system-ui,-apple-system,sans-serif",
         "font-weight:600",
-        "pointer-events:none",
         "box-shadow:0 4px 12px rgba(0,0,0,0.35)",
         "transition:opacity 0.25s ease"
       ].join(";");
@@ -429,62 +485,163 @@
       pill.style.position = player ? "absolute" : "fixed";
       container.appendChild(pill);
     }
-    pill.textContent = text;
+    pill.style.borderColor = accent;
+    pill.style.pointerEvents = opts.actionLabel && typeof opts.onAction === "function" ? "auto" : "none";
+    pill.textContent = "";
+    const labelEl = document.createElement("span");
+    labelEl.textContent = text;
+    pill.appendChild(labelEl);
+    if (opts.actionLabel && typeof opts.onAction === "function") {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = opts.actionLabel;
+      btn.style.cssText = [
+        "background:rgba(255,255,255,0.16)",
+        "color:#ffffff",
+        "border:1px solid rgba(255,255,255,0.28)",
+        "border-radius:999px",
+        "padding:2px 8px",
+        "font-size:11px",
+        "font-weight:700",
+        "cursor:pointer"
+      ].join(";");
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        ev.preventDefault();
+        try {
+          opts.onAction();
+        } catch (e) {}
+        pill.style.opacity = "0";
+        pill.style.pointerEvents = "none";
+      });
+      pill.appendChild(btn);
+    }
     pill.style.opacity = "1";
     clearTimeout(sbState.toastTimeout);
     sbState.toastTimeout = setTimeout(() => {
-      if (pill) pill.style.opacity = "0";
-    }, 3200);
+      if (pill) {
+        pill.style.opacity = "0";
+        pill.style.pointerEvents = "none";
+      }
+    }, durationMs);
   }
 
   function clearSponsorBarMarkers() {
-    document.querySelectorAll(".dextop-sb-marker").forEach((el) => el.remove());
+    document.querySelectorAll("#dextop-sb-previewbar, .dextop-sb-marker").forEach((el) => el.remove());
+    sbState.renderedKey = "";
   }
 
   function getProgressBarElement() {
     return (
+      document.querySelector(".ytp-progress-list") ||
       document.querySelector(".ytp-progress-bar") ||
-      document.querySelector(".progress-bar-line")
+      document.querySelector(".ytPlayerProgressBarHost") ||
+      document.querySelector(".progress-bar-line") ||
+      document.querySelector(".progress-bar-background") ||
+      document.querySelector("ytm-progress-bar")
     );
   }
 
-  function renderSponsorBarMarkers() {
-    clearSponsorBarMarkers();
-    if (!shieldActive || !sbState.enabled || sbState.segments.length === 0) return;
+  function renderSponsorBarMarkers(force) {
+    if (!shieldActive || !sbState.enabled || sbState.segments.length === 0) {
+      clearSponsorBarMarkers();
+      return;
+    }
     const bar = getProgressBarElement();
     const { video } = getActivePlayerAndVideo();
     if (!bar || !video || !Number.isFinite(video.duration) || video.duration <= 0) return;
 
     const dur = video.duration;
+    const renderKey = `${sbState.videoId}|${dur.toFixed(1)}|${sbState.segments.length}`;
+    if (!force && sbState.renderedKey === renderKey && bar.querySelector("#dextop-sb-previewbar")) {
+      return;
+    }
+
+    clearSponsorBarMarkers();
+    try {
+      if (window.getComputedStyle(bar).position === "static") {
+        bar.style.position = "relative";
+      }
+    } catch (e) {}
+
+    const list = document.createElement("ul");
+    list.id = "dextop-sb-previewbar";
+    list.style.cssText = [
+      "position:absolute",
+      "left:0",
+      "right:0",
+      "top:0",
+      "bottom:0",
+      "width:100%",
+      "height:100%",
+      "margin:0",
+      "padding:0",
+      "list-style:none",
+      "pointer-events:none",
+      "z-index:41",
+      "overflow:visible"
+    ].join(";");
+
     for (const seg of sbState.segments) {
       if (!seg || !Array.isArray(seg.segment) || seg.segment.length < 2) continue;
-      const start = Math.max(0, Number(seg.segment[0]) || 0);
-      const end = Math.min(dur, Number(seg.segment[1]) || 0);
-      if (end <= start) continue;
-      const leftPct = (start / dur) * 100;
-      const widthPct = Math.max(0.4, ((end - start) / dur) * 100);
-      const marker = document.createElement("div");
+      const actionType = seg.actionType || "skip";
+      if (actionType === "full") continue;
+      const start = Math.max(0, Math.min(dur, Number(seg.segment[0]) || 0));
+      const end = Math.max(start, Math.min(dur, Number(seg.segment[1]) || 0));
+      const color = sbCategoryColor(seg.category, seg);
+      const label = sbCategoryLabel(seg.category, seg);
+      const uuid = seg.UUID || seg.uuid || `${actionType}-${start}-${end}`;
+      const marker = document.createElement("li");
       marker.className = "dextop-sb-marker";
-      marker.title = `${sbCategoryLabel(seg.category)} (${formatSbTime(start)} - ${formatSbTime(end)})`;
-      marker.style.cssText = [
-        "position:absolute",
-        "top:0",
-        "bottom:0",
-        `left:${leftPct.toFixed(3)}%`,
-        `width:${widthPct.toFixed(3)}%`,
-        `background:${sbCategoryColor(seg.category)}`,
-        "opacity:0.85",
-        "pointer-events:none",
-        "z-index:45"
-      ].join(";");
-      bar.appendChild(marker);
+      marker.setAttribute("data-sb-uuid", String(uuid));
+
+      if (actionType === "poi") {
+        const leftPct = (start / dur) * 100;
+        marker.title = `${label} (${formatSbTime(start)})`;
+        marker.style.cssText = [
+          "position:absolute",
+          "top:50%",
+          `left:${leftPct.toFixed(3)}%`,
+          "width:8px",
+          "height:8px",
+          "transform:translate(-50%,-50%)",
+          "border-radius:50%",
+          `background:${color}`,
+          "border:1px solid rgba(0,0,0,0.55)",
+          "opacity:0.95",
+          "pointer-events:none"
+        ].join(";");
+      } else {
+        if (end <= start) continue;
+        const leftPct = (start / dur) * 100;
+        const widthPct = Math.max(0.35, ((end - start) / dur) * 100);
+        marker.title = `${label}${actionType === "mute" ? " [Mute]" : ""} (${formatSbTime(start)} - ${formatSbTime(end)})`;
+        marker.style.cssText = [
+          "position:absolute",
+          "top:0",
+          "bottom:0",
+          "height:100%",
+          `left:${leftPct.toFixed(3)}%`,
+          `width:${widthPct.toFixed(3)}%`,
+          `background:${color}`,
+          `opacity:${actionType === "mute" ? "0.68" : "0.86"}`,
+          "border-radius:1px",
+          "pointer-events:none"
+        ].join(";");
+      }
+      list.appendChild(marker);
+    }
+
+    if (list.childNodes.length > 0) {
+      bar.appendChild(list);
+      sbState.renderedKey = renderKey;
     }
   }
 
   let lastSbHref = "";
 
   function checkSponsorBlockVideoChange() {
-    // Called every 250ms; the video id is derived purely from the href, so
+    // Called every 350ms; the video id is derived purely from the href, so
     // skip the URL parse entirely when the href has not changed.
     const href = window.location.href;
     if (href === lastSbHref) return;
@@ -498,6 +655,9 @@
         sbState.fetchAttempts = 0;
         sbState.segments = [];
         sbState.skippedUuids.clear();
+        sbState.poiShownVideoId = "";
+        sbState.fullWarnedVideoId = "";
+        releaseSbMute();
         clearSponsorBarMarkers();
       }
       return;
@@ -509,6 +669,9 @@
       sbState.fetchAttempts = 0;
       sbState.segments = [];
       sbState.skippedUuids.clear();
+      sbState.poiShownVideoId = "";
+      sbState.fullWarnedVideoId = "";
+      releaseSbMute();
       clearSponsorBarMarkers();
       requestSponsorBlockSegments(true);
     }
@@ -526,23 +689,62 @@
 
     const { player, video } = getActivePlayerAndVideo();
     if (player && (player.classList.contains("ad-showing") || player.classList.contains("ad-interrupting"))) {
+      releaseSbMute(video);
       return;
     }
 
     if (!video || !Number.isFinite(video.duration) || video.duration <= 0) return;
 
-    if (!document.querySelector(".dextop-sb-marker") && getProgressBarElement()) {
-      renderSponsorBarMarkers();
+    const bar = getProgressBarElement();
+    if (bar && !bar.querySelector("#dextop-sb-previewbar")) {
+      renderSponsorBarMarkers(true);
     }
 
     const now = video.currentTime;
+    let activeMuteSeg = null;
+
     for (const seg of sbState.segments) {
       if (!seg || !Array.isArray(seg.segment) || seg.segment.length < 2) continue;
-      if (seg.actionType && seg.actionType !== "skip") continue;
+      const actionType = seg.actionType || "skip";
       const start = Number(seg.segment[0]) || 0;
       const end = Number(seg.segment[1]) || 0;
+      const uuid = seg.UUID || seg.uuid || `${actionType}-${start}-${end}`;
+      const label = sbCategoryLabel(seg.category, seg);
+      const color = sbCategoryColor(seg.category, seg);
+
+      if (actionType === "full") {
+        if (sbState.fullWarnedVideoId !== sbState.videoId) {
+          sbState.fullWarnedVideoId = sbState.videoId;
+          showSponsorToast(`SponsorBlock • Full-Video ${label}`, { color, durationMs: 4200 });
+        }
+        continue;
+      }
+
+      if (actionType === "poi") {
+        if (sbState.poiShownVideoId !== sbState.videoId && start > 1 && now < start - 1) {
+          sbState.poiShownVideoId = sbState.videoId;
+          showSponsorToast(`SponsorBlock • Highlight at ${formatSbTime(start)}`, {
+            color,
+            actionLabel: "Jump",
+            durationMs: 7000,
+            onAction: () => {
+              const target = Math.min(start, Math.max(0, video.duration - 0.1));
+              video.currentTime = target;
+            }
+          });
+        }
+        continue;
+      }
+
+      if (actionType === "mute") {
+        if (end - start >= 0.3 && now >= start && now < end - 0.1) {
+          activeMuteSeg = { uuid, label, color, start, end };
+        }
+        continue;
+      }
+
+      // actionType === "skip"
       if (end - start < 0.5) continue;
-      const uuid = seg.UUID || `${start}-${end}`;
       if (now >= start && now < end - 0.35 && !sbState.skippedUuids.has(uuid)) {
         sbState.skippedUuids.add(uuid);
         const target = Math.min(end, Math.max(0, video.duration - 0.05));
@@ -550,11 +752,36 @@
           video.currentTime = target;
         }
         showSponsorToast(
-          `AdShield • Skipped ${sbCategoryLabel(seg.category)} (${formatSbTime(start)} → ${formatSbTime(end)})`
+          `AdShield • Skipped ${label} (${formatSbTime(start)} → ${formatSbTime(end)})`,
+          {
+            color,
+            actionLabel: "Undo",
+            durationMs: 5200,
+            onAction: () => {
+              video.currentTime = Math.max(0, start);
+            }
+          }
         );
         reportBlocked(`sponsorblock:${seg.category || "sponsor"}`);
         break;
       }
+    }
+
+    if (activeMuteSeg) {
+      if (sbState.mutedBySbUuid !== activeMuteSeg.uuid) {
+        if (!sbState.mutedBySbUuid) {
+          sbState.wasMutedBeforeSb = Boolean(video.muted);
+        }
+        sbState.mutedBySbUuid = activeMuteSeg.uuid;
+        video.muted = true;
+        showSponsorToast(
+          `AdShield • Muted ${activeMuteSeg.label} (${formatSbTime(activeMuteSeg.start)} → ${formatSbTime(activeMuteSeg.end)})`,
+          { color: activeMuteSeg.color, durationMs: 3200 }
+        );
+        reportBlocked(`sponsorblock-mute:${activeMuteSeg.label}`);
+      }
+    } else if (sbState.mutedBySbUuid) {
+      releaseSbMute(video);
     }
   }
 
@@ -613,14 +840,24 @@
     window.addEventListener("yt-navigate-finish", () => {
       clearDomRefs();
       checkSponsorBlockVideoChange();
+      renderSponsorBarMarkers(false);
     });
-    window.addEventListener("yt-page-data-updated", checkSponsorBlockVideoChange);
+    window.addEventListener("yt-player-updated", () => {
+      clearDomRefs();
+      renderSponsorBarMarkers(false);
+    });
+    window.addEventListener("yt-page-data-updated", () => {
+      checkSponsorBlockVideoChange();
+      renderSponsorBarMarkers(false);
+    });
+    window.addEventListener("resize", () => renderSponsorBarMarkers(false));
     window.addEventListener("popstate", () => {
       clearDomRefs();
       checkSponsorBlockVideoChange();
     });
     window.addEventListener("pagehide", (ev) => {
       clearDomRefs();
+      releaseSbMute();
       if (adSweepTimer !== null) {
         clearTimeout(adSweepTimer);
         adSweepTimer = null;
@@ -635,7 +872,8 @@
         } catch (e) {}
       }
     });
-    document.addEventListener("loadedmetadata", renderSponsorBarMarkers, true);
+    document.addEventListener("loadedmetadata", () => renderSponsorBarMarkers(false), true);
+    document.addEventListener("durationchange", () => renderSponsorBarMarkers(false), true);
     // Only poll SponsorBlock in the top frame when actively watching a video.
     let sbIntervalId = null;
     const syncSbPolling = () => {
@@ -652,6 +890,7 @@
         sbIntervalId = null;
       }
     };
+    refreshSbPolling = syncSbPolling;
     window.addEventListener("yt-navigate-finish", syncSbPolling);
     window.addEventListener("popstate", syncSbPolling);
     document.addEventListener("visibilitychange", syncSbPolling);

@@ -47,7 +47,10 @@ const state = {
     "interaction",
     "intro",
     "outro",
-    "music_offtopic"
+    "music_offtopic",
+    "preview",
+    "filler",
+    "poi_highlight"
   ],
   allowlistedHosts: new Set(),
   customBlockedDomains: new Set(),
@@ -1585,21 +1588,39 @@ browser.webRequest.onBeforeRequest.addListener(
   ["blocking"]
 );
 
+const DEFAULT_SB_CATEGORIES = [
+  "sponsor",
+  "selfpromo",
+  "interaction",
+  "intro",
+  "outro",
+  "music_offtopic",
+  "preview",
+  "filler",
+  "poi_highlight"
+];
+const DEFAULT_SB_ACTION_TYPES = ["skip", "mute", "full", "poi"];
+
 async function fetchSponsorBlockSegments(videoId, isPrivate = false) {
-  if (isPrivate || !videoId || !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return [];
+  if (isPrivate || !videoId || !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
+    return { ok: true, segments: [] };
+  }
   const categories =
     Array.isArray(state.sponsorBlockCategories) && state.sponsorBlockCategories.length > 0
       ? state.sponsorBlockCategories
-      : ["sponsor", "selfpromo", "interaction", "intro", "outro", "music_offtopic"];
+      : DEFAULT_SB_CATEGORIES;
   try {
     const res = await browser.runtime.sendNativeMessage("dextopAdblock", {
       type: "fetchSponsorBlock",
       videoId,
-      categories
+      categories,
+      actionTypes: DEFAULT_SB_ACTION_TYPES
     });
-    return res && Array.isArray(res.segments) ? res.segments : [];
+    const ok = Boolean(res && res.ok !== false);
+    const segments = res && Array.isArray(res.segments) ? res.segments : [];
+    return { ok, segments };
   } catch (e) {
-    return [];
+    return { ok: false, segments: [] };
   }
 }
 
@@ -1928,12 +1949,18 @@ browser.runtime.onMessage.addListener((message, sender) => {
     const host = (message.host || extractHost(sender.url || "")).toLowerCase();
     const allowed = !isPriv && state.enabled && state.sponsorBlockEnabled && !isPageAllowlisted(host);
     if (!allowed) {
-      return Promise.resolve({ enabled: false, videoId: message.videoId || "", segments: [] });
+      return Promise.resolve({
+        ok: true,
+        enabled: false,
+        videoId: message.videoId || "",
+        segments: []
+      });
     }
-    return fetchSponsorBlockSegments(message.videoId, false).then((segments) => ({
+    return fetchSponsorBlockSegments(message.videoId, false).then((result) => ({
+      ok: result.ok,
       enabled: true,
       videoId: message.videoId || "",
-      segments
+      segments: result.segments
     }));
   }
 

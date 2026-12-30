@@ -817,28 +817,47 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             );
             Ok(json!({
                 "segments": segments.iter().map(|s| json!({
-                    "uuid": s.uuid, "category": s.category, "actionType": s.action_type,
-                    "startSeconds": s.start_seconds, "endSeconds": s.end_seconds
+                    "uuid": s.uuid, "UUID": s.uuid,
+                    "category": s.category, "actionType": s.action_type,
+                    "startSeconds": s.start_seconds, "endSeconds": s.end_seconds,
+                    "segment": [s.start_seconds, s.end_seconds],
+                    "videoDuration": s.video_duration,
+                    "locked": s.locked, "votes": s.votes,
+                    "description": s.description
                 })).collect::<Vec<_>>()
             }))
         }
         "sponsor.fetchSegments" => {
             let video_id = arg_str(args, "videoId")?;
             let categories = arg_str_vec(args, "categories");
+            let action_types = arg_str_vec(args, "actionTypes");
             let proxy = http_io::ProxySpec::from_json_checked(args.get("proxy"))?;
-            let segs = sponsorblock::fetch_segments_cached(&video_id, &categories, &proxy)?;
-            let out: Vec<Value> = segs
+            let res = sponsorblock::fetch_segments_cached(&video_id, &categories, &action_types, &proxy)?;
+            let out: Vec<Value> = res
+                .segments
                 .into_iter()
                 .map(|s| {
                     json!({
+                        "UUID": s.uuid,
                         "uuid": s.uuid,
                         "category": s.category,
                         "actionType": s.action_type,
                         "segment": [s.start_seconds, s.end_seconds],
+                        "videoDuration": s.video_duration,
+                        "locked": s.locked,
+                        "votes": s.votes,
+                        "description": s.description,
+                        "color": sponsorblock::category_color(&s.category),
+                        "label": sponsorblock::category_label(&s.category),
                     })
                 })
                 .collect();
-            Ok(json!({"segments": out}))
+            Ok(json!({
+                "segments": out,
+                "fromCache": res.from_cache,
+                "prefix": res.prefix,
+                "status": res.status,
+            }))
         }
         "sponsor.findSkipTarget" => {
             let segments = parse_sponsor_segments(&arg_obj(args, "segments")?);
@@ -3457,11 +3476,20 @@ fn parse_sponsor_segments(v: &Value) -> Vec<sponsorblock::SponsorSegment> {
         .map(|arr| {
             arr.iter()
                 .map(|s| sponsorblock::SponsorSegment {
-                    uuid: s.get("uuid").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    uuid: s
+                        .get("uuid")
+                        .or_else(|| s.get("UUID"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
                     category: s.get("category").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-                    action_type: s.get("actionType").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    action_type: s.get("actionType").and_then(|x| x.as_str()).unwrap_or("skip").to_string(),
                     start_seconds: s.get("startSeconds").and_then(|x| x.as_f64()).unwrap_or(0.0),
                     end_seconds: s.get("endSeconds").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                    video_duration: s.get("videoDuration").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                    locked: s.get("locked").and_then(|x| x.as_i64()).unwrap_or(0),
+                    votes: s.get("votes").and_then(|x| x.as_i64()).unwrap_or(0),
+                    description: s.get("description").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                 })
                 .collect()
         })

@@ -57,10 +57,12 @@
     }
 
     // Lock responsive sites that set width=device-width without initial-scale (e.g. GitHub) to 1.0 scale
-    // on top frame so wide nested elements never trigger recursive shrink-to-fit zoom-out.
+    // only on wide/desktop viewports (>= 900px) so narrow phone viewports running a 1280px desktop layout
+    // never snap to extreme zoom-in at DOMContentLoaded.
     const lockResponsiveInitialScale = () => {
       try {
         if (window !== window.top || !document.head) return;
+        if ((window.innerWidth || 0) < 900) return;
         const meta = document.querySelector('meta[name="viewport"]');
         if (!meta) return;
         const content = meta.getAttribute("content") || "";

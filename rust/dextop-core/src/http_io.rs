@@ -360,16 +360,36 @@ fn copy_stream(src: &mut dyn Read, dst: &mut dyn Write) {
 
 // --- connect / TLS ------------------------------------------------------------
 
+/// Connects to the first reachable address returned by DNS (preferring IPv4
+/// before IPv6 so unreachable IPv6 on mobile networks never stalls or breaks
+/// requests). Multiple addresses share a bounded per-address connect timeout.
 pub fn resolve_first(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
-    let addr = (host, port)
+    let addrs: Vec<std::net::SocketAddr> = (host, port)
         .to_socket_addrs()
         .map_err(|e| format!("resolve {host}:{port}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("no address for {host}:{port}"))?;
-    let stream = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|e| format!("connect {host}:{port}: {e}"))?;
-    let _ = stream.set_nodelay(true);
-    Ok(stream)
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("no address for {host}:{port}"));
+    }
+    let mut ordered = Vec::with_capacity(addrs.len());
+    ordered.extend(addrs.iter().copied().filter(|a| a.is_ipv4()));
+    ordered.extend(addrs.iter().copied().filter(|a| a.is_ipv6()));
+    let per_addr = if ordered.len() > 1 {
+        timeout.min(Duration::from_secs(4)).max(Duration::from_millis(500))
+    } else {
+        timeout
+    };
+    let mut last_err = String::new();
+    for addr in ordered {
+        match TcpStream::connect_timeout(&addr, per_addr) {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Err(e) => last_err = format!("connect {host}:{port} ({addr}): {e}"),
+        }
+    }
+    Err(last_err)
 }
 
 fn tls_config() -> &'static std::sync::Arc<rustls::ClientConfig> {

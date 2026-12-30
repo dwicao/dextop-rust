@@ -540,7 +540,15 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         val intentUrl = extractUrlFromIntent(intent)
         val skipRestore = !isPrimaryTaskWindow
         val isDesktopEnvNow = isCurrentDesktopEnv()
-        val restored = if (!skipRestore) tabManager.restoreSavedTabs(isDesktopEnv = isDesktopEnvNow) else false
+        val needsUpdateHeal = !skipRestore && app.repository.consumeVersionChange(BuildConfig.VERSION_CODE)
+        val restored = if (!skipRestore) {
+            tabManager.restoreSavedTabs(
+                isDesktopEnv = isDesktopEnvNow,
+                skipActiveStateRestore = needsUpdateHeal
+            )
+        } else {
+            false
+        }
         val newTabDesktopMode = TabManager.resolveEffectiveDesktopMode(
             preference = app.repository.desktopModePreference,
             isDesktopEnv = isDesktopEnvNow,
@@ -562,12 +570,10 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 select = true
             )
         }
-        if (!skipRestore && restored &&
-            app.repository.consumeVersionChange(BuildConfig.VERSION_CODE)
-        ) {
-            // First start after an APK update: restored tabs may have first-loaded before
-            // Gecko's global UA prefs and the AdShield extension were synced, so re-assert
-            // the active tab's true mode and reload once both are live.
+        if (needsUpdateHeal && restored) {
+            // First start after an APK update: skip restoring stale serialized zoom/resolution
+            // matrices, reset fontSizeFactor to 1.0, re-assert desktop settings, and load the
+            // active tab URL cleanly once after layout + global prefs + extension are ready.
             val activeDesktop = tabManager.activeTab()?.isDesktopMode ?: newTabDesktopMode
             WebDebugLogger.log(
                 "DESKTOP_MODE",
@@ -575,20 +581,34 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                     "widthDp=${resources.configuration.screenWidthDp}",
                 force = true
             )
+            currentZoomFactor = 1.0f
+            app.geckoRuntime.settings.fontSizeFactor = 1.0f
+            syncZoomBadgeFromRuntime()
             tabManager.reassertRestoredDesktopSettings()
-            val healReload = {
-                if (!isFinishing && !isDestroyed) {
-                    tabManager.syncGlobalDesktopPrefs(activeDesktop) {
-                        tabManager.activeTab()?.session?.reload(GeckoSession.LOAD_FLAGS_BYPASS_CACHE)
+            var healed = false
+            val healLoad = {
+                if (!healed && !isFinishing && !isDestroyed) {
+                    healed = true
+                    binding.geckoView.post {
+                        if (!isFinishing && !isDestroyed) {
+                            tabManager.syncGlobalDesktopPrefs(activeDesktop) {
+                                val tab = tabManager.activeTab()
+                                val url = tab?.url?.takeIf { it.isNotBlank() }
+                                if (tab != null && url != null) {
+                                    tab.session.loadUri(url)
+                                }
+                            }
+                        }
                     }
                 }
             }
             if (app.adblockManager.isExtensionReady) {
-                healReload()
+                healLoad()
             } else {
-                val readyCallback: () -> Unit = { runOnUiThread { healReload() } }
+                val readyCallback: () -> Unit = { runOnUiThread { healLoad() } }
                 pendingExtensionReadyCallback = readyCallback
                 app.adblockManager.onExtensionReady = readyCallback
+                binding.geckoView.postDelayed({ healLoad() }, 1500L)
             }
         }
         applyDexChromeLayout()

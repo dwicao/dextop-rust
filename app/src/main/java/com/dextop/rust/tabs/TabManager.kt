@@ -517,14 +517,17 @@ class TabManager(
         }
     }
 
-    fun restoreSavedTabs(isDesktopEnv: Boolean = false): Boolean {
+    fun restoreSavedTabs(
+        isDesktopEnv: Boolean = false,
+        skipActiveStateRestore: Boolean = false
+    ): Boolean {
         val snapshot = repository.loadOpenTabsSession() ?: return false
         if (snapshot.tabs.isEmpty()) return false
         val pref = repository.desktopModePreference
         val scopedChoice = repository.desktopSiteChoiceFor(isDesktopEnv)
         WebDebugLogger.log(
             "DESKTOP_MODE",
-            "restoreSavedTabs pref=$pref isDesktopEnv=$isDesktopEnv scopedChoice=$scopedChoice tabs=${snapshot.tabs.size} widthDp=${uiContext.resources.configuration.screenWidthDp}",
+            "restoreSavedTabs pref=$pref isDesktopEnv=$isDesktopEnv scopedChoice=$scopedChoice skipActiveStateRestore=$skipActiveStateRestore tabs=${snapshot.tabs.size} widthDp=${uiContext.resources.configuration.screenWidthDp}",
             force = true
         )
         val rawActiveIdx = snapshot.activeIndex.coerceIn(snapshot.tabs.indices)
@@ -532,7 +535,9 @@ class TabManager(
             // Only the foreground tab needs its serialized session state at cold start.
             // Parsing it for every background tab is expensive (up to ~131 KB each) and those
             // tabs are hibernated anyway — they simply reload their URL when first selected.
-            val parsedState = if (index == rawActiveIdx) {
+            // After an APK update (skipActiveStateRestore = true), skip restoring the active
+            // tab's serialized state so stale zoom/resolution matrices are not resurrected.
+            val parsedState = if (index == rawActiveIdx && !skipActiveStateRestore) {
                 record.sessionStateJson?.let { raw ->
                     runCatching { GeckoSession.SessionState.fromString(raw) }.getOrNull()
                 }
@@ -571,10 +576,12 @@ class TabManager(
                 syncGlobalDesktopPrefs(effectiveDesktop)
                 applyDesktopSettings(session, effectiveDesktop)
                 session.open(runtime)
-                if (parsedState != null) {
-                    session.restoreState(parsedState)
-                } else if (record.url.isNotBlank()) {
-                    session.loadUri(record.url)
+                if (!skipActiveStateRestore) {
+                    if (parsedState != null) {
+                        session.restoreState(parsedState)
+                    } else if (record.url.isNotBlank()) {
+                        session.loadUri(record.url)
+                    }
                 }
                 // Never trust settings serialized into restored state (see ensureSessionOpened).
                 applyDesktopSettings(session, effectiveDesktop)

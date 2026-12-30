@@ -152,7 +152,7 @@ class FingerprintProfileConfigTest {
         )
         assertEquals(GeckoPrefValue.Bool(true), prefs["media.peerconnection.ice.proxy_only"])
         assertEquals(GeckoPrefValue.IntVal(0), prefs["layout.css.prefers-color-scheme.content-override"])
-        assertEquals(GeckoPrefValue.Str("1.0"), prefs["layout.css.devPixelsPerPx"])
+        assertNull(prefs["layout.css.devPixelsPerPx"])
         assertEquals(
             GeckoPrefValue.IntVal(FingerprintProfileEngine.DESKTOP_VIEWPORT_WIDTH_PX),
             prefs["browser.viewport.desktopWidth"]

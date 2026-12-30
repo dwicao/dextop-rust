@@ -37,14 +37,18 @@ class SponsorBlockHelperTest {
         """.trimIndent()
 
         val segments = SponsorBlockHelper.parseSegmentsResponse(json, "abcDEF12345")
-        assertEquals(2, segments.size)
+        assertEquals(3, segments.size)
         assertEquals("sponsor", segments[0].category)
+        assertEquals("poi_highlight", segments[1].category)
+        assertEquals("poi", segments[1].actionType)
+        assertEquals("outro", segments[2].category)
 
         val hit = SponsorBlockHelper.findSkipTarget(segments, 20.0, emptySet())
         assertNotNull(hit)
         assertEquals("u1", hit?.uuid)
 
         assertNull(SponsorBlockHelper.findSkipTarget(segments, 20.0, setOf("u1")))
+        assertNull(SponsorBlockHelper.findSkipTarget(segments, 50.0, emptySet()))
         assertNull(SponsorBlockHelper.findSkipTarget(segments, 45.0, emptySet()))
     }
 }

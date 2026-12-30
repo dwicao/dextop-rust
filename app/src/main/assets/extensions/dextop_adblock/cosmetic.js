@@ -377,6 +377,14 @@
 
   function fetchAndDispatchSponsorBlock(videoId) {
     if (!videoId) return;
+    const dispatchFailure = () => {
+      dispatchBridgeEvent("dextop-sb-segments", {
+        ok: false,
+        enabled: true,
+        videoId,
+        segments: []
+      });
+    };
     try {
       browser.runtime
         .sendMessage({
@@ -385,13 +393,16 @@
           host: window.location.hostname || ""
         })
         .then((res) => {
-          dispatchBridgeEvent(
-            "dextop-sb-segments",
-            res || { enabled: false, videoId, segments: [] }
-          );
+          if (res && typeof res === "object") {
+            dispatchBridgeEvent("dextop-sb-segments", res);
+          } else {
+            dispatchFailure();
+          }
         })
-        .catch(() => {});
-    } catch (e) {}
+        .catch(dispatchFailure);
+    } catch (e) {
+      dispatchFailure();
+    }
   }
 
   window.addEventListener("dextop-yt-ad-blocked", (ev) => {

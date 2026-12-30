@@ -291,14 +291,6 @@ fn color_scheme_value(override_name: &str) -> i64 {
     }
 }
 
-fn screen_dpr_value(preset: &str) -> Option<&'static str> {
-    match preset {
-        "FHD_1080P" | "QHD_1440P" | "LAPTOP_1536" | "LAPTOP_1440" | "LAPTOP_1366" => Some("1.0"),
-        "UHD_4K" => Some("2.0"),
-        _ => None,
-    }
-}
-
 pub fn build_native_gecko_prefs(
     config: &ShieldConfig,
     firefox_version: &str,
@@ -349,10 +341,11 @@ pub fn build_native_gecko_prefs(
         "layout.css.prefers-color-scheme.content-override",
         i(color_scheme_value(&config.color_scheme_override)),
     ));
-    match screen_dpr_value(&config.screen_preset) {
-        Some(dpr) => prefs.push(spec("layout.css.devPixelsPerPx", s(dpr))),
-        None => prefs.push(spec("layout.css.devPixelsPerPx", None)),
-    }
+    // Always clear stale layout.css.devPixelsPerPx from older prefs.js:
+    // DextopApp owns DPR via GeckoRuntimeSettings.Builder.displayDensityOverride(),
+    // and setting devPixelsPerPx asynchronously fights it (causing mid-load zoom jumps
+    // and double-scaling on UHD_4K / post-update cold starts).
+    prefs.push(spec("layout.css.devPixelsPerPx", None));
     prefs.push(spec(
         "browser.viewport.desktopWidth",
         i(DESKTOP_VIEWPORT_WIDTH_PX),
@@ -732,7 +725,7 @@ mod tests {
         let prefs = build_native_gecko_prefs(&base_config(), "161.0", "162.0.20261204170453", "id-ID");
         assert_eq!(pref(&prefs, "general.platform.override"), Some(&PrefValue::Str("Win32".into())));
         assert_eq!(pref(&prefs, "dom.maxHardwareConcurrency"), Some(&PrefValue::Int(8)));
-        assert_eq!(pref(&prefs, "layout.css.devPixelsPerPx"), Some(&PrefValue::Str("1.0".into())));
+        assert_eq!(pref(&prefs, "layout.css.devPixelsPerPx"), None);
         assert_eq!(
             pref(&prefs, "intl.accept_languages"),
             Some(&PrefValue::Str("en-US, en".into()))

@@ -336,8 +336,13 @@ class AdblockManager(context: Context) {
             "interaction",
             "intro",
             "outro",
-            "music_offtopic"
+            "music_offtopic",
+            "preview",
+            "filler",
+            "poi_highlight"
         )
+
+        val DEFAULT_SPONSORBLOCK_ACTION_TYPES = listOf("skip", "mute", "full", "poi")
 
         fun isValidHttpsEndpoint(rawUrl: String): Boolean {
             if (com.dextop.rust.RustCore.available) {
@@ -1273,20 +1278,25 @@ class AdblockManager(context: Context) {
                             "fetchSponsorBlock" -> {
                                 val out = GeckoResult<Any>()
                                 if (!RustCore.available) {
-                                    out.complete(JSONObject().put("segments", JSONArray()))
+                                    out.complete(JSONObject().put("ok", false).put("segments", JSONArray()))
                                     return out
                                 }
                                 val videoId = json.optString("videoId")
-                                val categories = json.optJSONArray("categories") ?: JSONArray()
+                                val categories = json.optJSONArray("categories")
+                                    ?: JSONArray(DEFAULT_SPONSORBLOCK_CATEGORIES)
+                                val actionTypes = json.optJSONArray("actionTypes")
+                                    ?: JSONArray(DEFAULT_SPONSORBLOCK_ACTION_TYPES)
                                 val proxy = _status.value.activeProxy
+                                val startMs = System.currentTimeMillis()
                                 sponsorBlockExecutor.execute {
-                                    val segs = runCatching {
+                                    val payload = runCatching {
                                         val args = JSONObject()
                                             .put("videoId", videoId)
                                             .put("categories", categories)
+                                            .put("actionTypes", actionTypes)
                                         if (proxy.isEnabled) {
                                             if (proxy.host.isBlank() || proxy.port !in 1..65535) {
-                                                return@runCatching JSONArray()
+                                                throw IllegalStateException("Invalid active profile proxy")
                                             }
                                             args.put(
                                                 "proxy",
@@ -1298,11 +1308,28 @@ class AdblockManager(context: Context) {
                                                     .put("password", proxy.password)
                                             )
                                         }
-                                        RustCore.callOrNull("sponsor.fetchSegments", args)
-                                            ?.optJSONArray("segments")
-                                            ?: JSONArray()
-                                    }.getOrDefault(JSONArray())
-                                    out.complete(JSONObject().put("segments", segs))
+                                        val res = RustCore.call("sponsor.fetchSegments", args)
+                                        val segs = res.optJSONArray("segments") ?: JSONArray()
+                                        val elapsed = System.currentTimeMillis() - startMs
+                                        WebDebugLogger.log(
+                                            "SPONSORBLOCK",
+                                            "vid=$videoId status=${res.optInt("status")} cached=${res.optBoolean("fromCache")} segs=${segs.length()} ${elapsed}ms"
+                                        )
+                                        JSONObject()
+                                            .put("ok", true)
+                                            .put("segments", segs)
+                                    }.getOrElse { err ->
+                                        WebDebugLogger.log(
+                                            "SPONSORBLOCK",
+                                            "vid=$videoId ERROR: ${err.message ?: err.javaClass.simpleName}",
+                                            force = false
+                                        )
+                                        JSONObject()
+                                            .put("ok", false)
+                                            .put("segments", JSONArray())
+                                            .put("error", err.message ?: "fetch failed")
+                                    }
+                                    mainLooperHandler.post { out.complete(payload) }
                                 }
                                 out
                             }
