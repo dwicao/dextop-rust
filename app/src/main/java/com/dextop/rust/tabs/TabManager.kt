@@ -153,18 +153,55 @@ class TabManager(
         schedulePersistOpenTabs()
     }
 
-    fun closeTabGroup(groupId: String): Int {
-        val targets = _tabs.value.filter { it.groupId == groupId && !it.isPinned }.map { it.id }
-        var closed = 0
-        targets.forEach { id ->
-            if (closeTab(id, repository.desktopModePreference != com.dextop.rust.dex.DesktopModePreference.MOBILE)) {
-                closed++
+    fun closeTabGroup(groupId: String, defaultDesktopMode: Boolean = repository.desktopModePreference != com.dextop.rust.dex.DesktopModePreference.MOBILE): Int {
+        val current = _tabs.value
+        val toClose = current.filter { it.groupId == groupId && !it.isPinned }
+        val closingIds = toClose.mapTo(HashSet()) { it.id }
+        val remaining = current.filterNot { it.id in closingIds }
+        var pushed = 0
+        toClose.forEach { closing ->
+            if (!closing.isPrivate && closing.url.isNotBlank()) {
+                closedTabStack.addFirst(
+                    ClosedTabRecord(
+                        url = closing.url,
+                        title = closing.title,
+                        isPrivate = false,
+                        isDesktopMode = closing.isDesktopMode
+                    )
+                )
+                if (closedTabStack.size > 20) closedTabStack.removeLast()
+                pushed++
             }
         }
         _tabGroups.value = _tabGroups.value.filterNot { it.id == groupId }
-        _tabs.value = _tabs.value.map { if (it.groupId == groupId) it.copy(groupId = null) else it }
+        val cleanedRemaining = remaining.map { if (it.groupId == groupId) it.copy(groupId = null) else it }
+        closingIds.forEach { cleanupTabState(it) }
+        if (cleanedRemaining.isEmpty()) {
+            _tabs.value = emptyList()
+            setActiveTabInternal(null)
+            openNewTab(
+                initialUrl = repository.homeUrl,
+                isPrivate = false,
+                desktopMode = defaultDesktopMode,
+                select = true
+            )
+        } else {
+            val activeWasClosed = _activeTabId.value in closingIds
+            _tabs.value = cleanedRemaining
+            if (activeWasClosed) {
+                setActiveTabInternal(cleanedRemaining.first().id)
+            } else {
+                schedulePersistOpenTabs()
+            }
+        }
+        pruneEmptyGroups()
+        toClose.forEach { closing ->
+            clearSessionDelegates(closing.session)
+            callbacks.onSessionClosed(closing.session)
+            runCatching { closing.session.close() }
+        }
         schedulePersistOpenTabs()
-        return closed
+        return pushed
     }
 
     private fun pruneEmptyGroups() {
@@ -434,8 +471,15 @@ class TabManager(
      * storage contextId, clears cross-profile in-memory caches, and restores or opens tabs for
      * the newly active profile.
      */
-    fun switchToProfileContext(newContextId: String?, defaultDesktopMode: Boolean) {
-        persistOpenTabsSync()
+    fun switchToProfileContext(
+        newContextId: String?,
+        defaultDesktopMode: Boolean,
+        isDesktopEnv: Boolean = false,
+        persistOutgoing: Boolean = true
+    ) {
+        if (persistOutgoing) {
+            persistOpenTabsSync()
+        }
         val oldTabs = _tabs.value
         persistHandler.removeCallbacks(persistRunnable)
         persistHandler.removeCallbacks(nativeBlockFlushRunnable)
@@ -462,7 +506,7 @@ class TabManager(
         }
         activeContextId = newContextId?.takeIf { it.isNotBlank() }
         adblockManager.updateSiteDesktopMobileHosts(repository.siteDesktopMobileHosts())
-        val restored = restoreSavedTabs()
+        val restored = restoreSavedTabs(isDesktopEnv = isDesktopEnv)
         if (!restored) {
             openNewTab(
                 initialUrl = repository.homeUrl,
@@ -630,7 +674,9 @@ class TabManager(
             session.open(runtime)
         }
         _tabs.value = _tabs.value + tab
-        if (select || _activeTabId.value == null) {
+        if (!openIfClosed && !session.isOpen) {
+            if (select) pendingPopupTabIds.add(tab.id)
+        } else if (select || _activeTabId.value == null) {
             setActiveTabInternal(tab.id)
         }
         return tab
@@ -657,7 +703,9 @@ class TabManager(
             }
         }
         _tabs.value = _tabs.value + tab
-        if (select || _activeTabId.value == null) {
+        if (!openSession) {
+            if (select) pendingPopupTabIds.add(tab.id)
+        } else if (select || _activeTabId.value == null) {
             setActiveTabInternal(tab.id)
         }
         return session
@@ -698,6 +746,7 @@ class TabManager(
         val idx = list.indexOfFirst { it.id == tabId }
         if (idx < 0) return false
         val closing = list[idx]
+        if (closing.isPinned) return false
 
         if (!closing.isPrivate && closing.url.isNotBlank()) {
             closedTabStack.addFirst(
@@ -718,8 +767,9 @@ class TabManager(
         if (updated.isEmpty()) {
             clearSessionDelegates(closing.session)
             callbacks.onSessionClosed(closing.session)
-            closing.session.close()
+            runCatching { closing.session.close() }
             _tabs.value = emptyList()
+            _tabGroups.value = emptyList()
             setActiveTabInternal(null)
             openNewTab(
                 initialUrl = repository.homeUrl,
@@ -733,14 +783,16 @@ class TabManager(
         if (_activeTabId.value == tabId) {
             val nextIdx = idx.coerceAtMost(updated.lastIndex)
             _tabs.value = updated
+            pruneEmptyGroups()
             setActiveTabInternal(updated[nextIdx].id)
         } else {
             _tabs.value = updated
+            pruneEmptyGroups()
             schedulePersistOpenTabs()
         }
         clearSessionDelegates(closing.session)
         callbacks.onSessionClosed(closing.session)
-        closing.session.close()
+        runCatching { closing.session.close() }
         return true
     }
 
@@ -839,7 +891,9 @@ class TabManager(
         // Unload the page immediately (about:blank is free — no network) so nothing can
         // re-accumulate the data mid-clear. Gives instant visual feedback too.
         activeMediaSessions.remove(tabId)
-        runCatching { session.loadUri("about:blank") }
+        if (session.isOpen) {
+            runCatching { session.loadUri("about:blank") }
+        }
         updateTab(tabId) {
             it.copy(isLoading = true, progress = 0, canGoBack = false, canGoForward = false)
         }
@@ -849,13 +903,17 @@ class TabManager(
             {
                 mainLooperHandler.post {
                     onComplete(true)
-                    runCatching { session.loadUri(reloadUrl) }
+                    if (findTab(tabId)?.session === session && session.isOpen) {
+                        runCatching { session.loadUri(reloadUrl) }
+                    }
                 }
             },
             {
                 mainLooperHandler.post {
                     onComplete(false)
-                    runCatching { session.loadUri(reloadUrl) }
+                    if (findTab(tabId)?.session === session && session.isOpen) {
+                        runCatching { session.loadUri(reloadUrl) }
+                    }
                 }
             }
         )
@@ -1055,9 +1113,7 @@ class TabManager(
         if (toClose.isEmpty()) return 0
 
         val closingIds = toClose.mapTo(HashSet()) { it.id }
-        if (_activeTabId.value in closingIds) {
-            setActiveTabInternal(keepTabId)
-        }
+        var pushed = 0
         toClose.forEach { closing ->
             if (!closing.isPrivate && closing.url.isNotBlank()) {
                 closedTabStack.addFirst(
@@ -1071,17 +1127,23 @@ class TabManager(
                 if (closedTabStack.size > 20) {
                     closedTabStack.removeLast()
                 }
+                pushed++
             }
         }
+        val activeWasClosed = _activeTabId.value in closingIds
         _tabs.value = current.filterNot { it.id in closingIds }
         closingIds.forEach { cleanupTabState(it) }
+        pruneEmptyGroups()
+        if (activeWasClosed) {
+            setActiveTabInternal(keepTabId)
+        }
         schedulePersistOpenTabs()
         toClose.forEach { closing ->
             clearSessionDelegates(closing.session)
             callbacks.onSessionClosed(closing.session)
-            closing.session.close()
+            runCatching { closing.session.close() }
         }
-        return toClose.size
+        return pushed
     }
 
     data class DesktopIdentityProfile(
@@ -2422,10 +2484,12 @@ class TabManager(
     }
 
     private fun handleSessionTermination(tab: BrowserTab, deadSession: GeckoSession, isCrash: Boolean) {
+        if (findTab(tab.id)?.session !== deadSession) return
         activeMediaSessions.remove(tab.id)
         val isActive = tab.id == _activeTabId.value
         if (!isActive) {
             // Background tab killed/crashed: keep hibernated shell instead of respawning under memory pressure.
+            clearSessionDelegates(deadSession)
             callbacks.onSessionClosed(deadSession)
             if (deadSession.isOpen) {
                 runCatching { deadSession.close() }
@@ -2459,14 +2523,19 @@ class TabManager(
                     isMediaPlaying = false
                 )
             }
-            deadSession.open(runtime)
-            if (!isCrash && tab.sessionState != null) {
-                deadSession.restoreState(tab.sessionState)
-            } else if (tab.url.isNotBlank()) {
-                deadSession.loadUri(tab.url)
+            if (!deadSession.isOpen) {
+                runCatching { deadSession.open(runtime) }
+            }
+            if (deadSession.isOpen) {
+                if (!isCrash && tab.sessionState != null) {
+                    runCatching { deadSession.restoreState(tab.sessionState) }
+                } else if (tab.url.isNotBlank()) {
+                    runCatching { deadSession.loadUri(tab.url) }
+                }
             }
         } else {
             // Circuit breaker tripped after repeated crashes: surface recovery card cleanly.
+            clearSessionDelegates(deadSession)
             callbacks.onSessionClosed(deadSession)
             if (deadSession.isOpen) {
                 runCatching { deadSession.close() }

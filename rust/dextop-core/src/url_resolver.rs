@@ -198,20 +198,22 @@ pub fn resolve_new_tab_page_url(raw_input: &str) -> String {
 
 pub fn display_host(url: Option<&str>) -> String {
     let Some(url) = url else { return String::new() };
-    if url.trim().is_empty() {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
         return String::new();
     }
-    let after_scheme = match url.find("://") {
-        Some(i) => &url[i + 3..],
-        None => url,
+    let after_scheme = match trimmed.find("://") {
+        Some(i) => &trimmed[i + 3..],
+        None => trimmed,
     };
-    let host = after_scheme
-        .split('/')
-        .next()
-        .unwrap_or(after_scheme)
-        .split('?')
+    let authority = after_scheme
+        .split(['/', '?', '#'])
         .next()
         .unwrap_or(after_scheme);
+    let host = match authority.rsplit_once('@') {
+        Some((_, h)) => h,
+        None => authority,
+    };
     host.strip_prefix("www.").unwrap_or(host).to_string()
 }
 
@@ -336,6 +338,7 @@ pub fn build_address_suggestions(
     }
 
     candidates.sort_by(|a, b| b.score.cmp(&a.score).then(a.order.cmp(&b.order)));
+    let max_out = max_out.clamp(1, 200);
     let mut seen = std::collections::HashSet::with_capacity(max_out);
     let mut out = Vec::with_capacity(max_out);
     for c in candidates {
@@ -397,17 +400,22 @@ fn is_tracking_param(key: &str) -> bool {
 /// unchanged (no extra rewrite) when nothing is stripped.
 pub fn strip_tracking_params(raw_url: &str) -> String {
     let trimmed = raw_url.trim();
-    let Some(q_pos) = trimmed.find('?') else {
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return trimmed.to_string();
+    }
+    // RFC 3986: strip `#fragment` BEFORE searching for `?`.
+    let (before_frag, frag) = match trimmed.find('#') {
+        Some(h) => (&trimmed[..h], &trimmed[h..]),
+        None => (trimmed, ""),
+    };
+    let Some(q_pos) = before_frag.find('?') else {
         return trimmed.to_string();
     };
-    let (base, after_q) = trimmed.split_at(q_pos);
-    let after_q = &after_q[1..];
-    let (query, frag) = match after_q.find('#') {
-        Some(h) => (&after_q[..h], &after_q[h..]),
-        None => (after_q, ""),
-    };
+    let base = &before_frag[..q_pos];
+    let query = &before_frag[q_pos + 1..];
     if query.is_empty() {
-        return format!("{base}{frag}");
+        return trimmed.to_string();
     }
     let mut kept: Vec<&str> = Vec::new();
     let mut removed_any = false;
@@ -415,7 +423,7 @@ pub fn strip_tracking_params(raw_url: &str) -> String {
         if pair.is_empty() {
             continue;
         }
-        let key = pair.split('=').next().unwrap_or(pair);
+        let key = pair.split('=').next().unwrap_or(pair).trim_start_matches('?');
         if is_tracking_param(key) {
             removed_any = true;
         } else {
@@ -538,5 +546,33 @@ mod tests {
             strip_tracking_params("https://example.com/page?foo=bar"),
             "https://example.com/page?foo=bar"
         );
+        // # before ? must NOT mutate fragment
+        assert_eq!(
+            strip_tracking_params("https://example.com/page#sec?utm_source=x"),
+            "https://example.com/page#sec?utm_source=x"
+        );
+        // Empty trailing ? stays unchanged when nothing is stripped
+        assert_eq!(
+            strip_tracking_params("https://example.com/page?"),
+            "https://example.com/page?"
+        );
+        // Double leading ??utm_source still stripped
+        assert_eq!(
+            strip_tracking_params("https://example.com/page??utm_source=ad&id=7"),
+            "https://example.com/page?id=7"
+        );
+        // Non-HTTP schemes untouched
+        assert_eq!(
+            strip_tracking_params("magnet:?xt=urn:btih:abc&utm_source=x"),
+            "magnet:?xt=urn:btih:abc&utm_source=x"
+        );
+        // display_host strips userinfo@ and #fragment
+        assert_eq!(display_host(Some("https://user:pass@www.example.com#frag")), "example.com");
+    }
+
+    #[test]
+    fn build_suggestions_clamps_huge_max_results() {
+        let out = build_address_suggestions("a", &[], &[], &[], usize::MAX);
+        assert!(out.is_empty());
     }
 }

@@ -42,6 +42,8 @@ class BrowserRepository(
         private const val MAX_DOWNLOAD_ITEMS = 100
         private const val MAX_SAVED_TABS = 40
         private const val MAX_SESSION_STATE_CHARS = 32_768
+        private const val MAX_TOTAL_BOOKMARKS = 5_000
+        private const val MAX_BOOKMARK_IMPORT_BYTES = 8 * 1024 * 1024
 
         internal fun resolveDesktopModeMigration(
             storedRaw: String?,
@@ -81,11 +83,10 @@ class BrowserRepository(
 
         internal fun scopedKey(profileId: String, baseKey: String): String {
             if (RustCore.available) {
-                return RustCore.callString(
+                RustCore.callOrNull(
                     "repo.scopedKey",
-                    JSONObject().put("profileId", profileId).put("baseKey", baseKey),
-                    "result"
-                )
+                    JSONObject().put("profileId", profileId).put("baseKey", baseKey)
+                )?.optString("result")?.takeIf { it.isNotBlank() }?.let { return it }
             }
             return if (profileId.isBlank() || profileId == com.dextop.rust.profiles.BrowserProfile.DEFAULT_PROFILE_ID) {
                 baseKey
@@ -97,6 +98,10 @@ class BrowserRepository(
 
     private val prefs: SharedPreferences =
         RustStore.sharedPrefs(context.applicationContext, PREFS_NAME)
+    private val bookmarksLock = Any()
+    private val historyLock = Any()
+    private val readingListLock = Any()
+    private val darkSitesLock = Any()
     private val downloadsLock = Any()
     private val persistExecutor = Executors.newSingleThreadExecutor()
 
@@ -119,7 +124,8 @@ class BrowserRepository(
         return "repo_${kind}_${safe}.json"
     }
 
-    private val _bookmarks = MutableStateFlow(loadBookmarks())
+    private val initialBookmarksLoaded: List<BookmarkItem>? = loadBookmarks()
+    private val _bookmarks = MutableStateFlow(initialBookmarksLoaded ?: emptyList())
     val bookmarks: StateFlow<List<BookmarkItem>> = _bookmarks.asStateFlow()
 
     private val _history = MutableStateFlow(loadHistory())
@@ -255,7 +261,7 @@ class BrowserRepository(
                 .putBoolean(KEY_DESKTOP_DEFAULT_MIGRATED_V45, true)
                 .commit()
         }
-        if (!prefs.contains(bookmarksKey())) {
+        if (initialBookmarksLoaded == null) {
             seedDefaultBookmarks()
         }
     }
@@ -269,17 +275,26 @@ class BrowserRepository(
         if (nextId == activeProfileId) return
         activeProfileId = nextId
         lastSavedTabsPayload = null
-        if (!prefs.contains(bookmarksKey(nextId))) {
-            seedDefaultBookmarks()
-        } else {
-            _bookmarks.value = loadBookmarks(nextId)
+        synchronized(bookmarksLock) {
+            val loaded = loadBookmarks(nextId)
+            if (loaded == null) {
+                seedDefaultBookmarks(nextId)
+            } else {
+                _bookmarks.value = loaded
+            }
         }
-        _history.value = loadHistory(nextId)
+        synchronized(historyLock) {
+            _history.value = loadHistory(nextId)
+        }
         synchronized(downloadsLock) {
             _downloads.value = loadDownloads(nextId)
         }
-        _readingList.value = loadReadingList(nextId)
-        _darkModeSites.value = loadDarkModeSites(nextId)
+        synchronized(readingListLock) {
+            _readingList.value = loadReadingList(nextId)
+        }
+        synchronized(darkSitesLock) {
+            _darkModeSites.value = loadDarkModeSites(nextId)
+        }
         synchronized(sitePermissionsLock) {
             sitePermissionsCache.clear()
             sitePermissionsCache.putAll(loadSitePermissions(nextId))
@@ -292,20 +307,31 @@ class BrowserRepository(
 
     fun clearProfileData(profileId: String) {
         if (profileId.isBlank() || profileId == com.dextop.rust.profiles.BrowserProfile.DEFAULT_PROFILE_ID) return
-        prefs.edit()
-            .remove(bookmarksKey(profileId))
-            .remove(historyKey(profileId))
-            .remove(downloadsKey(profileId))
-            .remove(savedTabsKey(profileId))
-            .remove(sitePermissionsKey(profileId))
-            .remove(siteDesktopOverridesKey(profileId))
-            .apply()
-        RustStore.delete(repoDocName("bookmarks", profileId))
-        RustStore.delete(repoDocName("history", profileId))
-        RustStore.delete(repoDocName("downloads", profileId))
-        RustStore.delete(repoDocName("tabs", profileId))
-        RustStore.delete(repoDocName("reading_list", profileId))
-        RustStore.delete(repoDocName("dark_sites", profileId))
+        val bmKey = bookmarksKey(profileId)
+        val histKey = historyKey(profileId)
+        val dlKey = downloadsKey(profileId)
+        val tabsKey = savedTabsKey(profileId)
+        val permKey = sitePermissionsKey(profileId)
+        val desktopKey = siteDesktopOverridesKey(profileId)
+        persistExecutor.execute {
+            prefs.edit()
+                .remove(bmKey)
+                .remove(histKey)
+                .remove(dlKey)
+                .remove(tabsKey)
+                .remove(permKey)
+                .remove(desktopKey)
+                .apply()
+            RustStore.delete(repoDocName("bookmarks", profileId))
+            RustStore.delete(repoDocName("history", profileId))
+            RustStore.delete(repoDocName("downloads", profileId))
+            RustStore.delete(repoDocName("tabs", profileId))
+            RustStore.delete(repoDocName("reading_list", profileId))
+            RustStore.delete(repoDocName("dark_sites", profileId))
+        }
+        if (profileId == activeProfileId) {
+            synchronized(sitePermissionsLock) { sitePermissionsCache.clear() }
+        }
         synchronized(siteDesktopOverridesLock) {
             if (siteDesktopOverridesCacheProfile == profileId) {
                 siteDesktopOverridesCache.clear()
@@ -314,84 +340,112 @@ class BrowserRepository(
         }
     }
 
-    private fun seedDefaultBookmarks() {
+    private fun seedDefaultBookmarks(profileId: String = activeProfileId) {
         val defaults = listOf(
             BookmarkItem(UUID.randomUUID().toString(), "DuckDuckGo", "https://duckduckgo.com/"),
             BookmarkItem(UUID.randomUUID().toString(), "Wikipedia", "https://en.wikipedia.org/"),
             BookmarkItem(UUID.randomUUID().toString(), "GitHub", "https://github.com/"),
             BookmarkItem(UUID.randomUUID().toString(), "YouTube", "https://www.youtube.com/")
         )
-        saveBookmarks(defaults)
+        saveBookmarks(defaults, profileId)
     }
 
     @Volatile
-    private var cachedBookmarkListRef: List<BookmarkItem>? = null
-    @Volatile
-    private var cachedBookmarkNormalizedUrls: Set<String> = emptySet()
+    private var bookmarkUrlCache: Pair<List<BookmarkItem>, Set<String>>? = null
 
     fun isBookmarked(url: String?): Boolean {
         if (url.isNullOrBlank()) return false
         val list = _bookmarks.value
-        val urls = if (cachedBookmarkListRef === list) {
-            cachedBookmarkNormalizedUrls
+        val cached = bookmarkUrlCache
+        val urls = if (cached != null && cached.first === list) {
+            cached.second
         } else {
             HashSet<String>(list.size * 2).apply {
                 for (b in list) {
                     add(b.url.trim().trimEnd('/').lowercase())
                 }
-            }.also {
-                cachedBookmarkNormalizedUrls = it
-                cachedBookmarkListRef = list
+            }.also { built ->
+                bookmarkUrlCache = list to built
             }
         }
         return urls.contains(url.trim().trimEnd('/').lowercase())
     }
 
     fun toggleBookmark(title: String, url: String): Boolean {
-        if (url.isBlank() || url.startsWith("about:")) return false
-        if (RustCore.available) {
-            val args = JSONObject().apply {
-                put("urls", JSONArray().apply { _bookmarks.value.forEach { put(it.url) } })
-                put("target", url)
-            }
-            val result = RustCore.callOrNull("repo.bookmarkAction", args)
-            if (result != null) {
-                return when (result.optString("action")) {
-                    "ignore" -> false
-                    "remove" -> {
-                        val current = _bookmarks.value.toMutableList()
-                        val idx = result.optInt("index", -1)
-                        if (idx in current.indices) current.removeAt(idx)
-                        saveBookmarks(current)
-                        false
-                    }
-                    else -> {
-                        val current = _bookmarks.value.toMutableList()
-                        current.add(
-                            0,
-                            BookmarkItem(
-                                id = UUID.randomUUID().toString(),
-                                title = title.ifBlank { UrlResolver.displayHost(url).ifBlank { url } },
-                                url = url
+        val trimmed = url.trim()
+        if (trimmed.isBlank() || trimmed.startsWith("about:", ignoreCase = true)) return false
+        synchronized(bookmarksLock) {
+            val current = _bookmarks.value.toMutableList()
+            val normTarget = trimmed.trimEnd('/').lowercase()
+            if (RustCore.available) {
+                val args = JSONObject().apply {
+                    put("urls", JSONArray().apply { current.forEach { put(it.url) } })
+                    put("target", trimmed)
+                }
+                val result = RustCore.callOrNull("repo.bookmarkAction", args)
+                if (result != null) {
+                    return when (result.optString("action")) {
+                        "ignore" -> false
+                        "remove" -> {
+                            val idx = result.optInt("index", -1)
+                            if (idx in current.indices) current.removeAt(idx)
+                            saveBookmarks(current)
+                            false
+                        }
+                        else -> {
+                            if (current.size >= MAX_TOTAL_BOOKMARKS) {
+                                current.removeAt(current.lastIndex)
+                            }
+                            current.add(
+                                0,
+                                BookmarkItem(
+                                    id = UUID.randomUUID().toString(),
+                                    title = title.ifBlank { UrlResolver.displayHost(trimmed).ifBlank { trimmed } },
+                                    url = trimmed
+                                )
                             )
-                        )
-                        saveBookmarks(current)
-                        true
+                            saveBookmarks(current)
+                            true
+                        }
                     }
                 }
             }
+            val existingIdx = current.indexOfFirst { it.url.trim().trimEnd('/').lowercase() == normTarget }
+            return if (existingIdx >= 0) {
+                current.removeAt(existingIdx)
+                saveBookmarks(current)
+                false
+            } else {
+                if (current.size >= MAX_TOTAL_BOOKMARKS) {
+                    current.removeAt(current.lastIndex)
+                }
+                current.add(
+                    0,
+                    BookmarkItem(
+                        id = UUID.randomUUID().toString(),
+                        title = title.ifBlank { UrlResolver.displayHost(trimmed).ifBlank { trimmed } },
+                        url = trimmed
+                    )
+                )
+                saveBookmarks(current)
+                true
+            }
         }
-        return false
     }
 
     fun removeBookmark(id: String) {
-        val updated = _bookmarks.value.filterNot { it.id == id }
-        saveBookmarks(updated)
+        synchronized(bookmarksLock) {
+            val updated = _bookmarks.value.filterNot { it.id == id }
+            saveBookmarks(updated)
+        }
     }
 
-    private fun saveBookmarks(items: List<BookmarkItem>) {
-        val docName = repoDocName("bookmarks")
-        _bookmarks.value = items
+    private fun saveBookmarks(items: List<BookmarkItem>, profileId: String = activeProfileId) {
+        val docName = repoDocName("bookmarks", profileId)
+        val fallbackKey = bookmarksKey(profileId)
+        if (profileId == activeProfileId) {
+            _bookmarks.value = items
+        }
         persistExecutor.execute {
             val arr = JSONArray()
             items.forEach { item ->
@@ -403,58 +457,69 @@ class BrowserRepository(
                 })
             }
             if (!RustStore.writeDoc(docName, JSONObject().put("items", arr))) {
-                prefs.edit().putString(bookmarksKey(), arr.toString()).apply()
+                prefs.edit().putString(fallbackKey, arr.toString()).apply()
             }
         }
     }
 
-    private fun loadBookmarks(profileId: String = activeProfileId): List<BookmarkItem> {
+    /** Returns null ONLY when neither RustStore nor legacy prefs has any saved bookmarks doc. */
+    private fun loadBookmarks(profileId: String = activeProfileId): List<BookmarkItem>? {
         val docName = repoDocName("bookmarks", profileId)
+        val legacyKey = bookmarksKey(profileId)
         val arr = RustStore.readDoc(docName)?.optJSONArray("items") ?: run {
-            val raw = prefs.getString(bookmarksKey(profileId), null) ?: return emptyList()
+            if (!prefs.contains(legacyKey)) return null
+            val raw = prefs.getString(legacyKey, null) ?: return null
             val parsed = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
-            if (RustStore.writeDoc(docName, JSONObject().put("items", parsed))) {
-                prefs.edit().remove(bookmarksKey(profileId)).apply()
+            if (RustStore.writeDoc(docName, JSONObject().put("items", parsed), sync = true)) {
+                prefs.edit().remove(legacyKey).apply()
             }
             parsed
         }
-        return runCatching {
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val obj = arr.getJSONObject(i)
-                    add(
-                        BookmarkItem(
-                            id = obj.optString("id", UUID.randomUUID().toString()),
-                            title = obj.optString("title"),
-                            url = obj.optString("url"),
-                            createdAt = obj.optLong("createdAt", 0L)
+        return buildList {
+            for (i in 0 until arr.length().coerceAtMost(MAX_TOTAL_BOOKMARKS)) {
+                val obj = arr.optJSONObject(i) ?: continue
+                runCatching {
+                    val url = obj.optString("url", "").trim()
+                    if (url.isNotBlank()) {
+                        add(
+                            BookmarkItem(
+                                id = obj.optString("id", UUID.randomUUID().toString()),
+                                title = obj.optString("title"),
+                                url = url,
+                                createdAt = obj.optLong("createdAt", 0L)
+                            )
                         )
-                    )
+                    }
                 }
             }
-        }.getOrDefault(emptyList())
+        }
     }
 
     fun recordVisit(title: String, url: String) {
         if (url.isBlank() || url.startsWith("about:") || url.startsWith("data:")) return
         val cleanTitle = title.ifBlank { UrlResolver.displayHost(url).ifBlank { url } }
-        // Navigations record twice (title-change + page-stop); skip the redundant head rewrite.
-        val head = _history.value.firstOrNull()
-        if (head != null && head.url == url && head.title == cleanTitle) return
-        val current = _history.value.toMutableList()
-        current.removeAll { it.url == url }
-        current.add(0, HistoryEntry(title = cleanTitle, url = url))
-        val trimmed = current.take(MAX_HISTORY_ITEMS)
-        saveHistory(trimmed)
+        synchronized(historyLock) {
+            val head = _history.value.firstOrNull()
+            if (head != null && head.url == url && head.title == cleanTitle) return
+            val current = _history.value.toMutableList()
+            current.removeAll { it.url == url }
+            current.add(0, HistoryEntry(title = cleanTitle, url = url))
+            saveHistory(current.take(MAX_HISTORY_ITEMS))
+        }
     }
 
     fun clearHistory() {
-        saveHistory(emptyList())
+        synchronized(historyLock) {
+            saveHistory(emptyList())
+        }
     }
 
-    private fun saveHistory(items: List<HistoryEntry>) {
-        val docName = repoDocName("history")
-        _history.value = items
+    private fun saveHistory(items: List<HistoryEntry>, profileId: String = activeProfileId) {
+        val docName = repoDocName("history", profileId)
+        val fallbackKey = historyKey(profileId)
+        if (profileId == activeProfileId) {
+            _history.value = items
+        }
         persistExecutor.execute {
             val arr = JSONArray()
             items.forEach { item ->
@@ -465,35 +530,39 @@ class BrowserRepository(
                 })
             }
             if (!RustStore.writeDoc(docName, JSONObject().put("items", arr))) {
-                prefs.edit().putString(historyKey(), arr.toString()).apply()
+                prefs.edit().putString(fallbackKey, arr.toString()).apply()
             }
         }
     }
 
     private fun loadHistory(profileId: String = activeProfileId): List<HistoryEntry> {
         val docName = repoDocName("history", profileId)
+        val legacyKey = historyKey(profileId)
         val arr = RustStore.readDoc(docName)?.optJSONArray("items") ?: run {
-            val raw = prefs.getString(historyKey(profileId), null) ?: return emptyList()
+            val raw = prefs.getString(legacyKey, null) ?: return emptyList()
             val parsed = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
-            if (RustStore.writeDoc(docName, JSONObject().put("items", parsed))) {
-                prefs.edit().remove(historyKey(profileId)).apply()
+            if (RustStore.writeDoc(docName, JSONObject().put("items", parsed), sync = true)) {
+                prefs.edit().remove(legacyKey).apply()
             }
             parsed
         }
-        return runCatching {
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val obj = arr.getJSONObject(i)
-                    add(
-                        HistoryEntry(
-                            title = obj.optString("title"),
-                            url = obj.optString("url"),
-                            visitedAt = obj.optLong("visitedAt", 0L)
+        return buildList {
+            for (i in 0 until arr.length().coerceAtMost(MAX_HISTORY_ITEMS)) {
+                val obj = arr.optJSONObject(i) ?: continue
+                runCatching {
+                    val url = obj.optString("url", "").trim()
+                    if (url.isNotBlank()) {
+                        add(
+                            HistoryEntry(
+                                title = obj.optString("title"),
+                                url = url,
+                                visitedAt = obj.optLong("visitedAt", 0L)
+                            )
                         )
-                    )
+                    }
                 }
             }
-        }.getOrDefault(emptyList())
+        }
     }
 
     fun recordDownload(record: DownloadRecord) {
@@ -562,8 +631,9 @@ class BrowserRepository(
         }
     }
 
-    fun saveOpenTabsSession(snapshot: SavedSessionSnapshot) {
-        val docName = repoDocName("tabs")
+    fun saveOpenTabsSession(snapshot: SavedSessionSnapshot, profileId: String = activeProfileId) {
+        val docName = repoDocName("tabs", profileId)
+        val fallbackKey = savedTabsKey(profileId)
         persistExecutor.execute {
             val root = serializeOpenTabsSnapshotObject(snapshot)
             val json = root.toString()
@@ -571,29 +641,34 @@ class BrowserRepository(
             if (cacheKey != lastSavedTabsPayload) {
                 lastSavedTabsPayload = cacheKey
                 if (!RustStore.writeDocJsonString(docName, json, root)) {
-                    prefs.edit().putString(savedTabsKey(), json).apply()
+                    prefs.edit().putString(fallbackKey, json).apply()
                 }
             }
         }
     }
 
-    fun saveOpenTabsSessionSync(snapshot: SavedSessionSnapshot) {
-        val docName = repoDocName("tabs")
-        val root = serializeOpenTabsSnapshotObject(snapshot)
-        val json = root.toString()
-        lastSavedTabsPayload = "$docName|$json"
-        if (!RustStore.writeDocJsonString(docName, json, root, sync = true)) {
-            prefs.edit().putString(savedTabsKey(), json).commit()
+    fun saveOpenTabsSessionSync(snapshot: SavedSessionSnapshot, profileId: String = activeProfileId) {
+        val docName = repoDocName("tabs", profileId)
+        val fallbackKey = savedTabsKey(profileId)
+        val future = persistExecutor.submit {
+            val root = serializeOpenTabsSnapshotObject(snapshot)
+            val json = root.toString()
+            lastSavedTabsPayload = "$docName|$json"
+            if (!RustStore.writeDocJsonString(docName, json, root, sync = true)) {
+                prefs.edit().putString(fallbackKey, json).commit()
+            }
         }
+        runCatching { future.get() }
     }
 
     fun loadOpenTabsSession(profileId: String = activeProfileId): SavedSessionSnapshot? {
         val docName = repoDocName("tabs", profileId)
+        val legacyKey = savedTabsKey(profileId)
         val root = RustStore.readDoc(docName) ?: run {
-            val raw = prefs.getString(savedTabsKey(profileId), null) ?: return null
+            val raw = prefs.getString(legacyKey, null) ?: return null
             val parsed = runCatching { JSONObject(raw) }.getOrNull() ?: return null
-            if (RustStore.writeDoc(docName, parsed)) {
-                prefs.edit().remove(savedTabsKey(profileId)).apply()
+            if (RustStore.writeDoc(docName, parsed, sync = true)) {
+                prefs.edit().remove(legacyKey).apply()
             }
             parsed
         }
@@ -734,6 +809,8 @@ class BrowserRepository(
         val targetKey = sitePermissionsKey()
         synchronized(sitePermissionsLock) {
             sitePermissionsCache.clear()
+        }
+        persistExecutor.execute {
             prefs.edit().remove(targetKey).apply()
         }
     }
@@ -837,37 +914,44 @@ class BrowserRepository(
      */
     fun importBookmarksFromNetscapeHtml(html: String): Int {
         if (html.isBlank() || !RustCore.available) return 0
+        if (html.toByteArray(Charsets.UTF_8).size > MAX_BOOKMARK_IMPORT_BYTES) return 0
+        val targetProfile = activeProfileId
         val args = JSONObject()
             .put("html", html)
             .put("maxItems", 2000)
         val result = RustCore.callOrNull("repo.importBookmarks", args) ?: return 0
         val arr = result.optJSONArray("items") ?: return 0
         if (arr.length() == 0) return 0
-        val current = _bookmarks.value.toMutableList()
-        val existing = HashSet<String>(current.size * 2)
-        current.forEach { existing.add(it.url.trim().trimEnd('/').lowercase()) }
-        var added = 0
-        for (i in 0 until arr.length()) {
-            val obj = arr.optJSONObject(i) ?: continue
-            val url = obj.optString("url", "").trim()
-            if (url.isBlank()) continue
-            val key = url.trimEnd('/').lowercase()
-            if (!existing.add(key)) continue
-            val title = obj.optString("title", "").ifBlank { UrlResolver.displayHost(url).ifBlank { url } }
-            val createdAt = obj.optLong("createdAt", System.currentTimeMillis())
-                .let { if (it > 0L) it else System.currentTimeMillis() }
-            current.add(
-                BookmarkItem(
-                    id = UUID.randomUUID().toString(),
-                    title = title,
-                    url = url,
-                    createdAt = createdAt
+        synchronized(bookmarksLock) {
+            if (targetProfile != activeProfileId) return 0
+            val current = _bookmarks.value.toMutableList()
+            if (current.size >= MAX_TOTAL_BOOKMARKS) return 0
+            val existing = HashSet<String>(current.size * 2)
+            current.forEach { existing.add(it.url.trim().trimEnd('/').lowercase()) }
+            var added = 0
+            for (i in 0 until arr.length()) {
+                if (current.size >= MAX_TOTAL_BOOKMARKS) break
+                val obj = arr.optJSONObject(i) ?: continue
+                val url = obj.optString("url", "").trim()
+                if (url.isBlank()) continue
+                val key = url.trimEnd('/').lowercase()
+                if (!existing.add(key)) continue
+                val title = obj.optString("title", "").ifBlank { UrlResolver.displayHost(url).ifBlank { url } }
+                val createdAt = obj.optLong("createdAt", System.currentTimeMillis())
+                    .let { if (it > 0L) it else System.currentTimeMillis() }
+                current.add(
+                    BookmarkItem(
+                        id = UUID.randomUUID().toString(),
+                        title = title,
+                        url = url,
+                        createdAt = createdAt
+                    )
                 )
-            )
-            added++
+                added++
+            }
+            if (added > 0) saveBookmarks(current, targetProfile)
+            return added
         }
-        if (added > 0) saveBookmarks(current)
-        return added
     }
 
     // --- Reading List (coalesced RustStore doc per profile) ---
@@ -882,50 +966,58 @@ class BrowserRepository(
         val cleanUrl = url.trim()
         if (cleanUrl.isBlank() || cleanUrl.startsWith("about:") || cleanUrl.startsWith("data:")) return false
         val norm = cleanUrl.trimEnd('/').lowercase()
-        val current = _readingList.value.toMutableList()
-        if (current.any { it.url.trim().trimEnd('/').lowercase() == norm }) return false
-        val host = UrlResolver.displayHost(cleanUrl).ifBlank { cleanUrl }
-        current.add(
-            0,
-            ReadingListItem(
-                id = UUID.randomUUID().toString(),
-                url = cleanUrl,
-                title = title.ifBlank { host },
-                host = host,
-                addedAtMs = System.currentTimeMillis(),
-                isRead = false,
-                estMinutes = estMinutes.coerceAtLeast(1)
+        synchronized(readingListLock) {
+            val current = _readingList.value.toMutableList()
+            if (current.any { it.url.trim().trimEnd('/').lowercase() == norm }) return false
+            val host = UrlResolver.displayHost(cleanUrl).ifBlank { cleanUrl }
+            current.add(
+                0,
+                ReadingListItem(
+                    id = UUID.randomUUID().toString(),
+                    url = cleanUrl,
+                    title = title.ifBlank { host },
+                    host = host,
+                    addedAtMs = System.currentTimeMillis(),
+                    isRead = false,
+                    estMinutes = estMinutes.coerceAtLeast(1)
+                )
             )
-        )
-        saveReadingList(current.take(500))
-        return true
+            saveReadingList(current.take(500))
+            return true
+        }
     }
 
     fun toggleReadingListRead(id: String): Boolean? {
-        val current = _readingList.value.toMutableList()
-        val idx = current.indexOfFirst { it.id == id }
-        if (idx < 0) return null
-        val updated = current[idx].copy(isRead = !current[idx].isRead)
-        current[idx] = updated
-        saveReadingList(current)
-        return updated.isRead
+        synchronized(readingListLock) {
+            val current = _readingList.value.toMutableList()
+            val idx = current.indexOfFirst { it.id == id }
+            if (idx < 0) return null
+            val updated = current[idx].copy(isRead = !current[idx].isRead)
+            current[idx] = updated
+            saveReadingList(current)
+            return updated.isRead
+        }
     }
 
     fun removeFromReadingList(id: String): ReadingListItem? {
-        val current = _readingList.value.toMutableList()
-        val idx = current.indexOfFirst { it.id == id }
-        if (idx < 0) return null
-        val removed = current.removeAt(idx)
-        saveReadingList(current)
-        return removed
+        synchronized(readingListLock) {
+            val current = _readingList.value.toMutableList()
+            val idx = current.indexOfFirst { it.id == id }
+            if (idx < 0) return null
+            val removed = current.removeAt(idx)
+            saveReadingList(current)
+            return removed
+        }
     }
 
     fun restoreReadingListItem(item: ReadingListItem) {
-        val current = _readingList.value.toMutableList()
-        if (current.none { it.id == item.id }) {
-            current.add(0, item)
-            current.sortByDescending { it.addedAtMs }
-            saveReadingList(current.take(500))
+        synchronized(readingListLock) {
+            val current = _readingList.value.toMutableList()
+            if (current.none { it.id == item.id }) {
+                current.add(0, item)
+                current.sortByDescending { it.addedAtMs }
+                saveReadingList(current.take(500))
+            }
         }
     }
 
@@ -991,16 +1083,18 @@ class BrowserRepository(
 
     fun toggleDarkModeSite(rawHostOrUrl: String?): Boolean {
         val host = normalizeHost(rawHostOrUrl) ?: return false
-        val next = _darkModeSites.value.toMutableSet()
-        val enabled = if (next.contains(host)) {
-            next.remove(host)
-            false
-        } else {
-            next.add(host)
-            true
+        synchronized(darkSitesLock) {
+            val next = _darkModeSites.value.toMutableSet()
+            val enabled = if (next.contains(host)) {
+                next.remove(host)
+                false
+            } else {
+                next.add(host)
+                true
+            }
+            saveDarkModeSites(next)
+            return enabled
         }
-        saveDarkModeSites(next)
-        return enabled
     }
 
     private fun saveDarkModeSites(sites: Set<String>) {
@@ -1043,8 +1137,18 @@ class BrowserRepository(
         if (rawHostOrUrl.isNullOrBlank()) return null
         val trimmed = rawHostOrUrl.trim().lowercase()
         return runCatching {
-            if (trimmed.contains("://")) java.net.URI(trimmed).host?.lowercase()
-            else trimmed.substringBefore(':').substringBefore('/')
+            if (trimmed.contains("://")) {
+                java.net.URI(trimmed).host?.lowercase()
+            } else {
+                val authority = trimmed.substringBefore('/').substringBefore('?').substringBefore('#')
+                val hostPart = authority.substringAfterLast('@')
+                if (hostPart.startsWith("[")) {
+                    val close = hostPart.indexOf(']')
+                    if (close > 1) hostPart.substring(0, close + 1) else null
+                } else {
+                    hostPart.substringBefore(':')
+                }
+            }
         }.getOrNull()?.takeIf { it.isNotBlank() }
     }
 
@@ -1069,18 +1173,19 @@ class BrowserRepository(
 
     private fun loadDownloads(profileId: String = activeProfileId): List<DownloadRecord> {
         val docName = repoDocName("downloads", profileId)
+        val legacyKey = downloadsKey(profileId)
         val arr = RustStore.readDoc(docName)?.optJSONArray("items") ?: run {
-            val raw = prefs.getString(downloadsKey(profileId), null) ?: return emptyList()
+            val raw = prefs.getString(legacyKey, null) ?: return emptyList()
             val parsed = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
-            if (RustStore.writeDoc(docName, JSONObject().put("items", parsed))) {
-                prefs.edit().remove(downloadsKey(profileId)).apply()
+            if (RustStore.writeDoc(docName, JSONObject().put("items", parsed), sync = true)) {
+                prefs.edit().remove(legacyKey).apply()
             }
             parsed
         }
-        return runCatching {
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val obj = arr.getJSONObject(i)
+        return buildList {
+            for (i in 0 until arr.length().coerceAtMost(MAX_DOWNLOAD_ITEMS)) {
+                val obj = arr.optJSONObject(i) ?: continue
+                runCatching {
                     val rawStatus = obj.optString("status", DownloadStatus.COMPLETED.name)
                     val parsedStatus = runCatching { DownloadStatus.valueOf(rawStatus) }
                         .getOrDefault(DownloadStatus.PAUSED)
@@ -1116,6 +1221,6 @@ class BrowserRepository(
                     )
                 }
             }
-        }.getOrDefault(emptyList())
+        }
     }
 }

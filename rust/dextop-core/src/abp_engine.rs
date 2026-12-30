@@ -1502,22 +1502,30 @@ pub fn held_set_rejected_generic(revision: &str, rejected: Vec<String>) -> bool 
     if revision.is_empty() {
         return false;
     }
-    save_rejected_generic(revision, &rejected);
-    if let Ok(mut g) = HELD_SNAPSHOT.write() {
+    let matched = if let Ok(mut g) = HELD_SNAPSHOT.write() {
         if let Some(h) = g.as_mut() {
             if h.revision == revision {
                 h.rejected_generic = rejected
-                    .into_iter()
+                    .iter()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
                 h.cached_generic_css = OnceLock::new();
                 h.css_validated = true;
-                return true;
+                true
+            } else {
+                false
             }
+        } else {
+            false
         }
+    } else {
+        false
+    };
+    if matched {
+        save_rejected_generic(revision, &rejected);
     }
-    false
+    matched
 }
 
 pub fn held_resolve_site_cosmetic_full(

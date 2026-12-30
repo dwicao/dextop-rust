@@ -305,7 +305,9 @@ object CrashLogger {
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
             if (uri != null) {
                 runCatching {
-                    resolver.openOutputStream(uri)?.use { out ->
+                    val outStream = resolver.openOutputStream(uri)
+                        ?: throw java.io.IOException("openOutputStream returned null for $uri")
+                    outStream.use { out ->
                         out.write(content.toByteArray(Charsets.UTF_8))
                         out.flush()
                     }
@@ -344,7 +346,7 @@ object CrashLogger {
                     Intent.FLAG_ACTIVITY_CLEAR_TASK or
                     Intent.FLAG_ACTIVITY_NO_ANIMATION
             )
-            putExtra(CrashActivity.EXTRA_REPORT, report)
+            putExtra(CrashActivity.EXTRA_REPORT, report.take(65_536))
             putExtra(CrashActivity.EXTRA_SAVED_PATH, savedPath ?: "Internal storage only")
         }
         context.startActivity(intent)

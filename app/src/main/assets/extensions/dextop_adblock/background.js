@@ -697,26 +697,29 @@ function attachYoutubeJsonFilter(details) {
 
     filter.ondata = (event) => {
       if (bypassed) {
-        filter.write(event.data);
+        try { filter.write(event.data); } catch (e) {}
         return;
       }
       bufferedBytes += event.data.byteLength;
       if (bufferedBytes > MAX_YT_JSON_FILTER_BYTES) {
         bypassed = true;
-        for (const c of chunks) filter.write(c);
+        for (const c of chunks) {
+          try { filter.write(c); } catch (e) {}
+        }
         chunks.length = 0;
-        filter.write(event.data);
+        try { filter.write(event.data); } catch (e) {}
         return;
       }
       chunks.push(event.data);
     };
 
     filter.onstop = () => {
+      let merged = null;
       try {
         if (bypassed) return;
         let totalLen = 0;
         for (const c of chunks) totalLen += c.byteLength;
-        const merged = new Uint8Array(totalLen);
+        merged = new Uint8Array(totalLen);
         let offset = 0;
         for (const c of chunks) {
           merged.set(new Uint8Array(c), offset);
@@ -725,7 +728,7 @@ function attachYoutubeJsonFilter(details) {
         chunks.length = 0;
         const text = decoder.decode(merged);
         if (!hasAnyYtAdKeyMarker(text)) {
-          filter.write(merged);
+          try { filter.write(merged); } catch (e) {}
           return;
         }
         const parsed = JSON.parse(text);
@@ -737,17 +740,21 @@ function attachYoutubeJsonFilter(details) {
             "json-prune",
             isDetailsPrivate(details, null)
           );
-          filter.write(encoder.encode(JSON.stringify(parsed)));
+          try { filter.write(encoder.encode(JSON.stringify(parsed))); } catch (e) {}
         } else {
-          filter.write(merged);
+          try { filter.write(merged); } catch (e) {}
         }
       } catch (e) {
-        for (const c of chunks) {
-          filter.write(c);
+        if (merged) {
+          try { filter.write(merged); } catch (_) {}
+        } else {
+          for (const c of chunks) {
+            try { filter.write(c); } catch (_) {}
+          }
         }
       } finally {
         chunks.length = 0;
-        filter.close();
+        try { filter.close(); } catch (e) {}
       }
     };
 
@@ -1250,16 +1257,34 @@ function connectNativeBridge() {
     nativePort.onDisconnect.addListener(() => {
       nativePort = null;
       activePullState = null;
+      blockedEventQueue.length = 0;
+      if (blockedFlushTimer !== null) {
+        clearTimeout(blockedFlushTimer);
+        blockedFlushTimer = null;
+      }
       for (const [id, entry] of pendingSiteCosmeticRequests) {
         clearTimeout(entry.timer);
         entry.resolve({ siteCss: "", excludedSelectors: [] });
         pendingSiteCosmeticRequests.delete(id);
       }
-      setTimeout(connectNativeBridge, 1500);
+      scheduleNativeReconnect();
     });
   } catch (e) {
     nativePort = null;
+    scheduleNativeReconnect();
   }
+}
+
+let nativeReconnectTimer = null;
+let nativeReconnectDelayMs = 1000;
+function scheduleNativeReconnect() {
+  if (nativeReconnectTimer !== null) return;
+  const delay = nativeReconnectDelayMs;
+  nativeReconnectDelayMs = Math.min(nativeReconnectDelayMs * 2, 30000);
+  nativeReconnectTimer = setTimeout(() => {
+    nativeReconnectTimer = null;
+    connectNativeBridge();
+  }, delay);
 }
 
 async function resolveActiveCookieStoreId() {
@@ -1551,11 +1576,11 @@ browser.webRequest.onBeforeRequest.addListener(
         const redirectUrl = shortsMatch
           ? `https://${reqHost}/watch?v=${shortsMatch[1]}`
           : `https://${reqHost}/`;
-        notifyBlockedHost(reqHost, "youtube-shorts", "shorts-redirect");
+        notifyBlockedHost(reqHost, "youtube-shorts", "shorts-redirect", isDetailsPrivate(details, null));
         return { redirectUrl };
       }
       if (/^\/youtubei\/v1\/reel(\/|$)/i.test(pathname)) {
-        notifyBlockedHost(reqHost, "youtube-shorts-api", "xmlhttprequest");
+        notifyBlockedHost(reqHost, "youtube-shorts-api", "xmlhttprequest", isDetailsPrivate(details, null));
         return { cancel: true };
       }
     }

@@ -537,13 +537,23 @@ class TorrentManager(
             }
             val wantedFiles = session.wantedFiles.ifEmpty { meta.files.indices.toSet() }
             val sourceRoot = store.torrentDir
+            val keepForSeeding = session.seedAfterComplete
             var success = true
             var savedLabel = sourceRoot.absolutePath
-            runCatching { store.close() }
+            if (!keepForSeeding) {
+                runCatching { store.close() }
+            }
             try {
                 for (index in wantedFiles.sorted()) {
+                    if (index !in meta.files.indices) {
+                        success = false
+                        break
+                    }
                     val source = store.fileForIndex(index)
-                    if (!source.exists()) continue
+                    if (!source.exists()) {
+                        success = false
+                        break
+                    }
                     val subPath = meta.files[index].path.joinToString("/")
                     val copied = copyToPublicDownloads(
                         source = source,
@@ -566,7 +576,7 @@ class TorrentManager(
                 extra.finalized = success
                 extra.savedPathOrUri = savedLabel
             }
-            if (success) {
+            if (success && !keepForSeeding) {
                 runCatching { session.dataRoot.deleteRecursively() }
             }
             persist()

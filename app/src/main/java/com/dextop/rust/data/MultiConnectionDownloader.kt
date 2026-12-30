@@ -428,8 +428,7 @@ class MultiConnectionDownloader(
                 if (ctrl.cancelRequested.get() || ctrl.pauseRequested.get()) throw err
                 ctrl.rustRouteFailed.set(true)
                 CrashLogger.logNonFatal(appContext, "MultiConnectionDownloader", err)
-                runCatching { partFile.delete() }
-                runCatching { metaFile.delete() }
+                // Preserve part/meta files on transient errors so the Kotlin fallback can resume cleanly.
             }
         }
 
@@ -877,16 +876,19 @@ class MultiConnectionDownloader(
                 if (DownloadRangePlanner.isUnexpectedHtmlResponse(expectedFilename, expectedMimeType, resp.contentType)) {
                     throw IOException("Server returned HTML instead of downloadable file")
                 }
-                if (supportsRange && code == HttpURLConnection.HTTP_OK && chunk.index > 0) {
-                    // Server ignored Range header mid-resume
-                    return@coroutineScope
+                if (supportsRange && code == HttpURLConnection.HTTP_OK && chunk.currentByte > 0L) {
+                    // Server ignored Range header mid-resume — never write byte 0 at a non-zero offset!
+                    throw IOException("Server ignored Range header during resume")
                 }
 
                 RandomAccessFile(partFile, "rw").use { raf ->
                     raf.seek(chunk.currentByte.coerceAtLeast(0L))
                     val buffer = ByteArray(BUFFER_SIZE)
                     while (isActive && !ctrl.pauseRequested.get() && !ctrl.cancelRequested.get()) {
-                        val read = resp.body.read(buffer)
+                        val remaining = if (chunk.endByte >= 0L) chunk.endByte - chunk.currentByte + 1L else Long.MAX_VALUE
+                        if (remaining <= 0L) break
+                        val toRead = minOf(buffer.size.toLong(), remaining).toInt()
+                        val read = resp.body.read(buffer, 0, toRead)
                         if (read == -1) break
                         if (read > 0) {
                             raf.write(buffer, 0, read)
@@ -1255,7 +1257,9 @@ class MultiConnectionDownloader(
         }
         val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
         return try {
-            resolver.openOutputStream(uri)?.use { out ->
+            val outStream = resolver.openOutputStream(uri)
+                ?: throw IOException("openOutputStream returned null for $uri")
+            outStream.use { out ->
                 FileInputStream(source).use { input -> input.copyTo(out) }
             }
             values.clear()

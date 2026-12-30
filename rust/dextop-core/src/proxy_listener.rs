@@ -177,6 +177,7 @@ fn read_line_req(reader: &mut ClientReader) -> Option<String> {
 fn handle_client(stream: TcpStream) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(CLIENT_HANDSHAKE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CLIENT_HANDSHAKE_TIMEOUT));
     let client_shutdown = stream.try_clone().ok();
     let writer_tcp = match stream.try_clone() {
         Ok(s) => s,
@@ -208,7 +209,7 @@ fn splice_client_upstream(
     client_shutdown: Option<TcpStream>,
     upstream: AnyStream,
 ) {
-    let _ = writer.set_read_timeout(Some(RELAY_IDLE_TIMEOUT));
+    let _ = writer.set_write_timeout(Some(RELAY_IDLE_TIMEOUT));
     let client_end = DuplexEnd {
         reader: Box::new(reader),
         writer: Box::new(writer),
@@ -553,8 +554,11 @@ pub fn open_proxied(target_host: &str, target_port: u16, cfg: &ProxyCfg) -> Resu
     if clean.is_empty() || !(1..=65535).contains(&target_port) {
         return Err(format!("Invalid target endpoint {target_host}:{target_port}"));
     }
-    if !cfg.enabled || cfg.kind == ProxyKind::Direct {
+    if !cfg.enabled {
         return direct_connect(clean, target_port);
+    }
+    if cfg.kind == ProxyKind::Direct {
+        return Err("Proxy misconfigured: direct fallback blocked".to_string());
     }
     match cfg.kind {
         ProxyKind::Direct => direct_connect(clean, target_port),

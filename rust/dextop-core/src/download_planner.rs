@@ -37,7 +37,11 @@ pub fn compute_chunks(
             current_byte: 0,
         }];
     }
-    if !supports_range || max_connections <= 1 || total_bytes < min_chunk_bytes * 2 {
+    if !supports_range
+        || max_connections <= 1
+        || min_chunk_bytes <= 0
+        || total_bytes < min_chunk_bytes.saturating_mul(2)
+    {
         return vec![DownloadChunk {
             index: 0,
             start_byte: 0,
@@ -54,7 +58,7 @@ pub fn compute_chunks(
         let end = if i == count - 1 {
             total_bytes - 1
         } else {
-            offset + base_size - 1
+            offset.saturating_add(base_size - 1)
         };
         out.push(DownloadChunk {
             index: i,
@@ -62,7 +66,7 @@ pub fn compute_chunks(
             end_byte: end,
             current_byte: offset,
         });
-        offset = end + 1;
+        offset = end.saturating_add(1);
     }
     out
 }
@@ -79,13 +83,14 @@ pub fn is_valid_resume_chunk_set(chunks: &[DownloadChunk], total_bytes: i64) -> 
         if c.start_byte != expected_offset {
             return false;
         }
-        if c.end_byte < c.start_byte {
+        if c.end_byte < c.start_byte || c.end_byte >= i64::MAX {
             return false;
         }
-        if c.current_byte < c.start_byte || c.current_byte > c.end_byte + 1 {
+        let end_plus_one = c.end_byte + 1;
+        if c.current_byte < c.start_byte || c.current_byte > end_plus_one {
             return false;
         }
-        expected_offset = c.end_byte + 1;
+        expected_offset = end_plus_one;
     }
     expected_offset == total_bytes
 }

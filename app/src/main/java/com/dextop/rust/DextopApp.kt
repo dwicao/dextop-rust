@@ -149,7 +149,7 @@ class DextopApp : Application() {
             force = true
         )
         val initialShieldConfig = status.toShieldConfig(initialDexState.effectiveDesktopUserAgent)
-        val effectiveTz = status.timezoneOverride.ifBlank { startupEnv.timezoneOverride }
+        val effectiveTz = status.timezoneOverride
         val effectiveLocale = FingerprintProfileEngine.resolveEffectiveLocaleTag(initialShieldConfig)
         profileManager.recordRuntimeBootFingerprint(effectiveTz, status.screenPreset)
         val colorScheme = when (status.colorSchemeOverride) {

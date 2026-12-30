@@ -132,48 +132,44 @@ object UrlResolver {
 
     fun isBlankNewTabUrl(rawUrl: String?): Boolean {
         if (!RustCore.available) return rawUrl.isNullOrBlank()
-        return RustCore.callBool(
+        return RustCore.callOrNull(
             "url.isBlankNewTab",
             JSONObject().put("url", rawUrl ?: JSONObject.NULL)
-        )
+        )?.optBoolean("result") ?: rawUrl.isNullOrBlank()
     }
 
     fun resolveNewTabPageUrl(rawInput: String): String {
         if (!RustCore.available) return DEFAULT_HOME_URL
-        return RustCore.callString(
+        return RustCore.callOrNull(
             "url.resolveNewTab",
-            JSONObject().put("input", rawInput),
-            "url"
-        )
+            JSONObject().put("input", rawInput)
+        )?.optString("url")?.ifBlank { DEFAULT_HOME_URL } ?: DEFAULT_HOME_URL
     }
 
     fun resolveInput(rawInput: String, searchEngine: SearchEngine): String {
-        if (!RustCore.available) return DEFAULT_HOME_URL
-        return RustCore.callString(
+        if (!RustCore.available) return rawInput.trim().ifBlank { DEFAULT_HOME_URL }
+        return RustCore.callOrNull(
             "url.resolveInput",
             JSONObject()
                 .put("input", rawInput)
-                .put("template", searchEngine.searchUrlTemplate),
-            "url"
-        )
+                .put("template", searchEngine.searchUrlTemplate)
+        )?.optString("url")?.ifBlank { DEFAULT_HOME_URL } ?: DEFAULT_HOME_URL
     }
 
     fun displayHost(url: String?): String {
-        if (!RustCore.available) return ""
-        return RustCore.callString(
+        if (url.isNullOrBlank() || !RustCore.available) return ""
+        return RustCore.callOrNull(
             "url.displayHost",
-            JSONObject().put("url", url ?: JSONObject.NULL),
-            "host"
-        )
+            JSONObject().put("url", url)
+        )?.optString("host").orEmpty()
     }
 
     fun stripTrackingParams(url: String): String {
         if (url.isBlank() || !RustCore.available) return url
-        return RustCore.callString(
+        return RustCore.callOrNull(
             "url.stripTrackingParams",
-            JSONObject().put("url", url),
-            "url"
-        ).ifBlank { url }
+            JSONObject().put("url", url)
+        )?.optString("url")?.ifBlank { url } ?: url
     }
 
     // Fingerprint of the last history/bookmarks/open-tabs payload pushed
@@ -215,7 +211,7 @@ object UrlResolver {
         openTabs: List<Pair<String, String>>,
         maxResults: Int
     ): List<OmniboxSuggestion>? {
-        synchronized(suggestionCacheLock) {
+        val bytes: ByteArray? = synchronized(suggestionCacheLock) {
             val fp = suggestionsFingerprint(history, bookmarks, openTabs)
             if (fp != suggestionCacheFingerprint) {
                 val w = PackedWriter()
@@ -234,8 +230,9 @@ object UrlResolver {
                 if (!RustCore.nativeSetSuggestionCache(w.toByteArray())) return null
                 suggestionCacheFingerprint = fp
             }
+            RustCore.nativeBuildSuggestions(rawQuery, maxResults)
         }
-        val bytes = RustCore.nativeBuildSuggestions(rawQuery, maxResults) ?: return null
+        bytes ?: return null
         return runCatching {
             val r = PackedReader(bytes)
             val count = r.readU32().toInt()
@@ -269,7 +266,7 @@ object UrlResolver {
             .put("bookmarks", toJson(bookmarks.map { it.title to it.url }))
             .put("openTabs", JSONArray().apply { openTabs.forEach { (t, u) -> put(JSONArray().put(t).put(u)) } })
             .put("maxResults", maxResults)
-        val arr = RustCore.callArray("url.buildSuggestions", args, "suggestions")
+        val arr = RustCore.callOrNull("url.buildSuggestions", args)?.optJSONArray("suggestions") ?: JSONArray()
         return List(arr.length()) { i ->
             val obj = arr.getJSONObject(i)
             OmniboxSuggestion(

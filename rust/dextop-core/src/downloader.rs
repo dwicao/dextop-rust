@@ -1190,10 +1190,12 @@ fn run_chunk(job: &Arc<Job>, seed: &DownloadChunk) -> Result<(), DlError> {
             "",
         ));
     }
-    if supports && code == 200 && seed.index > 0 {
-        // Server ignored the Range header mid-resume; leave the chunk for
-        // the incomplete-download check (mirrors the Kotlin behavior).
-        return Ok(());
+    if supports && code == 200 && seed.current_byte > 0 {
+        // Server ignored Range header mid-resume — never write byte 0 at a non-zero offset!
+        return Err(DlError::new(
+            "Server ignored Range header during resume",
+            "",
+        ));
     }
     let mut file = open_part_file(&job.part_path)?;
     let mut reader = BodyReader::new(opened);

@@ -67,6 +67,8 @@ object FaviconLoader {
     fun clearMemoryCache() {
         bitmapCache.evictAll()
         failedUrlTimestamps.clear()
+        inFlightFetches.values.forEach { it.cancel() }
+        inFlightFetches.clear()
     }
 
     private fun readDiskCache(originKey: String): Bitmap? {
@@ -85,7 +87,12 @@ object FaviconLoader {
         val dir = cacheDirProvider?.invoke() ?: return null
         val cacheDir = java.io.File(dir, DISK_CACHE_DIR)
         if (!cacheDir.exists()) cacheDir.mkdirs()
-        return java.io.File(cacheDir, "${originKey.hashCode()}.png")
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(originKey.toByteArray(Charsets.UTF_8))
+        val hex = buildString(24) {
+            for (i in 0 until 12) append("%02x".format(digest[i]))
+        }
+        return java.io.File(cacheDir, "$hex.png")
     }
 
     suspend fun loadFavicon(

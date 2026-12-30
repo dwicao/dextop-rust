@@ -323,6 +323,7 @@ class MediaPlaybackService : Service() {
             isForegroundStarted = true
         }.onFailure { err ->
             WebDebugLogger.log("MEDIA_DEBUG", "startForeground failed: ${err.message}", force = true)
+            stopSelf()
         }
     }
 

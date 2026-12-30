@@ -224,20 +224,22 @@ class DextopMcpBridge(private val app: DextopApp) {
                 }
                 val wrapped = """
                     (function () {
+                      var __fn;
                       try {
-                        var __fn = (function () { $script });
-                        var __val = __fn();
-                        if (__val === undefined) {
-                          __val = eval(${JSONObject.quote(script)});
-                        }
-                        return JSON.stringify({ ok: true, value: __val === undefined ? null : __val });
-                      } catch (e) {
+                        __fn = new Function(${JSONObject.quote(script)});
+                      } catch (syntaxErr) {
                         try {
                           var __exprVal = eval(${JSONObject.quote(script)});
                           return JSON.stringify({ ok: true, value: __exprVal === undefined ? null : __exprVal });
                         } catch (e2) {
                           return JSON.stringify({ ok: false, error: String(e2 && e2.message ? e2.message : e2) });
                         }
+                      }
+                      try {
+                        var __val = __fn();
+                        return JSON.stringify({ ok: true, value: __val === undefined ? null : __val });
+                      } catch (runErr) {
+                        return JSON.stringify({ ok: false, error: String(runErr && runErr.message ? runErr.message : runErr) });
                       }
                     })();
                 """.trimIndent()
@@ -298,6 +300,9 @@ class DextopMcpBridge(private val app: DextopApp) {
                 val text = args.optString("text", "")
                 val target = resolveTab(host.browserTabManager(), args.optString("tabId", ""))
                     ?: return DextopMcpServer.ToolExecutionResult.text("No active tab", true)
+                if (target.isPrivate) {
+                    return DextopMcpServer.ToolExecutionResult.text("Blocked click on private tab", true)
+                }
                 val js = """
                     (function () {
                       try {
@@ -334,6 +339,9 @@ class DextopMcpBridge(private val app: DextopApp) {
                 val submit = args.optBoolean("submit", false)
                 val target = resolveTab(host.browserTabManager(), args.optString("tabId", ""))
                     ?: return DextopMcpServer.ToolExecutionResult.text("No active tab", true)
+                if (target.isPrivate) {
+                    return DextopMcpServer.ToolExecutionResult.text("Blocked input on private tab", true)
+                }
                 val js = """
                     (function () {
                       try {
@@ -379,6 +387,9 @@ class DextopMcpBridge(private val app: DextopApp) {
                 val selector = args.optString("selector", "")
                 val target = resolveTab(host.browserTabManager(), args.optString("tabId", ""))
                     ?: return DextopMcpServer.ToolExecutionResult.text("No active tab", true)
+                if (target.isPrivate) {
+                    return DextopMcpServer.ToolExecutionResult.text("Blocked scroll on private tab", true)
+                }
                 val js = """
                     (function () {
                       try {
@@ -407,6 +418,9 @@ class DextopMcpBridge(private val app: DextopApp) {
                 val timeoutMs = args.optLong("timeoutMs", 10_000L).coerceIn(200L, 30_000L)
                 val target = resolveTab(host.browserTabManager(), args.optString("tabId", ""))
                     ?: return DextopMcpServer.ToolExecutionResult.text("No active tab", true)
+                if (target.isPrivate) {
+                    return DextopMcpServer.ToolExecutionResult.text("Blocked wait on private tab", true)
+                }
                 val deadline = System.currentTimeMillis() + timeoutMs
                 while (System.currentTimeMillis() < deadline) {
                     val probeJs = """

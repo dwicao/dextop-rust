@@ -181,7 +181,7 @@ class LibraryUiController(
                                 }
                                 1 -> {
                                     app.repository.toggleReadingListRead(item.id)
-                                    refreshList()
+                                    if (dialog.isShowing) refreshList()
                                 }
                                 2 -> copyToClipboard("URL", item.url)
                             }

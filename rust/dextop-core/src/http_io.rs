@@ -794,7 +794,10 @@ fn read_response_body(
         return Ok(out);
     }
     if let Some(len_str) = header_value(headers, "content-length") {
-        let len: usize = len_str.trim().parse().unwrap_or(0);
+        let len: usize = len_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid content-length: {len_str}"))?;
         if len > cap {
             return Err("response body exceeds limit".to_string());
         }
@@ -805,7 +808,7 @@ fn read_response_body(
             let to_read = remaining.min(scratch.len());
             let n = reader.read_exact_into(&mut scratch[..to_read]);
             if n == 0 {
-                break;
+                return Err("truncated response body".to_string());
             }
             out.extend_from_slice(&scratch[..n]);
             remaining -= n;

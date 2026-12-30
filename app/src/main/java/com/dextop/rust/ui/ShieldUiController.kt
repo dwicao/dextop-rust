@@ -990,7 +990,14 @@ class ShieldUiController(
         }
 
         val collectJob = lifecycleScope.launch {
+            var lastRenderAt = 0L
             WebDebugLogger.logVersion.collect {
+                val now = android.os.SystemClock.uptimeMillis()
+                val elapsed = now - lastRenderAt
+                if (elapsed < 250L) {
+                    kotlinx.coroutines.delay(250L - elapsed)
+                }
+                lastRenderAt = android.os.SystemClock.uptimeMillis()
                 renderLog()
             }
         }

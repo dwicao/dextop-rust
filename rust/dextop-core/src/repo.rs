@@ -152,12 +152,13 @@ pub enum BookmarkAction {
 }
 
 pub fn bookmark_action(urls: &[String], target_url: &str) -> BookmarkAction {
-    if target_url.trim().is_empty() || target_url.starts_with("about:") {
+    let norm_target = target_url.trim().trim_end_matches('/').to_lowercase();
+    if norm_target.is_empty() || norm_target.starts_with("about:") {
         return BookmarkAction::Ignore;
     }
     match urls
         .iter()
-        .position(|u| u.to_lowercase() == target_url.to_lowercase())
+        .position(|u| u.trim().trim_end_matches('/').to_lowercase() == norm_target)
     {
         Some(i) => BookmarkAction::Remove(i),
         None => BookmarkAction::Add,
@@ -168,11 +169,12 @@ pub fn url_in_list(urls: &[String], target: Option<&str>) -> bool {
     let Some(target) = target else {
         return false;
     };
-    if target.trim().is_empty() {
+    let norm = target.trim().trim_end_matches('/').to_lowercase();
+    if norm.is_empty() {
         return false;
     }
-    let lower = target.to_lowercase();
-    urls.iter().any(|u| u.to_lowercase() == lower)
+    urls.iter()
+        .any(|u| u.trim().trim_end_matches('/').to_lowercase() == norm)
 }
 
 fn escape_attr(s: &str) -> String {
@@ -220,13 +222,13 @@ fn unescape_html(s: &str) -> String {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
         if let Some(semi) = rest.find(';').filter(|&i| i <= 8) {
-            let ent = &rest[..=semi];
-            let repl = match ent {
+            let ent = rest[..=semi].to_ascii_lowercase();
+            let repl = match ent.as_str() {
                 "&amp;" => Some("&"),
                 "&lt;" => Some("<"),
                 "&gt;" => Some(">"),
                 "&quot;" => Some("\""),
-                "&#39;" | "&apos;" => Some("'"),
+                "&#39;" | "&#039;" | "&apos;" => Some("'"),
                 "&nbsp;" => Some(" "),
                 _ => None,
             };
@@ -247,16 +249,32 @@ fn unescape_html(s: &str) -> String {
 /// into `(url, title, created_at_ms)` tuples. Accepts only `http://` and `https://`,
 /// deduplicates case-insensitively, and caps at `max_items`.
 pub fn import_bookmarks_netscape(html: &str, max_items: usize) -> Vec<(String, String, i64)> {
+    const MAX_HTML_BYTES: usize = 8 * 1024 * 1024;
+    let html = if html.len() > MAX_HTML_BYTES {
+        let mut end = MAX_HTML_BYTES;
+        while end > 0 && !html.is_char_boundary(end) {
+            end -= 1;
+        }
+        &html[..end]
+    } else {
+        html
+    };
     let limit = max_items.clamp(1, 2000);
     let mut out: Vec<(String, String, i64)> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let lower = html.to_ascii_lowercase();
     let mut pos = 0usize;
-    while out.len() < limit {
-        let Some(rel_a) = lower[pos..].find("<a ") else {
+    let mut no_more_close_a = false;
+    while out.len() < limit && pos < lower.len() {
+        let Some(rel_a) = lower[pos..].find("<a") else {
             break;
         };
         let a_start = pos + rel_a;
+        let next_ch = lower.as_bytes().get(a_start + 2).copied();
+        if !matches!(next_ch, Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            pos = a_start + 2;
+            continue;
+        }
         let Some(rel_gt) = html[a_start..].find('>') else {
             break;
         };
@@ -265,33 +283,71 @@ pub fn import_bookmarks_netscape(html: &str, max_items: usize) -> Vec<(String, S
         let attrs_l = &lower[a_start + 3..attrs_end];
         pos = attrs_end + 1;
 
-        let href = attrs_l.find("href=\"").and_then(|i| {
-            let s = i + 6;
-            let e = attrs[s..].find('"')?;
-            Some(&attrs[s..s + e])
-        });
-        let Some(raw_href) = href else {
+        let extract_attr = |name: &str| -> Option<&str> {
+            let mut search = 0usize;
+            while let Some(idx) = attrs_l[search..].find(name) {
+                let start = search + idx;
+                let prev_ok = start == 0
+                    || attrs_l.as_bytes()[start - 1].is_ascii_whitespace();
+                search = start + name.len();
+                if !prev_ok {
+                    continue;
+                }
+                let mut cur = search;
+                while cur < attrs.len() && attrs.as_bytes()[cur].is_ascii_whitespace() {
+                    cur += 1;
+                }
+                if attrs.as_bytes().get(cur) != Some(&b'=') {
+                    continue;
+                }
+                cur += 1;
+                while cur < attrs.len() && attrs.as_bytes()[cur].is_ascii_whitespace() {
+                    cur += 1;
+                }
+                let quote = attrs.as_bytes().get(cur).copied();
+                if quote == Some(b'"') || quote == Some(b'\'') {
+                    let q = quote.unwrap() as char;
+                    let val_start = cur + 1;
+                    let val_end = attrs[val_start..].find(q)?;
+                    return Some(&attrs[val_start..val_start + val_end]);
+                }
+            }
+            None
+        };
+
+        let Some(raw_href) = extract_attr("href") else {
             continue;
         };
         let url = unescape_html(raw_href).trim().to_string();
-        let url_l = url.to_ascii_lowercase();
+        let url_l = url.trim_end_matches('/').to_ascii_lowercase();
         if !(url_l.starts_with("http://") || url_l.starts_with("https://")) {
             continue;
         }
-        let add_date_ms = attrs_l
-            .find("add_date=\"")
-            .and_then(|i| {
-                let s = i + 10;
-                let e = attrs[s..].find('"')?;
-                attrs[s..s + e].trim().parse::<i64>().ok()
-            })
+        let add_date_ms = extract_attr("add_date")
+            .and_then(|v| v.trim().parse::<i64>().ok())
             .map(|sec| sec.max(0).saturating_mul(1000))
             .unwrap_or(0);
 
-        let title = if let Some(rel_end) = lower[pos..].find("</a>") {
-            let raw_title = html[pos..pos + rel_end].trim();
-            pos += rel_end + 4;
-            unescape_html(raw_title)
+        let title = if !no_more_close_a {
+            let next_a_rel = lower[pos..]
+                .find("<a")
+                .filter(|&i| {
+                    matches!(
+                        lower.as_bytes().get(pos + i + 2).copied(),
+                        Some(b' ' | b'\t' | b'\n' | b'\r')
+                    )
+                })
+                .unwrap_or(lower.len() - pos);
+            if let Some(rel_end) = lower[pos..pos + next_a_rel].find("</a>") {
+                let raw_title = html[pos..pos + rel_end].trim();
+                pos += rel_end + 4;
+                unescape_html(raw_title)
+            } else {
+                if next_a_rel == lower.len() - pos && lower[pos..].find("</a>").is_none() {
+                    no_more_close_a = true;
+                }
+                String::new()
+            }
         } else {
             String::new()
         };
@@ -760,5 +816,33 @@ mod tests {
         assert_eq!(parsed[0].1, "Example & Co");
         assert_eq!(parsed[0].2, 1_700_000_000_000);
         assert_eq!(parsed[1].0, "http://docs.rs/tokio");
+    }
+
+    #[test]
+    fn import_bookmarks_handles_unclosed_tags_and_single_quotes() {
+        let html = r#"
+          <a href='https://first.example'>First unclosed
+          <a	HREF="https://second.example">Second &AMP; Final</A>
+          <a href="https://third.example/">Unclosed trailing
+        "#;
+        let parsed = import_bookmarks_netscape(html, 50);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].0, "https://first.example");
+        assert_eq!(parsed[1].0, "https://second.example");
+        assert_eq!(parsed[1].1, "Second & Final");
+        assert_eq!(parsed[2].0, "https://third.example/");
+    }
+
+    #[test]
+    fn bookmark_action_normalizes_trailing_slash_and_whitespace() {
+        let urls = vec!["https://duckduckgo.com/".to_string()];
+        assert_eq!(
+            bookmark_action(&urls, "  https://duckduckgo.com "),
+            BookmarkAction::Remove(0)
+        );
+        assert_eq!(
+            bookmark_action(&urls, "ABOUT:blank"),
+            BookmarkAction::Ignore
+        );
     }
 }

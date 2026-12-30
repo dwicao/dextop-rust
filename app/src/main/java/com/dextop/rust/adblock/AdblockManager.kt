@@ -1043,12 +1043,14 @@ class AdblockManager(context: Context) {
 
         val uri = snap.effectiveTrrFallbackUri
         // When a profile proxy is active, disable TRR/DoH so DNS resolves strictly via the proxy (zero DNS leak).
-        if (snap.activeProxy.isEnabled || snap.secureDnsMode == SecureDnsMode.OFF || uri.isBlank()) {
-            settings.setTrustedRecursiveResolverMode(GeckoRuntimeSettings.TRR_MODE_OFF)
-        } else {
-            settings.setDefaultRecursiveResolverUri(uri)
-            settings.setTrustedRecursiveResolverUri(uri)
-            settings.setTrustedRecursiveResolverMode(snap.effectiveTrrMode)
+        runCatching {
+            if (snap.activeProxy.isEnabled || snap.secureDnsMode == SecureDnsMode.OFF || uri.isBlank()) {
+                settings.setTrustedRecursiveResolverMode(GeckoRuntimeSettings.TRR_MODE_OFF)
+            } else {
+                settings.setDefaultRecursiveResolverUri(uri)
+                settings.setTrustedRecursiveResolverUri(uri)
+                settings.setTrustedRecursiveResolverMode(snap.effectiveTrrMode)
+            }
         }
     }
 
@@ -1307,6 +1309,15 @@ class AdblockManager(context: Context) {
                             override fun onDisconnect(port: WebExtension.Port) {
                                 if (activePort === port) {
                                     activePort = null
+                                    val errObj = JSONObject()
+                                        .put("ok", false)
+                                        .put("error", "WebExtension bridge disconnected")
+                                    pendingMcpEvals.keys.toList().forEach { k ->
+                                        pendingMcpEvals.remove(k)?.complete(errObj)
+                                    }
+                                    pendingCookieOps.keys.toList().forEach { k ->
+                                        pendingCookieOps.remove(k)?.complete(errObj)
+                                    }
                                 }
                             }
                         })

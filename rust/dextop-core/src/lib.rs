@@ -576,7 +576,7 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                         .collect()
                 })
                 .unwrap_or_default();
-            let max = arg_i64_default(args, "maxResults", 8) as usize;
+            let max = arg_i64_default(args, "maxResults", 8).clamp(1, 200) as usize;
             let suggestions =
                 url_resolver::build_address_suggestions(&arg_str(args, "query")?, &history, &bookmarks, &open_tabs, max);
             Ok(json!({
@@ -3851,7 +3851,11 @@ mod jni_bridge {
         env.with_env(|env| -> Result<jni::sys::jboolean, jni::errors::Error> {
             let mut bytes: Vec<u8> = Vec::new();
             if !payload.is_null() {
-                let len = env.get_array_length(&payload)? as usize;
+                let raw_len = env.get_array_length(&payload)?;
+                if raw_len < 0 || raw_len as usize > crate::MAX_BINARY_PAYLOAD {
+                    return Ok(jni::sys::JNI_FALSE);
+                }
+                let len = raw_len as usize;
                 if len > 0 {
                     bytes = vec![0u8; len];
                     let buf_i8: &mut [i8] = unsafe {
@@ -3876,7 +3880,7 @@ mod jni_bridge {
                         bytes[pos + 3],
                     ]) as usize;
                     pos += 4;
-                    if pos + slen > bytes.len() {
+                    if slen > bytes.len().saturating_sub(pos) {
                         break;
                     }
                     if let Ok(s) = std::str::from_utf8(&bytes[pos..pos + slen]) {
@@ -3908,7 +3912,7 @@ mod jni_bridge {
                 return Ok(jni::sys::JNI_FALSE);
             }
             let len = env.get_array_length(&json_utf8)?;
-            if len <= 0 || len as usize > crate::MAX_BINARY_PAYLOAD {
+            if len <= 0 || len as u64 > crate::store::MAX_DOC_BYTES {
                 return Ok(jni::sys::JNI_FALSE);
             }
             let mut bytes = vec![0u8; len as usize];
@@ -3937,7 +3941,7 @@ mod jni_bridge {
     ) -> jni::sys::jbyteArray {
         env.with_env(|env| -> Result<jni::sys::jbyteArray, jni::errors::Error> {
             let name_s: String = env.get_string(&name)?.into();
-            let Some(bytes) = crate::store::bytes_read_capped(&name_s, 16 * 1024 * 1024)
+            let Some(bytes) = crate::store::bytes_read_capped(&name_s, crate::store::MAX_DOC_BYTES)
                 .ok()
                 .flatten()
             else {
@@ -4110,7 +4114,11 @@ mod jni_bridge {
         env.with_env(|env| -> Result<jni::sys::jboolean, jni::errors::Error> {
             let mut bytes: Vec<u8> = Vec::new();
             if !payload.is_null() {
-                let len = env.get_array_length(&payload)? as usize;
+                let raw_len = env.get_array_length(&payload)?;
+                if raw_len < 0 || raw_len as usize > crate::MAX_BINARY_PAYLOAD {
+                    return Ok(jni::sys::JNI_FALSE);
+                }
+                let len = raw_len as usize;
                 if len > 0 {
                     bytes = vec![0u8; len];
                     // SAFETY: i8 and u8 have identical size/alignment and
@@ -4143,7 +4151,7 @@ mod jni_bridge {
     ) -> jni::sys::jbyteArray {
         env.with_env(|env| -> Result<jni::sys::jbyteArray, jni::errors::Error> {
             let query_text: String = env.get_string(&query)?.into();
-            match crate::build_suggestions_cached(&query_text, max_results.max(0) as usize) {
+            match crate::build_suggestions_cached(&query_text, max_results.clamp(1, 200) as usize) {
                 Some(out) => byte_array_from(env, &out),
                 None => Ok(std::ptr::null_mut()),
             }
@@ -4231,8 +4239,20 @@ mod jni_bridge {
             let args: serde_json::Value = if args_text.trim().is_empty() || args_text == "{}" {
                 serde_json::Value::Object(serde_json::Map::new())
             } else {
-                serde_json::from_str(&args_text)
-                    .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()))
+                match serde_json::from_str(&args_text) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let msg = format!("bad args json: {e}");
+                        let mb = msg.as_bytes();
+                        let arr = env.new_byte_array(1 + mb.len())?;
+                        env.set_byte_array_region(&arr, 0, &[0i8])?;
+                        let msg_i8: &[i8] = unsafe {
+                            std::slice::from_raw_parts(mb.as_ptr() as *const i8, mb.len())
+                        };
+                        env.set_byte_array_region(&arr, 1, msg_i8)?;
+                        return Ok(arr.into_raw() as jni::sys::jbyteArray);
+                    }
+                }
             };
             let mut payload_bytes: Vec<u8> = Vec::new();
             if !payload.is_null() {

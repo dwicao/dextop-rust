@@ -30,10 +30,19 @@
     if (!root || !styleEl) return;
     // Temporarily disable our stylesheet (never touches the site's own inline/CSS rules)
     // to read the real computed background colors accurately.
+    let rootLum = null;
+    let bodyLum = null;
     styleEl.disabled = true;
-    const rootLum = parseCssLuminance(getComputedStyle(root).backgroundColor);
-    const bodyLum = body ? parseCssLuminance(getComputedStyle(body).backgroundColor) : null;
-    styleEl.disabled = false;
+    try {
+      const rootStyle = getComputedStyle(root);
+      const bodyStyle = body ? getComputedStyle(body) : null;
+      rootLum = rootStyle ? parseCssLuminance(rootStyle.backgroundColor) : null;
+      bodyLum = bodyStyle ? parseCssLuminance(bodyStyle.backgroundColor) : null;
+    } catch (e) {
+      return;
+    } finally {
+      styleEl.disabled = false;
+    }
 
     const effectiveLum = bodyLum !== null ? bodyLum : rootLum;
     if (effectiveLum !== null && effectiveLum < 0.28) {

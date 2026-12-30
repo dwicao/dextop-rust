@@ -306,26 +306,33 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
 
     private var wasBackgroundedForPrivateLock = false
     private var privateUnlocked = false
+    private var privateUnlockInFlight = false
+    private var activeOverflowPopup: PopupWindow? = null
 
     private val privateUnlockLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            privateUnlockInFlight = false
             restorePipAutoEnter()
             if (result.resultCode == RESULT_OK) {
                 privateUnlocked = true
                 wasBackgroundedForPrivateLock = false
                 Toast.makeText(this, "Private tabs unlocked", Toast.LENGTH_SHORT).show()
             } else {
+                wasBackgroundedForPrivateLock = false
+                privateUnlocked = false
                 // Switch to a non-private tab (or open one) if unlock was cancelled.
-                val nonPriv = tabManager.tabs.value.firstOrNull { !it.isPrivate }
-                if (nonPriv != null) {
-                    tabManager.selectTab(nonPriv.id)
-                } else {
-                    tabManager.openNewTab(
-                        initialUrl = app.repository.homeUrl,
-                        isPrivate = false,
-                        desktopMode = defaultDesktopMode(),
-                        select = true
-                    )
+                if (::tabManager.isInitialized) {
+                    val nonPriv = tabManager.tabs.value.firstOrNull { !it.isPrivate }
+                    if (nonPriv != null) {
+                        tabManager.selectTab(nonPriv.id)
+                    } else {
+                        tabManager.openNewTab(
+                            initialUrl = app.repository.homeUrl,
+                            isPrivate = false,
+                            desktopMode = defaultDesktopMode(),
+                            select = true
+                        )
+                    }
                 }
             }
         }
@@ -337,16 +344,32 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             lifecycleScope.launch {
                 val added = withContext(Dispatchers.IO) {
                     runCatching {
+                        val maxBytes = 8 * 1024 * 1024
                         contentResolver.openInputStream(uri)?.use { stream ->
-                            stream.bufferedReader(Charsets.UTF_8).readText()
+                            val out = java.io.ByteArrayOutputStream()
+                            val buf = ByteArray(8192)
+                            var total = 0
+                            while (total < maxBytes) {
+                                val read = stream.read(buf, 0, minOf(buf.size, maxBytes - total))
+                                if (read <= 0) break
+                                out.write(buf, 0, read)
+                                total += read
+                            }
+                            if (stream.read() != -1) return@use null // Exceeded 8 MiB safety cap
+                            String(out.toByteArray(), Charsets.UTF_8)
                         }?.let { html ->
                             app.repository.importBookmarksFromNetscapeHtml(html)
-                        } ?: 0
+                        } ?: -1
                     }.getOrDefault(0)
                 }
+                if (isFinishing || isDestroyed) return@launch
                 Toast.makeText(
                     this@BrowserActivity,
-                    if (added > 0) "Imported $added bookmark(s)" else "No new bookmarks found in HTML file",
+                    when {
+                        added < 0 -> "Bookmarks file exceeds 8 MiB safety limit"
+                        added > 0 -> "Imported $added bookmark(s)"
+                        else -> "No new bookmarks found in HTML file"
+                    },
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -363,7 +386,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     }
 
     private fun ensurePrivateTabUnlockedIfNeeded() {
-        if (!::tabManager.isInitialized) return
+        if (!::tabManager.isInitialized || privateUnlockInFlight || isFinishing || isDestroyed) return
         val active = tabManager.activeTab() ?: return
         if (!active.isPrivate) return
         if (!app.adblockManager.status.value.privateLockEnabled) return
@@ -375,9 +398,13 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             "Unlock Private Tabs",
             "Verify your screen lock to view private tabs"
         ) ?: return
+        privateUnlockInFlight = true
         suppressPipAutoEnter()
         runCatching { privateUnlockLauncher.launch(intent) }
-            .onFailure { restorePipAutoEnter() }
+            .onFailure {
+                privateUnlockInFlight = false
+                restorePipAutoEnter()
+            }
     }
 
     private val pickXpiLauncher =
@@ -995,13 +1022,19 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     override fun onPause() {
         // No hibernation on pause: switching away briefly must not kill live tabs.
         // Real memory pressure is handled in onTrimMemory.
-        tabManager.persistOpenTabsNow()
+        if (::tabManager.isInitialized) tabManager.persistOpenTabsNow()
         super.onPause()
     }
 
     override fun onStop() {
+        runCatching { activeOverflowPopup?.dismiss() }
+        activeOverflowPopup = null
         // Adopted from litube's closeStoppedPip(): only pause when the user
         // actually dismissed the PiP window (X button) while screen is on.
+        if (!isChangingConfigurations && pipSuppressCount == 0 && !privateUnlockInFlight) {
+            wasBackgroundedForPrivateLock = true
+            privateUnlocked = false
+        }
         val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
         val dismissedPip = pipWasActive &&
             !isInPictureInPictureMode &&
@@ -1023,10 +1056,6 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
         // Keep the playing tab's Gecko session active while the
         // foreground playback service carries audio in the background.
-        if (!isChangingConfigurations) {
-            wasBackgroundedForPrivateLock = true
-            privateUnlocked = false
-        }
         val keepPlaying = ::tabManager.isInitialized && tabManager.isAnyMediaPlaying()
         if (keepPlaying) {
             WebDebugLogger.log(
@@ -1051,21 +1080,27 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         omniboxDebounceJob?.cancel()
         findDebounceJob?.cancel()
         dismissOmniboxSuggestions()
+        runCatching { activeOverflowPopup?.dismiss() }
+        activeOverflowPopup = null
         runCatching { activeExtensionPopupDialog?.dismiss() }
         activeExtensionPopupDialog = null
-        tabManager.persistOpenTabsNow()
-        // Break the app-singleton -> Activity reference if our heal callback is still armed.
-        if (app.adblockManager.onExtensionReady === pendingExtensionReadyCallback) {
-            app.adblockManager.onExtensionReady = null
+        if (::tabManager.isInitialized) tabManager.persistOpenTabsNow()
+        if (::app.isInitialized) {
+            // Break the app-singleton -> Activity reference if our heal callback is still armed.
+            if (app.adblockManager.onExtensionReady === pendingExtensionReadyCallback) {
+                app.adblockManager.onExtensionReady = null
+            }
+            pendingExtensionReadyCallback = null
+            if (app.adblockManager.onVideoDimensionsChanged === attachedVideoDimsListener) {
+                app.adblockManager.onVideoDimensionsChanged = null
+            }
+            attachedVideoDimsListener = null
+            app.mcpBridge.detachHost(this)
+            app.extensionManager.detachUiHost(this)
+            attachedFaviconListener?.let { app.adblockManager.removeFaviconListener(it) }
+            attachedOpenTabListener?.let { app.adblockManager.removeOpenTabListener(it) }
         }
-        pendingExtensionReadyCallback = null
-        if (app.adblockManager.onVideoDimensionsChanged === attachedVideoDimsListener) {
-            app.adblockManager.onVideoDimensionsChanged = null
-        }
-        attachedVideoDimsListener = null
         if (::promptHelper.isInitialized) promptHelper.destroy()
-        app.mcpBridge.detachHost(this)
-        app.extensionManager.detachUiHost(this)
         if (pipReceiverRegistered) {
             runCatching { unregisterReceiver(pipActionsReceiver) }
             pipReceiverRegistered = false
@@ -1078,10 +1113,8 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             MediaPlaybackService.onExternalPauseRequested = null
         }
         attachedExternalPauseListener = null
-        attachedFaviconListener?.let { app.adblockManager.removeFaviconListener(it) }
-        attachedOpenTabListener?.let { app.adblockManager.removeOpenTabListener(it) }
-        binding.geckoView.releaseSession()
-        tabManager.closeAllSessions()
+        if (::binding.isInitialized) binding.geckoView.releaseSession()
+        if (::tabManager.isInitialized) tabManager.closeAllSessions()
         super.onDestroy()
     }
 
@@ -2755,6 +2788,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         Toast.makeText(this, "Extracting article…", Toast.LENGTH_SHORT).show()
         lifecycleScope.launch {
             val res = app.adblockManager.extractReaderArticle(url)
+            if (isFinishing || isDestroyed) return@launch
             if (!res.optBoolean("ok", false)) {
                 Toast.makeText(
                     this@BrowserActivity,
@@ -2985,6 +3019,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 if (!started) {
                     Toast.makeText(this, "No active web host to clear", Toast.LENGTH_SHORT).show()
                 } else {
+                    reloadNeeded = false
                     dialog.dismiss()
                 }
             } else {
@@ -3310,6 +3345,8 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     }
 
     private fun showOverflowMenu(anchor: View) {
+        if (isFinishing || isDestroyed) return
+        runCatching { activeOverflowPopup?.dismiss() }
         val mBinding = PopupBrowserMenuBinding.inflate(layoutInflater)
         val popup = PopupWindow(
             mBinding.root,
@@ -3321,7 +3358,9 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             isFocusable = true
             elevation = dpToPx(8).toFloat()
             setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
+            setOnDismissListener { if (activeOverflowPopup === this) activeOverflowPopup = null }
         }
+        activeOverflowPopup = popup
 
         val activeTab = tabManager.activeTab()
         mBinding.menuQuickBack.isEnabled = activeTab?.canGoBack == true
@@ -3409,6 +3448,8 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             showSettingsDialog()
         }
 
+        mBinding.root.isFocusableInTouchMode = true
+        mBinding.root.requestFocus()
         mBinding.root.setOnKeyListener { _, keyCode, event ->
             if (keyCode == KeyEvent.KEYCODE_ESCAPE && event.action == KeyEvent.ACTION_UP) {
                 popup.dismiss()

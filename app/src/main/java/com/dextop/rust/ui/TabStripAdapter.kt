@@ -85,7 +85,6 @@ class TabStripAdapter(
     override fun submitList(list: List<TabUiItem>?) {
         if (dragList != null) {
             pendingSubmitDuringDrag = list
-            pendingCommitCallbackDuringDrag = null
             return
         }
         super.submitList(list)

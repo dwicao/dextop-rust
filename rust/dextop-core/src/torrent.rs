@@ -265,7 +265,7 @@ pub fn parse_magnet(raw_uri: &str) -> Result<MagnetLink, String> {
         match key.as_str() {
             "xt" => {
                 let xt = value.trim();
-                if xt.len() >= 9 && xt[..9].eq_ignore_ascii_case("urn:btih:") {
+                if xt.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("urn:btih:")) {
                     info_hash = parse_btih(&xt[9..]);
                 }
             }
@@ -599,6 +599,7 @@ pub fn metainfo_from_info_dict(
                                 _ => None,
                             })
                             .filter(|s| !s.trim().is_empty() && s != "." && s != "..")
+                            .map(|s| sanitize_segment(&s))
                             .collect()
                     })
                     .unwrap_or_default();
@@ -610,7 +611,9 @@ pub fn metainfo_from_info_dict(
                     length,
                     offset,
                 });
-                offset += length;
+                offset = offset
+                    .checked_add(length)
+                    .ok_or_else(|| "Torrent total size overflow".to_string())?;
             }
         }
         None => {
@@ -624,7 +627,7 @@ pub fn metainfo_from_info_dict(
                 return Err("Negative torrent file length".to_string());
             }
             files.push(TorrentFileEntry {
-                path: vec![name.clone()],
+                path: vec![sanitize_segment(&name)],
                 length,
                 offset: 0,
             });
@@ -637,7 +640,10 @@ pub fn metainfo_from_info_dict(
     let expected_pieces = if offset == 0 {
         1
     } else {
-        (offset + piece_length - 1) / piece_length
+        let num = offset
+            .checked_add(piece_length - 1)
+            .ok_or_else(|| "Torrent piece calculation overflow".to_string())?;
+        num / piece_length
     };
     if expected_pieces != hashes.len() as i64 {
         return Err("Piece hash count mismatch (metainfo corrupt or truncated)".to_string());
@@ -689,8 +695,8 @@ pub fn sanitize_segment(raw: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        "torrent".to_string()
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "_".to_string()
     } else {
         trimmed.to_string()
     }
@@ -1958,5 +1964,19 @@ mod tests {
         assert_eq!(result.peers.len(), 2);
         assert_eq!(result.peers[0], ("127.0.0.1".to_string(), 6881));
         assert_eq!(result.peers[1], ("10.0.0.2".to_string(), 80));
+    }
+
+    #[test]
+    fn sanitize_segment_blocks_dot_segments_and_separators() {
+        assert_eq!(sanitize_segment(".."), "_");
+        assert_eq!(sanitize_segment("."), "_");
+        assert_eq!(sanitize_segment("  "), "_");
+        assert_eq!(sanitize_segment("a/b\\c"), "a_b_c");
+    }
+
+    #[test]
+    fn parse_magnet_survives_multibyte_utf8_xt() {
+        let res = parse_magnet("magnet:?xt=éééééé");
+        assert!(res.is_err());
     }
 }

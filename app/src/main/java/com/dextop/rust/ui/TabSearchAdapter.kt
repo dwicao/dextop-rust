@@ -23,14 +23,21 @@ class TabSearchAdapter(
     private val onContextMenu: (BrowserTab, View) -> Unit
 ) : ListAdapter<TabSearchAdapter.Row, TabSearchAdapter.SearchTabViewHolder>(DIFF) {
 
-    data class Row(val tab: BrowserTab, val isActive: Boolean)
+    data class Row(val tab: BrowserTab, val isActive: Boolean, val groupName: String? = null)
 
     init {
-        submitList(items.map { Row(it, it.id == activeTabId) })
+        submitList(toRows(items, activeTabId))
+    }
+
+    private fun toRows(list: List<BrowserTab>, activeId: String?): List<Row> {
+        val groupMap = groupsProvider().associateBy { it.id }
+        return list.map { t ->
+            Row(t, t.id == activeId, t.groupId?.let { gid -> groupMap[gid]?.name })
+        }
     }
 
     fun update(newItems: List<BrowserTab>, newActiveTabId: String?) {
-        submitList(newItems.map { Row(it, it.id == newActiveTabId) })
+        submitList(toRows(newItems, newActiveTabId))
     }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): SearchTabViewHolder {
@@ -92,9 +99,7 @@ class TabSearchAdapter(
             val isActive = row.isActive
             val ctx = binding.root.context
 
-            val groupName = tab.groupId?.let { gid ->
-                groupsProvider().firstOrNull { it.id == gid }?.name
-            }
+            val groupName = row.groupName
             binding.tvSearchTabTitle.text = buildString {
                 if (isActive) append("• ")
                 if (!groupName.isNullOrBlank()) append("[$groupName] ")

@@ -540,7 +540,7 @@ class DextopMcpServer(
         mcpSessionId = UUID.randomUUID().toString()
         runCatching { RustCore.nativeRegisterMcpExecutor(this) }
         val snap = _state.value
-        val port = RustCore.callInt(
+        val port = RustCore.callOrNull(
             "mcpserver.startListener",
             JSONObject()
                 .put("preferredPort", DEFAULT_PORT)
@@ -549,7 +549,11 @@ class DextopMcpServer(
                 .put("sessionId", mcpSessionId)
                 .put("version", BuildConfig.VERSION_NAME)
                 .put("tools", toolDefinitions())
-        )
+        )?.optInt("result", -1) ?: -1
+        if (port !in 1..65535) {
+            _state.value = snap.copy(running = false, port = -1)
+            return -1
+        }
         _state.value = snap.copy(enabled = true, running = true, port = port)
         prefs.edit().putBoolean(KEY_ENABLED, true).apply()
         return port

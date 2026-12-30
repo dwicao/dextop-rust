@@ -732,11 +732,13 @@ class ProfileUiController(
         ).show()
     }
 
-    fun switchToProfile(target: BrowserProfile) {
+    fun switchToProfile(target: BrowserProfile, persistOutgoing: Boolean = true) {
         val current = app.profileManager.activeProfile.value
         if (current.id == target.id) return
 
-        tabManager.persistOpenTabsSync()
+        if (persistOutgoing) {
+            tabManager.persistOpenTabsSync()
+        }
         val activated = app.profileManager.setActiveProfile(target.id) ?: return
 
         if (app.profileManager.requiresRestartForNativeCoherence(activated)) {
@@ -753,7 +755,11 @@ class ProfileUiController(
         app.adblockManager.applyProfile(activated, app.geckoRuntime)
         app.repository.switchProfile(activated.id)
         app.downloader.reloadForActiveProfile()
-        tabManager.switchToProfileContext(activated.geckoContextId, defaultDesktopModeProvider())
+        tabManager.switchToProfileContext(
+            newContextId = activated.geckoContextId,
+            defaultDesktopMode = defaultDesktopModeProvider(),
+            persistOutgoing = false
+        )
         tabManager.refreshDesktopSettingsForAllTabs()
         Toast.makeText(
             activity,
@@ -882,6 +888,7 @@ class ProfileUiController(
                 "[]"
             }
             val bundleJson = ProfileExportBundle(profile, cookiesJson).toJsonString()
+            if (activity.isFinishing || activity.isDestroyed) return@launch
             val preview = EditText(activity).apply {
                 setText(bundleJson)
                 isFocusable = false
@@ -892,8 +899,8 @@ class ProfileUiController(
                 .setTitle("Export Profile · ${profile.name}")
                 .setView(preview)
                 .setPositiveButton("Copy JSON") { _, _ ->
-                    val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("dextop_profile_${profile.name}", bundleJson))
+                    val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("dextop_profile_${profile.name}", bundleJson))
                     Toast.makeText(activity, "Copied profile bundle to clipboard", Toast.LENGTH_SHORT).show()
                 }
                 .setNeutralButton("Share") { _, _ ->
@@ -967,6 +974,7 @@ class ProfileUiController(
         Toast.makeText(activity, "Exporting cookies for ${profile.name}…", Toast.LENGTH_SHORT).show()
         lifecycleScope.launch {
             val result = app.adblockManager.exportProfileCookiesJson()
+            if (activity.isFinishing || activity.isDestroyed) return@launch
             if (!result.optBoolean("ok", false)) {
                 Toast.makeText(
                     activity,
@@ -987,8 +995,8 @@ class ProfileUiController(
                 .setTitle("Exported $count Cookies (${profile.name})")
                 .setView(preview)
                 .setPositiveButton("Copy JSON") { _, _ ->
-                    val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("dextop_cookies_${profile.name}", json))
+                    val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("dextop_cookies_${profile.name}", json))
                     Toast.makeText(activity, "Copied $count cookies to clipboard", Toast.LENGTH_SHORT).show()
                 }
                 .setNegativeButton("Close", null)
@@ -1063,12 +1071,15 @@ class ProfileUiController(
             .setMessage("Permanently removes this profile, its proxy configuration, saved tabs, bookmarks, history, and isolated Gecko cookies/storage.")
             .setPositiveButton("Delete") { _, _ ->
                 if (isActive) {
-                    val defaultProfile = app.profileManager.profiles.value.first { it.isDefault }
+                    val defaultProfile = app.profileManager.profiles.value.firstOrNull { it.isDefault }
+                        ?: app.profileManager.profiles.value.firstOrNull()
                     dismissParent()
                     app.repository.clearProfileData(profile.id)
                     app.adblockManager.clearProfileAdblockData(profile.id)
                     app.profileManager.deleteProfile(profile.id, app.geckoRuntime)
-                    switchToProfile(defaultProfile)
+                    if (defaultProfile != null && defaultProfile.id != profile.id) {
+                        switchToProfile(defaultProfile, persistOutgoing = false)
+                    }
                 } else {
                     app.repository.clearProfileData(profile.id)
                     app.adblockManager.clearProfileAdblockData(profile.id)

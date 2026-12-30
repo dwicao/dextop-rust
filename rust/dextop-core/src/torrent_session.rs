@@ -724,6 +724,9 @@ pub fn create_session(args: CreateArgs) -> Result<String, String> {
         Some(hex) => hex_decode_local(hex).ok_or_else(|| "bad peerIdHex".to_string())?,
         None => generate_peer_id(),
     };
+    if peer_id.len() != 20 {
+        return Err("Invalid peer id length".to_string());
+    }
     let metainfo = match &args.metainfo_bytes {
         Some(bytes) => Some(Arc::new(crate::torrent::parse_metainfo(bytes)?)),
         None => None,
@@ -1137,7 +1140,12 @@ impl SessionInner {
                 Some(m) => self
                     .effective_wanted(m)
                     .iter()
-                    .map(|&i| m.files[i as usize].length)
+                    .filter_map(|&i| {
+                        usize::try_from(i)
+                            .ok()
+                            .and_then(|idx| m.files.get(idx))
+                            .map(|f| f.length)
+                    })
                     .sum(),
                 None => 0,
             };
@@ -1466,7 +1474,11 @@ fn tracker_announce(
         let query = build_http_announce_query(
             info_hash, peer_id, listen_port as i64, uploaded, downloaded, left, event,
         );
-        let url = format!("{tracker_url}{query}");
+        let url = if tracker_url.contains('?') {
+            format!("{tracker_url}&{}", query.trim_start_matches('?'))
+        } else {
+            format!("{tracker_url}{query}")
+        };
         let resp = crate::http_io::http_request(
             "GET",
             &url,
@@ -1483,6 +1495,45 @@ fn tracker_announce(
     }
 }
 
+fn parse_udp_tracker_url(raw: &str) -> Result<(String, u16), String> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("udp://") {
+        return Err(format!("Unsupported UDP tracker scheme: {raw}"));
+    }
+    let rest = &trimmed[6..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    if authority.is_empty() {
+        return Err(format!("Empty UDP tracker host: {raw}"));
+    }
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (host, tail) = after_bracket
+            .split_once(']')
+            .ok_or_else(|| format!("Malformed IPv6 UDP tracker host: {raw}"))?;
+        let port = if let Some(p_str) = tail.strip_prefix(':') {
+            p_str.parse::<u16>().map_err(|_| format!("Invalid UDP tracker port: {raw}"))?
+        } else {
+            6969
+        };
+        if host.is_empty() || port == 0 {
+            return Err(format!("Invalid UDP tracker endpoint: {raw}"));
+        }
+        return Ok((host.to_string(), port));
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p_str)) => {
+            let p = p_str.parse::<u16>().map_err(|_| format!("Invalid UDP tracker port: {raw}"))?;
+            (h, p)
+        }
+        None => (authority, 6969),
+    };
+    if host.is_empty() || port == 0 {
+        return Err(format!("Invalid UDP tracker endpoint: {raw}"));
+    }
+    Ok((host.to_string(), port))
+}
+
 fn announce_udp(
     tracker_url: &str,
     info_hash: &[u8],
@@ -1493,18 +1544,19 @@ fn announce_udp(
     left: i64,
     event: i64,
 ) -> Result<AnnounceResult, String> {
-    let parsed = crate::http_io::parse_url(tracker_url)
-        .map_err(|_| format!("Invalid UDP tracker URL: {tracker_url}"))?;
-    let host = parsed.host.clone();
-    let port = parsed.port;
+    let (host, port) = parse_udp_tracker_url(tracker_url)?;
     let addrs: Vec<std::net::SocketAddr> = (host.as_str(), port)
         .to_socket_addrs()
         .map_err(|e| format!("resolve tracker: {e}"))?
         .collect();
     let addr = *addrs.first().ok_or("no tracker address")?;
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+    let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+    let socket = std::net::UdpSocket::bind(bind_addr).map_err(|e| e.to_string())?;
     socket
         .set_read_timeout(Some(Duration::from_secs(6)))
+        .map_err(|e| e.to_string())?;
+    socket
+        .set_write_timeout(Some(Duration::from_secs(6)))
         .map_err(|e| e.to_string())?;
     let transaction_id = (std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2562,5 +2614,22 @@ mod tests {
         let started = Instant::now();
         limiter.acquire(1_000_000);
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn parse_udp_tracker_url_supports_ipv4_ipv6_and_default_port() {
+        assert_eq!(
+            parse_udp_tracker_url("udp://tracker.opentrackr.org:1337/announce").unwrap(),
+            ("tracker.opentrackr.org".to_string(), 1337)
+        );
+        assert_eq!(
+            parse_udp_tracker_url("udp://tracker.example.com/announce").unwrap(),
+            ("tracker.example.com".to_string(), 6969)
+        );
+        assert_eq!(
+            parse_udp_tracker_url("udp://[2001:db8::1]:8080/announce").unwrap(),
+            ("2001:db8::1".to_string(), 8080)
+        );
+        assert!(parse_udp_tracker_url("http://example.com").is_err());
     }
 }

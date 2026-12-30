@@ -69,8 +69,14 @@ class TorrentDownloadService : Service() {
         }
         if (wifiLock == null) {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val wifiMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
             wifiLock = runCatching {
-                wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "dextop:torrent-download")?.apply {
+                wm?.createWifiLock(wifiMode, "dextop:torrent-download")?.apply {
                     setReferenceCounted(false)
                     acquire()
                 }
@@ -110,33 +116,38 @@ class TorrentDownloadService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val app = application as? DextopApp ?: return START_NOT_STICKY
-        val active = app.torrentManager.torrents.value.firstOrNull { record ->
+        ensureChannel()
+        val app = application as? DextopApp
+        val active = app?.torrentManager?.torrents?.value?.firstOrNull { record ->
             record.stateLabel == TorrentState.DOWNLOADING.name ||
                 record.stateLabel == TorrentState.SEEDING.name ||
                 record.stateLabel == TorrentState.FETCHING_METADATA.name
         }
-        if (active == null) {
-            stopSelf()
-            return START_NOT_STICKY
+        val notification = if (app != null && active != null) {
+            buildNotification(app, active)
+        } else {
+            NotificationCompat.Builder(this, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_downloads)
+                .setContentTitle("Torrent service")
+                .setContentText("Finishing up…")
+                .setSilent(true)
+                .build()
         }
-        ensureChannel()
         val startedFg = runCatching {
-            val notification = buildNotification(app, active)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
             } else {
                 startForeground(NOTIF_ID, notification)
             }
         }.isSuccess
-        if (!startedFg) {
+        if (!startedFg || active == null) {
             stopSelf()
             return START_NOT_STICKY
         }
         acquirePowerLocks()
         handler.removeCallbacks(refreshRunnable)
         handler.postDelayed(refreshRunnable, 3_000L)
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {

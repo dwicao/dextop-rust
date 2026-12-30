@@ -44,19 +44,14 @@ class DextopMcpService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        ensureChannel()
         val app = application as DextopApp
         val state = app.mcpServer.state.value
-        if (!state.enabled || !state.keepAliveBackground) {
-            stopSelf()
-            return START_NOT_STICKY
+        val port = if (state.enabled && state.keepAliveBackground) {
+            app.mcpServer.startIfEnabled()?.takeIf { it in 1..65535 }
+        } else {
+            null
         }
-        val port = app.mcpServer.startIfEnabled()
-        if (port == null) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        ensureChannel()
-
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -72,9 +67,12 @@ class DextopMcpService : Service() {
 
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_desktop)
-            .setContentTitle("Dextop MCP Server active")
-            .setContentText("Listening on 127.0.0.1:$port/mcp for Antigravity Go")
-            .setOngoing(true)
+            .setContentTitle(if (port != null) "Dextop MCP Server active" else "Dextop MCP Server")
+            .setContentText(
+                if (port != null) "Listening on 127.0.0.1:$port/mcp for Antigravity Go"
+                else "Stopping…"
+            )
+            .setOngoing(port != null)
             .setContentIntent(openIntent)
             .build()
 
@@ -85,7 +83,7 @@ class DextopMcpService : Service() {
                 startForeground(NOTIF_ID, notification)
             }
         }.isSuccess
-        if (!startedFg) {
+        if (!startedFg || port == null) {
             stopSelf()
             return START_NOT_STICKY
         }

@@ -16,6 +16,8 @@ use std::sync::Mutex;
 
 /// Safety cap for whole-file reads into memory (prevents corrupt/huge files from spiking RSS).
 pub const DEFAULT_MAX_READ_BYTES: u64 = 32 * 1024 * 1024;
+/// Unified cap for JSON document reads/writes across Kotlin and Rust JNI.
+pub const MAX_DOC_BYTES: u64 = 16 * 1024 * 1024;
 
 static ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -56,10 +58,21 @@ fn resolve(name: &str) -> Result<PathBuf, String> {
     Ok(root.join(name))
 }
 
-fn atomic_write(path: &PathBuf, bytes: &[u8]) -> bool {
+fn tmp_path_for(path: &PathBuf) -> PathBuf {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp{seq}"));
-    if std::fs::write(&tmp, bytes).is_err() {
+    let pid = std::process::id();
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("doc");
+    path.with_file_name(format!("{name}.tmp.{pid}.{seq}"))
+}
+
+fn atomic_write(path: &PathBuf, bytes: &[u8]) -> bool {
+    use std::io::Write;
+    let tmp = tmp_path_for(path);
+    let write_res = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(bytes)?;
+        f.sync_all()
+    });
+    if write_res.is_err() {
         let _ = std::fs::remove_file(&tmp);
         return false;
     }
@@ -72,26 +85,36 @@ fn atomic_write(path: &PathBuf, bytes: &[u8]) -> bool {
 
 fn read_capped(path: &PathBuf, max_bytes: u64) -> Option<Vec<u8>> {
     use std::io::Read;
-    let mut f = std::fs::File::open(path).ok()?;
+    let f = std::fs::File::open(path).ok()?;
     let meta = f.metadata().ok()?;
     if !meta.is_file() || meta.len() > max_bytes {
         return None;
     }
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    f.read_to_end(&mut buf).ok()?;
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    f.take(max_bytes.saturating_add(1)).read_to_end(&mut buf).ok()?;
+    if (buf.len() as u64) > max_bytes {
+        return None;
+    }
     Some(buf)
 }
 
 pub fn doc_write(name: &str, value: &Value) -> Result<bool, String> {
+    use std::io::Write;
     let path = resolve(name)?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp{seq}"));
+    let tmp = tmp_path_for(&path);
     let write_res = std::fs::File::create(&tmp).and_then(|file| {
         let mut writer = BufWriter::new(file);
         serde_json::to_writer(&mut writer, value)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        use std::io::Write;
-        writer.flush()
+        writer.flush()?;
+        let inner = writer.into_inner().map_err(|e| e.into_error())?;
+        if inner.metadata()?.len() > MAX_DOC_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "document exceeds MAX_DOC_BYTES",
+            ));
+        }
+        inner.sync_all()
     });
     if write_res.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -106,8 +129,7 @@ pub fn doc_write(name: &str, value: &Value) -> Result<bool, String> {
 
 pub fn doc_read(name: &str) -> Result<Option<Value>, String> {
     let path = resolve(name)?;
-    Ok(read_capped(&path, DEFAULT_MAX_READ_BYTES)
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok()))
+    Ok(read_capped(&path, MAX_DOC_BYTES).and_then(|bytes| serde_json::from_slice(&bytes).ok()))
 }
 
 pub fn text_write(name: &str, text: &str) -> Result<bool, String> {
@@ -184,8 +206,7 @@ pub fn import_file(name: &str, from_path: &str) -> Result<bool, String> {
     if dest.exists() {
         return Ok(true);
     }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dest.with_extension(format!("tmp{seq}"));
+    let tmp = tmp_path_for(&dest);
     if std::fs::copy(from_path, &tmp).is_err() {
         let _ = std::fs::remove_file(&tmp);
         return Ok(false);

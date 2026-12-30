@@ -60,7 +60,7 @@ object DexEnvironment {
                 effectiveDesktopUserAgent = forced
             )
         }
-        val state = RustCore.call(
+        val state = RustCore.callOrNull(
             "dex.computeState",
             JSONObject()
                 .put("samsungDex", samsungDex)
@@ -70,7 +70,17 @@ object DexEnvironment {
                 .put("inDesktopWindow", inDesktopWindow)
                 .put("screenWidthDp", screenWidthDp)
                 .put("preference", preference.name)
-        ).getJSONObject("state")
+        )?.optJSONObject("state") ?: return DexState(
+            isSamsungDex = samsungDex,
+            isDeskUiMode = deskUiMode || inDesktopWindow,
+            hasExternalDisplay = hasExternalDisplay,
+            hasHardwareKeyboardOrMouse = hasHardwareInput,
+            isWideViewport = screenWidthDp >= WIDE_VIEWPORT_DP,
+            effectiveDesktopLayout = preference == DesktopModePreference.ALWAYS_DESKTOP ||
+                (preference == DesktopModePreference.AUTO_DEX && (samsungDex || deskUiMode || inDesktopWindow)),
+            effectiveDesktopUserAgent = preference == DesktopModePreference.ALWAYS_DESKTOP ||
+                (preference == DesktopModePreference.AUTO_DEX && (samsungDex || deskUiMode || inDesktopWindow))
+        )
         return DexState(
             isSamsungDex = state.optBoolean("isSamsungDex"),
             isDeskUiMode = state.optBoolean("isDeskUiMode"),
@@ -124,11 +134,13 @@ object DexEnvironment {
                 uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_DESK
 
         val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-        val hasExternalDisplay = displayManager?.displays?.any { display ->
-            display.displayId != Display.DEFAULT_DISPLAY &&
-                display.state != Display.STATE_OFF &&
-                (display.flags and Display.FLAG_PRIVATE) == 0
-        } == true
+        val hasExternalDisplay = runCatching {
+            displayManager?.displays?.any { display ->
+                display.displayId != Display.DEFAULT_DISPLAY &&
+                    display.state != Display.STATE_OFF &&
+                    (display.flags and Display.FLAG_PRIVATE) == 0
+            } == true
+        }.getOrDefault(false)
 
         val hasHardwareInput = hasMouseOrKeyboardAttached()
         return computeState(

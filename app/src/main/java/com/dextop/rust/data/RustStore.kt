@@ -61,14 +61,19 @@ object RustStore {
         for (c in raw) append(if (c.isLetterOrDigit() || c == '.' || c == '_' || c == '-') c else '_')
     }
 
+    const val MAX_DOC_BYTES = 16 * 1024 * 1024
+
     fun sharedPrefs(context: Context, name: String): SharedPreferences {
         val docName = "prefs_" + sanitize(name) + ".json"
         prefInstances[docName]?.let { return it }
-        val created = createSharedPrefs(context, docName, name)
-        val existing = prefInstances.putIfAbsent(docName, created)
-        // Drop the transient JSON copy now that RustSharedPreferences owns the map.
-        docCache.remove(docName)
-        return existing ?: created
+        synchronized(initLock) {
+            prefInstances[docName]?.let { return it }
+            val created = createSharedPrefs(context, docName, name)
+            prefInstances[docName] = created
+            // Drop the transient JSON copy now that RustSharedPreferences owns the map.
+            docCache.remove(docName)
+            return created
+        }
     }
 
     private fun createSharedPrefs(context: Context, docName: String, legacyName: String): SharedPreferences {
@@ -126,23 +131,38 @@ object RustStore {
      *  Skips retaining a duplicate JSONObject copy once a SharedPreferences
      *  instance already owns the in-memory map. */
     fun writeDoc(name: String, doc: JSONObject, sync: Boolean = false): Boolean {
+        if (!isReady()) return false
+        if (sync) {
+            val task = submitWriteDoc(name, doc, sync = true) ?: return false
+            return runCatching { task.get() }.getOrDefault(false)
+        }
+        submitWriteDoc(name, doc, sync = false)
+        return true
+    }
+
+    /** Enqueues [doc] on the single writer thread; returns the Future when [sync].
+     *  Callers that mutate an in-memory map under a lock can call this while holding
+     *  the lock to preserve exact write ordering, then await the returned Future outside. */
+    internal fun submitWriteDoc(
+        name: String,
+        doc: JSONObject,
+        sync: Boolean
+    ): java.util.concurrent.Future<Boolean>? {
+        if (!isReady()) return null
         if (prefInstances.containsKey(name)) {
             docCache.remove(name)
         } else {
             docCache[name] = doc
         }
-        if (!isReady()) return false
         if (sync) {
-            // Synchronous commits bypass coalescing (SharedPreferences
-            // commit() semantics); drop any queued async copy of this doc.
             synchronized(pendingLock) { pendingDocs.remove(name) }
-            val task = writer.submit<Boolean> {
+            return writer.submit<Boolean> {
                 runCatching {
                     val bytes = doc.toString().toByteArray(Charsets.UTF_8)
-                    RustCore.nativeWriteDocRaw(name, bytes)
+                    if (bytes.size > MAX_DOC_BYTES) false
+                    else RustCore.nativeWriteDocRaw(name, bytes)
                 }.getOrDefault(false)
             }
-            return runCatching { task.get() }.getOrDefault(false)
         }
         var schedule = false
         synchronized(pendingLock) {
@@ -160,23 +180,26 @@ object RustStore {
                     if (next == null) break
                     runCatching {
                         val bytes = next.toString().toByteArray(Charsets.UTF_8)
-                        RustCore.nativeWriteDocRaw(name, bytes)
+                        if (bytes.size <= MAX_DOC_BYTES) {
+                            RustCore.nativeWriteDocRaw(name, bytes)
+                        }
                     }
                 }
             }
         }
-        return true
+        return null
     }
 
     /** Persists an already-serialized JSON string directly as raw UTF-8 bytes. */
     fun writeDocJsonString(name: String, json: String, doc: JSONObject? = null, sync: Boolean = false): Boolean {
+        if (!isReady()) return false
+        val bytes = json.toByteArray(Charsets.UTF_8)
+        if (bytes.size > MAX_DOC_BYTES) return false
         if (doc != null && !prefInstances.containsKey(name)) {
             docCache[name] = doc
         } else {
             docCache.remove(name)
         }
-        if (!isReady()) return false
-        val bytes = json.toByteArray(Charsets.UTF_8)
         if (sync) {
             synchronized(pendingLock) { pendingDocs.remove(name) }
             val task = writer.submit<Boolean> {
@@ -220,9 +243,16 @@ object RustStore {
     }
 
     fun delete(name: String): Boolean {
+        synchronized(pendingLock) {
+            pendingDocs.remove(name)
+        }
+        docCache.remove(name)
         if (!isReady()) return false
-        val result = RustCore.callOrNull("store.delete", JSONObject().put("name", name))
-        return result?.optBoolean("result") ?: false
+        val task = writer.submit<Boolean> {
+            val result = RustCore.callOrNull("store.delete", JSONObject().put("name", name))
+            result?.optBoolean("result") ?: false
+        }
+        return runCatching { task.get() }.getOrDefault(false)
     }
 
     /** One-time legacy file import: copies [fromPath] in when absent. */
@@ -377,7 +407,7 @@ class RustSharedPreferences internal constructor(
 
         private fun finish(sync: Boolean): Boolean {
             val changed = ArrayList<String>()
-            val snapshot: JSONObject
+            val pendingFuture: java.util.concurrent.Future<Boolean>?
             synchronized(lock) {
                 if (clearAll) {
                     changed.addAll(data.keys)
@@ -391,11 +421,19 @@ class RustSharedPreferences internal constructor(
                         data[k] = v
                     }
                 }
-                snapshot = snapshotJson()
+                staged.clear()
+                clearAll = false
+                pendingFuture = if (persistent) {
+                    RustStore.submitWriteDoc(docName, snapshotJson(), sync = sync)
+                } else {
+                    null
+                }
             }
-            staged.clear()
-            clearAll = false
-            val ok = if (persistent) RustStore.writeDoc(docName, snapshot, sync = sync) else true
+            val ok = if (sync && persistent) {
+                pendingFuture?.let { runCatching { it.get() }.getOrDefault(false) } ?: false
+            } else {
+                true
+            }
             if (changed.isNotEmpty()) {
                 for (listener in listeners) {
                     for (k in changed) listener.onSharedPreferenceChanged(this@RustSharedPreferences, k)
