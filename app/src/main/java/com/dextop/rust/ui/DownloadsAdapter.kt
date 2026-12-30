@@ -159,11 +159,21 @@ class DownloadsAdapter(
             }
             binding.root.contentDescription = "Download ${item.filename}. $statusLabel. $sizeText"
 
-            val primaryDesc = when (item.status) {
-                DownloadStatus.QUEUED, DownloadStatus.RUNNING -> "Pause download ${item.filename}"
-                DownloadStatus.PAUSED -> "Resume download ${item.filename}"
-                DownloadStatus.FAILED, DownloadStatus.CANCELED -> "Retry download ${item.filename}"
-                DownloadStatus.COMPLETED -> "Open download ${item.filename}"
+            val primaryDesc = if (item.torrentKind != null) {
+                when (item.torrentState) {
+                    "FETCHING_METADATA", "DOWNLOADING", "SEEDING" -> "Pause torrent ${item.filename}"
+                    "AWAITING_FILES" -> "Choose files for torrent ${item.filename}"
+                    "PAUSED" -> "Resume torrent ${item.filename}"
+                    "COMPLETED" -> "Open torrent ${item.filename}"
+                    else -> "Retry torrent ${item.filename}"
+                }
+            } else {
+                when (item.status) {
+                    DownloadStatus.QUEUED, DownloadStatus.RUNNING -> "Pause download ${item.filename}"
+                    DownloadStatus.PAUSED -> "Resume download ${item.filename}"
+                    DownloadStatus.FAILED, DownloadStatus.CANCELED -> "Retry download ${item.filename}"
+                    DownloadStatus.COMPLETED -> "Open download ${item.filename}"
+                }
             }
             binding.btnDownloadPrimary.contentDescription = primaryDesc
             binding.btnDownloadPrimary.tooltipText = primaryDesc

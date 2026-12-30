@@ -848,8 +848,16 @@ class TabManager(
     fun reorderTabsByIds(orderedIds: List<String>): Boolean {
         val current = _tabs.value
         if (orderedIds.size < 2) return false
-        val reordered = reorderByIds(current, orderedIds, { it.id }) { it.isPinned }
-        if (reordered.map { it.id } == current.map { it.id }) return false
+        val currentIds = current.map { it.id }
+        // Merge the visible subset order into the full list so hidden tabs inside
+        // collapsed groups remain in place instead of moving to the tail.
+        val visibleSet = orderedIds.toHashSet()
+        val orderedQueue = ArrayDeque(orderedIds.filter { it in currentIds.toHashSet() })
+        val mergedIds = currentIds.map { id ->
+            if (id in visibleSet && orderedQueue.isNotEmpty()) orderedQueue.removeFirst() else id
+        }
+        val reordered = reorderByIds(current, mergedIds, { it.id }) { it.isPinned }
+        if (reordered.map { it.id } == currentIds) return false
         _tabs.value = reordered
         schedulePersistOpenTabs()
         return true
@@ -1665,8 +1673,10 @@ class TabManager(
     fun applySiteDesktopOverrideForActiveTab(overrideDesktop: Boolean?, isDesktopEnv: Boolean): Boolean? {
         val tab = activeTab() ?: return null
         val host = com.dextop.rust.adblock.AdblockRuleMatcher.normalizeHost(tab.url) ?: return null
-        repository.setSiteDesktopOverride(host, overrideDesktop)
-        adblockManager.updateSiteDesktopMobileHosts(repository.siteDesktopMobileHosts())
+        if (!tab.isPrivate) {
+            repository.setSiteDesktopOverride(host, overrideDesktop)
+            adblockManager.updateSiteDesktopMobileHosts(repository.siteDesktopMobileHosts())
+        }
         val effective = resolveEffectiveDesktopMode(
             preference = repository.desktopModePreference,
             isDesktopEnv = isDesktopEnv,
@@ -2223,6 +2233,7 @@ class TabManager(
             }
 
             override fun onPageStop(session: GeckoSession, success: Boolean) {
+                if (success) loadRetryAttempts.remove(tabId)
                 updateTab(tabId) {
                     it.copy(
                         isLoading = false,
@@ -2312,9 +2323,11 @@ class TabManager(
                 val isPriv = tabSnapshot?.isPrivate == true
                 val cachedFavicon = FaviconLoader.getCachedForPage(cleanUrl, isPriv)
                 updateTab(tabId) {
+                    val sameOrigin = FaviconLoader.normalizeOriginKey(it.url) ==
+                        FaviconLoader.normalizeOriginKey(cleanUrl)
                     it.copy(
                         url = cleanUrl,
-                        favicon = it.favicon ?: cachedFavicon,
+                        favicon = if (sameOrigin) (it.favicon ?: cachedFavicon) else cachedFavicon,
                         title = if (it.title == "New Tab" || it.title == "Private Tab") {
                             UrlResolver.displayHost(cleanUrl).ifBlank { it.title }
                         } else {
@@ -2367,12 +2380,14 @@ class TabManager(
                 }
 
                 if (!isWebScheme) {
-                    if (uri.startsWith("file:", ignoreCase = true)) {
+                    if (uri.startsWith("file:", ignoreCase = true) ||
+                        uri.startsWith("content:", ignoreCase = true) ||
+                        uri.startsWith("javascript:", ignoreCase = true)
+                    ) {
                         return GeckoResult.deny()
                     }
-                    if (callbacks.onExternalUriNavigation(uri)) {
-                        return GeckoResult.deny()
-                    }
+                    callbacks.onExternalUriNavigation(uri)
+                    return GeckoResult.deny()
                 }
 
                 val currentTab = findTab(tabId)
@@ -2537,6 +2552,7 @@ class TabManager(
         val isActive = tab.id == _activeTabId.value
         if (!isActive) {
             // Background tab killed/crashed: keep hibernated shell instead of respawning under memory pressure.
+            cleanupTabState(tab.id)
             clearSessionDelegates(deadSession)
             callbacks.onSessionClosed(deadSession)
             if (deadSession.isOpen) {
@@ -2583,6 +2599,7 @@ class TabManager(
             }
         } else {
             // Circuit breaker tripped after repeated crashes: surface recovery card cleanly.
+            if (lastNotifiedActiveSession === deadSession) lastNotifiedActiveSession = null
             clearSessionDelegates(deadSession)
             callbacks.onSessionClosed(deadSession)
             if (deadSession.isOpen) {

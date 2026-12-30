@@ -173,7 +173,7 @@ pub fn decide_trim_action(
     // Moderate pressure: RUNNING_LOW (10) or MODERATE (60) — only trim when
     // available RAM is genuinely tight (< 25% of total or < 1024 MB).
     if level == 10 || level == 60 {
-        let tight = (avail_mem_mb > 0 && avail_mem_mb < 1024) || avail_ratio < 0.25;
+        let tight = avail_mem_mb > 0 && (avail_mem_mb < 1024 || avail_ratio < 0.25);
         if tight {
             return TrimDecision {
                 should_hibernate: true,
@@ -186,7 +186,7 @@ pub fn decide_trim_action(
     }
 
     // Routine TRIM_MEMORY_BACKGROUND (40): only act if RAM is actually scarce (< 20%).
-    if level == 40 && ((avail_mem_mb > 0 && avail_mem_mb < 768) || avail_ratio < 0.20) {
+    if level == 40 && avail_mem_mb > 0 && (avail_mem_mb < 768 || avail_ratio < 0.20) {
         return TrimDecision {
             should_hibernate: true,
             keep_most_recent: caps.moderate_keep_recent,
@@ -295,7 +295,7 @@ fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
 pub fn filter_tab_indices(titles: &[String], urls: &[String], query: &str) -> Vec<usize> {
     let clean = query.trim();
     if clean.is_empty() {
-        return (0..titles.len()).collect();
+        return (0..titles.len().min(urls.len())).collect();
     }
     let needle = clean.to_lowercase();
     titles

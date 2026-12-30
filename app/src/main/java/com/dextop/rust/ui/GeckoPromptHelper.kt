@@ -106,7 +106,7 @@ class GeckoPromptHelper(
             val cb = pendingPermissionCallback
             pendingPermissionCallback = null
             if (cb != null) {
-                if (results.values.all { it }) cb.grant() else cb.reject()
+                if (results.isNotEmpty() && results.values.all { it }) cb.grant() else cb.reject()
             }
         }
 
@@ -1002,9 +1002,21 @@ class GeckoPromptHelper(
             normalized?.optJSONArray("candidates")?.let { arr ->
                 (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotEmpty() }
             }.orEmpty().ifEmpty { listOf(pathText) }
+        fun isBlockedInternalPath(rawPath: String): Boolean {
+            val norm = runCatching { File(rawPath).canonicalPath }.getOrDefault(rawPath)
+            val dataDir = runCatching { File(activity.applicationInfo.dataDir).canonicalPath }
+                .getOrDefault(activity.applicationInfo.dataDir)
+            if (norm == dataDir || norm.startsWith("$dataDir/")) return true
+            return norm.startsWith("/data/data/${activity.packageName}")
+                || norm.contains("/${activity.packageName}/")
+        }
         var sawDirectory = false
         var sawPermission = false
         for (candidate in candidates) {
+            if (isBlockedInternalPath(candidate)) {
+                sawPermission = true
+                continue
+            }
             val stat = RustCore.callOrNull(
                 "files.statPath",
                 JSONObject().put("path", candidate)
@@ -1315,6 +1327,13 @@ class GeckoPromptHelper(
             val raw = pasteBox.text?.toString().orEmpty()
             if (raw.trim().startsWith("content://")) {
                 val uri = runCatching { Uri.parse(raw.trim()) }.getOrNull()
+                val blockedAuthority = uri?.authority.orEmpty()
+                if (blockedAuthority == "${activity.packageName}.fileprovider" ||
+                    blockedAuthority.startsWith("${activity.packageName}.")
+                ) {
+                    Toast.makeText(activity, "Cannot upload internal app files", Toast.LENGTH_SHORT).show()
+                    return
+                }
                 if (uri != null) {
                     WebDebugLogger.log("FILEPROMPT", "paste resolved via content URI")
                     completeWith(listOf(uri), stage = true)
@@ -1534,7 +1553,8 @@ class GeckoPromptHelper(
                 // spinner (and most users dismiss the jargon dialog), so
                 // grant it the way desktop Firefox's storage-access
                 // heuristics do — unless the user explicitly saved a deny.
-                if (perm.permission == GeckoSession.PermissionDelegate.PERMISSION_STORAGE_ACCESS &&
+                if (!isPrivate &&
+                    perm.permission == GeckoSession.PermissionDelegate.PERMISSION_STORAGE_ACCESS &&
                     AdblockRuleMatcher.isGoogleSignInHost(perm.uri)
                 ) {
                     val saved = if (!isPrivate) {

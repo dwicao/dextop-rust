@@ -1526,16 +1526,18 @@ class AdblockManager(context: Context) {
                 }
             }
             "darkModeState" -> {
+                if (json.optBoolean("isPrivate", false)) return
                 val host = AdblockRuleMatcher.normalizeHost(json.optString("host", "")) ?: return
                 val st = json.optString("state", "AUTO_OFF")
                 val detected = json.optString("detectedTheme", "unknown")
-                val prev = _siteDarkStates.value
-                val next = prev.toMutableMap()
-                if (next.size >= 100 && !next.containsKey(host)) {
-                    next.keys.firstOrNull()?.let { next.remove(it) }
+                _siteDarkStates.update { prev ->
+                    val next = prev.toMutableMap()
+                    if (next.size >= 100 && !next.containsKey(host)) {
+                        next.keys.firstOrNull()?.let { next.remove(it) }
+                    }
+                    next[host] = SiteDarkStatus(host = host, state = st, detectedTheme = detected)
+                    next
                 }
-                next[host] = SiteDarkStatus(host = host, state = st, detectedTheme = detected)
-                _siteDarkStates.value = next
             }
             "ohttpBypass" -> {
                 if (json.optBoolean("isPrivate", false)) return
@@ -2286,6 +2288,7 @@ class AdblockManager(context: Context) {
         prefs.edit()
             .remove(scopedPrefKey(profileId, KEY_ALLOWLIST))
             .remove(scopedPrefKey(profileId, KEY_CUSTOM_RULES))
+            .remove(scopedPrefKey(profileId, KEY_OHTTP_BYPASS))
             .apply()
     }
 
@@ -2383,7 +2386,12 @@ class AdblockManager(context: Context) {
             put("screenWidth", snap.screenPreset.width)
             put("screenHeight", snap.screenPreset.height)
             put("screenDpr", snap.screenPreset.dpr.toDouble())
-            put("hardwareConcurrency", if (snap.fingerprintingMode == FingerprintingMode.STRICT) 2 else (identity?.hardwareConcurrency ?: 8))
+            put(
+                "hardwareConcurrency",
+                if (snap.fingerprintingMode == FingerprintingMode.STRICT) 2
+                else snap.hardwareConcurrencyOverride.takeIf { it in 2..32 }
+                    ?: (identity?.hardwareConcurrency ?: 8)
+            )
             put("maxTouchPoints", identity?.maxTouchPoints ?: 0)
             put("preventLanguageFingerprinting", snap.preventLanguageFingerprinting)
             put("localeOverride", snap.localeOverride)

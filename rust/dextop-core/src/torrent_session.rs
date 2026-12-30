@@ -484,9 +484,8 @@ impl FileStorage {
             Err(_) => return,
         };
         for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                self.prune_empty_dirs(&p);
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                self.prune_empty_dirs(&entry.path());
             }
         }
         if dir != self.torrent_dir {
@@ -504,6 +503,7 @@ impl FileStorage {
 struct MetadataState {
     pieces: HashMap<i64, Vec<u8>>,
     total_size: Option<i64>,
+    rejected_sizes: HashSet<i64>,
 }
 
 struct SpeedSample {
@@ -728,7 +728,13 @@ pub fn create_session(args: CreateArgs) -> Result<String, String> {
         return Err("Invalid peer id length".to_string());
     }
     let metainfo = match &args.metainfo_bytes {
-        Some(bytes) => Some(Arc::new(crate::torrent::parse_metainfo(bytes)?)),
+        Some(bytes) => {
+            let m = crate::torrent::parse_metainfo(bytes)?;
+            if m.info_hash != info_hash {
+                return Err("Metainfo infohash mismatch".to_string());
+            }
+            Some(Arc::new(m))
+        }
         None => None,
     };
     let total_selected = match &metainfo {
@@ -770,6 +776,7 @@ pub fn create_session(args: CreateArgs) -> Result<String, String> {
         metadata: Mutex::new(MetadataState {
             pieces: HashMap::new(),
             total_size: None,
+            rejected_sizes: HashSet::new(),
         }),
         download_limiter: RateLimiter::new(0),
         upload_limiter: RateLimiter::new(UPLOAD_LIMIT_BPS),
@@ -911,24 +918,25 @@ impl SessionInner {
         // rewriting the whole bitfield file + rename for every piece
         // was O(pieces^2) bytes of IO over a large torrent. Forced
         // persists (pause/complete/dispose) always go through.
-        {
-            let mut last = self.last_bitfield_persist.lock().unwrap();
-            if !force && !throttle_elapsed(&last, BITFIELD_PERSIST_INTERVAL) {
-                return;
-            }
-            *last = Instant::now();
+        let mut last = self.last_bitfield_persist.lock().unwrap();
+        if !force && !throttle_elapsed(&last, BITFIELD_PERSIST_INTERVAL) {
+            return;
         }
+        *last = Instant::now();
         let picker = match self.picker.lock().unwrap().clone() {
             Some(p) => p,
             None => return,
         };
         let (_piece_count, bytes) = picker.completed_bitset_snapshot();
         let target = self.bitfield_path();
-        let tmp = self.root_dir.join("bitfield.bin.tmp");
-        if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &target).is_ok() {
+        let tmp = self.root_dir.join(format!("bitfield.bin.{}.tmp", std::process::id()));
+        let write_ok = std::fs::File::create(&tmp).and_then(|mut f| {
+            f.write_all(&bytes)?;
+            f.sync_data()
+        });
+        if write_ok.is_ok() && std::fs::rename(&tmp, &target).is_ok() {
             return;
         }
-        let _ = std::fs::write(&target, &bytes);
         let _ = std::fs::remove_file(&tmp);
     }
 
@@ -1055,7 +1063,18 @@ impl SessionInner {
             Some(m) => m,
             None => return,
         };
-        *self.wanted_files.lock().unwrap() = files;
+        let filtered: HashSet<i64> = if files.is_empty() {
+            HashSet::new()
+        } else {
+            files
+                .into_iter()
+                .filter(|&i| i >= 0 && (i as usize) < meta.files.len())
+                .collect()
+        };
+        if !meta.files.is_empty() && filtered.is_empty() {
+            return;
+        }
+        *self.wanted_files.lock().unwrap() = filtered;
         self.refresh_total_selected(&meta);
         self.files_confirmed.store(true, Ordering::SeqCst);
         self.metadata.lock().unwrap().pieces.clear();
@@ -1064,8 +1083,14 @@ impl SessionInner {
             Some(p) => p,
             None => return,
         };
-        self.downloaded_confirmed
-            .store(self.confirmed_bytes(&meta, &picker), Ordering::SeqCst);
+        let confirmed = self.confirmed_bytes(&meta, &picker);
+        self.downloaded_confirmed.store(confirmed, Ordering::SeqCst);
+        {
+            let mut sample = self.speed.lock().unwrap();
+            sample.at = Some(Instant::now());
+            sample.downloaded = confirmed;
+            sample.down_speed = 0;
+        }
         if picker.all_wanted_complete() {
             self.on_all_pieces_complete();
         } else {
@@ -1235,19 +1260,17 @@ impl SessionInner {
                 return;
             }
         }
-        // Bound concurrent outbound peer dialer threads so large tracker responses
-        // never spawn hundreds of sleeping OS threads.
-        if self.dialing.fetch_add(1, Ordering::AcqRel) >= MAX_DIALING {
-            self.dialing.fetch_sub(1, Ordering::AcqRel);
-            return;
-        }
+        // Only hold DialGuard around TCP connect + handshake (not across the
+        // entire connected peer lifetime or retry backoff sleeps).
         {
             let mut connecting = self.connecting.lock().unwrap();
             if let Some(&prev_gen) = connecting.get(&key) {
                 if prev_gen == gen {
-                    self.dialing.fetch_sub(1, Ordering::AcqRel);
                     return;
                 }
+            }
+            if connecting.len() >= MAX_PEERS * 2 {
+                return;
             }
             connecting.insert(key.clone(), gen);
         }
@@ -1257,13 +1280,6 @@ impl SessionInner {
             .name("dextop-torrent-peer".to_string())
             .spawn(move || {
                 let session = me;
-                struct DialGuard<'a>(&'a AtomicUsize);
-                impl Drop for DialGuard<'_> {
-                    fn drop(&mut self) {
-                        self.0.fetch_sub(1, Ordering::AcqRel);
-                    }
-                }
-                let _dial_guard = DialGuard(&session.dialing);
                 let mut failures: usize = 0;
                 while session.is_generation_active(gen) {
                     if session.peers.lock().unwrap().len() >= MAX_PEERS {
@@ -1432,8 +1448,8 @@ impl SessionInner {
             Some(t) => {
                 let elapsed_ms = now.duration_since(t).as_millis() as i64;
                 if elapsed_ms >= 500 {
-                    sample.down_speed = (downloaded - sample.downloaded) * 1000 / elapsed_ms.max(1);
-                    sample.up_speed = (uploaded - sample.uploaded) * 1000 / elapsed_ms.max(1);
+                    sample.down_speed = (downloaded - sample.downloaded).max(0) * 1000 / elapsed_ms.max(1);
+                    sample.up_speed = (uploaded - sample.uploaded).max(0) * 1000 / elapsed_ms.max(1);
                     sample.at = Some(now);
                     sample.downloaded = downloaded;
                     sample.uploaded = uploaded;
@@ -1474,13 +1490,14 @@ fn tracker_announce(
     if lower.starts_with("udp://") {
         announce_udp(tracker_url, info_hash, peer_id, listen_port, uploaded, downloaded, left, event)
     } else if lower.starts_with("http://") || lower.starts_with("https://") {
+        let base = tracker_url.split('#').next().unwrap_or(tracker_url);
         let query = build_http_announce_query(
             info_hash, peer_id, listen_port as i64, uploaded, downloaded, left, event,
         );
-        let url = if tracker_url.contains('?') {
-            format!("{tracker_url}&{}", query.trim_start_matches('?'))
+        let url = if base.contains('?') {
+            format!("{base}&{}", query.trim_start_matches('?'))
         } else {
-            format!("{tracker_url}{query}")
+            format!("{base}{query}")
         };
         let resp = crate::http_io::http_request(
             "GET",
@@ -1552,48 +1569,93 @@ fn announce_udp(
         .to_socket_addrs()
         .map_err(|e| format!("resolve tracker: {e}"))?
         .collect();
-    let addr = *addrs.first().ok_or("no tracker address")?;
-    let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
-    let socket = std::net::UdpSocket::bind(bind_addr).map_err(|e| e.to_string())?;
-    socket
-        .set_read_timeout(Some(Duration::from_secs(6)))
-        .map_err(|e| e.to_string())?;
-    socket
-        .set_write_timeout(Some(Duration::from_secs(6)))
-        .map_err(|e| e.to_string())?;
-    let transaction_id = (std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as i32)
-        .unwrap_or(42))
-        .wrapping_add(1);
-    let connect_req = build_udp_connect_request(transaction_id);
-    socket
-        .send_to(&connect_req, addr)
-        .map_err(|e| format!("udp connect send: {e}"))?;
-    let mut buf = vec![0u8; 2048];
-    let (n, _) = socket.recv_from(&mut buf).map_err(|e| format!("udp connect recv: {e}"))?;
-    let connection_id = parse_udp_connect_response(&buf[..n], transaction_id)?;
-    let announce_req = build_udp_announce_request(
-        connection_id,
-        transaction_id,
-        info_hash,
-        peer_id,
-        downloaded,
-        left,
-        uploaded,
-        event,
-        0,
-        transaction_id,
-        listen_port as i64,
-    )?;
-    socket
-        .send_to(&announce_req, addr)
-        .map_err(|e| format!("udp announce send: {e}"))?;
-    let mut buf2 = vec![0u8; 64 * 1024];
-    let (n2, _) = socket
-        .recv_from(&mut buf2)
-        .map_err(|e| format!("udp announce recv: {e}"))?;
-    parse_udp_announce_response(&buf2[..n2], transaction_id)
+    if addrs.is_empty() {
+        return Err("no tracker address".to_string());
+    }
+    let mut ordered = addrs;
+    ordered.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+    let mut last_err = String::from("no tracker address");
+    for addr in ordered {
+        let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let socket = match std::net::UdpSocket::bind(bind_addr) {
+            Ok(s) => s,
+            Err(e) => {
+                last_err = e.to_string();
+                continue;
+            }
+        };
+        let _ = socket.set_read_timeout(Some(Duration::from_secs(6)));
+        let _ = socket.set_write_timeout(Some(Duration::from_secs(6)));
+        let rand_id = |salt: u32| -> i32 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9e37_79b9_7f4a_7c15);
+            let mut x = nanos ^ ((salt as u64).wrapping_mul(0x517c_c1b7_2722_0a95)) ^ ((&socket as *const _) as u64);
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+            x ^= x >> 33;
+            (x as i32).max(1)
+        };
+        let tx_connect = rand_id(1);
+        let connect_req = build_udp_connect_request(tx_connect);
+        if let Err(e) = socket.send_to(&connect_req, addr) {
+            last_err = format!("udp connect send: {e}");
+            continue;
+        }
+        let mut buf = vec![0u8; 2048];
+        let (n, from) = match socket.recv_from(&mut buf) {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("udp connect recv: {e}");
+                continue;
+            }
+        };
+        if from != addr {
+            last_err = "udp connect unexpected source".to_string();
+            continue;
+        }
+        let connection_id = match parse_udp_connect_response(&buf[..n], tx_connect) {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        let tx_announce = rand_id(2);
+        let key_val = rand_id(3);
+        let announce_req = build_udp_announce_request(
+            connection_id,
+            tx_announce,
+            info_hash,
+            peer_id,
+            downloaded,
+            left,
+            uploaded,
+            event,
+            0,
+            key_val,
+            listen_port as i64,
+        )?;
+        if let Err(e) = socket.send_to(&announce_req, addr) {
+            last_err = format!("udp announce send: {e}");
+            continue;
+        }
+        let mut buf2 = vec![0u8; 64 * 1024];
+        let (n2, from2) = match socket.recv_from(&mut buf2) {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("udp announce recv: {e}");
+                continue;
+            }
+        };
+        if from2 != addr {
+            last_err = "udp announce unexpected source".to_string();
+            continue;
+        }
+        return parse_udp_announce_response(&buf2[..n2], tx_announce);
+    }
+    Err(last_err)
 }
 
 // --- peer connection loop (port of PeerConnection.kt) ----------------------
@@ -1638,15 +1700,24 @@ fn read_exact_from<R: Read>(stream: &mut R, buf: &mut [u8]) -> Result<(), String
 /// Ok(None) = poll timeout before the length prefix or a keep-alive frame;
 /// Err = disconnect. Uses a buffered reader + reused scratch buffer to avoid
 /// 1-byte/3-byte syscalls and 16 KiB zero-fill heap allocs per `MSG_PIECE`.
+#[derive(Default)]
+struct FrameReader {
+    len_buf: [u8; 4],
+    len_filled: usize,
+    msg_len: usize,
+    id: Option<u8>,
+    body_filled: usize,
+}
+
 fn read_message_poll<R: Read>(
     stream: &mut R,
+    fr: &mut FrameReader,
     scratch: &mut Vec<u8>,
 ) -> Result<Option<u8>, String> {
-    let mut first = [0u8; 1];
-    loop {
-        match stream.read(&mut first) {
+    while fr.len_filled < 4 {
+        match stream.read(&mut fr.len_buf[fr.len_filled..]) {
             Ok(0) => return Err("Peer closed connection".to_string()),
-            Ok(_) => break,
+            Ok(n) => fr.len_filled += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
@@ -1657,25 +1728,55 @@ fn read_message_poll<R: Read>(
             Err(e) => return Err(e.to_string()),
         }
     }
-    let mut len_buf = [0u8; 4];
-    len_buf[0] = first[0];
-    read_exact_from(stream, &mut len_buf[1..])?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 {
-        scratch.clear();
-        return Ok(None);
+    if fr.id.is_none() {
+        let len = u32::from_be_bytes(fr.len_buf) as usize;
+        if len == 0 {
+            fr.len_filled = 0;
+            scratch.clear();
+            return Ok(None);
+        }
+        if len > MAX_MESSAGE_SIZE {
+            return Err(format!("Invalid peer message length: {len}"));
+        }
+        let mut id_buf = [0u8; 1];
+        match stream.read(&mut id_buf) {
+            Ok(0) => return Err("Peer closed connection".to_string()),
+            Ok(_) => {
+                fr.msg_len = len;
+                fr.id = Some(id_buf[0]);
+                fr.body_filled = 0;
+                scratch.resize(len - 1, 0);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(None),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e.to_string()),
+        }
     }
-    if len > MAX_MESSAGE_SIZE {
-        return Err(format!("Invalid peer message length: {len}"));
+    let body_len = fr.msg_len - 1;
+    while fr.body_filled < body_len {
+        match stream.read(&mut scratch[fr.body_filled..body_len]) {
+            Ok(0) => return Err("Peer closed connection".to_string()),
+            Ok(n) => fr.body_filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e.to_string()),
+        }
     }
-    let mut id_buf = [0u8; 1];
-    read_exact_from(stream, &mut id_buf)?;
-    let body_len = len - 1;
-    scratch.resize(body_len, 0);
-    if body_len > 0 {
-        read_exact_from(stream, &mut scratch[..body_len])?;
-    }
-    Ok(Some(id_buf[0]))
+    let id = fr.id.take().unwrap();
+    fr.len_filled = 0;
+    fr.msg_len = 0;
+    fr.body_filled = 0;
+    Ok(Some(id))
 }
 
 fn run_peer_connection(
@@ -1685,6 +1786,17 @@ fn run_peer_connection(
     host: &str,
     port: u16,
 ) -> Option<Arc<PeerConn>> {
+    struct DialGuard<'a>(&'a AtomicUsize);
+    impl Drop for DialGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    if session.dialing.fetch_add(1, Ordering::AcqRel) >= MAX_DIALING {
+        session.dialing.fetch_sub(1, Ordering::AcqRel);
+        return None;
+    }
+    let dial_guard = DialGuard(&session.dialing);
     let addr = (host, port)
         .to_socket_addrs()
         .ok()
@@ -1720,6 +1832,8 @@ fn run_peer_connection(
         }
     }
     let _ = stream.set_read_timeout(Some(READ_POLL_TIMEOUT));
+    // Release dialing slot right after TCP connect + handshake complete!
+    drop(dial_guard);
     if failed {
         finish_peer_disconnect(session, &conn, None, 0);
         return Some(conn);
@@ -1749,13 +1863,14 @@ fn run_peer_connection(
     }
     conn.send_frame(&frame_peer_message(MSG_INTERESTED, &[]));
     let mut read_buf = std::io::BufReader::with_capacity(64 * 1024, stream);
+    let mut frame_reader = FrameReader::default();
     let mut msg_scratch = Vec::with_capacity(16 * 1024 + 16);
     while session.is_generation_active(gen) && !conn.closed.load(Ordering::SeqCst) {
         if drive_requests(session, &conn, &mut st) {
             break;
         }
         drive_metadata_request(session, &conn, &mut st);
-        match read_message_poll(&mut read_buf, &mut msg_scratch) {
+        match read_message_poll(&mut read_buf, &mut frame_reader, &mut msg_scratch) {
             Ok(Some(id)) => {
                 st.last_recv_at = Instant::now();
                 handle_peer_message(session, &conn, &mut st, id, &msg_scratch)
@@ -1851,9 +1966,16 @@ fn handle_peer_message(
                     .map(|m| m.piece_count())
                     .unwrap_or(MAX_PIECES);
                 if piece >= 0 && (piece as usize) < max_pieces {
-                    bit_set_peer(&mut conn.have.lock().unwrap(), piece as usize, max_pieces);
-                    if let Some(picker) = session.picker.lock().unwrap().clone() {
-                        picker.on_have(piece);
+                    let newly_set = {
+                        let mut have = conn.have.lock().unwrap();
+                        let had = bit_get_peer(&have, piece as usize);
+                        bit_set_peer(&mut have, piece as usize, max_pieces);
+                        !had
+                    };
+                    if newly_set {
+                        if let Some(picker) = session.picker.lock().unwrap().clone() {
+                            picker.on_have(piece);
+                        }
                     }
                 }
             }
@@ -1867,13 +1989,18 @@ fn handle_peer_message(
                 .map(|m| m.piece_count().div_ceil(8))
                 .unwrap_or_else(|| MAX_PIECES.div_ceil(8));
             let capped_len = payload.len().min(max_bytes);
-            {
+            let old_have = {
                 let mut have = conn.have.lock().unwrap();
+                let prev = have.clone();
                 have.clear();
                 have.extend_from_slice(&payload[..capped_len]);
                 have.shrink_to_fit();
-            }
+                prev
+            };
             if let Some(picker) = session.picker.lock().unwrap().clone() {
+                if !old_have.is_empty() {
+                    picker.on_peer_bitset_gone(&old_have);
+                }
                 let have = conn.have.lock().unwrap();
                 picker.on_peer_bitset(&have);
             }
@@ -1989,25 +2116,29 @@ fn handle_piece_block(session: &Arc<SessionInner>, conn: &PeerConn, st: &mut Pee
     let index = be_i32(payload, 0);
     let begin = be_i32(payload, 4);
     let data = &payload[8..];
+    if st.current_piece != Some(index) {
+        return;
+    }
+    if begin < 0 || (begin as usize) % BLOCK_SIZE != 0 {
+        return;
+    }
+    let start = begin as usize;
+    if start >= st.current_buffer.len() || data.len() > st.current_buffer.len() - start {
+        return;
+    }
+    let block_index = start / BLOCK_SIZE;
+    let expected_len = (st.current_buffer.len() - start).min(BLOCK_SIZE);
+    if data.len() != expected_len || block_index >= st.block_received.len() || st.block_received[block_index] {
+        return;
+    }
     session.download_limiter.acquire(data.len());
     conn.downloaded.fetch_add(data.len() as i64, Ordering::SeqCst);
     if st.outstanding_requests > 0 {
         st.outstanding_requests -= 1;
     }
-    // Any arriving block is progress: it resets the stall clock.
+    // Only valid, new, aligned blocks count as progress and reset the stall clock.
     st.last_block_at = Instant::now();
     st.stall_resets = 0;
-    if st.current_piece != Some(index) {
-        return;
-    }
-    if begin < 0 || (begin as usize) + data.len() > st.current_buffer.len() {
-        return;
-    }
-    let block_index = (begin as usize) / BLOCK_SIZE;
-    if block_index >= st.block_received.len() || st.block_received[block_index] {
-        return;
-    }
-    let start = begin as usize;
     st.current_buffer[start..start + data.len()].copy_from_slice(data);
     st.block_received[block_index] = true;
     st.block_requested[block_index] = true;
@@ -2064,9 +2195,14 @@ fn drive_metadata_request(session: &Arc<SessionInner>, conn: &PeerConn, st: &mut
         None => return,
     };
     let metadata_size = match st.remote_metadata_size {
-        Some(v) => v,
-        None => return,
+        Some(v) if (1..=MAX_METADATA_BYTES).contains(&v) => v,
+        _ => return,
     };
+    if let Some(expected) = session.metadata.lock().unwrap().total_size {
+        if metadata_size != expected {
+            return;
+        }
+    }
     if let (Some(in_flight), Some(at)) = (st.metadata_in_flight_piece, st.metadata_requested_at) {
         if at.elapsed() >= METADATA_REQUEST_TIMEOUT {
             // Peer never answered: retry this metadata piece (here or
@@ -2113,7 +2249,10 @@ fn handle_extended_message(session: &SessionInner, st: &mut PeerState, payload: 
         st.remote_metadata_size = dict.b_long("metadata_size");
         if let Some(size) = st.remote_metadata_size {
             let mut md = session.metadata.lock().unwrap();
-            if md.total_size.is_none() && (1..=MAX_METADATA_BYTES).contains(&size) {
+            if md.total_size.is_none()
+                && (1..=MAX_METADATA_BYTES).contains(&size)
+                && !md.rejected_sizes.contains(&size)
+            {
                 md.total_size = Some(size);
             }
         }
@@ -2195,14 +2334,15 @@ impl SessionInner {
             picker.release_in_flight(piece);
             return;
         }
-        let was_wanted = picker.is_wanted(piece as usize);
-        picker.mark_completed(piece);
-        if was_wanted {
+        let (newly_completed, was_wanted) = picker.mark_completed_returning(piece);
+        if newly_completed && was_wanted {
             self.downloaded_confirmed
                 .fetch_add(meta.piece_byte_count(piece), Ordering::SeqCst);
         }
-        self.persist_bitfield(false);
-        if was_wanted {
+        if newly_completed {
+            self.persist_bitfield(false);
+        }
+        if newly_completed && was_wanted {
             let peers: Vec<Arc<PeerConn>> =
                 self.peers.lock().unwrap().values().cloned().collect();
             for conn in peers {
@@ -2232,6 +2372,15 @@ impl SessionInner {
             if piece_index >= total_pieces {
                 return;
             }
+            let expected_len = if piece_index + 1 == total_pieces {
+                let rem = (total_size as usize) % METADATA_PIECE_SIZE;
+                if rem == 0 { METADATA_PIECE_SIZE } else { rem }
+            } else {
+                METADATA_PIECE_SIZE
+            };
+            if data.len() != expected_len {
+                return;
+            }
             md.pieces.insert(piece_index, data);
             if (md.pieces.len() as i64) < total_pieces {
                 return;
@@ -2250,7 +2399,11 @@ impl SessionInner {
         };
         let total_expected = self.metadata.lock().unwrap().total_size.unwrap_or(-1);
         let fail = |session: &SessionInner| {
-            session.metadata.lock().unwrap().pieces.clear();
+            let mut md = session.metadata.lock().unwrap();
+            md.pieces.clear();
+            if let Some(bad) = md.total_size.take() {
+                md.rejected_sizes.insert(bad);
+            }
         };
         if assembled.len() as i64 != total_expected {
             fail(self);
@@ -2355,8 +2508,10 @@ impl SessionInner {
         }
         self.bump_generation();
         self.close_all_peers();
-        let wanted = self.wanted_files.lock().unwrap().clone();
-        storage.prune_unwanted(&wanted);
+        if let Some(meta) = self.metainfo.lock().unwrap().clone() {
+            let wanted = self.effective_wanted(&meta);
+            storage.prune_unwanted(&wanted);
+        }
         self.completion_events.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -2449,8 +2604,9 @@ mod tests {
         let info_entries = info_info.as_dict().unwrap().clone();
         let built = metainfo_from_info_dict(info_entries, vec![7u8; 20], None, vec![]).unwrap();
         let bytes = built.encode_metainfo_bytes();
+        let real_hash = crate::torrent::parse_metainfo(&bytes).unwrap().info_hash;
+        let info_hash_hex: String = real_hash.iter().map(|b| format!("{b:02x}")).collect();
         let root = temp_root("session");
-        let info_hash_hex = "07".repeat(20);
         let id = create_session(CreateArgs {
             info_hash_hex: info_hash_hex.clone(),
             peer_id_hex: None,
@@ -2524,7 +2680,7 @@ mod tests {
             ("length".to_string(), BencodeValue::Int(12)),
             (
                 "name".to_string(),
-                BencodeValue::Bytes(meta.files[0].path[0].as_bytes().to_vec()),
+                BencodeValue::Bytes(b"snapbytes.bin".to_vec()),
             ),
             ("piece length".to_string(), BencodeValue::Int(4)),
             ("pieces".to_string(), BencodeValue::Bytes(pieces_raw)),
@@ -2536,12 +2692,12 @@ mod tests {
             vec![],
         )
         .unwrap();
+        let built_bytes = built.encode_metainfo_bytes();
+        let real_hash = crate::torrent::parse_metainfo(&built_bytes).unwrap().info_hash;
+        let real_hex: String = real_hash.iter().map(|b| format!("{b:02x}")).collect();
         let root = temp_root("snapbytes");
         let id = create_session(CreateArgs {
-            // Distinct from session_create_snapshot_start_pause_dispose's
-            // id: the session registry is process-global and tests run
-            // in parallel threads.
-            info_hash_hex: "09".repeat(20),
+            info_hash_hex: real_hex,
             peer_id_hex: None,
             root_dir: root.to_string_lossy().into_owned(),
             listen_port: LISTEN_PORT,
@@ -2550,7 +2706,7 @@ mod tests {
             wanted_files: vec![0],
             files_confirmed: true,
             seed_after_complete: false,
-            metainfo_bytes: Some(built.encode_metainfo_bytes()),
+            metainfo_bytes: Some(built_bytes),
         })
         .unwrap();
         let session = get_session(&id).unwrap();

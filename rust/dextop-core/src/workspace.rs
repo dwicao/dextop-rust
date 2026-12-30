@@ -72,10 +72,13 @@ pub fn search_files(root_dir: &str, target_dir: &str, query: &str) -> String {
         if matches.len() >= 80 || *files_scanned >= 400 {
             return;
         }
-        let meta = match std::fs::metadata(target) {
+        let meta = match std::fs::symlink_metadata(target) {
             Ok(m) => m,
             Err(_) => return,
         };
+        if meta.file_type().is_symlink() {
+            return;
+        }
         if meta.is_dir() {
             let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if matches!(name, ".git" | "node_modules" | "build" | ".gradle" | ".dart_tool") {
@@ -278,13 +281,26 @@ pub fn is_destructive_command(cmd: &str) -> bool {
                 }
                 break;
             }
-            if saw_recursive && i < bytes.len() && bytes[i] == b'/' {
-                let is_root = i + 1 >= bytes.len()
-                    || is_ws_byte(bytes[i + 1])
-                    || (bytes[i + 1] == b'*'
-                        && (i + 2 >= bytes.len() || is_ws_byte(bytes[i + 2])));
-                if is_root {
-                    return true;
+            if saw_recursive && i < bytes.len() {
+                let mut target_slice = &bytes[i..];
+                if target_slice.starts_with(b"\"") || target_slice.starts_with(b"'") {
+                    target_slice = &target_slice[1..];
+                }
+                if target_slice.starts_with(b"/") {
+                    // Collapse repeated slashes and treat `/`, `/*`, `/.` as root wipes.
+                    let mut j = 0;
+                    while j < target_slice.len() && target_slice[j] == b'/' {
+                        j += 1;
+                    }
+                    let rest = &target_slice[j..];
+                    let end_tok = |b: u8| is_ws_byte(b) || b == b'"' || b == b'\'';
+                    let is_root = rest.is_empty()
+                        || end_tok(rest[0])
+                        || (rest[0] == b'*' && (rest.len() == 1 || end_tok(rest[1])))
+                        || (rest[0] == b'.' && (rest.len() == 1 || end_tok(rest[1])));
+                    if is_root {
+                        return true;
+                    }
                 }
             }
         }
@@ -295,14 +311,17 @@ pub fn is_destructive_command(cmd: &str) -> bool {
         return true;
     }
 
-    // \bdd\s+if=.*of=/dev/
+    // \bdd\s+.*(if=.*of=/dev/|of=/dev/.*if=)
     let mut from = 0;
     while let Some(at) = find_bytes(bytes, b"dd", from) {
         let before_ok = at == 0 || !is_word_byte(bytes[at - 1]);
         let i = skip_ws_bytes(bytes, at + 2);
-        if before_ok && i > at + 2 && bytes[i..].starts_with(b"if=") && find_bytes(bytes, b"of=/dev/", i).is_some()
-        {
-            return true;
+        if before_ok && i > at + 2 {
+            let line_end = bytes[i..].iter().position(|&b| matches!(b, b';' | b'\n' | b'|')).map(|o| i + o).unwrap_or(bytes.len());
+            let seg = &bytes[i..line_end];
+            if find_bytes(seg, b"if=", 0).is_some() && find_bytes(seg, b"of=/dev/", 0).is_some() {
+                return true;
+            }
         }
         from = at + 2;
     }
@@ -339,20 +358,35 @@ pub fn is_destructive_command(cmd: &str) -> bool {
         from = at + 3;
     }
 
-    // chmod\s+-R\s+777\s+/(\s|$)
+    // chmod (-R|-Rf|--recursive) (777|0777) /(|*|.)
     let mut from = 0;
     while let Some(at) = find_bytes(bytes, b"chmod", from) {
+        let before_ok = at == 0 || !is_word_byte(bytes[at - 1]);
         let mut i = skip_ws_bytes(bytes, at + 5);
-        if i > at + 5 && bytes[i..].starts_with(b"-R") {
-            i = skip_ws_bytes(bytes, i + 2);
-            if bytes[i..].starts_with(b"777") {
-                let j = skip_ws_bytes(bytes, i + 3);
-                if j > i + 3
-                    && j < bytes.len()
-                    && bytes[j] == b'/'
-                    && (j + 1 >= bytes.len() || is_ws_byte(bytes[j + 1]))
-                {
-                    return true;
+        if before_ok && i > at + 5 {
+            let mut saw_rec = false;
+            while i < bytes.len() && bytes[i] == b'-' {
+                let start = i;
+                while i < bytes.len() && !is_ws_byte(bytes[i]) {
+                    i += 1;
+                }
+                let flag = &bytes[start..i];
+                if flag == b"--recursive" || (flag.starts_with(b"-") && !flag.starts_with(b"--") && (flag.contains(&b'R') || flag.contains(&b'r'))) {
+                    saw_rec = true;
+                }
+                i = skip_ws_bytes(bytes, i);
+            }
+            if saw_rec && (bytes[i..].starts_with(b"777") || bytes[i..].starts_with(b"0777")) {
+                let adv = if bytes[i..].starts_with(b"0777") { 4 } else { 3 };
+                let j = skip_ws_bytes(bytes, i + adv);
+                if j > i + adv && j < bytes.len() && bytes[j] == b'/' {
+                    let rest = &bytes[j + 1..];
+                    if rest.is_empty()
+                        || is_ws_byte(rest[0])
+                        || (rest[0] == b'*' && (rest.len() == 1 || is_ws_byte(rest[1])))
+                    {
+                        return true;
+                    }
                 }
             }
         }
@@ -371,29 +405,33 @@ pub fn is_destructive_command(cmd: &str) -> bool {
         from = at + 6;
     }
 
-    // /data/(data|user/\d+)/com\.dextop\.browser\b (scan ALL occurrences)
-    let mut from = 0;
-    while let Some(rel) = cmd[from..].find("/data/data/com.dextop.browser") {
-        let after = from + rel + "/data/data/com.dextop.browser".len();
-        let next = cmd[after..].chars().next();
-        if next.map(|c| !is_word_char(c)).unwrap_or(true) {
-            return true;
-        }
-        from = after;
-    }
-    let mut from = 0;
-    while let Some(rel) = cmd[from..].find("/data/user/") {
-        let base = from + rel + "/data/user/".len();
-        let rest = &cmd[base..];
-        let digits: usize = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-        if digits > 0 && rest[digits..].starts_with("/com.dextop.browser") {
-            let after = digits + "/com.dextop.browser".len();
-            let next = rest[after..].chars().next();
+    // /data/(data|user/\d+)/(com\.dextop\.rust|com\.dextop\.browser)\b (scan ALL occurrences)
+    for pkg in ["com.dextop.rust", "com.dextop.browser"] {
+        let needle = format!("/data/data/{pkg}");
+        let mut from = 0;
+        while let Some(rel) = cmd[from..].find(&needle) {
+            let after = from + rel + needle.len();
+            let next = cmd[after..].chars().next();
             if next.map(|c| !is_word_char(c)).unwrap_or(true) {
                 return true;
             }
+            from = after;
         }
-        from = base;
+        let user_pkg = format!("/{pkg}");
+        let mut from = 0;
+        while let Some(rel) = cmd[from..].find("/data/user/") {
+            let base = from + rel + "/data/user/".len();
+            let rest = &cmd[base..];
+            let digits: usize = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 0 && rest[digits..].starts_with(&user_pkg) {
+                let after = digits + user_pkg.len();
+                let next = rest[after..].chars().next();
+                if next.map(|c| !is_word_char(c)).unwrap_or(true) {
+                    return true;
+                }
+            }
+            from = base;
+        }
     }
 
     false
@@ -425,12 +463,21 @@ pub fn is_safe_mcp_endpoint_url(raw_url: &str) -> bool {
         .split(['/', '?', '#'])
         .next()
         .unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let host_port = authority;
     let host: Option<String> = if let Some(rest) = host_port.strip_prefix('[') {
         match rest.find(']') {
             Some(close) => {
                 let inner = &rest[..close];
-                if !inner.is_empty()
+                let after = &rest[close + 1..];
+                let port_ok = after.is_empty()
+                    || after
+                        .strip_prefix(':')
+                        .is_some_and(|p| p.parse::<u16>().is_ok_and(|n| n > 0));
+                if port_ok
+                    && !inner.is_empty()
                     && inner
                         .chars()
                         .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.' | '%'))
@@ -443,8 +490,12 @@ pub fn is_safe_mcp_endpoint_url(raw_url: &str) -> bool {
             None => None,
         }
     } else {
-        let bare = host_port.split(':').next().unwrap_or("");
-        if !bare.is_empty()
+        let (bare, port_ok) = match host_port.split_once(':') {
+            Some((h, p)) => (h, p.parse::<u16>().is_ok_and(|n| n > 0)),
+            None => (host_port, true),
+        };
+        if port_ok
+            && !bare.is_empty()
             && bare
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
@@ -786,12 +837,19 @@ fn ws_resolve_safe_path(root_dir: &std::path::Path, raw_path: &str) -> Result<st
     let target = match std::fs::canonicalize(&joined) {
         Ok(p) => p,
         Err(_) => {
+            // Reject dangling leaf symlinks so fs::write cannot create files outside workspaceRoot.
+            if std::fs::symlink_metadata(&joined).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(format!("Symlink escapes or cannot be resolved inside workspace root: {cleaned}"));
+            }
             // For write_file on new paths, canonicalize nearest existing ancestor and normalize remainder.
             let mut cur = joined.as_path();
             let mut tail: Vec<std::ffi::OsString> = Vec::new();
             let base = loop {
                 if let Ok(c) = std::fs::canonicalize(cur) {
                     break c;
+                }
+                if std::fs::symlink_metadata(cur).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(format!("Symlink escapes or cannot be resolved inside workspace root: {cleaned}"));
                 }
                 match cur.file_name() {
                     Some(n) => {
@@ -817,9 +875,14 @@ fn ws_resolve_safe_path(root_dir: &std::path::Path, raw_path: &str) -> Result<st
             out
         }
     };
-    let root_s = root_dir.to_string_lossy();
+    let root_raw = root_dir.to_string_lossy();
+    let root_s = if root_raw.len() > 1 {
+        root_raw.trim_end_matches('/')
+    } else {
+        root_raw.as_ref()
+    };
     let target_s = target.to_string_lossy();
-    if !path_within_root(&root_s, &target_s) {
+    if !path_within_root(root_s, &target_s) {
         return Err(format!("Path escapes workspace root ({root_s}): {cleaned}"));
     }
     Ok(target)
@@ -854,7 +917,10 @@ fn ws_list_dir(root_dir: &std::path::Path, args: &serde_json::Value) -> (bool, S
                 if matches!(name.as_str(), ".git" | "node_modules" | "build" | ".gradle") {
                     return None;
                 }
-                let meta = std::fs::metadata(&p).ok()?;
+                let meta = std::fs::symlink_metadata(&p).ok()?;
+                if meta.file_type().is_symlink() {
+                    return None;
+                }
                 Some((meta.is_dir(), name, p, meta.len()))
             })
             .collect();

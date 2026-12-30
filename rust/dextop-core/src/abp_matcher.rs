@@ -440,6 +440,9 @@ fn base_domain(host: &str) -> &str {
     if host.is_empty() {
         return "";
     }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return host;
+    }
     let Some(last_dot) = host.rfind('.') else {
         return host;
     };
@@ -972,6 +975,9 @@ impl NetMatcher {
         }
         if is_main_frame {
             if o.exc {
+                if (o.type_exc & TYPE_DOCUMENT) != 0 {
+                    return false;
+                }
                 if o.type_inc != 0 && (o.type_inc & TYPE_DOCUMENT) == 0 {
                     return false;
                 }

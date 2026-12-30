@@ -218,20 +218,20 @@ pub fn extract_youtube_shorts_video_id(raw_url: Option<&str>) -> Option<String> 
     let path = url_path(raw_url)?;
     // ^/shorts/([a-zA-Z0-9_-]{11})(?:[/?#]|$)
     let rest = path.strip_prefix("/shorts/")?;
-    if rest.len() < 11 {
+    let rb = rest.as_bytes();
+    if rb.len() < 11 {
         return None;
     }
-    let id = &rest[..11];
-    if !id
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    let id_bytes = &rb[..11];
+    if !id_bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
         return None;
     }
-    let after_ok = rest.len() == 11
-        || matches!(rest[11..].chars().next(), Some('/') | Some('?') | Some('#'));
+    let after_ok = matches!(rb.get(11), None | Some(b'/') | Some(b'?') | Some(b'#'));
     if after_ok {
-        Some(id.to_string())
+        Some(String::from_utf8(id_bytes.to_vec()).unwrap_or_default())
     } else {
         None
     }
@@ -405,19 +405,31 @@ pub fn should_skip_pref_sync(has_attached_runtime: bool, specs_unchanged: bool) 
 /// Mirrors `AdblockManager.isValidHttpsEndpoint` (java.net.URI host rules).
 pub fn is_valid_https_endpoint(raw_url: &str) -> bool {
     let trimmed = raw_url.trim();
-    if trimmed.len() < 8 || !trimmed[..8].eq_ignore_ascii_case("https://") {
+    if !trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    {
         return false;
     }
-    if trimmed.chars().any(|c| c <= ' ') {
+    if trimmed.chars().any(|c| c <= ' ' || c.is_control()) {
         return false;
     }
     let authority = trimmed[8..].split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or("");
-    let host_valid = if let Some(rest) = host_port.strip_prefix('[') {
+    if authority.contains('@') {
+        return false;
+    }
+    let host_valid = if let Some(rest) = authority.strip_prefix('[') {
         match rest.find(']') {
             Some(close) => {
                 let inner = &rest[..close];
-                !inner.is_empty()
+                let after = &rest[close + 1..];
+                let port_ok = after.is_empty()
+                    || after
+                        .strip_prefix(':')
+                        .is_some_and(|p| p.parse::<u16>().is_ok_and(|n| n > 0));
+                port_ok
+                    && !inner.is_empty()
                     && inner
                         .chars()
                         .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.' | '%'))
@@ -425,8 +437,12 @@ pub fn is_valid_https_endpoint(raw_url: &str) -> bool {
             None => false,
         }
     } else {
-        let host = host_port.split(':').next().unwrap_or("");
-        !host.is_empty()
+        let (host, port_ok) = match authority.split_once(':') {
+            Some((h, p)) => (h, p.parse::<u16>().is_ok_and(|n| n > 0)),
+            None => (authority, true),
+        };
+        port_ok
+            && !host.is_empty()
             && host
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
@@ -525,10 +541,13 @@ pub fn parse_relay_request_head(request_line: &str, header_lines: &[String]) -> 
     let is_chunked = get("transfer-encoding")
         .map(|v| v.to_lowercase().contains("chunked"))
         .unwrap_or(false);
-    let content_length = get("content-length")
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .map(|v| v.max(0))
-        .unwrap_or(0);
+    let content_length = match get("content-length") {
+        None => 0,
+        Some(v) => match v.trim().parse::<i64>() {
+            Ok(n) if n >= 0 => n,
+            _ => -1,
+        },
+    };
     let close_after = get("connection")
         .map(|v| v.to_lowercase().contains("close"))
         .unwrap_or(false);
@@ -749,5 +768,15 @@ mod tests {
         assert_eq!(build_reduced_accept_language(None, false), "en-US,en;q=0.9");
         assert_eq!(format_data_saved(-5), "0 B");
         assert_eq!(format_time_saved(-100), "0 sec");
+    }
+
+    #[test]
+    fn utf8_inputs_never_panic_and_invalid_content_length_rejected() {
+        assert_eq!(extract_youtube_shorts_video_id(Some("https://www.youtube.com/shorts/abcdefghijé")), None);
+        assert!(!is_valid_https_endpoint("1234567é"));
+        assert!(!is_valid_https_endpoint("https://evil.com@example.com/a"));
+        assert!(!is_valid_https_endpoint("https://example.com:99999/a"));
+        let head = parse_relay_request_head("POST / HTTP/1.1", &["Content-Length: -5".to_string()]);
+        assert_eq!(head.content_length, -1);
     }
 }

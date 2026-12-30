@@ -179,6 +179,8 @@ jobs:
       - name: Package release assets and checksum
         if: steps.meta.outputs.release == 'true'
         id: pkg
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           APK=app/build/outputs/apk/release/app-release.apk
           VERSION=$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"([0-9.]+)".*/\1/')
@@ -186,7 +188,7 @@ jobs:
           GECKOVIEW_VERSION=$(grep -E '^geckoview\s*=' gradle/libs.versions.toml | sed -E 's/.*"([^"]+)".*/\1/')
           TAG="${GITHUB_REF_NAME}"
           if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
-            TAG="${{ inputs.tag }}"
+            TAG="${INPUT_TAG:-}"
             [[ -n "$TAG" ]] || TAG="v${VERSION}"
           fi
 
@@ -198,8 +200,8 @@ jobs:
             echo "::error::Tag '${TAG}' does not match versionName '${VERSION}' (expected '${EXPECTED_TAG}'). Bump versionName/versionCode in app/build.gradle.kts or retag."
             exit 1
           fi
-          COMMITTED_CODE=$(python3 -c "import json; print(json.load(open('version.json'))['versionCode'])" 2>/dev/null || echo "")
-          if [ -n "$COMMITTED_CODE" ] && [ "$COMMITTED_CODE" != "$VERSION_CODE" ]; then
+          COMMITTED_CODE=$(python3 -c "import json; print(int(json.load(open('version.json'))['versionCode']))")
+          if [ "$COMMITTED_CODE" != "$VERSION_CODE" ]; then
             echo "::error::Committed version.json versionCode (${COMMITTED_CODE}) != gradle versionCode (${VERSION_CODE}). Update version.json or the in-app updater fallback will not see this release."
             exit 1
           fi
@@ -241,6 +243,7 @@ jobs:
               "geckoviewVersion": gv,
               "apkUrl": f"https://github.com/dwicao/dextop-rust/releases/download/{tag}/DextopRust-{tag}-release.apk",
               "sha256Url": f"https://github.com/dwicao/dextop-rust/releases/download/{tag}/DextopRust-{tag}-release.apk.sha256",
+              "mappingUrl": f"https://github.com/dwicao/dextop-rust/releases/download/{tag}/DextopRust-{tag}-mapping.txt",
               "releaseNotes": existing_notes or f"Dextop Rust {tag} release with GeckoView {gv}.",
               "publishedAt": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
           }

@@ -295,12 +295,23 @@
       styleEl.id === EXT_STYLE_ID ||
       styleEl.id === "dextop-adshield-abp-generic" ||
       styleEl.id === "dextop-adshield-abp-site" ||
+      styleEl.id === "dextop-selection-highlight" ||
       styleEl.id === "dextop-anti-fouc" ||
       styleEl.id === "dextop-perf-containment"
     ) {
       return false;
     }
-    const text = styleEl.textContent || "";
+    let text = styleEl.textContent || "";
+    if (!text && styleEl.sheet) {
+      try {
+        const rules = styleEl.sheet.cssRules;
+        if (rules && rules.length > 0) {
+          const parts = [];
+          for (let i = 0; i < rules.length; i++) parts.push(rules[i].cssText);
+          text = parts.join("\n");
+        }
+      } catch (e) {}
+    }
     if (!text) return false;
     processedStyleNodes.add(styleEl);
     const transformed = engine.transformStylesheet(text);

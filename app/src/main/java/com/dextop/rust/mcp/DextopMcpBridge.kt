@@ -527,7 +527,9 @@ class DextopMcpBridge(private val app: DextopApp) {
             }
 
             "browser_extensions_list" -> {
-                app.extensionManager.refreshExtensions()
+                val loaded = kotlinx.coroutines.CompletableDeferred<Unit>()
+                app.extensionManager.refreshExtensions { loaded.complete(Unit) }
+                kotlinx.coroutines.withTimeoutOrNull(2_000L) { loaded.await() }
                 val arr = JSONArray()
                 app.extensionManager.extensions.value.forEach { ext ->
                     val meta = ext.metaData

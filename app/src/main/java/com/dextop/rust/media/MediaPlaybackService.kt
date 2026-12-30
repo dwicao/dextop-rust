@@ -80,8 +80,8 @@ class MediaPlaybackService : Service() {
     @Volatile private var focusRequested = false
     @Volatile private var pausedForFocusLoss = false
     private var currentTitle = ""
-    private var currentPlaying = false
-    private var isForegroundStarted = false
+    @Volatile private var currentPlaying = false
+    @Volatile private var isForegroundStarted = false
     private var noisyReceiverRegistered = false
 
     private val becomingNoisyReceiver = object : BroadcastReceiver() {

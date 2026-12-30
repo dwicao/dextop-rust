@@ -255,6 +255,7 @@ class MultiConnectionDownloader(
             ctrl.cancelResources()
             ctrl.job?.cancel()
         }
+        pendingStreams.remove(id)?.let { runCatching { it.stream.close() } }
         val current = _downloads.value.firstOrNull { it.id == id } ?: return
         if (current.status == DownloadStatus.RUNNING || current.status == DownloadStatus.QUEUED) {
             persistAndEmit(current.copy(status = DownloadStatus.PAUSED, speedBytesPerSec = 0L))
@@ -1219,6 +1220,16 @@ class MultiConnectionDownloader(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val uri = writeToMediaStoreDownloads(partFile, filename, mimeType)
             if (uri != null) return uri.toString()
+            val fallbackDir = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                ?: throw java.io.IOException("MediaStore Downloads unavailable")
+            fallbackDir.mkdirs()
+            val dest = uniqueFile(fallbackDir, filename)
+            FileInputStream(partFile).use { input ->
+                FileOutputStream(dest).use { output ->
+                    input.copyTo(output)
+                }
+            }
+            return dest.absolutePath
         }
 
         @Suppress("DEPRECATION")

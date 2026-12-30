@@ -461,9 +461,13 @@
           document.addEventListener("DOMContentLoaded", onYtNavigate, { once: true });
           syncShortsObserver();
         }
+        if (typeof browser !== "undefined" && browser.extension && browser.extension.inIncognitoContext) {
+          try {
+            window.dispatchEvent(new CustomEvent("dextop-pbm-disable-noise"));
+          } catch (e) {}
+        }
         const enabled = Boolean(res && res.enabled !== false);
-        if (!enabled) return;
-        const sponsorBlockEnabled = !(res && res.sponsorBlockEnabled === false);
+        const sponsorBlockEnabled = enabled && !(res && res.sponsorBlockEnabled === false);
         dispatchBridgeEvent("dextop-adshield-state", {
           enabled,
           sponsorBlockEnabled,
@@ -471,10 +475,11 @@
         });
         dispatchBridgeEvent("dextop-privacy-state", {
           stealthMode: !(res && res.stealthMode === false),
-          fingerprintingMode: (res && res.fingerprintingMode) || "STANDARD",
-          preventLanguageFingerprinting: !(res && res.preventLanguageFingerprinting === false),
+          fingerprintingMode: enabled ? ((res && res.fingerprintingMode) || "STANDARD") : "OFF",
+          preventLanguageFingerprinting: enabled && !(res && res.preventLanguageFingerprinting === false),
           reducedLanguageTag: (res && res.reducedLanguageTag) || ""
         });
+        if (!enabled) return;
         if (enabled && sponsorBlockEnabled) {
           const initialVid = extractYoutubeVideoId(window.location.href);
           if (initialVid) {

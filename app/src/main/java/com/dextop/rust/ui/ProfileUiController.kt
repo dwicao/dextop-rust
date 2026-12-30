@@ -403,6 +403,9 @@ class ProfileUiController(
             )
         }
 
+        var proxyCheckJob: kotlinx.coroutines.Job? = null
+        var suppressGeoChecked = false
+
         binding.btnCheckProxy.setOnClickListener {
             val proxyToTest = readProxyFieldsIntoDraft()
             draft = draft.copy(proxy = proxyToTest)
@@ -410,16 +413,28 @@ class ProfileUiController(
                 Toast.makeText(activity, "Enter valid proxy host and port (1-65535)", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
+            proxyCheckJob?.cancel()
             binding.btnCheckProxy.isEnabled = false
             binding.tvProxyCheckStatus.text = "Testing ${proxyToTest.type.shortLabel} tunnel & resolving exit IP…"
-            lifecycleScope.launch {
+            proxyCheckJob = lifecycleScope.launch {
                 val res = ProxyChecker.check(proxyToTest)
-                lastCheckResult = res
-                if (res.ok) {
-                    draft = draft.copy(proxy = res.applyTo(proxyToTest))
+                if (activity.isFinishing || activity.isDestroyed) return@launch
+                val currentFields = readProxyFieldsIntoDraft()
+                val unchanged = currentFields.type == proxyToTest.type &&
+                    currentFields.host == proxyToTest.host &&
+                    currentFields.port == proxyToTest.port &&
+                    currentFields.username == proxyToTest.username &&
+                    currentFields.password == proxyToTest.password
+                if (unchanged) {
+                    lastCheckResult = res
+                    if (res.ok) {
+                        draft = draft.copy(proxy = res.applyTo(proxyToTest))
+                    }
+                    binding.btnCheckProxy.isEnabled = true
+                    renderDraft()
+                } else {
+                    binding.btnCheckProxy.isEnabled = true
                 }
-                binding.btnCheckProxy.isEnabled = true
-                renderDraft()
             }
         }
 
@@ -603,6 +618,7 @@ class ProfileUiController(
         }
 
         binding.switchEditorGeoSpoof.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressGeoChecked) return@setOnCheckedChangeListener
             if (isChecked && !draft.geolocation.isValid()) {
                 val lat = draft.proxy.lastCheckedLat ?: 40.7128
                 val lon = draft.proxy.lastCheckedLon ?: -74.0060
@@ -610,7 +626,8 @@ class ProfileUiController(
             } else {
                 draft = draft.copy(geolocation = draft.geolocation.copy(enabled = isChecked))
             }
-            renderDraft()
+            suppressGeoChecked = true
+            try { renderDraft() } finally { suppressGeoChecked = false }
         }
 
         binding.tvEditorGeoCoords.setOnClickListener {
@@ -681,6 +698,7 @@ class ProfileUiController(
         }
 
         val dlg = builder.create()
+        dlg.setOnDismissListener { proxyCheckJob?.cancel() }
         dlg.setOnShowListener {
             dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val finalProfile = buildFinalProfile() ?: return@setOnClickListener
@@ -732,9 +750,9 @@ class ProfileUiController(
         ).show()
     }
 
-    fun switchToProfile(target: BrowserProfile, persistOutgoing: Boolean = true) {
+    fun switchToProfile(target: BrowserProfile, persistOutgoing: Boolean = true, force: Boolean = false) {
         val current = app.profileManager.activeProfile.value
-        if (current.id == target.id) return
+        if (!force && current.id == target.id) return
 
         if (persistOutgoing) {
             tabManager.persistOpenTabsSync()
@@ -1047,9 +1065,12 @@ class ProfileUiController(
             .setMessage("Clears all cookies, localStorage, IndexedDB, and cache isolated to this profile. Other profiles are untouched.")
             .setPositiveButton("Wipe Storage") { _, _ ->
                 if (isActive) {
-                    tabManager.switchToProfileContext(profile.geckoContextId, defaultDesktopModeProvider())
+                    tabManager.closeAllSessions()
                 }
                 val ok = app.profileManager.wipeProfileStorage(profile.id, app.geckoRuntime)
+                if (isActive) {
+                    tabManager.switchToProfileContext(profile.geckoContextId, defaultDesktopModeProvider(), persistOutgoing = false)
+                }
                 Toast.makeText(
                     activity,
                     if (ok) "Cleared isolated storage for ${profile.name}" else "Failed to clear storage",
@@ -1074,12 +1095,16 @@ class ProfileUiController(
                     val defaultProfile = app.profileManager.profiles.value.firstOrNull { it.isDefault }
                         ?: app.profileManager.profiles.value.firstOrNull()
                     dismissParent()
+                    // Switch repository/tabs off the deleted profile BEFORE clearing its data
+                    // so the activeProfile collector cannot write deleted profile tabs back.
+                    if (defaultProfile != null && defaultProfile.id != profile.id) {
+                        app.profileManager.deleteProfile(profile.id, app.geckoRuntime)
+                        switchToProfile(defaultProfile, persistOutgoing = false, force = true)
+                    } else {
+                        app.profileManager.deleteProfile(profile.id, app.geckoRuntime)
+                    }
                     app.repository.clearProfileData(profile.id)
                     app.adblockManager.clearProfileAdblockData(profile.id)
-                    app.profileManager.deleteProfile(profile.id, app.geckoRuntime)
-                    if (defaultProfile != null && defaultProfile.id != profile.id) {
-                        switchToProfile(defaultProfile, persistOutgoing = false)
-                    }
                 } else {
                     app.repository.clearProfileData(profile.id)
                     app.adblockManager.clearProfileAdblockData(profile.id)

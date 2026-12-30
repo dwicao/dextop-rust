@@ -42,6 +42,7 @@ object RustStore {
     private val pendingLock = Any()
     private val pendingDocs = HashMap<String, JSONObject>()
     private val pendingScheduled = HashSet<String>()
+    private val pendingGenerations = HashMap<String, Long>()
 
     fun init(context: Context) {
         if (ready) return
@@ -155,7 +156,10 @@ object RustStore {
             docCache[name] = doc
         }
         if (sync) {
-            synchronized(pendingLock) { pendingDocs.remove(name) }
+            synchronized(pendingLock) {
+                pendingDocs.remove(name)
+                pendingGenerations[name] = (pendingGenerations[name] ?: 0L) + 1L
+            }
             return writer.submit<Boolean> {
                 runCatching {
                     val bytes = doc.toString().toByteArray(Charsets.UTF_8)
@@ -166,6 +170,8 @@ object RustStore {
         }
         var schedule = false
         synchronized(pendingLock) {
+            val gen = (pendingGenerations[name] ?: 0L) + 1L
+            pendingGenerations[name] = gen
             pendingDocs[name] = doc
             if (pendingScheduled.add(name)) schedule = true
         }
@@ -173,15 +179,22 @@ object RustStore {
             writer.submit {
                 while (true) {
                     val next: JSONObject?
+                    val nextGen: Long
                     synchronized(pendingLock) {
                         next = pendingDocs.remove(name)
+                        nextGen = pendingGenerations[name] ?: 0L
                         if (next == null) pendingScheduled.remove(name)
                     }
                     if (next == null) break
                     runCatching {
-                        val bytes = next.toString().toByteArray(Charsets.UTF_8)
-                        if (bytes.size <= MAX_DOC_BYTES) {
-                            RustCore.nativeWriteDocRaw(name, bytes)
+                        val stale = synchronized(pendingLock) {
+                            (pendingGenerations[name] ?: 0L) != nextGen
+                        }
+                        if (!stale) {
+                            val bytes = next.toString().toByteArray(Charsets.UTF_8)
+                            if (bytes.size <= MAX_DOC_BYTES) {
+                                RustCore.nativeWriteDocRaw(name, bytes)
+                            }
                         }
                     }
                 }
@@ -200,16 +213,29 @@ object RustStore {
         } else {
             docCache.remove(name)
         }
+        val myGen = synchronized(pendingLock) {
+            val g = (pendingGenerations[name] ?: 0L) + 1L
+            pendingGenerations[name] = g
+            pendingDocs.remove(name)
+            g
+        }
         if (sync) {
-            synchronized(pendingLock) { pendingDocs.remove(name) }
             val task = writer.submit<Boolean> {
-                runCatching { RustCore.nativeWriteDocRaw(name, bytes) }.getOrDefault(false)
+                val superseded = synchronized(pendingLock) {
+                    (pendingGenerations[name] ?: 0L) != myGen
+                }
+                if (superseded) true
+                else runCatching { RustCore.nativeWriteDocRaw(name, bytes) }.getOrDefault(false)
             }
             return runCatching { task.get() }.getOrDefault(false)
         }
-        synchronized(pendingLock) { pendingDocs.remove(name) }
         writer.submit {
-            runCatching { RustCore.nativeWriteDocRaw(name, bytes) }
+            val superseded = synchronized(pendingLock) {
+                (pendingGenerations[name] ?: 0L) != myGen
+            }
+            if (!superseded) {
+                runCatching { RustCore.nativeWriteDocRaw(name, bytes) }
+            }
         }
         return true
     }
@@ -244,6 +270,7 @@ object RustStore {
 
     fun delete(name: String): Boolean {
         synchronized(pendingLock) {
+            pendingGenerations[name] = (pendingGenerations[name] ?: 0L) + 1L
             pendingDocs.remove(name)
         }
         docCache.remove(name)

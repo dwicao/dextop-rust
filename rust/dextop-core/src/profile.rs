@@ -670,15 +670,15 @@ pub fn socks5_connect_request(target_host: &str, target_port: i64) -> Option<Vec
 }
 
 pub fn socks4a_request(target_host: &str, target_port: i64, username: &str) -> Vec<u8> {
-    let user = username.as_bytes();
-    let host = ascii_bytes(target_host);
+    let user: Vec<u8> = username.bytes().filter(|&b| b != 0).collect();
+    let host: Vec<u8> = ascii_bytes(target_host).into_iter().filter(|&b| b != 0).collect();
     let mut out = Vec::with_capacity(10 + user.len() + host.len());
     out.push(0x04);
     out.push(0x01);
     out.push(((target_port >> 8) & 0xFF) as u8);
     out.push((target_port & 0xFF) as u8);
     out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
-    out.extend_from_slice(user);
+    out.extend_from_slice(&user);
     out.push(0x00);
     out.extend_from_slice(&host);
     out.push(0x00);
@@ -690,12 +690,14 @@ pub fn http_connect_request(
     target_port: i64,
     auth_header_value: Option<&str>,
 ) -> Vec<u8> {
-    let authority = format_authority(target_host, target_port);
+    let clean_host = target_host.replace(['\r', '\n', '\0'], "");
+    let authority = format_authority(&clean_host, target_port);
     let mut text = format!(
         "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n"
     );
     if let Some(auth) = auth_header_value {
-        text.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+        let clean_auth = auth.replace(['\r', '\n', '\0'], "");
+        text.push_str(&format!("Proxy-Authorization: {clean_auth}\r\n"));
     }
     text.push_str("\r\n");
     ascii_bytes(&text)
@@ -823,14 +825,26 @@ pub fn parse_proxy_request_head(request_line: &str, header_lines: &[String]) -> 
 
 pub fn parse_connect_target(raw: &str) -> Option<(String, i64)> {
     let clean = raw.trim();
+    if clean.is_empty() || clean.chars().any(|c| c <= ' ' || c.is_control()) {
+        return None;
+    }
     if let Some(rest) = clean.strip_prefix('[') {
         let close = rest.find(']')?;
         if close == 0 {
             return None;
         }
         let host = rest[..close].to_string();
-        let port_str = rest[close + 1..].strip_prefix(':').unwrap_or(&rest[close + 1..]);
-        let port: i64 = port_str.parse().unwrap_or(443);
+        if host.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+            return None;
+        }
+        let after = &rest[close + 1..];
+        let port: i64 = if after.is_empty() {
+            443
+        } else if let Some(p_str) = after.strip_prefix(':') {
+            p_str.parse().ok()?
+        } else {
+            return None;
+        };
         if (1..=65535).contains(&port) {
             return Some((host, port));
         }
@@ -841,6 +855,10 @@ pub fn parse_connect_target(raw: &str) -> Option<(String, i64)> {
         None => return Some((clean.to_string(), 443)),
     };
     if colon == 0 {
+        return None;
+    }
+    if clean[..colon].contains(':') {
+        // Unbracketed IPv6 literal with default port 443.
         return Some((clean.to_string(), 443));
     }
     let host = &clean[..colon];

@@ -249,24 +249,28 @@ object UpdateChecker {
         }
     }
 
+    @Volatile
+    var proxyProvider: (() -> JSONObject?)? = null
+
     private fun fetchText(rawUrl: String): String? {
         if (!RustCore.available) return null
-        val res = RustCore.callOrNull(
-            "http.fetch",
-            JSONObject()
-                .put("url", rawUrl)
-                .put("connectTimeoutMs", 10_000)
-                .put("readTimeoutMs", 10_000)
-                .put("maxRedirects", 4)
-                .put("maxBytes", 1024 * 1024)
-                .put(
-                    "headers",
-                    JSONObject()
-                        .put("Accept", "application/vnd.github+json,application/json,text/plain,*/*")
-                        .put("Cache-Control", "no-cache")
-                        .put("User-Agent", "DextopRust-Updater/${BuildConfig.VERSION_NAME}")
-                )
-        ) ?: return null
+        val args = JSONObject()
+            .put("url", rawUrl)
+            .put("connectTimeoutMs", 10_000)
+            .put("readTimeoutMs", 10_000)
+            .put("maxRedirects", 4)
+            .put("maxBytes", 1024 * 1024)
+            .put(
+                "headers",
+                JSONObject()
+                    .put("Accept", "application/vnd.github+json,application/json,text/plain,*/*")
+                    .put("Cache-Control", "no-cache")
+                    .put("User-Agent", "DextopRust-Updater/${BuildConfig.VERSION_NAME}")
+            )
+        proxyProvider?.invoke()?.let { proxy ->
+            args.put("proxy", proxy)
+        }
+        val res = RustCore.callOrNull("http.fetch", args) ?: return null
         return if (res.optBoolean("ok", false)) res.optString("body") else null
     }
 }

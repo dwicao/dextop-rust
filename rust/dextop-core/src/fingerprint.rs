@@ -576,7 +576,12 @@ pub fn build_native_gecko_prefs(
         && (-90.0..=90.0).contains(&config.geolocation_lat)
         && (-180.0..=180.0).contains(&config.geolocation_lon);
     if geo_valid {
-        let acc = config.geolocation_accuracy_meters.clamp(10.0, 50_000.0);
+        let acc = if config.geolocation_accuracy_meters.is_finite() {
+            config.geolocation_accuracy_meters
+        } else {
+            100.0
+        }
+        .clamp(10.0, 50_000.0);
         let data_uri = format!(
             "data:application/json,{{\"location\":{{\"lat\":{:.6},\"lng\":{:.6}}},\"accuracy\":{:.1}}}",
             config.geolocation_lat, config.geolocation_lon, acc

@@ -48,7 +48,9 @@ pub fn parse_url(raw: &str) -> Option<ParsedUrl> {
         let host = &stripped[..close];
         let after = &stripped[close + 1..];
         let port = if let Some(p) = after.strip_prefix(':') {
-            p.parse::<i32>().ok()?
+            let n = p.parse::<u16>().ok()?;
+            if n == 0 { return None; }
+            n as i32
         } else if after.is_empty() {
             -1
         } else {
@@ -58,8 +60,9 @@ pub fn parse_url(raw: &str) -> Option<ParsedUrl> {
     } else {
         match hostport.rfind(':') {
             Some(colon) => {
-                let p = hostport[colon + 1..].parse::<i32>().ok()?;
-                (hostport[..colon].to_string(), p)
+                let n = hostport[colon + 1..].parse::<u16>().ok()?;
+                if n == 0 { return None; }
+                (hostport[..colon].to_string(), n as i32)
             }
             None => (hostport.to_string(), -1),
         }

@@ -83,21 +83,22 @@ object GeckoEngineUpdater {
     suspend fun fetchUpstreamGeckoVersion(channel: GeckoEngineChannel): String? =
         withContext(Dispatchers.IO) {
             if (!RustCore.available) return@withContext null
-            val res = RustCore.callOrNull(
-                "http.fetch",
-                JSONObject()
-                    .put("url", channel.metadataUrl)
-                    .put("connectTimeoutMs", 10_000)
-                    .put("readTimeoutMs", 10_000)
-                    .put("maxRedirects", 4)
-                    .put("maxBytes", 1024 * 1024)
-                    .put(
-                        "headers",
-                        JSONObject()
-                            .put("Accept", "application/xml,text/xml,*/*")
-                            .put("Cache-Control", "no-cache")
-                    )
-            ) ?: return@withContext null
+            val args = JSONObject()
+                .put("url", channel.metadataUrl)
+                .put("connectTimeoutMs", 10_000)
+                .put("readTimeoutMs", 10_000)
+                .put("maxRedirects", 4)
+                .put("maxBytes", 1024 * 1024)
+                .put(
+                    "headers",
+                    JSONObject()
+                        .put("Accept", "application/xml,text/xml,*/*")
+                        .put("Cache-Control", "no-cache")
+                )
+            UpdateChecker.proxyProvider?.invoke()?.let { proxy ->
+                args.put("proxy", proxy)
+            }
+            val res = RustCore.callOrNull("http.fetch", args) ?: return@withContext null
             if (!res.optBoolean("ok", false)) return@withContext null
             parseMavenLatestVersion(res.optString("body"))
         }

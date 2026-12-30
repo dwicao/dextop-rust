@@ -419,15 +419,15 @@ fn read_chunked_body(reader: &mut LineReader<TcpStream>) -> Result<Vec<u8>, ()> 
                 }
             }
             LineRead::Oversize => return Err(()),
-            _ => break,
+            _ => return Err(()),
         }
     }
     Ok(out)
 }
 
-fn read_fixed_body(reader: &mut LineReader<TcpStream>, len: usize) -> Vec<u8> {
+fn read_fixed_body(reader: &mut LineReader<TcpStream>, len: usize) -> Result<Vec<u8>, ()> {
     if len == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut out = Vec::with_capacity(len.min(16 * 1024));
     let mut scratch = [0u8; 8 * 1024];
@@ -436,12 +436,12 @@ fn read_fixed_body(reader: &mut LineReader<TcpStream>, len: usize) -> Vec<u8> {
         let to_read = remaining.min(scratch.len());
         let n = reader.read_exact_into(&mut scratch[..to_read]);
         if n == 0 {
-            break;
+            return Err(());
         }
         out.extend_from_slice(&scratch[..n]);
         remaining -= n;
     }
-    out
+    Ok(out)
 }
 
 fn write_response(
@@ -506,7 +506,9 @@ fn handle_client(stream: TcpStream) {
     let mut host_header: Option<String> = None;
     let mut origin_header: Option<String> = None;
 
-    for _ in 0..MAX_HEADERS {
+    let mut header_count = 0usize;
+    let mut invalid_content_len = false;
+    loop {
         let line = match reader.read_line() {
             LineRead::Line(l) => l,
             LineRead::Oversize => return,
@@ -515,10 +517,23 @@ fn handle_client(stream: TcpStream) {
         if line.is_empty() {
             break;
         }
+        header_count += 1;
+        if header_count > MAX_HEADERS {
+            let _ = write_json(
+                &mut writer,
+                "431 Request Header Fields Too Large",
+                &json!({"error": "Too many request headers"}),
+                &[],
+            );
+            return;
+        }
         if let Some((name, val)) = line.split_once(':') {
             let trimmed_val = val.trim();
             if name.eq_ignore_ascii_case("content-length") {
-                content_len = trimmed_val.parse::<i64>().unwrap_or(0).max(0);
+                match trimmed_val.parse::<i64>() {
+                    Ok(n) if n >= 0 => content_len = n,
+                    _ => invalid_content_len = true,
+                }
             } else if name.eq_ignore_ascii_case("transfer-encoding")
                 && trimmed_val.to_ascii_lowercase().contains("chunked")
             {
@@ -534,7 +549,10 @@ fn handle_client(stream: TcpStream) {
     }
 
     let cfg_snapshot = {
-        let g = CONFIG.lock().unwrap();
+        let g = match CONFIG.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
         match g.as_ref() {
             Some(c) => (
                 c.token.clone(),
@@ -561,8 +579,8 @@ fn handle_client(stream: TcpStream) {
     }
 
     if require_auth
-        && !token.is_empty()
-        && !crate::mcp::constant_time_bearer_matches(auth_header.as_deref(), &token)
+        && (token.trim().is_empty()
+            || !crate::mcp::constant_time_bearer_matches(auth_header.as_deref(), &token))
     {
         let _ = write_json(
             &mut writer,
@@ -588,12 +606,21 @@ fn handle_client(stream: TcpStream) {
         );
         return;
     }
-    if http_method == "GET" {
+    if http_method == "DELETE" {
+        let _ = write_response(&mut writer, "200 OK", None, &[]);
+        return;
+    }
+    if http_method != "POST" {
         let _ = write_response(&mut writer, "405 Method Not Allowed", None, &[]);
         return;
     }
-    if http_method == "DELETE" {
-        let _ = write_response(&mut writer, "200 OK", None, &[]);
+    if invalid_content_len {
+        let _ = write_json(
+            &mut writer,
+            "400 Bad Request",
+            &json!({"error": "Invalid Content-Length header"}),
+            &[],
+        );
         return;
     }
 
@@ -621,7 +648,18 @@ fn handle_client(stream: TcpStream) {
             }
         }
     } else if content_len > 0 {
-        read_fixed_body(&mut reader, content_len as usize)
+        match read_fixed_body(&mut reader, content_len as usize) {
+            Ok(b) => b,
+            Err(()) => {
+                let _ = write_json(
+                    &mut writer,
+                    "400 Bad Request",
+                    &json!({"error": "Truncated request body"}),
+                    &[],
+                );
+                return;
+            }
+        }
     } else {
         Vec::new()
     };

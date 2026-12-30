@@ -28,8 +28,10 @@ jobs:
 
       - name: Resolve latest Mozilla Maven GeckoView version
         id: gv
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel }}
         run: |
-          if [ "${{ inputs.channel }}" = "nightly" ]; then
+          if [ "${INPUT_CHANNEL:-release}" = "nightly" ]; then
             ARTIFACT="geckoview-nightly-omni"
           else
             ARTIFACT="geckoview-omni"
@@ -40,20 +42,32 @@ jobs:
             LATEST=$(curl -fsSL "$META_URL" | grep -oE '<latest>[^<]+' | head -1 | sed 's/<latest>//')
           fi
           CURRENT=$(grep -E '^geckoview\s*=' gradle/libs.versions.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          IS_NEWER=$(LATEST="$LATEST" CURRENT="$CURRENT" python3 - <<'PY'
+          import os, re
+          def key(v):
+              return tuple(int(x) for x in re.findall(r"\d+", v))
+          lat, cur = os.environ["LATEST"], os.environ["CURRENT"]
+          print("true" if lat and key(lat) > key(cur) else "false")
+          PY
+          )
           echo "artifact=$ARTIFACT" >> "$GITHUB_OUTPUT"
           echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
           echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
+          echo "is_newer=$IS_NEWER" >> "$GITHUB_OUTPUT"
 
       - name: Apply engine bump if newer
         id: bump
-        if: steps.gv.outputs.latest != '' && steps.gv.outputs.latest != steps.gv.outputs.current
+        if: steps.gv.outputs.is_newer == 'true'
+        env:
+          LATEST: ${{ steps.gv.outputs.latest }}
+          ARTIFACT: ${{ steps.gv.outputs.artifact }}
         run: |
           python3 - <<'PY'
-          import json, re
+          import json, os, re
           from datetime import date
 
-          latest = "${{ steps.gv.outputs.latest }}"
-          artifact = "${{ steps.gv.outputs.artifact }}"
+          latest = os.environ["LATEST"]
+          artifact = os.environ["ARTIFACT"]
 
           toml_path = "gradle/libs.versions.toml"
           toml = open(toml_path).read()
@@ -72,7 +86,8 @@ jobs:
 
           mf_path = "app/src/main/assets/extensions/dextop_adblock/manifest.json"
           mf = json.load(open(mf_path))
-          mf["version"] = vn
+          parts = [int(p) for p in str(mf["version"]).split(".")]
+          mf["version"] = f"{parts[0]}.{parts[1]}.{parts[2] + 1}" if len(parts) == 3 else vn
           json.dump(mf, open(mf_path, "w"), indent=2)
 
           vj_path = "version.json"
@@ -83,6 +98,7 @@ jobs:
           vj["geckoviewVersion"] = latest
           vj["apkUrl"] = f"https://github.com/dwicao/dextop-rust/releases/download/v{vn}/DextopRust-v{vn}-release.apk"
           vj["sha256Url"] = f"https://github.com/dwicao/dextop-rust/releases/download/v{vn}/DextopRust-v{vn}-release.apk.sha256"
+          vj["mappingUrl"] = f"https://github.com/dwicao/dextop-rust/releases/download/v{vn}/DextopRust-v{vn}-mapping.txt"
           vj["releaseNotes"] = f"Upgrade GeckoEngine to GeckoView {latest}."
           vj["publishedAt"] = str(date.today())
           json.dump(vj, open(vj_path, "w"), indent=2)
@@ -164,11 +180,45 @@ jobs:
 
       - name: Commit, push, and tag updated release
         if: steps.bump.outputs.tag != ''
+        env:
+          LATEST: ${{ steps.gv.outputs.latest }}
+          TAG: ${{ steps.bump.outputs.tag }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add -A
-          git commit -m "Upgrade GeckoEngine to ${{ steps.gv.outputs.latest }} (${{ steps.bump.outputs.tag }})"
+          git add gradle/libs.versions.toml app/build.gradle.kts app/src/main/assets/extensions/dextop_adblock/manifest.json version.json
+          git commit -m "Upgrade GeckoEngine to ${LATEST} (${TAG})"
           git push origin main
-          git tag "${{ steps.bump.outputs.tag }}"
-          git push origin "${{ steps.bump.outputs.tag }}"
+          git tag "$TAG"
+          git push origin "$TAG"
+
+      - name: Package release assets and checksum
+        if: steps.bump.outputs.tag != ''
+        env:
+          TAG: ${{ steps.bump.outputs.tag }}
+        run: |
+          APK=app/build/outputs/apk/release/app-release.apk
+          mkdir -p out
+          cp "$APK" "out/DextopRust-${TAG}-release.apk"
+          MAPPING=app/build/outputs/mapping/release/mapping.txt
+          if [ -f "$MAPPING" ]; then cp "$MAPPING" "out/DextopRust-${TAG}-mapping.txt"; fi
+          cp version.json out/version.json
+          ( cd out && sha256sum "DextopRust-${TAG}-release.apk" > "DextopRust-${TAG}-release.apk.sha256" )
+
+      - name: Publish GitHub Release
+        if: steps.bump.outputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.bump.outputs.tag }}
+          name: Dextop Rust ${{ steps.bump.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            Automated GeckoView engine bump to `${{ steps.gv.outputs.latest }}`.
+            Signed with the standard AOSP `testkey`.
+          files: |
+            out/DextopRust-${{ steps.bump.outputs.tag }}-release.apk
+            out/DextopRust-${{ steps.bump.outputs.tag }}-release.apk.sha256
+            out/version.json
+            out/DextopRust-*-mapping.txt
+          draft: false
+          prerelease: false

@@ -351,6 +351,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             if (result.resultCode == RESULT_OK) {
                 privateUnlocked = true
                 wasBackgroundedForPrivateLock = false
+                if (::binding.isInitialized) binding.geckoView.visibility = View.VISIBLE
                 Toast.makeText(this, "Private tabs unlocked", Toast.LENGTH_SHORT).show()
             } else {
                 wasBackgroundedForPrivateLock = false
@@ -420,12 +421,22 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
     }
 
+    private fun updateSecureWindowFlag(isPrivateActive: Boolean) {
+        if (isPrivateActive) {
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
     private fun ensurePrivateTabUnlockedIfNeeded() {
         if (!::tabManager.isInitialized || privateUnlockInFlight || isFinishing || isDestroyed) return
         val active = tabManager.activeTab() ?: return
+        updateSecureWindowFlag(active.isPrivate)
         if (!active.isPrivate) return
         if (!app.adblockManager.status.value.privateLockEnabled) return
         if (!wasBackgroundedForPrivateLock || privateUnlocked) return
+        binding.geckoView.visibility = View.INVISIBLE
         val km = getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager ?: return
         if (!km.isDeviceSecure) return
         @Suppress("DEPRECATION")
@@ -577,7 +588,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             app = app,
             tabManager = tabManager,
             lifecycleScope = lifecycleScope,
-            effectiveDesktopModeProvider = { dexState.effectiveDesktopUserAgent },
+            effectiveDesktopModeProvider = { defaultDesktopMode() },
             isAlive = { !isFinishing && !isDestroyed },
             promptInstallApk = { apkFile -> libraryUiController.promptInstallApk(apkFile) },
             showDownloadsDialog = { libraryUiController.showDownloadsDialog() }
@@ -979,6 +990,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         val accentSoft = ContextCompat.getColor(themeCtx, R.color.dextop_accent_soft)
         binding.blankTabShieldOverlay.setBackgroundColor(bgColor)
         binding.blankTabShieldCard.background = ContextCompat.getDrawable(themeCtx, R.drawable.bg_card_rounded)
+        binding.tvBlankShieldTitle.setTextColor(textPrimary)
         binding.tvBlankShieldStatus.setTextColor(textSecondary)
         listOf(binding.btnBlankQuickSearch, binding.btnBlankShieldSettings, binding.btnBlankFullStats).forEach { btn ->
             (btn as? com.google.android.material.button.MaterialButton)?.strokeColor =
@@ -990,6 +1002,8 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             btn.setTextColor(accentText)
         }
         binding.tabCrashOverlay.setBackgroundColor(bgColor)
+        binding.tvTabCrashTitle.setTextColor(textPrimary)
+        binding.tvTabCrashSubtitle.setTextColor(textSecondary)
 
         binding.geckoView.setBackgroundColor(resolveViewportBackdropColor(mergedConfig))
 
@@ -1002,6 +1016,8 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         if (::bookmarksBarAdapter.isInitialized) {
             bookmarksBarAdapter.setThemeContext(themeCtx)
         }
+        runCatching { omniboxSuggestionsPopup?.dismiss() }
+        omniboxSuggestionsPopup = null
         if (::app.isInitialized) {
             renderSpeedDialTiles(app.repository.bookmarks.value)
         }
@@ -2329,9 +2345,16 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                         tabManager.activeTabId,
                         tabManager.tabGroups
                     ) { tabs, activeId, groups ->
-                        TabStripAdapter.fromTabs(tabs, activeId, groups) to activeId
-                    }.distinctUntilChanged().collect { (stripItems, activeId) ->
-                        binding.btnMobileTabs.text = stripItems.size.toString()
+                        Triple(TabStripAdapter.fromTabs(tabs, activeId, groups), activeId, tabs)
+                    }.distinctUntilChanged().collect { (stripItems, activeId, allTabs) ->
+                        binding.btnMobileTabs.text = allTabs.size.toString()
+                        val activeTabNow = allTabs.firstOrNull { it.id == activeId }
+                        updateSecureWindowFlag(activeTabNow?.isPrivate == true)
+                        if (activeTabNow?.isPrivate == true) {
+                            ensurePrivateTabUnlockedIfNeeded()
+                        } else if (binding.geckoView.visibility != View.VISIBLE) {
+                            binding.geckoView.visibility = View.VISIBLE
+                        }
                         val pinnedItems = stripItems.filter { it.isPinned }
                         val unpinnedItems = stripItems.filterNot { it.isPinned }
                         pinnedTabStripAdapter.submitList(pinnedItems)
@@ -2935,8 +2958,8 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
 
         val effectiveState = when {
             override == SiteDarkOverride.OFF -> "USER_OFF"
-            reported != null -> reported.state
             override == SiteDarkOverride.ON -> "FORCE_DARK_ACTIVE"
+            reported != null -> reported.state
             policy == GlobalDarkModePolicy.ALWAYS_ON -> "FORCE_DARK_ACTIVE"
             policy == GlobalDarkModePolicy.AUTO && sysDark -> "FORCE_DARK_ACTIVE"
             else -> "AUTO_OFF"
@@ -4832,9 +4855,22 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         lifecycleScope.launch(Dispatchers.IO) {
             val bytes = runCatching {
                 val stream = if (scheme == "content") {
+                    val auth = data.authority.orEmpty()
+                    if (auth == "${packageName}.fileprovider" || auth.startsWith("${packageName}.")) {
+                        throw SecurityException("Refusing internal app URI")
+                    }
                     contentResolver.openInputStream(data)
                 } else {
-                    data.path?.let { java.io.File(it).inputStream() }
+                    val rawPath = data.path ?: throw IllegalArgumentException("Missing path")
+                    val canonical = java.io.File(rawPath).canonicalPath
+                    val dataDir = java.io.File(applicationInfo.dataDir).canonicalPath
+                    if (canonical == dataDir || canonical.startsWith("$dataDir/") ||
+                        canonical.startsWith("/data/data/$packageName") ||
+                        canonical.contains("/$packageName/")
+                    ) {
+                        throw SecurityException("Refusing internal app file")
+                    }
+                    java.io.File(canonical).inputStream()
                 }
                 stream?.use { DownloadHelper.readTorrentBytes(it) }
                     ?: throw IllegalArgumentException("Cannot open torrent file")
@@ -5170,7 +5206,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
         return tabManager.openExtensionTab(
             initialUrl = url,
-            desktopMode = dexState.effectiveDesktopUserAgent,
+            desktopMode = defaultDesktopMode(),
             select = select,
             openSession = openSession
         )
@@ -5181,6 +5217,10 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         session: GeckoSession,
         initialUrl: String?
     ) {
+        if (isFinishing || isDestroyed) {
+            if (session.isOpen) runCatching { session.close() }
+            return
+        }
         activeExtensionPopupDialog?.dismiss()
 
         val title = extension.metaData.name?.takeIf { it.isNotBlank() } ?: "Extension"
@@ -5516,6 +5556,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         screenY: Int,
         element: GeckoSession.ContentDelegate.ContextElement
     ) {
+        if (isFinishing || isDestroyed) return
         val actions = mutableListOf<Pair<String, () -> Unit>>()
         val linkUri = element.linkUri
         val srcUri = element.srcUri
@@ -5627,6 +5668,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             val intent = Intent.parseUri(uri, Intent.URI_INTENT_SCHEME).apply {
                 component = null
                 selector = null
+                clipData = null
                 addCategory(Intent.CATEGORY_BROWSABLE)
                 removeFlags(
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or

@@ -117,7 +117,7 @@ pub fn rank_entries(
     let end = if limit == 0 {
         total
     } else {
-        (offset + limit).min(total)
+        offset.saturating_add(limit).min(total)
     };
     let cmp_entry = |a: &(String, FileEntry), b: &(String, FileEntry)| {
         let by_name = a

@@ -64,7 +64,11 @@ object FaviconLoader {
         return bitmapCache.get(origin)
     }
 
+    @Volatile
+    private var cacheGeneration: Long = 0L
+
     fun clearMemoryCache() {
+        cacheGeneration++
         bitmapCache.evictAll()
         failedUrlTimestamps.clear()
         inFlightFetches.values.forEach { it.cancel() }
@@ -80,7 +84,13 @@ object FaviconLoader {
     private fun writeDiskCache(originKey: String, bmp: Bitmap, isPrivate: Boolean) {
         if (isPrivate) return
         val f = diskCacheFile(originKey) ?: return
-        runCatching { FileOutputStream(f).use { out -> bmp.compress(Bitmap.CompressFormat.PNG, 100, out) } }
+        val tmp = java.io.File(f.parentFile, "${f.name}.${System.nanoTime()}.tmp")
+        runCatching {
+            FileOutputStream(tmp).use { out -> bmp.compress(Bitmap.CompressFormat.PNG, 100, out) }
+            if (!tmp.renameTo(f)) {
+                tmp.delete()
+            }
+        }.onFailure { tmp.delete() }
     }
 
     private fun diskCacheFile(originKey: String): java.io.File? {

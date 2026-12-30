@@ -320,19 +320,24 @@ class TorrentManager(
                     savedPathOrUri = obj.optString("savedPathOrUri", ""),
                     addedAt = obj.optLong("addedAt", System.currentTimeMillis())
                 )
+                val proxyActive = isProxyActive()
                 when (obj.optString("state")) {
                     TorrentState.DOWNLOADING.name,
                     TorrentState.SEEDING.name,
-                    TorrentState.FETCHING_METADATA.name -> session.start()
+                    TorrentState.FETCHING_METADATA.name -> {
+                        if (!proxyActive) session.start()
+                    }
                     TorrentState.COMPLETED.name -> {
-                        // Re-derive completion after storage setup, then finalize.
-                        runCatching {
-                            session.start()
-                            if (extras[hex]?.finalized != true &&
-                                session.state != TorrentState.DOWNLOADING &&
-                                session.state != TorrentState.SEEDING
-                            ) {
-                                finalizeCompletionAsync(session)
+                        // Never auto-start peer/tracker networking while a proxy is active.
+                        if (!proxyActive) {
+                            runCatching {
+                                session.start()
+                                if (extras[hex]?.finalized != true &&
+                                    session.state != TorrentState.DOWNLOADING &&
+                                    session.state != TorrentState.SEEDING
+                                ) {
+                                    finalizeCompletionAsync(session)
+                                }
                             }
                         }
                     }

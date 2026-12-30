@@ -443,7 +443,14 @@ fn socks5_connect(tcp: &mut TcpStream, target_host: &str, target_port: u16) -> R
 }
 
 fn http_connect_tunnel(tcp: &mut TcpStream, host: &str, port: u16) -> Result<(), DlError> {
-    let authority = format!("{host}:{port}");
+    if host.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return Err(DlError::new("Invalid proxy tunnel host", "protocol"));
+    }
+    let authority = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
     let head = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
     tcp.write_all(head.as_bytes()).map_err(|e| DlError::io(&e))?;
     let status = {
@@ -529,6 +536,7 @@ pub struct Opened {
     pub headers: Vec<(String, String)>,
     pub final_url: String,
     pub reader: LineReader<AnyStream>,
+    pub sock_id: Option<u64>,
 }
 
 impl Opened {
@@ -559,7 +567,29 @@ impl Opened {
     }
 }
 
+fn format_dl_authority(host: &str, port: u16, default_port: u16) -> String {
+    let bracketed = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if port == default_port {
+        bracketed
+    } else {
+        format!("{bracketed}:{port}")
+    }
+}
+
+fn same_dl_origin(a: &crate::http_io::ParsedUrl, b: &crate::http_io::ParsedUrl) -> bool {
+    a.https == b.https && a.port == b.port && a.host.eq_ignore_ascii_case(&b.host)
+}
+
+fn has_crlf_or_nul(s: &str) -> bool {
+    s.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+}
+
 fn resolve_redirect(current_url: &str, location: &str) -> String {
+    let location = location.split('#').next().unwrap_or(location);
     let lower = location.to_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return location.to_string();
@@ -569,11 +599,8 @@ fn resolve_redirect(current_url: &str, location: &str) -> String {
         Err(_) => return location.to_string(),
     };
     let scheme = if parsed.https { "https" } else { "http" };
-    let origin = if parsed.port == if parsed.https { 443 } else { 80 } {
-        format!("{scheme}://{}", parsed.host)
-    } else {
-        format!("{scheme}://{}:{}", parsed.host, parsed.port)
-    };
+    let default_port = if parsed.https { 443 } else { 80 };
+    let origin = format!("{scheme}://{}", format_dl_authority(&parsed.host, parsed.port, default_port));
     if let Some(rest) = location.strip_prefix("//") {
         return format!("{scheme}://{rest}");
     }
@@ -581,6 +608,9 @@ fn resolve_redirect(current_url: &str, location: &str) -> String {
         return format!("{origin}{location}");
     }
     let path_only = parsed.path_query.split('?').next().unwrap_or("/");
+    if location.starts_with('?') {
+        return format!("{origin}{path_only}{location}");
+    }
     let dir = match path_only.rfind('/') {
         Some(idx) => &path_only[..=idx],
         None => "/",
@@ -593,6 +623,7 @@ fn open_stream(
     url: &str,
     range: Option<&str>,
 ) -> Result<Opened, DlError> {
+    let initial_parsed = parse_url(url).map_err(|m| DlError::new(m, "protocol"))?;
     let mut current_url = url.to_string();
     let mut redirects_done: i64 = 0;
     loop {
@@ -601,23 +632,37 @@ fn open_stream(
         }
         let parsed = parse_url(&current_url)
             .map_err(|m| DlError::new(m, "protocol"))?;
+        let cross_origin = !same_dl_origin(&initial_parsed, &parsed);
         let (stream, absolute_form, sock_id) = connect_origin(job, &parsed)?;
         let res = (|| -> Result<Option<Opened>, DlError> {
-            let host_header = if parsed.port == if parsed.https { 443 } else { 80 } {
-                parsed.host.clone()
-            } else {
-                format!("{}:{}", parsed.host, parsed.port)
-            };
+            let default_port = if parsed.https { 443 } else { 80 };
+            let host_header = format_dl_authority(&parsed.host, parsed.port, default_port);
+            if has_crlf_or_nul(&host_header) {
+                return Err(DlError::new("Invalid request host", "protocol"));
+            }
             let target = if absolute_form {
                 current_url.clone()
             } else {
                 parsed.path_query.clone()
             };
+            if has_crlf_or_nul(&target) {
+                return Err(DlError::new("Invalid request target", "protocol"));
+            }
             let mut head = format!("GET {target} HTTP/1.1\r\nHost: {host_header}\r\n");
             head.push_str("Accept-Encoding: identity\r\n");
             let mut has_user_agent = false;
             for (k, v) in &job.headers {
+                if has_crlf_or_nul(k) || has_crlf_or_nul(v) {
+                    return Err(DlError::new("Invalid request header", "protocol"));
+                }
                 if k.eq_ignore_ascii_case("Range") {
+                    continue;
+                }
+                if cross_origin
+                    && (k.eq_ignore_ascii_case("Authorization")
+                        || k.eq_ignore_ascii_case("Cookie")
+                        || k.eq_ignore_ascii_case("Proxy-Authorization"))
+                {
                     continue;
                 }
                 if k.eq_ignore_ascii_case("User-Agent") {
@@ -626,6 +671,9 @@ fn open_stream(
                 head.push_str(&format!("{k}: {v}\r\n"));
             }
             if !has_user_agent && !job.default_user_agent.is_empty() {
+                if has_crlf_or_nul(&job.default_user_agent) {
+                    return Err(DlError::new("Invalid User-Agent header", "protocol"));
+                }
                 head.push_str(&format!("User-Agent: {}\r\n", job.default_user_agent));
             }
             if let Some(range) = range {
@@ -691,6 +739,7 @@ fn open_stream(
                 headers,
                 final_url: current_url.clone(),
                 reader,
+                sock_id,
             }))
         })();
         match res {
@@ -833,6 +882,7 @@ fn stream_to_file(
     file: &mut std::fs::File,
     start_offset: i64,
     chunk_index: i64,
+    max_bytes: Option<i64>,
 ) -> Result<(), DlError> {
     use std::os::unix::fs::FileExt;
     const STAGE_CAP: usize = 128 * 1024;
@@ -869,7 +919,17 @@ fn stream_to_file(
         if !job.is_running() {
             break;
         }
-        let n = reader.read_body(&mut buf)?;
+        let read_cap = match max_bytes {
+            Some(limit) => {
+                let left = limit - written_total;
+                if left <= 0 {
+                    break;
+                }
+                (left as usize).min(buf.len())
+            }
+            None => buf.len(),
+        };
+        let n = reader.read_body(&mut buf[..read_cap])?;
         if n == 0 {
             break;
         }
@@ -943,22 +1003,19 @@ fn save_meta(job: &Job, sync: bool) {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        meta_path.with_file_name(format!("{name}.tmp"))
+        meta_path.with_file_name(format!("{name}.{}.tmp", now_ms()))
     };
-    let write_tmp = |path: &Path, sync: bool| -> std::io::Result<()> {
+    let write_tmp = |path: &Path| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(path)?;
+        f.write_all(text.as_bytes())?;
         if sync {
-            let mut f = std::fs::File::create(path)?;
-            f.write_all(text.as_bytes())?;
             f.sync_data()?;
-        } else {
-            std::fs::write(path, text.as_bytes())?;
         }
         Ok(())
     };
-    if write_tmp(&tmp_path, sync).is_ok() && std::fs::rename(&tmp_path, meta_path).is_ok() {
+    if write_tmp(&tmp_path).is_ok() && std::fs::rename(&tmp_path, meta_path).is_ok() {
         return;
     }
-    let _ = std::fs::write(meta_path, text.as_bytes());
     let _ = std::fs::remove_file(&tmp_path);
 }
 
@@ -975,7 +1032,7 @@ fn load_meta(path: &Path, expected_final_url: &str, expected_etag: &str) -> Vec<
         Err(_) => return Vec::new(),
     };
     let saved_etag = obj.get("etag").and_then(|v| v.as_str()).unwrap_or("");
-    if !expected_etag.is_empty() && !saved_etag.is_empty() && saved_etag != expected_etag {
+    if saved_etag != expected_etag {
         return Vec::new();
     }
     let saved_final = obj.get("finalUrl").and_then(|v| v.as_str()).unwrap_or("");
@@ -1060,8 +1117,12 @@ fn probe(job: &Job) -> Result<(ProbeOutcome, Option<Opened>), DlError> {
     let etag = opened.header("etag").unwrap_or_default();
     if code == 206 {
         let total = parse_content_range_total(opened.header("content-range").as_deref());
+        let final_url_copy = opened.final_url.clone();
+        let probe_sock = opened.sock_id;
+        drop(opened);
+        job.unregister_socket(probe_sock);
         if total > 0 {
-            set_probe_fields(job, &opened.final_url, &etag, &content_type, total, true);
+            set_probe_fields(job, &final_url_copy, &etag, &content_type, total, true);
             return Ok((
                 ProbeOutcome {
                     total,
@@ -1072,8 +1133,28 @@ fn probe(job: &Job) -> Result<(ProbeOutcome, Option<Opened>), DlError> {
             ));
         }
         // Partial response with unknown total: fall back to a full GET stream.
-        let full = open_stream(job, &opened.final_url, None)?;
+        let full = open_stream(job, &final_url_copy, None)?;
+        if !(200..300).contains(&full.status) {
+            let s = full.sock_id;
+            let st = full.status;
+            drop(full);
+            job.unregister_socket(s);
+            return Err(DlError::http(st));
+        }
         let full_type = full.content_type();
+        if is_unexpected_html_response(
+            &job.expected_filename,
+            Some(&job.expected_mime),
+            Some(&full_type),
+        ) {
+            let s = full.sock_id;
+            drop(full);
+            job.unregister_socket(s);
+            return Err(DlError::new(
+                "Server returned HTML instead of downloadable file",
+                "",
+            ));
+        }
         let full_etag = full.header("etag").unwrap_or_default();
         let total = full.content_length();
         let outcome = ProbeOutcome {
@@ -1190,16 +1271,42 @@ fn run_chunk(job: &Arc<Job>, seed: &DownloadChunk) -> Result<(), DlError> {
             "",
         ));
     }
-    if supports && code == 200 && seed.current_byte > 0 {
-        // Server ignored Range header mid-resume — never write byte 0 at a non-zero offset!
+    if supports && code != 206 {
+        // Server ignored Range header (even on chunk 0!) — never overwrite adjacent chunks.
+        let s = opened.sock_id;
+        drop(opened);
+        job.unregister_socket(s);
         return Err(DlError::new(
-            "Server ignored Range header during resume",
+            "Server ignored Range header during chunk download",
             "",
         ));
     }
+    if supports {
+        let cr = opened.header("content-range").unwrap_or_default();
+        let cr_start = cr
+            .split_whitespace()
+            .nth(1)
+            .and_then(|r| r.split('/').next())
+            .and_then(|span| span.split('-').next())
+            .and_then(|v| v.parse::<i64>().ok());
+        if cr_start != Some(seed.current_byte) {
+            let s = opened.sock_id;
+            drop(opened);
+            job.unregister_socket(s);
+            return Err(DlError::new("Server returned mismatched Content-Range start", ""));
+        }
+    }
+    let chunk_sock = opened.sock_id;
+    let max_bytes = if supports && seed.end_byte >= seed.current_byte {
+        Some(seed.end_byte - seed.current_byte + 1)
+    } else {
+        None
+    };
     let mut file = open_part_file(&job.part_path)?;
     let mut reader = BodyReader::new(opened);
-    stream_to_file(job, &mut reader, &mut file, seed.current_byte, seed.index)?;
+    let res = stream_to_file(job, &mut reader, &mut file, seed.current_byte, seed.index, max_bytes);
+    job.unregister_socket(chunk_sock);
+    res?;
     Ok(())
 }
 
@@ -1221,10 +1328,13 @@ fn run_job(job: Arc<Job>) {
         transfer_started = true;
         match stream {
             Some(opened) => {
+                let s = opened.sock_id;
                 let mut file = open_part_file(&job.part_path)?;
                 let mut reader = BodyReader::new(opened);
                 let start = chunks.first().map(|c| c.current_byte).unwrap_or(0);
-                stream_to_file(&job, &mut reader, &mut file, start, 0)?;
+                let res = stream_to_file(&job, &mut reader, &mut file, start, 0, None);
+                job.unregister_socket(s);
+                res?;
                 let _ = file.sync_data();
             }
             None => {

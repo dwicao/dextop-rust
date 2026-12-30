@@ -74,17 +74,23 @@ object TrackerClient {
             RustCore.callBinaryJson("torrent.trackerHttpQuery", args)?.optString("query")
                 ?: throw IllegalArgumentException("trackerHttpQuery failed")
         }.getOrElse { throw IllegalArgumentException(it.message) }
+        val baseUrl = trackerUrl.substringBefore('#')
+        val fullUrl = if (baseUrl.contains('?')) {
+            "$baseUrl&${query.trimStart('?')}"
+        } else {
+            baseUrl + query
+        }
         val body = RustCore.callBinaryOrNull(
             "http.fetchBytes",
             JSONObject()
-                .put("url", trackerUrl + query)
+                .put("url", fullUrl)
                 .put("connectTimeoutMs", timeoutMs)
                 .put("readTimeoutMs", timeoutMs)
                 .put("maxRedirects", 4)
                 .put("maxBytes", 1024 * 1024)
                 .put("headers", JSONObject().put("User-Agent", "DextopTorrent/1.0"))
         ) ?: run {
-            val connection = (URL(trackerUrl + query).openConnection() as HttpURLConnection).apply {
+            val connection = (URL(fullUrl).openConnection() as HttpURLConnection).apply {
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
                 requestMethod = "GET"

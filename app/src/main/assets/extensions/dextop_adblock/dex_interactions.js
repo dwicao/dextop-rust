@@ -11,7 +11,7 @@
         if (
           node &&
           node.nodeType === 1 &&
-          (node.tagName === "A" || node.tagName === "AREA") &&
+          (String(node.tagName || "").toUpperCase() === "A" || String(node.tagName || "").toUpperCase() === "AREA") &&
           node.href
         ) {
           return node;

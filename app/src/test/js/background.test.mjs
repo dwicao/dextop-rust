@@ -234,3 +234,20 @@ test("attachDarkModeCssFilter writes merged stylesheet once even when transform 
   assert.equal(writes.length, 1, "merged stylesheet must never be written twice on transform error");
   assert.equal(closed, true);
 });
+
+test("syncDarkModePrepaintScript does not exclude wildcard parent when child subdomain is forced ON", async () => {
+  const h = loadBackgroundHarness();
+  vm.runInContext(`
+    state.globalDarkMode = "ALWAYS_ON";
+    state.darkModeOverrides.clear();
+    state.darkModeOverrides.set("example.com", "OFF");
+    state.darkModeOverrides.set("sub.example.com", "ON");
+    nativeDarkHosts.clear();
+    syncDarkModePrepaintScript();
+  `, h.ctx);
+  await h.ctx.darkPrepaintSyncQueue;
+  const last = h.registeredPrepaint[h.registeredPrepaint.length - 1];
+  assert.ok(last, "expected prepaint registration");
+  assert.ok(last.opts.excludeMatches.includes("*://example.com/*"));
+  assert.ok(!last.opts.excludeMatches.includes("*://*.example.com/*"), "must not shadow sub.example.com ON override");
+});

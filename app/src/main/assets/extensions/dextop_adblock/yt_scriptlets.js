@@ -165,8 +165,11 @@
           let isAdItem = false;
           for (const key of AD_KEYS) {
             if (Object.prototype.hasOwnProperty.call(item, key)) {
-              isAdItem = true;
-              break;
+              const v = item[key];
+              if (Array.isArray(v) ? v.length > 0 : Boolean(v)) {
+                isAdItem = true;
+                break;
+              }
             }
           }
           if (isAdItem) {
@@ -268,6 +271,20 @@
   // thread. Now: cached player lookup, and full scans are gated to either an
   // actually-showing ad or at most once every 2 seconds.
   let lastFullAdSweepAt = 0;
+  let adMutedPrev = null;
+  let adRatePrev = null;
+
+  function restoreAdVideoState(video) {
+    if (!video) return;
+    if (adMutedPrev !== null) {
+      video.muted = adMutedPrev;
+      adMutedPrev = null;
+    }
+    if (adRatePrev !== null) {
+      video.playbackRate = adRatePrev;
+      adRatePrev = null;
+    }
+  }
 
   function sweepAdPlayerAndPopups() {
     if (!shieldActive || document.hidden) return;
@@ -297,13 +314,17 @@
     }
 
     if (adShowing && video) {
+      if (adMutedPrev === null) adMutedPrev = video.muted;
       if (!video.muted) video.muted = true;
       if (Number.isFinite(video.duration) && video.duration > 0 && video.currentTime < video.duration - 0.1) {
         video.currentTime = video.duration;
         reportBlocked("youtube-ad-fastskip");
       } else {
+        if (adRatePrev === null) adRatePrev = video.playbackRate;
         video.playbackRate = 16;
       }
+    } else if (!adShowing && video) {
+      restoreAdVideoState(video);
     }
 
     const enforcement = document.querySelector("ytd-enforcement-message-view-model");
@@ -882,6 +903,7 @@
       checkSponsorBlockVideoChange();
     });
     window.addEventListener("pagehide", (ev) => {
+      restoreAdVideoState(getActivePlayerAndVideo().video);
       clearDomRefs();
       releaseSbMute();
       if (adSweepTimer !== null) {
@@ -921,6 +943,10 @@
       }
     };
     refreshSbPolling = syncSbPolling;
+    window.addEventListener("pageshow", () => {
+      syncSbPolling();
+      checkSponsorBlockVideoChange();
+    });
     window.addEventListener("yt-navigate-finish", syncSbPolling);
     window.addEventListener("popstate", syncSbPolling);
     document.addEventListener("visibilitychange", syncSbPolling);

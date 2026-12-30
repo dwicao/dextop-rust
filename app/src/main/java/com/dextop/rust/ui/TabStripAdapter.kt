@@ -130,6 +130,8 @@ class TabStripAdapter(
         }, true)
         items.clear()
         items.addAll(next)
+        pendingSubmitDuringDrag = null
+        pendingCommitCallbackDuringDrag = null
         if (!skipObserverNotifyForTests) {
             diff.dispatchUpdatesTo(this)
         }
@@ -138,6 +140,8 @@ class TabStripAdapter(
 
     fun beginDragSession() {
         dragHadSwap = false
+        pendingSubmitDuringDrag = null
+        pendingCommitCallbackDuringDrag = null
         isDragging = true
     }
 

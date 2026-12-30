@@ -2148,13 +2148,17 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         "ws.capOutput" => Ok(json!({
             "result": workspace::cap_output(&arg_str(args, "raw")?)
         })),
-        "ws.searchFiles" => Ok(json!({
-            "result": workspace::search_files(
-                &arg_str(args, "root")?,
-                &arg_str(args, "dir")?,
-                &arg_str(args, "query")?,
-            )
-        })),
+        "ws.searchFiles" => {
+            let root = arg_str(args, "root")?;
+            let dir = arg_str(args, "dir")?;
+            let query = arg_str(args, "query")?;
+            if !workspace::path_within_root(&root, &dir) {
+                return Err("dir escapes workspace root".to_string());
+            }
+            Ok(json!({
+                "result": workspace::search_files(&root, &dir, &query)
+            }))
+        }
         "ws.isBinaryBytes" => Ok(json!({
             "result": workspace::is_binary_bytes(&base64_arg(args, "bytes")?)
         })),
@@ -3278,13 +3282,13 @@ pub fn dispatch_binary(method: &str, args: &Value, payload: &[u8]) -> Result<Vec
             if let Some(count) = read_u32_le(payload, &mut pos) {
                 for _ in 0..count.min(64) {
                     let Some(id_len) = read_u32_le(payload, &mut pos) else { break };
-                    if pos + id_len > payload.len() {
+                    if id_len > payload.len().saturating_sub(pos) {
                         break;
                     }
                     let id = String::from_utf8_lossy(&payload[pos..pos + id_len]).into_owned();
                     pos += id_len;
                     let Some(data_len) = read_u32_le(payload, &mut pos) else { break };
-                    if pos + data_len > payload.len() {
+                    if data_len > payload.len().saturating_sub(pos) {
                         break;
                     }
                     let slice = &payload[pos..pos + data_len];

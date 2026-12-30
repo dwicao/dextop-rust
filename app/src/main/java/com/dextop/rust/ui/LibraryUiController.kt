@@ -193,7 +193,9 @@ class LibraryUiController(
                 val removed = app.repository.removeFromReadingList(row.id)
                 refreshList()
                 if (removed != null) {
-                    Snackbar.make(activity.findViewById(android.R.id.content), "Removed from Reading List", Snackbar.LENGTH_LONG)
+                    val snackAnchor = dialog.window?.decorView
+                        ?: activity.findViewById(android.R.id.content)
+                    Snackbar.make(snackAnchor, "Removed from Reading List", Snackbar.LENGTH_LONG)
                         .setAction("UNDO") {
                             app.repository.restoreReadingListItem(removed)
                             if (dialog.isShowing) refreshList()
@@ -348,20 +350,30 @@ class LibraryUiController(
         val target = record.savedPathOrUri
         val file = target.takeIf { it.startsWith("/") }?.let { File(it) }
         if (file != null && file.exists()) {
-            val opened = runCatching {
-                val uri = FileProvider.getUriForFile(
-                    activity,
-                    "${activity.packageName}.fileprovider",
-                    if (file.isDirectory) file else file.parentFile ?: file
-                )
-                val intent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(uri, "*/*")
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                activity.startActivity(intent)
-                true
-            }.getOrDefault(false)
-            if (opened) return
+            val targetFile = if (file.isDirectory) {
+                file.walkTopDown().firstOrNull { it.isFile } ?: file
+            } else {
+                file
+            }
+            if (targetFile.isFile) {
+                val opened = runCatching {
+                    val uri = FileProvider.getUriForFile(
+                        activity,
+                        "${activity.packageName}.fileprovider",
+                        targetFile
+                    )
+                    val ext = targetFile.extension.lowercase()
+                    val mime = android.webkit.MimeTypeMap.getSingleton()
+                        .getMimeTypeFromExtension(ext) ?: "*/*"
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, mime)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    activity.startActivity(intent)
+                    true
+                }.getOrDefault(false)
+                if (opened) return
+            }
         }
         Toast.makeText(
             activity,

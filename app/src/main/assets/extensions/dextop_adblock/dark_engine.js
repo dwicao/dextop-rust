@@ -64,6 +64,7 @@
     honeydew: [240, 255, 240],
     lavender: [230, 230, 250],
     mintcream: [245, 255, 250],
+    mistyrose: [255, 228, 225],
     oldlace: [253, 245, 230],
     seashell: [255, 245, 238],
     cornsilk: [255, 248, 220],
@@ -342,7 +343,7 @@
       if (/(text|fg|foreground|ink|label|title|heading|muted|caption|placeholder)/i.test(p)) return "fg";
       return null;
     }
-    if (p === "background-color" || p === "background") return "bg";
+    if (p === "background-color" || p === "background" || p === "background-image") return "bg";
     if (
       p === "color" ||
       p === "caret-color" ||
@@ -438,6 +439,39 @@
               continue;
             }
             if (!sample && parsed) sample = parsed;
+          } else if (
+            identLow === "linear-gradient" ||
+            identLow === "radial-gradient" ||
+            identLow === "conic-gradient" ||
+            identLow === "repeating-linear-gradient" ||
+            identLow === "repeating-radial-gradient" ||
+            identLow === "drop-shadow" ||
+            identLow === "color-mix" ||
+            identLow === "light-dark"
+          ) {
+            const inner = value.slice(j + 1, k - 1);
+            const sub = transformValueColors(inner, role);
+            if (sub.changed) {
+              out += `${ident}(${sub.text})`;
+              changed = true;
+              if (!sample) sample = sub.sample;
+              i = k;
+              continue;
+            }
+          } else if (identLow === "var") {
+            const inner = value.slice(j + 1, k - 1);
+            const comma = inner.indexOf(",");
+            if (comma !== -1) {
+              const fb = inner.slice(comma + 1);
+              const sub = transformValueColors(fb, role);
+              if (sub.changed) {
+                out += `${ident}(${inner.slice(0, comma + 1)}${sub.text})`;
+                changed = true;
+                if (!sample) sample = sub.sample;
+                i = k;
+                continue;
+              }
+            }
           }
           out += callText;
           i = k;
@@ -559,7 +593,7 @@
   }
 
   function isNativeDarkSelector(sel) {
-    return /(\.dark\b|\.dark-mode\b|\.dark-theme\b|\.theme-dark\b|\.night-mode\b|data-theme\s*=\s*["']?dark|data-color-mode\s*=\s*["']?dark|data-bs-theme\s*=\s*["']?dark)/i.test(sel);
+    return /(\.dark(?![a-zA-Z0-9_-])|\.dark-mode\b|\.dark-theme\b|\.theme-dark\b|\.night-mode\b|data-theme\s*=\s*["']?dark|data-color-mode\s*=\s*["']?dark|data-bs-theme\s*=\s*["']?dark)/i.test(sel);
   }
 
   function scopeSelectorList(rawSelector) {

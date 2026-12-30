@@ -246,7 +246,7 @@ struct DateTimeParts {
 }
 
 fn parts(epoch_ms: i64, offset_ms: i64) -> DateTimeParts {
-    let local = epoch_ms + offset_ms;
+    let local = epoch_ms.saturating_add(offset_ms);
     let days = local.div_euclid(86_400_000);
     let ms_of_day = local.rem_euclid(86_400_000);
     let (year, month, day) = civil_from_days(days);
@@ -274,7 +274,7 @@ pub fn format_hms(epoch_ms: i64, offset_ms: i64) -> String {
 pub fn format_datetime_z(epoch_ms: i64, offset_ms: i64) -> String {
     let p = parts(epoch_ms, offset_ms);
     let sign = if offset_ms < 0 { '-' } else { '+' };
-    let abs_min = offset_ms.abs() / 60_000;
+    let abs_min = offset_ms.unsigned_abs() / 60_000;
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} {}{:02}{:02}",
         p.year,

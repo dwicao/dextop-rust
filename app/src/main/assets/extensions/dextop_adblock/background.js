@@ -157,10 +157,8 @@ function syncDarkModePrepaintScript() {
           nativeDarkHosts.delete(host);
           continue;
         }
-        const shadowedByOn =
-          getSiteDarkOverride(host) === "ON" ||
-          onHosts.some((on) => on === host || on.endsWith("." + host));
-        if (!shadowedByOn) {
+        // Only drop a native-dark host when this exact host (or an ancestor) is forced ON.
+        if (getSiteDarkOverride(host) !== "ON") {
           activeNativeDark.push(host);
         }
       }
@@ -172,20 +170,40 @@ function syncDarkModePrepaintScript() {
         matchesSet.add("http://*/*");
         matchesSet.add("https://*/*");
         for (const h of offHosts) {
-          for (const pat of toDarkHostMatchPatterns(h)) excludeSet.add(pat);
+          const hasChildOn = onHosts.some((on) => on !== h && on.endsWith("." + h));
+          if (hasChildOn) {
+            excludeSet.add(`*://${h}/*`);
+          } else {
+            for (const pat of toDarkHostMatchPatterns(h)) excludeSet.add(pat);
+          }
         }
         for (const h of activeNativeDark) {
-          for (const pat of toDarkHostMatchPatterns(h)) excludeSet.add(pat);
+          const hasChildOn = onHosts.some((on) => on !== h && on.endsWith("." + h));
+          if (hasChildOn) {
+            excludeSet.add(`*://${h}/*`);
+          } else {
+            for (const pat of toDarkHostMatchPatterns(h)) excludeSet.add(pat);
+          }
         }
       } else {
         for (const h of onHosts) {
           for (const pat of toDarkHostMatchPatterns(h)) matchesSet.add(pat);
         }
         for (const h of offHosts) {
-          for (const pat of toDarkHostMatchPatterns(h)) excludeSet.add(pat);
+          const hasChildOn = onHosts.some((on) => on !== h && on.endsWith("." + h));
+          if (hasChildOn) {
+            excludeSet.add(`*://${h}/*`);
+          } else {
+            for (const pat of toDarkHostMatchPatterns(h)) excludeSet.add(pat);
+          }
         }
         for (const h of activeNativeDark) {
-          for (const pat of toDarkHostMatchPatterns(h)) excludeSet.add(pat);
+          const hasChildOn = onHosts.some((on) => on !== h && on.endsWith("." + h));
+          if (hasChildOn) {
+            excludeSet.add(`*://${h}/*`);
+          } else {
+            for (const pat of toDarkHostMatchPatterns(h)) excludeSet.add(pat);
+          }
         }
       }
 
@@ -397,24 +415,40 @@ function syncDynamicPrivacyScript() {
         return;
       }
       const code = DextopPrivacyBuilder.buildDynamicPrivacyCode(buildDynamicShieldSnapshot());
+      const excludeMatches = [];
+      if (state.allowlistedHosts) {
+        for (const h of state.allowlistedHosts) {
+          const norm = normalizeHost(h);
+          if (norm) {
+            excludeMatches.push(`*://${norm}/*`);
+            excludeMatches.push(`*://*.${norm}/*`);
+          }
+        }
+      }
+      excludeMatches.sort();
+      const syncKey = `${code}\n__ex__:${excludeMatches.join(",")}`;
       // Every native config push (any shield toggle) lands here; skip the async
       // unregister/register churn when the effective privacy code is unchanged.
-      if (code === lastSyncedDynamicPrivacyCode) return;
+      if (syncKey === lastSyncedDynamicPrivacyCode) return;
       if (dynamicPrivacyScriptHandle) {
         await dynamicPrivacyScriptHandle.unregister();
         dynamicPrivacyScriptHandle = null;
       }
       if (code) {
-        dynamicPrivacyScriptHandle = await browser.contentScripts.register({
+        const regOpts = {
           matches: ["<all_urls>"],
           js: [{ code }],
           runAt: "document_start",
           world: "MAIN",
           allFrames: true,
           matchAboutBlank: true
-        });
+        };
+        if (excludeMatches.length > 0) {
+          regOpts.excludeMatches = excludeMatches;
+        }
+        dynamicPrivacyScriptHandle = await browser.contentScripts.register(regOpts);
       }
-      lastSyncedDynamicPrivacyCode = code;
+      lastSyncedDynamicPrivacyCode = syncKey;
     } catch (e) {
       // Non-fatal fallback if dynamic registration is unavailable
     }
@@ -1121,7 +1155,7 @@ function maybeAttachPostMatchFilters(details, originHost) {
       attachYoutubeJsonFilter(details);
     }
   }
-  if (details.type === "stylesheet") {
+  if (details.type === "stylesheet" && details.frameId === 0) {
     const tabHost =
       (details.tabId >= 0 ? tabOriginHosts.get(details.tabId) : "") ||
       originHost ||
@@ -1290,6 +1324,7 @@ function connectNativeBridge() {
   try {
     nativePort = browser.runtime.connectNative("dextopAdblock");
     nativePort.onMessage.addListener((msg) => {
+      nativeReconnectDelayMs = 1000;
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "config") {
         if (typeof msg.enabled === "boolean") {
@@ -1630,13 +1665,15 @@ function scheduleNativeReconnect() {
 async function resolveActiveCookieStoreId() {
   try {
     const activeTabs = await browser.tabs.query({ active: true });
-    if (Array.isArray(activeTabs) && activeTabs.length > 0 && activeTabs[0].cookieStoreId) {
-      return activeTabs[0].cookieStoreId;
-    }
+    const nonPrivActive = Array.isArray(activeTabs)
+      ? activeTabs.find((t) => t && !t.incognito && t.cookieStoreId)
+      : null;
+    if (nonPrivActive) return nonPrivActive.cookieStoreId;
     const allTabs = await browser.tabs.query({});
-    if (Array.isArray(allTabs) && allTabs.length > 0 && allTabs[0].cookieStoreId) {
-      return allTabs[0].cookieStoreId;
-    }
+    const nonPrivAny = Array.isArray(allTabs)
+      ? allTabs.find((t) => t && !t.incognito && t.cookieStoreId)
+      : null;
+    if (nonPrivAny) return nonPrivAny.cookieStoreId;
   } catch (e) {}
   return "firefox-default";
 }
@@ -1657,7 +1694,7 @@ async function handleExportCookies() {
         secure: Boolean(c.secure),
         httpOnly: Boolean(c.httpOnly),
         hostOnly: Boolean(c.hostOnly),
-        sameSite: c.sameSite || "no_restriction"
+        sameSite: c.sameSite || (c.secure ? "no_restriction" : "lax")
       };
       if (typeof c.expirationDate === "number" && Number.isFinite(c.expirationDate)) {
         out.expirationDate = c.expirationDate;
@@ -1699,7 +1736,15 @@ async function handleImportCookies(rawJson) {
         const rawDomain = String(item.domain).trim();
         const hostForUrl = rawDomain.replace(/^\.+/, "");
         const path = item.path ? String(item.path) : "/";
-        const secure = Boolean(item.secure);
+        let secure = Boolean(item.secure);
+        const ss = String(item.sameSite || "").toLowerCase();
+        let normalizedSameSite = null;
+        if (ss === "strict" || ss === "lax") {
+          normalizedSameSite = ss;
+        } else if (ss === "none" || ss === "no_restriction") {
+          normalizedSameSite = "no_restriction";
+          secure = true;
+        }
         const url = `${secure ? "https" : "http"}://${hostForUrl}${path.startsWith("/") ? path : "/" + path}`;
         const details = {
           url,
@@ -1713,12 +1758,8 @@ async function handleImportCookies(rawJson) {
         if (!item.hostOnly && rawDomain) {
           details.domain = rawDomain;
         }
-        const ss = String(item.sameSite || "").toLowerCase();
-        if (ss === "strict" || ss === "lax" || ss === "no_restriction") {
-          details.sameSite = ss;
-        } else if (ss === "none") {
-          details.sameSite = "no_restriction";
-          details.secure = true;
+        if (normalizedSameSite) {
+          details.sameSite = normalizedSameSite;
         }
         if (typeof item.expirationDate === "number" && Number.isFinite(item.expirationDate)) {
           details.expirationDate = item.expirationDate;

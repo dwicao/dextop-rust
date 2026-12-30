@@ -536,26 +536,40 @@ class ExtensionManager(context: Context) {
         }
     }
 
+    private val activeTempXpis: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
     suspend fun installFromContentUri(
         contentUri: Uri,
         onComplete: (Result<WebExtension>) -> Unit
     ) {
         val tempXpi = withContext(Dispatchers.IO) {
             val cacheDir = File(appContext.cacheDir, "extensions").apply { mkdirs() }
-            // Clear temp XPIs orphaned by earlier interrupted installs.
+            // Clear temp XPIs orphaned by earlier interrupted installs (never active ones).
             cacheDir.listFiles()?.forEach { stale ->
-                if (stale.isFile && stale.name.startsWith("addon-") && stale.name.endsWith(".xpi")) {
+                if (stale.isFile
+                    && stale.name.startsWith("addon-")
+                    && stale.name.endsWith(".xpi")
+                    && stale.name !in activeTempXpis
+                ) {
                     stale.delete()
                 }
             }
-            val tempFile = File(cacheDir, "addon-${System.currentTimeMillis()}.xpi")
-            appContext.contentResolver.openInputStream(contentUri)?.use { input ->
-                FileOutputStream(tempFile).use { out -> input.copyTo(out) }
-            } ?: throw IllegalStateException("Cannot open selected file")
+            val tempFile = File(cacheDir, "addon-${System.nanoTime()}.xpi")
+            activeTempXpis.add(tempFile.name)
+            try {
+                appContext.contentResolver.openInputStream(contentUri)?.use { input ->
+                    FileOutputStream(tempFile).use { out -> input.copyTo(out) }
+                } ?: throw IllegalStateException("Cannot open selected file")
+            } catch (t: Throwable) {
+                activeTempXpis.remove(tempFile.name)
+                runCatching { tempFile.delete() }
+                throw t
+            }
             tempFile
         }
         installFromUri(Uri.fromFile(tempXpi).toString(), fromFile = true) { result ->
             // Gecko has consumed the file by completion time; don't accumulate temps.
+            activeTempXpis.remove(tempXpi.name)
             runCatching { tempXpi.delete() }
             onComplete(result)
         }

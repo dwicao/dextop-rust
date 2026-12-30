@@ -148,21 +148,20 @@ pub fn parse_github_release_api_json(json_text: &str) -> Option<RemoteVersionInf
 }
 
 pub fn compare_semver(a: &str, b: &str) -> i64 {
-    let parse = |s: &str| -> Vec<i64> {
-        s.strip_prefix('v')
-            .unwrap_or(s)
+    let split_pre = |s: &str| -> (Vec<i64>, Option<String>) {
+        let stripped = s.strip_prefix('v').unwrap_or(s);
+        let (core, pre) = match stripped.split_once('-') {
+            Some((c, p)) => (c, Some(p.split('+').next().unwrap_or(p).to_string())),
+            None => (stripped.split('+').next().unwrap_or(stripped), None),
+        };
+        let nums = core
             .split('.')
-            .map(|part| {
-                part.split('-')
-                    .next()
-                    .unwrap_or("")
-                    .parse::<i64>()
-                    .unwrap_or(0)
-            })
-            .collect()
+            .map(|part| part.parse::<i64>().unwrap_or(0))
+            .collect();
+        (nums, pre)
     };
-    let parts_a = parse(a);
-    let parts_b = parse(b);
+    let (parts_a, pre_a) = split_pre(a);
+    let (parts_b, pre_b) = split_pre(b);
     let max_len = parts_a.len().max(parts_b.len());
     for i in 0..max_len {
         let va = parts_a.get(i).copied().unwrap_or(0);
@@ -171,7 +170,12 @@ pub fn compare_semver(a: &str, b: &str) -> i64 {
             return va.cmp(&vb) as i64;
         }
     }
-    0
+    match (pre_a, pre_b) {
+        (None, None) => 0,
+        (Some(_), None) => -1,
+        (None, Some(_)) => 1,
+        (Some(pa), Some(pb)) => pa.cmp(&pb) as i64,
+    }
 }
 
 pub fn pick_newest_remote_version(candidates: &[RemoteVersionInfo]) -> Option<RemoteVersionInfo> {

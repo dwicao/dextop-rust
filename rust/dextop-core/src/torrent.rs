@@ -120,6 +120,14 @@ impl Parser<'_> {
         let text = std::str::from_utf8(&self.data[self.pos..end])
             .map_err(|_| "Invalid bencode integer encoding".to_string())?;
         self.pos = end + 1;
+        if text.is_empty()
+            || text == "-0"
+            || text.starts_with('+')
+            || (text.len() > 1 && text.starts_with('0'))
+            || (text.len() > 2 && text.starts_with("-0"))
+        {
+            return Err(format!("Non-canonical bencode integer: {text}"));
+        }
         text.parse::<i64>()
             .map(BencodeValue::Int)
             .map_err(|_| format!("Invalid bencode integer: {text}"))
@@ -129,6 +137,12 @@ impl Parser<'_> {
         let colon = self.find_byte(b':').ok_or("Missing ':' in bencode string")?;
         let len_text = std::str::from_utf8(&self.data[self.pos..colon])
             .map_err(|_| "Invalid bencode string length encoding".to_string())?;
+        if len_text.is_empty()
+            || !len_text.bytes().all(|b| b.is_ascii_digit())
+            || (len_text.len() > 1 && len_text.starts_with('0'))
+        {
+            return Err("Invalid bencode string length".to_string());
+        }
         let length: usize = len_text
             .parse()
             .map_err(|_| "Invalid bencode string length".to_string())?;
@@ -158,6 +172,7 @@ impl Parser<'_> {
     fn parse_dict(&mut self, depth: usize) -> Result<BencodeValue, String> {
         self.pos += 1;
         let mut out = Vec::new();
+        let mut prev_key: Option<Vec<u8>> = None;
         loop {
             if self.pos >= self.data.len() {
                 return Err("Unterminated bencode dict".to_string());
@@ -167,6 +182,12 @@ impl Parser<'_> {
                 return Ok(BencodeValue::Dict(out));
             }
             let key_bytes = self.parse_string()?;
+            if let Some(ref prev) = prev_key {
+                if key_bytes <= *prev {
+                    return Err("Duplicate or unsorted bencode dict key".to_string());
+                }
+            }
+            prev_key = Some(key_bytes.clone());
             let key = String::from_utf8_lossy(&key_bytes).into_owned();
             let value = self.parse_value(depth + 1)?;
             out.push((key, value));
@@ -382,8 +403,13 @@ impl TorrentMetainfo {
         out
     }
     pub fn piece_byte_count(&self, piece_index: i64) -> i64 {
-        let start = piece_index * self.piece_length;
-        (self.piece_length).min(self.total_length() - start).max(0)
+        if piece_index < 0 {
+            return 0;
+        }
+        let Some(start) = piece_index.checked_mul(self.piece_length) else {
+            return 0;
+        };
+        self.piece_length.min(self.total_length().saturating_sub(start)).max(0)
     }
     /// (first, last) piece indices; empty file -> (-1, -2) like Kotlin -1..-2.
     pub fn file_piece_range(&self, file_index: usize) -> (i64, i64) {
@@ -805,17 +831,26 @@ impl PiecePicker {
     }
 
     pub fn mark_completed(&self, piece: i64) {
+        let _ = self.mark_completed_returning(piece);
+    }
+
+    /// Marks `piece` complete and returns `(newly_completed, was_wanted)`.
+    pub fn mark_completed_returning(&self, piece: i64) -> (bool, bool) {
         let mut g = self.inner.lock().unwrap();
         if piece >= 0 && (piece as usize) < g.piece_count {
             let p = piece as usize;
-            if !bit_get(&g.completed, p) {
+            let was_wanted = bit_get(&g.wanted, p);
+            let newly = !bit_get(&g.completed, p);
+            if newly {
                 bit_set(&mut g.completed, p, true);
-                if bit_get(&g.wanted, p) {
+                if was_wanted {
                     g.completed_wanted_count += 1;
                 }
             }
             g.in_flight[p] = 0;
+            return (newly, was_wanted);
         }
+        (false, false)
     }
 
     pub fn on_peer_bitfield(&self, bitfield: &[bool]) {
@@ -934,9 +969,9 @@ impl PiecePicker {
         let mut g = self.inner.lock().unwrap();
         let n = (have_bits.len().saturating_mul(8)).min(g.piece_count);
         let mut best_fresh: i64 = -1;
-        let mut best_fresh_avail = u16::MAX;
+        let mut best_fresh_avail = u32::MAX;
         let mut best_any: i64 = -1;
-        let mut best_any_avail = u16::MAX;
+        let mut best_any_avail = u32::MAX;
         let full_bytes = n / 8;
         for byte_idx in 0..full_bytes {
             let mut cand = have_bits[byte_idx] & g.wanted[byte_idx] & !g.completed[byte_idx];
@@ -947,7 +982,7 @@ impl PiecePicker {
             while cand != 0 {
                 let off = cand.leading_zeros() as usize;
                 let i = base + off;
-                let avail = g.availability[i];
+                let avail = g.availability[i] as u32;
                 if avail < best_any_avail {
                     best_any_avail = avail;
                     best_any = i as i64;
@@ -963,7 +998,7 @@ impl PiecePicker {
             if !bit_get(have_bits, i) || !bit_get(&g.wanted, i) || bit_get(&g.completed, i) {
                 continue;
             }
-            let avail = g.availability[i];
+            let avail = g.availability[i] as u32;
             if avail < best_any_avail {
                 best_any_avail = avail;
                 best_any = i as i64;
@@ -1348,10 +1383,38 @@ pub fn parse_http_announce_response(body: &[u8]) -> Result<AnnounceResult, Strin
     }
     let _ = dict.b_string("failure reason"); // (mirrors failure check above)
     let interval = dict.b_long("interval").unwrap_or(1800).clamp(30, 86_400);
-    let peers_raw = dict.b_string("peers").unwrap_or(&[]);
+    let mut peers = match dict_get(dict.as_dict().unwrap(), "peers") {
+        Some(BencodeValue::Bytes(raw)) => parse_compact_peers(raw),
+        Some(BencodeValue::List(list)) => list
+            .iter()
+            .filter_map(|item| {
+                let ip = item.b_string("ip").and_then(utf8_or_null)?;
+                let port = item.b_long("port")?;
+                if !ip.is_empty() && (1..=65535).contains(&port) {
+                    Some((ip, port as u16))
+                } else {
+                    None
+                }
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    if let Some(peers6_raw) = dict.b_string("peers6") {
+        let mut i = 0usize;
+        while i + 18 <= peers6_raw.len() {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&peers6_raw[i..i + 16]);
+            let ip = std::net::Ipv6Addr::from(octets);
+            let port = u16::from_be_bytes([peers6_raw[i + 16], peers6_raw[i + 17]]);
+            if port > 0 && !ip.is_unspecified() {
+                peers.push((ip.to_string(), port));
+            }
+            i += 18;
+        }
+    }
     let warning = dict.b_string("warning message").and_then(utf8_or_null);
     Ok(AnnounceResult {
-        peers: parse_compact_peers(peers_raw),
+        peers,
         interval_sec: interval,
         warning,
     })
@@ -1913,6 +1976,24 @@ mod tests {
         assert_eq!(picker2.completed_wanted_count(), 1);
         picker2.set_wanted_pieces(vec![true, true, false]).unwrap();
         assert_eq!(picker2.completed_wanted_count(), 2);
+
+        let picker3 = PiecePicker::new(2, vec![true, true]).unwrap();
+        assert_eq!(picker3.mark_completed_returning(0), (true, true));
+        assert_eq!(picker3.mark_completed_returning(0), (false, true));
+
+        // Reject duplicate/unsorted dict keys and non-canonical integers.
+        assert!(bencode_parse(b"d1:ai1e1:ai2ee").is_err());
+        assert!(bencode_parse(b"d1:bi1e1:ai2ee").is_err());
+        assert!(bencode_parse(b"i-0e").is_err());
+        assert!(bencode_parse(b"i01e").is_err());
+        assert!(bencode_parse(b"01:a").is_err());
+
+        // Support BEP 3 dict-list peers and BEP 7 compact peers6.
+        let dict_resp = b"d8:intervali60e5:peersld2:ip7:1.2.3.44:porti6881eee6:peers618:\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x1a\xe1e";
+        let ann = parse_http_announce_response(dict_resp).unwrap();
+        assert_eq!(ann.peers.len(), 2);
+        assert_eq!(ann.peers[0].0, "1.2.3.4");
+        assert_eq!(ann.peers[1].1, 6881);
     }
 
     #[test]

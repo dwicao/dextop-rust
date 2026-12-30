@@ -130,4 +130,18 @@ test("generated shield spoofs desktop navigator/screen only when stealthMode=fal
   assert.equal(r.win.navigator.hardwareConcurrency, 8);
   assert.equal(r.win.screen.width, 1920);
   assert.equal(r.win.screen.height, 1080);
+  assert.equal(r.win.matchMedia("not (pointer: coarse)").matches, true);
+  assert.equal(r.win.matchMedia("(min-width: 99999px) and (hover: hover)").matches, false);
+  const mql = r.win.matchMedia("(hover: hover)");
+  mql.onchange = () => {};
+  assert.equal(typeof mql.onchange, "function");
+});
+
+test("shouldInjectDynamicShield stays silent when fingerprintingMode is OFF", () => {
+  assert.equal(builder.shouldInjectDynamicShield({
+    enabled: true,
+    fingerprintingMode: "OFF",
+    stealthMode: false,
+    deterministicNoiseEnabled: true
+  }), false);
 });

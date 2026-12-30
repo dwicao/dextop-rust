@@ -93,12 +93,21 @@ class LocalProxyBridge {
      * the upstream target without dropping the bound localhost port.
      */
     fun configure(proxy: ProxyConfig): Int {
-        activeProxy = proxy
-        if (!proxy.isEnabled) {
-            updateRustListener(proxy)
+        synchronized(lock) {
+            activeProxy = proxy
+            if (!proxy.isEnabled) {
+                boundPort = 0
+                updateRustListener(proxy)
+                return 0
+            }
+            if (!RustCore.available) return boundPort
+            if (boundPort > 0) {
+                updateRustListener(proxy)
+                return boundPort
+            }
+            boundPort = RustCore.callInt("proxy.configureListener", proxyListenerArgs(proxy))
             return boundPort
         }
-        return ensureStarted()
     }
 
     fun ensureStarted(): Int {

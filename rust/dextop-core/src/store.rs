@@ -207,11 +207,14 @@ pub fn import_file(name: &str, from_path: &str) -> Result<bool, String> {
         return Ok(true);
     }
     let tmp = tmp_path_for(&dest);
-    if std::fs::copy(from_path, &tmp).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return Ok(false);
-    }
-    if std::fs::rename(&tmp, &dest).is_err() {
+    let ok = std::fs::copy(from_path, &tmp).is_ok()
+        && std::fs::OpenOptions::new()
+            .read(true)
+            .open(&tmp)
+            .and_then(|f| f.sync_all())
+            .is_ok()
+        && std::fs::rename(&tmp, &dest).is_ok();
+    if !ok {
         let _ = std::fs::remove_file(&tmp);
         return Ok(false);
     }

@@ -47,10 +47,14 @@ class OmniboxSuggestionAdapter(
         }
     }
 
+    private var submitSeq: Long = 0L
+
     fun submit(newItems: List<OmniboxSuggestion>) {
         selectedIndex = -1
+        val seq = ++submitSeq
         val snapshot = newItems.toList()
         applyWhenIdle {
+            if (seq != submitSeq) return@applyWhenIdle
             items = snapshot
             if (!skipObserverNotifyForTests) notifyDataSetChanged()
         }

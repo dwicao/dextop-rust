@@ -133,6 +133,26 @@ class DextopApp : Application() {
                 localProxyBridge.currentProxy() to localProxyBridge.boundPort
             }
         }
+        com.dextop.rust.update.UpdateChecker.proxyProvider = {
+            val proxy = localProxyBridge.currentProxy()
+            val port = localProxyBridge.boundPort
+            if (proxy.isEnabled && port in 1..65535) {
+                org.json.JSONObject()
+                    .put("enabled", true)
+                    .put("type", "HTTP")
+                    .put("host", "127.0.0.1")
+                    .put("port", port)
+            } else if (proxy.isEnabled) {
+                // Fail closed when proxy is enabled without a bound bridge port.
+                org.json.JSONObject()
+                    .put("enabled", true)
+                    .put("type", "HTTP")
+                    .put("host", "127.0.0.1")
+                    .put("port", 0)
+            } else {
+                null
+            }
+        }
         torrentManager = TorrentManager(this) {
             adblockManager.status.value.activeProxy.isEnabled
         }.apply { restore() }

@@ -285,6 +285,15 @@ pub fn extract_content_disposition_filename(header: Option<&str>) -> Option<Stri
     // filename = "quoted" | filename = token
     let mut search_from = 0;
     while let Some(pos) = find_case_insensitive(header, "filename", search_from) {
+        let before_ok = pos == 0
+            || matches!(
+                header.as_bytes()[pos - 1],
+                b';' | b' ' | b'\t' | b'\r' | b'\n'
+            );
+        if !before_ok {
+            search_from = pos + "filename".len();
+            continue;
+        }
         let after_name = &header[pos + "filename".len()..];
         if after_name.starts_with('*') {
             search_from = pos + "filename*".len();
@@ -354,7 +363,10 @@ pub fn sanitize_filename(raw: &str) -> String {
         .unwrap_or("")
         .chars()
         .map(|c| {
-            if matches!(c, '\r' | '\n' | '\t' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            if (c as u32) <= 0x1F
+                || c == '\x7F'
+                || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
                 '_'
             } else {
                 c
@@ -362,7 +374,7 @@ pub fn sanitize_filename(raw: &str) -> String {
         })
         .collect();
     let trimmed = stripped.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         "download.bin".to_string()
     } else {
         trimmed.to_string()
@@ -564,5 +576,12 @@ mod tests {
         assert!(is_torrent_download(Some("https://example.com/linux.torrent"), None, None));
         assert!(is_torrent_download(Some("https://example.com/dl"), Some("application/x-bittorrent; charset=utf-8"), None));
         assert!(!is_torrent_download(Some("https://example.com/file.zip"), Some("application/zip"), None));
+        assert_eq!(sanitize_filename(".."), "download.bin");
+        assert_eq!(sanitize_filename("."), "download.bin");
+        assert_eq!(sanitize_filename("a\x00b\x1fc.txt"), "a_b_c.txt");
+        assert_eq!(
+            extract_content_disposition_filename(Some("attachment; xfilename=\"evil.exe\"")),
+            None
+        );
     }
 }

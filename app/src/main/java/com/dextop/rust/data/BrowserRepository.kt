@@ -625,6 +625,7 @@ class BrowserRepository(
     }
 
     fun recordDownload(record: DownloadRecord) {
+        if (record.isPrivate) return
         synchronized(downloadsLock) {
             val filtered = _downloads.value.filterNot { it.id == record.id }
             val updated = (listOf(record) + filtered).take(MAX_DOWNLOAD_ITEMS)
@@ -633,6 +634,7 @@ class BrowserRepository(
     }
 
     fun updateDownload(record: DownloadRecord) {
+        if (record.isPrivate) return
         synchronized(downloadsLock) {
             val current = _downloads.value.toMutableList()
             val idx = current.indexOfFirst { it.id == record.id }

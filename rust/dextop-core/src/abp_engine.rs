@@ -337,7 +337,12 @@ pub fn parse_and_compile(sources: &[(String, String)], revision: &str) -> Compil
                         global_cosmetic_exc.insert(selector);
                     } else {
                         for raw_dom in domains_raw.split(',') {
-                            let d = normalize_rule_domain(raw_dom.trim_start_matches('~'));
+                            let trimmed = raw_dom.trim();
+                            // Skip negated `#@#` rules conservatively rather than inverting them.
+                            if trimmed.starts_with('~') {
+                                continue;
+                            }
+                            let d = normalize_rule_domain(trimmed);
                             if !d.is_empty() {
                                 specific_exceptions.get_or_insert(&d).insert(selector);
                             }

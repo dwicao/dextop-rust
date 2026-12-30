@@ -62,13 +62,13 @@ fn has_scheme(s: &str) -> bool {
 }
 
 fn is_host_with_tld(s: &str) -> bool {
-    // ^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(:\d+)?(/.*)?$
-    let before_path = s.split('/').next().unwrap_or(s);
+    // ^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(:\d+)?([/?#].*)?$
+    let before_path = s.split(['/', '?', '#']).next().unwrap_or(s);
     let hostport = before_path;
     let host = match hostport.rfind(':') {
         Some(c) => {
             let port = &hostport[c + 1..];
-            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            if port.is_empty() || !port.parse::<u16>().is_ok_and(|p| p > 0) {
                 return false;
             }
             &hostport[..c]
@@ -93,8 +93,8 @@ fn is_host_with_tld(s: &str) -> bool {
 }
 
 fn is_localhost_or_ip(s: &str) -> bool {
-    // ^(localhost|\d{1,3}(\.\d{1,3}){3}|\[[0-9a-fA-F:]+\])(:\d+)?(/.*)?$
-    let before_path = s.split('/').next().unwrap_or(s);
+    // ^(localhost|\d{1,3}(\.\d{1,3}){3}|\[[0-9a-fA-F:]+\])(:\d+)?([/?#].*)?$
+    let before_path = s.split(['/', '?', '#']).next().unwrap_or(s);
     let hostport = before_path;
     let host = if let Some(stripped) = hostport.strip_prefix('[') {
         match stripped.find(']') {
@@ -109,12 +109,10 @@ fn is_localhost_or_ip(s: &str) -> bool {
                 }
                 let after = &stripped[close + 1..];
                 if after.is_empty() {
-                    // host is the bracketed literal itself
-                    let _ = inner;
                     return true;
                 }
                 match after.strip_prefix(':') {
-                    Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+                    Some(p) if !p.is_empty() && p.parse::<u16>().is_ok_and(|n| n > 0) => {
                         return true;
                     }
                     _ => return false,
@@ -126,7 +124,7 @@ fn is_localhost_or_ip(s: &str) -> bool {
         match hostport.rfind(':') {
             Some(c) => {
                 let port = &hostport[c + 1..];
-                if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                if port.is_empty() || !port.parse::<u16>().is_ok_and(|n| n > 0) {
                     return false;
                 }
                 &hostport[..c]
@@ -134,14 +132,12 @@ fn is_localhost_or_ip(s: &str) -> bool {
             None => hostport,
         }
     };
-    if host == "localhost" {
+    if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
     let parts: Vec<&str> = host.split('.').collect();
     parts.len() == 4
-        && parts
-            .iter()
-            .all(|p| !p.is_empty() && p.len() <= 3 && p.bytes().all(|b| b.is_ascii_digit()))
+        && parts.iter().all(|p| p.parse::<u8>().is_ok())
 }
 
 pub fn is_blank_new_tab_url(raw_url: Option<&str>) -> bool {

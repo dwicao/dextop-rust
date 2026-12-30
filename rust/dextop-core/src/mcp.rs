@@ -403,11 +403,25 @@ pub fn build_agent_system_prompt(
 
 fn uri_host_lower(raw: &str) -> Option<String> {
     let sep = raw.find("://")?;
+    let scheme = &raw[..sep];
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
     let authority = raw[sep + 3..].split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or("");
-    if let Some(rest) = host_port.strip_prefix('[') {
+    if authority.contains('@') {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
         let close = rest.find(']')?;
         let inner = &rest[..close];
+        let after = &rest[close + 1..];
+        if !after.is_empty()
+            && !after
+                .strip_prefix(':')
+                .is_some_and(|p| p.parse::<u16>().is_ok_and(|n| n > 0))
+        {
+            return None;
+        }
         if !inner.is_empty()
             && inner
                 .chars()
@@ -417,8 +431,12 @@ fn uri_host_lower(raw: &str) -> Option<String> {
         }
         return None;
     }
-    let bare = host_port.split(':').next().unwrap_or("");
-    if !bare.is_empty()
+    let (bare, port_ok) = match authority.split_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().is_ok_and(|n| n > 0)),
+        None => (authority, true),
+    };
+    if port_ok
+        && !bare.is_empty()
         && bare
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
@@ -437,12 +455,26 @@ pub fn is_loopback_host_header(host_header: Option<&str>) -> bool {
         return true;
     }
     let cleaned = raw.trim().to_lowercase();
-    let bare: &str = if let Some(rest) = cleaned.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
+    if cleaned.contains('@') {
+        return false;
+    }
+    let (bare, port_ok): (&str, bool) = if let Some(rest) = cleaned.strip_prefix('[') {
+        let Some(close) = rest.find(']') else {
+            return false;
+        };
+        let after = &rest[close + 1..];
+        let ok = after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|p| p.parse::<u16>().is_ok_and(|n| n > 0));
+        (&rest[..close], ok)
     } else {
-        cleaned.split(':').next().unwrap_or("")
+        match cleaned.split_once(':') {
+            Some((h, p)) => (h, p.parse::<u16>().is_ok_and(|n| n > 0)),
+            None => (cleaned.as_str(), true),
+        }
     };
-    bare == "127.0.0.1" || bare == "localhost" || bare == "::1"
+    port_ok && (bare == "127.0.0.1" || bare == "localhost" || bare == "::1")
 }
 
 pub fn is_allowed_origin_header(origin_header: Option<&str>) -> bool {
@@ -638,6 +670,24 @@ pub fn resolve_tab_index(
     } else {
         let active = active_tab_id?;
         tab_ids.iter().position(|id| id == active)
+    }
+}
+
+#[cfg(test)]
+mod tests_audit {
+    use super::*;
+
+    #[test]
+    fn host_and_origin_guards_reject_spoofing() {
+        assert!(!is_loopback_host_header(Some("127.0.0.1:80@evil.com")));
+        assert!(!is_loopback_host_header(Some("localhost:notaport")));
+        assert!(!is_loopback_host_header(Some("[::1]evil.com")));
+        assert!(is_loopback_host_header(Some("127.0.0.1:38765")));
+        assert!(is_loopback_host_header(Some("[::1]:38765")));
+        assert!(!is_allowed_origin_header(Some("https://evil.com@127.0.0.1")));
+        assert!(!is_allowed_origin_header(Some("ftp://127.0.0.1")));
+        assert!(!is_allowed_origin_header(Some("http://[::1]evil")));
+        assert!(is_allowed_origin_header(Some("http://localhost:3000")));
     }
 }
 

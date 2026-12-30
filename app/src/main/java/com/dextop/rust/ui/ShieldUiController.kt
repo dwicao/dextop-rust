@@ -811,7 +811,7 @@ class ShieldUiController(
                 onUpdated()
                 val msg = when {
                     mode == SecureDnsMode.OFF -> "Secure DNS disabled (using system DNS)"
-                    ohttpEnabled -> "Oblivious HTTP DNS active (Strict, no system-DNS fallback): ${ohttpPreset.label}"
+                    ohttpEnabled -> "Oblivious HTTP DNS active (${mode.name}): ${ohttpPreset.label}"
                     else -> "Secure DNS active: ${provider.label}"
                 }
                 Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()

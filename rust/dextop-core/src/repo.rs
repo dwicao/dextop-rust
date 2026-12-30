@@ -565,7 +565,7 @@ pub fn parse_amo_api_xpi_url(json_body: &str) -> Option<String> {
         .get("url")?
         .as_str()?
         .trim();
-    if url.is_empty() {
+    if url.is_empty() || !url.to_ascii_lowercase().starts_with("https://") {
         None
     } else {
         Some(url.to_string())
@@ -582,7 +582,13 @@ pub fn resolve_amo_xpi_url(
         Ok(direct) => return direct,
         Err(s) => s,
     };
-    if slug.contains(['/', '?', '#', ' ', '\r', '\n']) {
+    if slug.is_empty()
+        || slug == "."
+        || slug == ".."
+        || !slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
         return None;
     }
     let api_url = format!("https://addons.mozilla.org/api/v5/addons/addon/{slug}/");

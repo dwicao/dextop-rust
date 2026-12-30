@@ -461,6 +461,8 @@ pub fn parse_url(url: &str) -> Result<ParsedUrl, String> {
         let rest = &stripped[end + 1..];
         let p = if let Some(p) = rest.strip_prefix(':') {
             p.parse::<u16>().map_err(|_| "bad port")?
+        } else if !rest.is_empty() {
+            return Err("bad ipv6 authority".to_string());
         } else if https {
             443
         } else {
@@ -468,13 +470,14 @@ pub fn parse_url(url: &str) -> Result<ParsedUrl, String> {
         };
         (h.to_string(), p)
     } else if let Some((h, p)) = authority.rsplit_once(':') {
-        match p.parse::<u16>() {
-            Ok(port) => (h.to_string(), port),
-            Err(_) => (authority.to_string(), if https { 443 } else { 80 }),
-        }
+        let port = p.parse::<u16>().map_err(|_| "bad port")?;
+        (h.to_string(), port)
     } else {
         (authority.to_string(), if https { 443 } else { 80 })
     };
+    if host.is_empty() || host.bytes().any(|b| b <= b' ' || b == 0x7f) || port == 0 {
+        return Err("invalid url host or port".to_string());
+    }
     let path_query = if path.starts_with('?') {
         format!("/{path}")
     } else if path.is_empty() {
@@ -542,15 +545,23 @@ pub fn http_request_on_stream(
 ) -> Result<(HttpResponseData, Option<AnyStream>), String> {
     use std::fmt::Write as _;
     let parsed = parse_url(url)?;
-    let mut head = String::with_capacity(192);
-    let _ = write!(head, "{method} {} HTTP/1.1\r\nHost: ", parsed.path_query);
-    if parsed.port == default_port(parsed.https) {
-        head.push_str(&parsed.host);
-    } else {
-        let _ = write!(head, "{}:{}", parsed.host, parsed.port);
+    if has_crlf_or_nul(method) || has_crlf_or_nul(&parsed.path_query) || has_crlf_or_nul(&parsed.host) {
+        return Err("invalid control character in request".to_string());
     }
-    head.push_str("\r\n");
+    let mut head = String::with_capacity(192);
+    let _ = write!(
+        head,
+        "{method} {} HTTP/1.1\r\nHost: {}\r\n",
+        parsed.path_query,
+        format_host_header(&parsed.host, parsed.port, default_port(parsed.https))
+    );
     for (k, v) in headers {
+        if has_crlf_or_nul(k) || has_crlf_or_nul(v) {
+            return Err("invalid control character in header".to_string());
+        }
+        if k.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
         let _ = write!(head, "{k}: {v}\r\n");
     }
     if !body.is_empty() || matches!(method, "POST" | "PUT") {
@@ -629,12 +640,17 @@ pub fn http_request(
     follow_redirects: bool,
     max_body: usize,
 ) -> Result<HttpResponseData, String> {
+    let initial_parsed = parse_url(url)?;
     let mut current_url = url.to_string();
     let mut current_method = method.to_string();
     let mut has_body = !body.is_empty();
     for _hop in 0..=5 {
         let current_body: &[u8] = if has_body { body } else { &[] };
         let parsed = parse_url(&current_url)?;
+        if has_crlf_or_nul(&current_method) || has_crlf_or_nul(&parsed.path_query) || has_crlf_or_nul(&parsed.host) {
+            return Err("invalid control character in request".to_string());
+        }
+        let cross_origin = !same_origin(&initial_parsed, &parsed);
         let tcp = resolve_first(&parsed.host, parsed.port, connect_timeout)?;
         let _ = tcp.set_read_timeout(Some(read_timeout));
         let _ = tcp.set_write_timeout(Some(read_timeout));
@@ -643,13 +659,22 @@ pub fn http_request(
         } else {
             AnyStream::Plain(tcp)
         };
-        let host_header = if parsed.port == default_port(parsed.https) {
-            parsed.host.clone()
-        } else {
-            format!("{}:{}", parsed.host, parsed.port)
-        };
+        let host_header = format_host_header(&parsed.host, parsed.port, default_port(parsed.https));
         let mut head = format!("{current_method} {} HTTP/1.1\r\nHost: {host_header}\r\n", parsed.path_query);
         for (k, v) in headers {
+            if has_crlf_or_nul(k) || has_crlf_or_nul(v) {
+                return Err("invalid control character in header".to_string());
+            }
+            if k.eq_ignore_ascii_case("content-length") {
+                continue;
+            }
+            if cross_origin
+                && (k.eq_ignore_ascii_case("authorization")
+                    || k.eq_ignore_ascii_case("cookie")
+                    || k.eq_ignore_ascii_case("proxy-authorization"))
+            {
+                continue;
+            }
             head.push_str(&format!("{k}: {v}\r\n"));
         }
         if !current_body.is_empty() || matches!(current_method.as_str(), "POST" | "PUT") {
@@ -705,7 +730,7 @@ pub fn http_request(
             }
         }
 
-        let resp_body = if current_method == "HEAD" {
+        let resp_body = if current_method == "HEAD" || matches!(status, 204 | 304) || (100..200).contains(&status) {
             Vec::new()
         } else {
             read_response_body(&mut reader, &resp_headers, max_body)?
@@ -720,37 +745,56 @@ pub fn http_request(
     Err("too many redirects".to_string())
 }
 
+fn has_crlf_or_nul(s: &str) -> bool {
+    s.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+}
+
+fn format_host_header(host: &str, port: u16, def_port: u16) -> String {
+    let bracketed = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if port == def_port {
+        bracketed
+    } else {
+        format!("{bracketed}:{port}")
+    }
+}
+
+fn same_origin(a: &ParsedUrl, b: &ParsedUrl) -> bool {
+    a.https == b.https && a.port == b.port && a.host.eq_ignore_ascii_case(&b.host)
+}
+
 fn default_port(https: bool) -> u16 {
     if https { 443 } else { 80 }
 }
 
 fn resolve_redirect(current_url: &str, location: &str, parsed: &ParsedUrl) -> Result<String, String> {
-    if location.contains("://") {
+    let location = location.split('#').next().unwrap_or(location);
+    let lower = location.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
         return Ok(location.to_string());
     }
     let scheme = if parsed.https { "https" } else { "http" };
     if let Some(path) = location.strip_prefix("//") {
         return Ok(format!("{scheme}://{path}"));
     }
+    let authority = format_host_header(&parsed.host, parsed.port, default_port(parsed.https));
     if location.starts_with('/') {
-        let host_fmt = if parsed.host.contains(':') && !parsed.host.starts_with('[') {
-            format!("[{}]", parsed.host)
-        } else {
-            parsed.host.clone()
-        };
-        return Ok(format!("{scheme}://{host_fmt}:{}{}", parsed.port, location));
+        return Ok(format!("{scheme}://{authority}{location}"));
     }
     // Relative to current path directory.
     let cur_path = parsed.path_query.split('?').next().unwrap_or("/");
+    if location.starts_with('?') {
+        return Ok(format!("{scheme}://{authority}{cur_path}{location}"));
+    }
     let dir = match cur_path.rfind('/') {
         Some(i) => &cur_path[..=i],
         None => "/",
     };
     let _ = current_url;
-    Ok(format!(
-        "{scheme}://{}:{}{}{}",
-        parsed.host, parsed.port, dir, location
-    ))
+    Ok(format!("{scheme}://{authority}{dir}{location}"))
 }
 
 fn parse_status_line(line: &str) -> Result<(u16, String), String> {
@@ -1060,7 +1104,7 @@ fn socks5_handshake<S: Read + Write>(
         stream
             .read_exact(&mut auth_resp)
             .map_err(|e| format!("socks5 auth read: {e}"))?;
-        if auth_resp[1] != 0x00 {
+        if auth_resp[0] != 0x01 || auth_resp[1] != 0x00 {
             return Err("socks5 auth rejected".to_string());
         }
     } else if greeting[1] != 0x00 {
@@ -1402,7 +1446,7 @@ pub fn http_request_proxied(
             }
         }
 
-        let resp_body = if current_method == "HEAD" || status == 304 {
+        let resp_body = if current_method == "HEAD" || matches!(status, 204 | 304) || (100..200).contains(&status) {
             Vec::new()
         } else {
             read_response_body_io(&mut reader, &resp_headers, max_body)?

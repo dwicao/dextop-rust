@@ -11,19 +11,17 @@ use jni::{jni_sig, jni_str, Env};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
-static VM: Mutex<Option<jni::JavaVM>> = Mutex::new(None);
-static EXECUTOR: Mutex<Option<Arc<GlobalRef<JObject<'static>>>>> = Mutex::new(None);
-static RELAY_EXECUTOR: Mutex<Option<Arc<GlobalRef<JObject<'static>>>>> = Mutex::new(None);
-
-fn clear_vm_if_idle() {
-    let exec_empty = EXECUTOR.lock().map(|g| g.is_none()).unwrap_or(true);
-    let relay_empty = RELAY_EXECUTOR.lock().map(|g| g.is_none()).unwrap_or(true);
-    if exec_empty && relay_empty {
-        if let Ok(mut g) = VM.lock() {
-            *g = None;
-        }
-    }
+struct UpcallState {
+    vm: Option<jni::JavaVM>,
+    executor: Option<Arc<GlobalRef<JObject<'static>>>>,
+    relay_executor: Option<Arc<GlobalRef<JObject<'static>>>>,
 }
+
+static STATE: Mutex<UpcallState> = Mutex::new(UpcallState {
+    vm: None,
+    executor: None,
+    relay_executor: None,
+});
 
 pub fn register(
     vm: jni::JavaVM,
@@ -33,23 +31,28 @@ pub fn register(
     let gref = env
         .new_global_ref(executor)
         .map_err(|e| format!("new_global_ref: {e}"))?;
-    *EXECUTOR.lock().map_err(|_| "executor lock poisoned")? = Some(Arc::new(gref));
-    *VM.lock().map_err(|_| "vm lock poisoned")? = Some(vm);
+    let mut g = STATE.lock().map_err(|_| "upcall lock poisoned")?;
+    g.executor = Some(Arc::new(gref));
+    g.vm = Some(vm);
     Ok(())
 }
 
 pub fn clear() {
-    if let Ok(mut g) = EXECUTOR.lock() {
-        *g = None;
+    if let Ok(mut g) = STATE.lock() {
+        g.executor = None;
+        if g.relay_executor.is_none() {
+            g.vm = None;
+        }
     }
-    clear_vm_if_idle();
 }
 
 pub fn clear_relay() {
-    if let Ok(mut g) = RELAY_EXECUTOR.lock() {
-        *g = None;
+    if let Ok(mut g) = STATE.lock() {
+        g.relay_executor = None;
+        if g.executor.is_none() {
+            g.vm = None;
+        }
     }
-    clear_vm_if_idle();
 }
 
 pub fn register_relay(
@@ -60,8 +63,9 @@ pub fn register_relay(
     let gref = env
         .new_global_ref(executor)
         .map_err(|e| format!("new_global_ref: {e}"))?;
-    *RELAY_EXECUTOR.lock().map_err(|_| "relay executor lock poisoned")? = Some(Arc::new(gref));
-    *VM.lock().map_err(|_| "vm lock poisoned")? = Some(vm);
+    let mut g = STATE.lock().map_err(|_| "upcall lock poisoned")?;
+    g.relay_executor = Some(Arc::new(gref));
+    g.vm = Some(vm);
     Ok(())
 }
 
@@ -69,20 +73,17 @@ fn with_attached<T>(
     f: impl FnOnce(&mut Env, &JObject) -> Result<T, jni::errors::Error>,
     relay: bool,
 ) -> Option<T> {
-    let vm = {
-        let holder = VM.lock().ok()?;
-        holder.clone()?
-    };
-    // Clone the Arc<GlobalRef> and drop the mutex immediately so blocking JNI
-    // upcalls never serialize each other or deadlock against register/clear.
-    let executor = {
-        let holder = if relay {
-            RELAY_EXECUTOR.lock()
+    // Clone VM + Arc<GlobalRef> under one lock and drop immediately so blocking
+    // JNI upcalls never serialize each other or race register/clear.
+    let (vm, executor) = {
+        let g = STATE.lock().ok()?;
+        let vm = g.vm.clone()?;
+        let exec = if relay {
+            g.relay_executor.as_ref().map(Arc::clone)?
         } else {
-            EXECUTOR.lock()
-        }
-        .ok()?;
-        holder.as_ref().map(Arc::clone)?
+            g.executor.as_ref().map(Arc::clone)?
+        };
+        (vm, exec)
     };
     vm.attach_current_thread(|env| {
         env.with_local_frame(16, |env| f(env, executor.as_ref()))
@@ -138,7 +139,7 @@ pub fn forward_upstream(
         true,
     )?;
     let parsed: Value = serde_json::from_str(&text).ok()?;
-    let status = parsed.get("statusCode")?.as_u64()? as u16;
+    let status = u16::try_from(parsed.get("statusCode")?.as_u64()?).ok()?;
     let reason = parsed
         .get("statusMessage")
         .and_then(Value::as_str)

@@ -455,6 +455,7 @@
                             android:orientation="vertical">
 
                             <TextView
+                                android:id="@+id/tvBlankShieldTitle"
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:text="Dextop Privacy Shield"
@@ -656,6 +657,7 @@
             android:visibility="gone">
 
             <TextView
+                android:id="@+id/tvTabCrashTitle"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="Aw, Snap! This Tab Crashed"
@@ -664,6 +666,7 @@
                 android:textStyle="bold" />
 
             <TextView
+                android:id="@+id/tvTabCrashSubtitle"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"

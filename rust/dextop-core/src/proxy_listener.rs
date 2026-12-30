@@ -67,52 +67,56 @@ pub fn port() -> u16 {
     BOUND_PORT.load(Ordering::SeqCst) as u16
 }
 
+static LIFECYCLE: Mutex<()> = Mutex::new(());
+
 pub fn configure(cfg: ProxyCfg) -> u16 {
+    let _life = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
     let enabled = cfg.enabled;
-    *CONFIG.lock().expect("config lock") = if enabled { Some(cfg) } else { None };
+    *CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = if enabled { Some(cfg) } else { None };
     if enabled {
         if !RUNNING.load(Ordering::SeqCst) {
-            start();
+            start_locked();
         }
     } else {
-        stop();
+        stop_locked();
         return 0;
     }
     port()
 }
 
 pub fn stop() {
+    let wake_port = {
+        let _life = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+        stop_locked()
+    };
+    if wake_port != 0 {
+        let _ = TcpStream::connect(("127.0.0.1", wake_port));
+    }
+}
+
+fn stop_locked() -> u16 {
     EPOCH.fetch_add(1, Ordering::SeqCst);
     RUNNING.store(false, Ordering::SeqCst);
     let p = port();
     BOUND_PORT.store(0, Ordering::SeqCst);
-    if let Ok(mut g) = CONFIG.lock() {
-        *g = None;
-    }
-    if p != 0 {
-        let _ = TcpStream::connect(("127.0.0.1", p));
-    }
+    *CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    p
 }
 
-fn start() {
-    if RUNNING.swap(true, Ordering::SeqCst) {
+fn start_locked() {
+    if RUNNING.load(Ordering::SeqCst) {
         return;
     }
     let listener = match std::net::TcpListener::bind(("127.0.0.1", 0)) {
         Ok(l) => l,
-        Err(_) => {
-            RUNNING.store(false, Ordering::SeqCst);
-            return;
-        }
+        Err(_) => return,
     };
     let local = match listener.local_addr() {
         Ok(a) => a,
-        Err(_) => {
-            RUNNING.store(false, Ordering::SeqCst);
-            return;
-        }
+        Err(_) => return,
     };
     BOUND_PORT.store(local.port() as usize, Ordering::SeqCst);
+    RUNNING.store(true, Ordering::SeqCst);
     let my_epoch = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
     if std::thread::Builder::new()
         .name("dextop-proxy-accept".to_string())
@@ -209,6 +213,7 @@ fn splice_client_upstream(
     client_shutdown: Option<TcpStream>,
     upstream: AnyStream,
 ) {
+    let _ = writer.set_read_timeout(Some(RELAY_IDLE_TIMEOUT));
     let _ = writer.set_write_timeout(Some(RELAY_IDLE_TIMEOUT));
     let client_end = DuplexEnd {
         reader: Box::new(reader),
@@ -437,7 +442,11 @@ fn handle_http_proxy(
                 req.push_str(&request_line);
                 req.push_str("\r\n");
                 for (k, v) in &head.headers {
-                    if k.eq_ignore_ascii_case("Proxy-Authorization") {
+                    if k.eq_ignore_ascii_case("Proxy-Authorization")
+                        || k.eq_ignore_ascii_case("Connection")
+                        || k.eq_ignore_ascii_case("Proxy-Connection")
+                        || k.eq_ignore_ascii_case("Keep-Alive")
+                    {
                         continue;
                     }
                     req.push_str(&format!("{k}: {v}\r\n"));
@@ -448,6 +457,7 @@ fn handle_http_proxy(
                         profile::basic_auth_header(&cfg.username, &cfg.password)
                     ));
                 }
+                req.push_str("Connection: close\r\n");
                 req.push_str("\r\n");
                 if upstream.write_all(req.as_bytes()).is_err() {
                     return;
@@ -480,6 +490,8 @@ fn handle_http_proxy(
             for (k, v) in &head.headers {
                 if k.eq_ignore_ascii_case("Proxy-Connection")
                     || k.eq_ignore_ascii_case("Proxy-Authorization")
+                    || k.eq_ignore_ascii_case("Connection")
+                    || k.eq_ignore_ascii_case("Keep-Alive")
                 {
                     continue;
                 }
@@ -489,12 +501,18 @@ fn handle_http_proxy(
                 req.push_str(&format!("{k}: {v}\r\n"));
             }
             if !has_host {
-                req.push_str(&format!("Host: {target_host}"));
+                let bracketed = if target_host.contains(':') && !target_host.starts_with('[') {
+                    format!("[{target_host}]")
+                } else {
+                    target_host.clone()
+                };
+                req.push_str(&format!("Host: {bracketed}"));
                 if target_port != 80 {
                     req.push_str(&format!(":{target_port}"));
                 }
                 req.push_str("\r\n");
             }
+            req.push_str("Connection: close\r\n");
             req.push_str("\r\n");
             if upstream.write_all(req.as_bytes()).is_err() {
                 return;

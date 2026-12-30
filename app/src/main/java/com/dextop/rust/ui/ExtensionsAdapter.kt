@@ -27,6 +27,10 @@ class ExtensionsAdapter(
     private val iconCache = LruCache<String, Bitmap>(24)
 
     fun update(newItems: List<WebExtension>, newActions: Map<String, WebExtension.Action>) {
+        val activeIds = newItems.mapTo(HashSet()) { it.id }
+        iconCache.snapshot().keys.forEach { id ->
+            if (id !in activeIds) iconCache.remove(id)
+        }
         items = newItems
         actions = newActions
         notifyDataSetChanged()
@@ -98,6 +102,9 @@ class ExtensionsAdapter(
             binding.tvExtDesc.text = desc
 
             binding.ivExtIcon.setImageResource(R.drawable.ic_extension)
+            binding.ivExtIcon.imageTintList = android.content.res.ColorStateList.valueOf(
+                androidx.core.content.ContextCompat.getColor(binding.root.context, R.color.dextop_text_secondary)
+            )
             val cachedIcon = iconCache.get(ext.id)
             if (cachedIcon != null) {
                 binding.ivExtIcon.setImageBitmap(cachedIcon)

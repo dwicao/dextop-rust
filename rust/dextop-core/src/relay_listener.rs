@@ -58,14 +58,17 @@ pub fn port() -> u16 {
     BOUND_PORT.load(Ordering::SeqCst) as u16
 }
 
+static LIFECYCLE: Mutex<()> = Mutex::new(());
+
 pub fn start(cfg: RelayCfg) -> u16 {
     let warmup_url = if !cfg.use_upcall && cfg.upstream_url.to_ascii_lowercase().starts_with("https://") {
         Some(cfg.upstream_url.clone())
     } else {
         None
     };
+    let _life = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
     {
-        let mut g = CONFIG.lock().expect("config lock");
+        let mut g = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
         let changed = g
             .as_ref()
             .is_some_and(|prev| prev.upstream_url != cfg.upstream_url);
@@ -76,22 +79,17 @@ pub fn start(cfg: RelayCfg) -> u16 {
             }
         }
     }
-    if !RUNNING.swap(true, Ordering::SeqCst) {
+    if !RUNNING.load(Ordering::SeqCst) {
         let listener = match std::net::TcpListener::bind(("127.0.0.1", 0)) {
             Ok(l) => l,
-            Err(_) => {
-                RUNNING.store(false, Ordering::SeqCst);
-                return 0;
-            }
+            Err(_) => return 0,
         };
         let local = match listener.local_addr() {
             Ok(a) => a,
-            Err(_) => {
-                RUNNING.store(false, Ordering::SeqCst);
-                return 0;
-            }
+            Err(_) => return 0,
         };
         BOUND_PORT.store(local.port() as usize, Ordering::SeqCst);
+        RUNNING.store(true, Ordering::SeqCst);
         let my_epoch = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
         if std::thread::Builder::new()
             .name("dextop-ohttp-accept".to_string())
@@ -120,18 +118,20 @@ pub fn start(cfg: RelayCfg) -> u16 {
 }
 
 pub fn stop() {
-    EPOCH.fetch_add(1, Ordering::SeqCst);
-    RUNNING.store(false, Ordering::SeqCst);
-    let p = port();
-    BOUND_PORT.store(0, Ordering::SeqCst);
-    if let Ok(mut g) = CONFIG.lock() {
-        *g = None;
-    }
-    if let Ok(mut idle) = IDLE_UPSTREAM.lock() {
-        *idle = None;
-    }
-    if p != 0 {
-        let _ = TcpStream::connect(("127.0.0.1", p));
+    let wake_port = {
+        let _life = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+        EPOCH.fetch_add(1, Ordering::SeqCst);
+        RUNNING.store(false, Ordering::SeqCst);
+        let p = port();
+        BOUND_PORT.store(0, Ordering::SeqCst);
+        *CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Ok(mut idle) = IDLE_UPSTREAM.lock() {
+            *idle = None;
+        }
+        p
+    };
+    if wake_port != 0 {
+        let _ = TcpStream::connect(("127.0.0.1", wake_port));
     }
 }
 
@@ -282,6 +282,10 @@ fn handle_client(stream: TcpStream) {
         }
         let head = adblock::parse_relay_request_head(&request_line, &header_lines);
         if !head.parts_ok {
+            write_simple(&mut writer, 400, "Bad Request", "text/plain", &[], true);
+            break;
+        }
+        if !head.is_chunked && head.content_length < 0 {
             write_simple(&mut writer, 400, "Bad Request", "text/plain", &[], true);
             break;
         }

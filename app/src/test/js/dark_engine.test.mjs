@@ -145,3 +145,17 @@ test("stripComments ignores comment-like sequences inside quoted strings", () =>
   const out = engine.transformStylesheet(css);
   assert.ok(out.includes(".card"), "quoted /* must not truncate subsequent stylesheet rules");
 });
+
+test("transformStylesheet handles gradients, var() fallbacks, mistyrose, and .dark-text utility class", () => {
+  const css = `
+    .hero { background-image: linear-gradient(180deg, #ffffff 0%, #f3f4f6 100%); }
+    .panel { background: var(--panel-bg, #ffffff); }
+    .blush { background-color: mistyrose; }
+    .dark-text { color: #111111; }
+  `;
+  const out = engine.transformStylesheet(css);
+  assert.ok(out.includes(".hero"), "linear-gradient background-image must be rewritten");
+  assert.ok(out.includes(".panel"), "var() color fallback must be rewritten");
+  assert.ok(out.includes(".blush"), "mistyrose named color must be rewritten");
+  assert.ok(out.includes(".dark-text"), ".dark-text utility class must not be skipped as native dark");
+});

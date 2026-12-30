@@ -44,15 +44,17 @@ class PiecePicker(
     private val preAcquired = HashSet<Int>()
 
     private fun flushPendingHaves() {
+        val h: Long
         val batch: List<Int>
         synchronized(batchLock) {
-            if (pendingHaves.isEmpty()) return
+            if (closed || handle == 0L || pendingHaves.isEmpty()) return
+            h = handle
             batch = ArrayList(pendingHaves)
             pendingHaves.clear()
         }
         RustCore.call(
             "picker.onHaveBatch",
-            JSONObject().put("handle", handle).put("pieces", JSONArray(batch))
+            JSONObject().put("handle", h).put("pieces", JSONArray(batch))
         )
     }
 
@@ -129,10 +131,12 @@ class PiecePicker(
     }
 
     fun releaseInFlight(piece: Int) {
+        synchronized(batchLock) { preAcquired.remove(piece) }
         RustCore.call("picker.releaseInFlight", JSONObject().put("handle", handle).put("piece", piece))
     }
 
     fun clearInFlight(piece: Int) {
+        synchronized(batchLock) { preAcquired.remove(piece) }
         RustCore.call("picker.clearInFlight", JSONObject().put("handle", handle).put("piece", piece))
     }
 
@@ -178,10 +182,15 @@ class PiecePicker(
     }
 
     override fun close() {
-        if (closed) return
-        closed = true
-        val h = handle
-        handle = 0
+        val h: Long
+        synchronized(batchLock) {
+            if (closed) return
+            closed = true
+            h = handle
+            handle = 0
+            pendingHaves.clear()
+            preAcquired.clear()
+        }
         if (h != 0L && RustCore.available) {
             runCatching { RustCore.call("picker.free", JSONObject().put("handle", h)) }
         }
@@ -230,7 +239,7 @@ private fun BooleanArray.toJsonArray(): JSONArray = JSONArray().apply {
 
 /** Tiny synchronized rate limiter shared by all peers of one torrent session. */
 class RateLimiter(@Volatile var bytesPerSecond: Long) {
-    private var nextFreeNanos = 0L
+    private var nextFreeNanos = System.nanoTime()
 
     /** Blocks until [byteCount] may be transferred at the configured rate. */
     fun acquire(byteCount: Int) {
@@ -239,12 +248,12 @@ class RateLimiter(@Volatile var bytesPerSecond: Long) {
         val waitNanos: Long
         synchronized(this) {
             val now = System.nanoTime()
-            val start = maxOf(now, nextFreeNanos)
+            // Prevent unbounded credit accumulation while idle (subtraction is wrap/sign-safe).
+            if (now - nextFreeNanos > 1_000_000_000L) nextFreeNanos = now
+            val start = if (nextFreeNanos - now > 0L) nextFreeNanos else now
             val duration = (byteCount.toDouble() * 1_000_000_000.0 / rate.toDouble()).toLong()
             nextFreeNanos = start + duration
             waitNanos = (start - now).coerceAtLeast(0L)
-            // Prevent unbounded credit accumulation while idle.
-            if (nextFreeNanos < now - 1_000_000_000L) nextFreeNanos = now
         }
         if (waitNanos > 0L) {
             try {

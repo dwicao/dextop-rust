@@ -2,6 +2,7 @@
 (function (root) {
   function shouldInjectDynamicShield(cfg) {
     if (!cfg || cfg.enabled === false) return false;
+    if (String(cfg.fingerprintingMode || "").toUpperCase() === "OFF") return false;
     return Boolean(cfg.deterministicNoiseEnabled) || cfg.stealthMode === false;
   }
 
@@ -65,16 +66,18 @@
           return "";
         }
       })();
-      const incognitoSalt = (() => {
-        try {
-          return browser && browser.extension && browser.extension.inIncognitoContext ? ":pbm" : "";
-        } catch (e) {
-          return "";
-        }
-      })();
+      // In world:"MAIN", `browser` is unavailable so browser.extension.inIncognitoContext
+      // would always throw. Instead, disable persistent deterministic noise in Private
+      // Browsing when the isolated-world bridge signals PBM (rely on Gecko RFP).
+      let noiseDisabledForPbm = false;
+      try {
+        window.addEventListener("dextop-pbm-disable-noise", () => {
+          noiseDisabledForPbm = true;
+        }, { once: true });
+      } catch (e) {}
 
       function prngFor(salt) {
-        return mulberry32(fnv1a32(cfg.seed + ":" + originScope + incognitoSalt + ":" + salt));
+        return mulberry32(fnv1a32(cfg.seed + ":" + originScope + ":" + salt));
       }
 
       // Stealth function masking: preserve native-looking Function.prototype.toString()
@@ -163,10 +166,15 @@
           return modified;
         }
 
+        const origGetImgRaw =
+          typeof CanvasRenderingContext2D !== "undefined"
+            ? CanvasRenderingContext2D.prototype.getImageData
+            : null;
+
         function clonePerturbedCanvas(sourceCanvas) {
           const w = sourceCanvas.width | 0;
           const h = sourceCanvas.height | 0;
-          if (w <= 0 || h <= 0) return null;
+          if (w <= 0 || h <= 0 || noiseDisabledForPbm || !origGetImgRaw) return null;
           try {
             const tmp = document.createElement("canvas");
             tmp.width = w;
@@ -174,8 +182,7 @@
             const ctx = tmp.getContext("2d");
             if (!ctx) return null;
             ctx.drawImage(sourceCanvas, 0, 0);
-            const origGetImageData = CanvasRenderingContext2D.prototype.getImageData;
-            const img = origGetImageData.call(ctx, 0, 0, w, h);
+            const img = origGetImgRaw.call(ctx, 0, 0, w, h);
             if (perturbRgbaBuffer(img.data, w, h)) {
               ctx.putImageData(img, 0, 0);
             }
@@ -185,13 +192,12 @@
           }
         }
 
-        if (typeof CanvasRenderingContext2D !== "undefined") {
-          const origGetImg = CanvasRenderingContext2D.prototype.getImageData;
+        if (typeof CanvasRenderingContext2D !== "undefined" && origGetImgRaw) {
           wrapMethod(CanvasRenderingContext2D.prototype, "getImageData", () => {
             return function getImageData(sx, sy, sw, sh, settings) {
-              const img = origGetImg.apply(this, arguments);
+              const img = origGetImgRaw.apply(this, arguments);
               try {
-                if (img && img.data) {
+                if (!noiseDisabledForPbm && img && img.data) {
                   perturbRgbaBuffer(img.data, img.width | 0, img.height | 0);
                 }
               } catch (e) {}
@@ -324,19 +330,20 @@
         }
 
         // --- 05. Audio Signature Deterministic Noise ---
-        const perturbedAudioArrays = new WeakSet();
+        const perturbedAudioBuffers = new WeakSet();
         if (typeof AudioBuffer !== "undefined") {
           wrapMethod(AudioBuffer.prototype, "getChannelData", (orig) => {
             return function getChannelData(channel) {
               const arr = orig.apply(this, arguments);
               try {
-                if (arr && arr.length > 0 && !perturbedAudioArrays.has(arr)) {
-                  perturbedAudioArrays.add(arr);
+                if (!noiseDisabledForPbm && arr && arr.length > 0 && !perturbedAudioBuffers.has(this)) {
+                  perturbedAudioBuffers.add(this);
                   const rand = prngFor("audio:" + channel + ":" + arr.length + ":" + (this.sampleRate || 48000));
                   const step = Math.max(1, Math.floor(arr.length / 64));
                   for (let i = 0; i < arr.length; i += step) {
+                    const d = (rand() - 0.5) * 2e-7;
                     if (arr[i] !== 0) {
-                      arr[i] += (rand() - 0.5) * 2e-7;
+                      arr[i] += d;
                     }
                   }
                 }
@@ -349,10 +356,10 @@
             return function copyFromChannel(dest, channelNumber, bufferOffset) {
               orig.apply(this, arguments);
               try {
-                if (dest && dest.length > 0) {
+                if (!noiseDisabledForPbm && dest && dest.length > 0 && !perturbedAudioBuffers.has(this)) {
                   const rand = prngFor("audio:" + channelNumber + ":" + this.length + ":" + (this.sampleRate || 48000));
                   const step = Math.max(1, Math.floor(this.length / 64));
-                  const start = Number(bufferOffset) || 0;
+                  const start = bufferOffset >>> 0;
                   for (let i = 0; i < this.length; i += step) {
                     const d = (rand() - 0.5) * 2e-7;
                     const destIdx = i - start;
@@ -501,23 +508,30 @@
 
         if (typeof window.matchMedia === "function") {
           const origMatchMedia = window.matchMedia.bind(window);
-          const desktopTrueRe = /\(\s*(pointer|any-pointer)\s*:\s*fine\s*\)|\(\s*(hover|any-hover)\s*:\s*hover\s*\)/i;
-          const desktopFalseRe = /\(\s*(pointer|any-pointer)\s*:\s*coarse\s*\)|\(\s*(hover|any-hover)\s*:\s*none\s*\)/i;
-          const wrappedMatchMedia = function matchMedia(query) {
-            const mql = origMatchMedia(query);
-            const q = String(query || "");
-            let forcedMatch = null;
-            if (desktopFalseRe.test(q)) forcedMatch = false;
-            else if (desktopTrueRe.test(q)) forcedMatch = true;
-            if (forcedMatch === null) return mql;
-            return new Proxy(mql, {
-              get(target, prop) {
-                if (prop === "matches") return forcedMatch;
-                const value = Reflect.get(target, prop, target);
-                return typeof value === "function" ? value.bind(target) : value;
-              }
-            });
-          };
+          const exactTrueRe = /^\(\s*(pointer|any-pointer)\s*:\s*fine\s*\)$|^\(\s*(hover|any-hover)\s*:\s*hover\s*\)$/i;
+          const exactFalseRe = /^\(\s*(pointer|any-pointer)\s*:\s*coarse\s*\)$|^\(\s*(hover|any-hover)\s*:\s*none\s*\)$/i;
+          const exactNegTrueRe = /^not\s+\(\s*(pointer|any-pointer)\s*:\s*coarse\s*\)$|^not\s+\(\s*(hover|any-hover)\s*:\s*none\s*\)$/i;
+          const exactNegFalseRe = /^not\s+\(\s*(pointer|any-pointer)\s*:\s*fine\s*\)$|^not\s+\(\s*(hover|any-hover)\s*:\s*hover\s*\)$/i;
+          const wrappedMatchMedia = ({
+            matchMedia(query) {
+              const mql = origMatchMedia(query);
+              const q = String(query || "").trim();
+              let forcedMatch = null;
+              if (exactTrueRe.test(q) || exactNegTrueRe.test(q)) forcedMatch = true;
+              else if (exactFalseRe.test(q) || exactNegFalseRe.test(q)) forcedMatch = false;
+              if (forcedMatch === null) return mql;
+              return new Proxy(mql, {
+                get(target, prop) {
+                  if (prop === "matches") return forcedMatch;
+                  const value = Reflect.get(target, prop, target);
+                  return typeof value === "function" ? value.bind(target) : value;
+                },
+                set(target, prop, value) {
+                  return Reflect.set(target, prop, value, target);
+                }
+              });
+            }
+          }).matchMedia;
           nativeStringMap.set(wrappedMatchMedia, "function matchMedia() { [native code] }");
           window.matchMedia = wrappedMatchMedia;
         }

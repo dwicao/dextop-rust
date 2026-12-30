@@ -1,12 +1,12 @@
 {
   "manifest_version": 2,
   "name": "Dextop AdShield",
-  "version": "1.0.89",
+  "version": "1.0.90",
   "description": "Built-in Brave-style ad, tracker, Indonesian filter, SponsorBlock, Desktop spoof, YouTube JSON-prune, 13-vector Fingerprint Shield, Multi-Profile Cookie Manager, and cosmetic element blocker for Dextop Browser.",
   "browser_specific_settings": {
     "gecko": {
       "id": "adblock@dextop.browser",
-      "strict_min_version": "113.0"
+      "strict_min_version": "128.0"
     }
   },
   "permissions": [
