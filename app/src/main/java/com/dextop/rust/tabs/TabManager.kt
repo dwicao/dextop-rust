@@ -2270,8 +2270,12 @@ class TabManager(
                     updateTab(tabId) { it.copy(isLoading = false, progress = 100) }
                     tabScope.launch {
                         delay(LOAD_RETRY_DELAY_MS)
-                        if (session.isOpen) {
-                            loadRetryAttempts.remove(tabId)
+                        val liveTab = findTab(tabId)
+                        // Only retry if tab is still open, on the same attempt count, and user hasn't navigated away.
+                        if (session.isOpen && liveTab != null &&
+                            loadRetryAttempts[tabId] == nextAttempt &&
+                            (liveTab.url.isBlank() || liveTab.url == uri || liveTab.url.startsWith("data:text/html"))
+                        ) {
                             session.loadUri(uri)
                         }
                     }

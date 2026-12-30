@@ -2,18 +2,31 @@
 <resources>
     <color name="dextop_bg">#F3F5F8</color>
     <color name="dextop_surface">#FFFFFF</color>
+    <color name="dextop_surface_elevated">#FFFFFF</color>
     <color name="dextop_surface_variant">#E7EBF1</color>
     <color name="dextop_tab_strip_bg">#DCE2EC</color>
     <color name="dextop_tab_active">#FFFFFF</color>
-    <color name="dextop_tab_private">#2B213A</color>
+    <color name="dextop_tab_private">#F3E8FF</color>
+    <color name="dextop_private_surface">#F5F0FF</color>
+    <color name="dextop_private_border">#D8B4FE</color>
     <color name="dextop_text_primary">#121721</color>
-    <color name="dextop_text_secondary">#566074</color>
+    <color name="dextop_text_secondary">#475569</color>
     <color name="dextop_accent">#2563EB</color>
+    <color name="dextop_accent_text">#1D4ED8</color>
+    <color name="dextop_on_primary">#FFFFFF</color>
     <color name="dextop_accent_soft">#DBEAFE</color>
-    <color name="dextop_shield_active">#16A34A</color>
+    <color name="dextop_shield_active">#166534</color>
     <color name="dextop_shield_active_bg">#DCFCE7</color>
-    <color name="dextop_shield_paused">#D97706</color>
+    <color name="dextop_shield_paused">#92400E</color>
     <color name="dextop_shield_paused_bg">#FEF3C7</color>
     <color name="dextop_divider">#CBD5E1</color>
-    <color name="dextop_private_accent">#9333EA</color>
+    <color name="dextop_outline_strong">#94A3B8</color>
+    <color name="dextop_private_accent">#7E22CE</color>
+    <color name="dextop_error">#DC2626</color>
+    <color name="dextop_error_bg">#FEE2E2</color>
+    <color name="dextop_warning">#B45309</color>
+    <color name="dextop_hover_bg">#120F172A</color>
+    <color name="dextop_pressed_bg">#200F172A</color>
+    <color name="dextop_focus_ring">#2563EB</color>
+    <color name="dextop_ripple">#220F172A</color>
 </resources>

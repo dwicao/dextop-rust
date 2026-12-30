@@ -530,13 +530,13 @@ pub fn build_load_error_html(
         String::new()
     };
     let retry_button = if !retry_href.is_empty() {
-        format!("<a class=\"btn\" href=\"{retry_href}\">Coba Lagi</a>")
+        format!("<a class=\"btn\" href=\"{retry_href}\">Try Again</a>")
     } else {
         String::new()
     };
     let auto_retry_notice = if retrying && attempt <= MAX_LOAD_RETRY {
         format!(
-            "<p style=\"font-size:12px;color:#2563eb;margin-top:12px;\">Mencoba otomatis dalam {} detik (percobaan {}/{})…</p>",
+            "<p style=\"font-size:12px;color:#2563eb;margin-top:12px;\">Retrying automatically in {}s (attempt {}/{})…</p>",
             LOAD_RETRY_DELAY_MS / 1000,
             attempt,
             MAX_LOAD_RETRY
@@ -785,11 +785,11 @@ mod tests {
         assert!(unsafe_uri.contains("Network Error"));
         assert!(unsafe_uri.contains("(code 42)"));
         assert!(!unsafe_uri.contains("href=\"javascript:"));
-        assert!(!unsafe_uri.contains("Coba Lagi"));
+        assert!(!unsafe_uri.contains("Try Again"));
 
         let retry = build_load_error_html(Some("https://example.com/"), "TIMEOUT", "OTHER", 0, true, 1);
         assert!(retry.contains("href=\"https://example.com/\""));
-        assert!(retry.contains("percobaan 1/2"));
+        assert!(retry.contains("attempt 1/2"));
     }
 
     #[test]

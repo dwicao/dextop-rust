@@ -56,7 +56,11 @@ class CrashActivity : AppCompatActivity() {
                 putExtra(Intent.EXTRA_SUBJECT, "Dextop Crash Report")
                 putExtra(Intent.EXTRA_TEXT, report)
             }
-            startActivity(Intent.createChooser(shareIntent, "Share crash log"))
+            runCatching {
+                startActivity(Intent.createChooser(shareIntent, "Share crash log"))
+            }.onFailure {
+                Toast.makeText(this, "No share app available", Toast.LENGTH_SHORT).show()
+            }
         }
 
         binding.btnRestartApp.setOnClickListener {

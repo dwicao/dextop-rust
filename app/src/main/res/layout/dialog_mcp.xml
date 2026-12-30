@@ -52,7 +52,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:background="@color/dextop_surface_variant"
+            android:background="@drawable/bg_card_rounded"
             android:fontFamily="monospace"
             android:padding="10dp"
             android:textColor="@color/dextop_text_primary"

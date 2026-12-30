@@ -131,39 +131,47 @@ class ExtensionsAdapter(
             binding.btnExtOptions.visibility = if (isEnabled) View.VISIBLE else View.GONE
             binding.btnExtOptions.text = if (hasOptions) "Dashboard" else "Settings"
 
-            // Accessibility: contentDescription for TalkBack
-            val enabledLabel = if (isEnabled) "diaktifkan" else "dimatikan"
-            val privateLabel = if (allowedPrivate) "diizinkan di mode pribadi" else "tidak diizinkan di mode pribadi"
+            // Accessibility: contentDescription for TalkBack (unified English)
+            val enabledLabel = if (isEnabled) "enabled" else "disabled"
+            val privateLabel = if (allowedPrivate) "allowed in private mode" else "blocked in private mode"
             val extLabel = buildString {
-                append("Ekstensi $title. ")
+                append("Extension $title. ")
                 if (version.isNotEmpty()) append("$version. ")
                 append("$desc. Status: $enabledLabel. $privateLabel.")
             }
             binding.root.contentDescription = extLabel
 
-            binding.ivExtIcon.contentDescription = "Ikon ekstensi $title"
+            binding.ivExtIcon.contentDescription = "Extension icon for $title"
 
             binding.switchExtEnabled.contentDescription = if (isEnabled) {
-                "Matikan ekstensi $title"
+                "Disable extension $title"
             } else {
-                "Nyalakan ekstensi $title"
+                "Enable extension $title"
             }
 
             binding.btnExtPrivate.contentDescription = if (allowedPrivate) {
-                "Batalkan izin ekstensi $title di mode pribadi"
+                "Disallow $title in private mode"
             } else {
-                "Izinkan ekstensi $title di mode pribadi"
+                "Allow $title in private mode"
+            }
+            binding.btnExtPrivate.tooltipText = if (allowedPrivate) {
+                "Allowed in private tabs"
+            } else {
+                "Off in private tabs"
             }
 
-            binding.btnExtOpen.contentDescription = "Buka aksi ekstensi $title"
+            binding.btnExtOpen.contentDescription = "Open action for $title"
+            binding.btnExtOpen.tooltipText = "Open popup"
 
             binding.btnExtOptions.contentDescription = if (hasOptions) {
-                "Buka dashboard ekstensi $title"
+                "Open dashboard for $title"
             } else {
-                "Buka pengaturan ekstensi $title"
+                "Open settings for $title"
             }
+            binding.btnExtOptions.tooltipText = if (hasOptions) "Dashboard" else "Settings"
 
-            binding.btnExtRemove.contentDescription = "Uninstall ekstensi $title"
+            binding.btnExtRemove.contentDescription = "Uninstall extension $title"
+            binding.btnExtRemove.tooltipText = "Uninstall"
         }
     }
 }

@@ -111,27 +111,27 @@ class TabSearchAdapter(
             binding.ivSearchTabPin.visibility = if (tab.isPinned) View.VISIBLE else View.GONE
             binding.btnSearchTabPin.alpha = if (tab.isPinned) 1.0f else 0.45f
 
-            // Accessibility: contentDescription for TalkBack
+            // Accessibility: contentDescription for TalkBack (unified English)
+            val titleText = tab.title.ifBlank { "Untitled" }
             val tabLabel = buildString {
-                if (tab.isPrivate) append("Tab pribadi. ")
-                else append("Tab. ")
-                append(tab.title.ifBlank { "Tanpa judul" })
+                if (tab.isPrivate) append("Private tab. ") else append("Tab. ")
+                append(titleText)
                 append(". ${tab.url.ifBlank { "about:blank" }}")
-                if (tab.isPinned) append(", disematkan")
-                if (isActive) append(", aktif")
-                if (tab.isHibernated) append(", ditidurkan")
+                if (tab.isPinned) append(", pinned")
+                if (isActive) append(", active")
+                if (tab.isHibernated) append(", sleeping")
             }
             binding.tabSearchRowRoot.contentDescription = tabLabel
 
-            binding.ivSearchTabFavicon.contentDescription = "Ikon situs ${tab.title.ifBlank { "tab" }}"
+            binding.ivSearchTabFavicon.contentDescription = "Site icon for $titleText"
 
             binding.btnSearchTabPin.contentDescription = if (tab.isPinned) {
-                "Batalkan semat tab ${tab.title.ifBlank { "ini" }}"
+                "Unpin tab $titleText"
             } else {
-                "Sematkan tab ${tab.title.ifBlank { "ini" }}"
+                "Pin tab $titleText"
             }
 
-            binding.btnSearchTabClose.contentDescription = "Tutup tab ${tab.title.ifBlank { "ini" }}"
+            binding.btnSearchTabClose.contentDescription = "Close tab $titleText"
         }
     }
 

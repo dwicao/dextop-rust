@@ -37,8 +37,12 @@ class BookmarksBarAdapter(
 
         fun bind(item: BookmarkItem) {
             binding.tvBookmarkChipTitle.text = item.title
-            binding.root.tooltipText = item.url
-            binding.root.contentDescription = "Simpanan ${item.title.ifBlank { item.url }}. Buka ${item.url}"
+            binding.root.tooltipText = if (item.title.isNotBlank() && item.url.isNotBlank()) {
+                "${item.title}\n${item.url}"
+            } else {
+                item.url
+            }
+            binding.root.contentDescription = "Bookmark ${item.title.ifBlank { item.url }}. Open ${item.url}"
         }
     }
 

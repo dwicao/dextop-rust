@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Unified 3-step corner-radius scale -->
+    <dimen name="dextop_radius_chip">6dp</dimen>
+    <dimen name="dextop_radius_control">10dp</dimen>
+    <dimen name="dextop_radius_card">12dp</dimen>
+
+    <!-- Spacing & sizing tokens -->
+    <dimen name="dextop_dialog_padding">20dp</dimen>
+    <dimen name="dextop_dialog_padding_compact">16dp</dimen>
+    <dimen name="dextop_touch_target_min">48dp</dimen>
+    <dimen name="dextop_hairline">1dp</dimen>
+    <dimen name="dextop_dialog_max_width">560dp</dimen>
+    <dimen name="dextop_dialog_max_width_wide">720dp</dimen>
+</resources>

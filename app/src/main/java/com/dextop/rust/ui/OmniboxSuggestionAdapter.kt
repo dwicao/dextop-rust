@@ -73,6 +73,16 @@ class OmniboxSuggestionAdapter(
         return current.getOrNull(selectedIndex)
     }
 
+    fun clearSelection() {
+        val prev = selectedIndex
+        selectedIndex = -1
+        if (prev in items.indices) {
+            applyWhenIdle {
+                if (prev in items.indices) notifyItemChanged(prev)
+            }
+        }
+    }
+
     fun currentSelected(): OmniboxSuggestion? =
         items.getOrNull(selectedIndex)
 
@@ -95,13 +105,7 @@ class OmniboxSuggestionAdapter(
     inner class SuggestionViewHolder(private val binding: ItemOmniboxSuggestionBinding) :
         RecyclerView.ViewHolder(binding.root) {
 
-        private val selectableBgResId: Int = TypedValue().also { outValue ->
-            binding.root.context.theme.resolveAttribute(
-                android.R.attr.selectableItemBackground,
-                outValue,
-                true
-            )
-        }.resourceId
+        private val selectableBgResId: Int = R.drawable.bg_suggestion_item
 
         private val highlightedBgColor: Int = ContextCompat.getColor(
             binding.root.context,
@@ -135,12 +139,8 @@ class OmniboxSuggestionAdapter(
                 binding.suggestionRowRoot.setBackgroundResource(selectableBgResId)
             }
 
-            // Accessibility: contentDescription for TalkBack
-            val sourceLabel = when (item.source) {
-                SuggestionSource.BOOKMARK -> "Simpanan"
-                SuggestionSource.OPEN_TAB -> "Tab terbuka"
-                SuggestionSource.HISTORY -> "Riwayat"
-            }
+            // Accessibility: contentDescription for TalkBack (unified English)
+            val sourceLabel = badgeText
             val suggestionLabel = buildString {
                 append("$sourceLabel. ")
                 append(item.title.ifBlank { item.url })
@@ -150,7 +150,7 @@ class OmniboxSuggestionAdapter(
             binding.suggestionRowRoot.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES)
             binding.suggestionRowRoot.apply { if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) setScreenReaderFocusable(true) }
 
-            binding.ivSuggestionIcon.contentDescription = "Ikon $sourceLabel"
+            binding.ivSuggestionIcon.contentDescription = "$sourceLabel icon"
             binding.ivSuggestionIcon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES)
         }
     }

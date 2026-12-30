@@ -65,16 +65,17 @@ class SimplePanelAdapter(
             binding.tvRowSubtitle.text = row.subtitle
             binding.btnRowDelete.visibility = if (row.deletable && onDelete != null) View.VISIBLE else View.GONE
 
-            // Accessibility: contentDescription for TalkBack
+            // Accessibility: contentDescription for TalkBack (unified English)
             val rowLabel = buildString {
                 append(row.title.ifBlank { row.subtitle })
                 append(". ")
                 append(row.subtitle)
-                if (row.deletable) append(", dapat dihapus")
+                if (row.deletable) append(", deletable")
             }
             binding.root.contentDescription = rowLabel
 
-            binding.btnRowDelete.contentDescription = "Hapus ${row.title.ifBlank { row.subtitle }}"
+            binding.btnRowDelete.contentDescription = "Delete ${row.title.ifBlank { row.subtitle }}"
+            binding.btnRowDelete.tooltipText = "Delete"
         }
     }
 

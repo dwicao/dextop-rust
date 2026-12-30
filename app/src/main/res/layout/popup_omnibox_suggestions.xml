@@ -2,25 +2,16 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:background="@color/dextop_surface"
+    android:background="@drawable/bg_card_rounded"
+    android:clipToOutline="true"
     android:elevation="8dp"
     android:orientation="vertical"
     android:paddingTop="4dp"
     android:paddingBottom="4dp">
 
-    <View
-        android:layout_width="match_parent"
-        android:layout_height="1dp"
-        android:background="@color/dextop_divider" />
-
     <androidx.recyclerview.widget.RecyclerView
         android:id="@+id/rvOmniboxSuggestions"
         android:layout_width="match_parent"
         android:layout_height="wrap_content" />
-
-    <View
-        android:layout_width="match_parent"
-        android:layout_height="1dp"
-        android:background="@color/dextop_divider" />
 
 </LinearLayout>

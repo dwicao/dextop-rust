@@ -225,7 +225,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:background="@drawable/bg_tab_active"
+            android:background="@drawable/bg_card_rounded"
             android:fontFamily="monospace"
             android:padding="8dp"
             android:text="Proxy not checked yet"

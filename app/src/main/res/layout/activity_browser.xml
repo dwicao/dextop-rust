@@ -80,18 +80,6 @@
                     android:textStyle="bold" />
             </LinearLayout>
 
-            <ImageButton
-                android:id="@+id/btnTabScrollLeft"
-                android:layout_width="24dp"
-                android:layout_height="30dp"
-                android:layout_marginEnd="2dp"
-                android:background="?attr/selectableItemBackgroundBorderless"
-                android:contentDescription="@string/scroll_tabs_left"
-                android:padding="3dp"
-                android:src="@drawable/ic_chevron_left"
-                android:tooltipText="@string/scroll_tabs_left"
-                android:visibility="gone" />
-
             <!-- Pinned tabs live outside the scrolling strip so they are always
                  visible at the left edge. They can overflow half the row width;
                  use the pinned scroll buttons (mouse) or swipe (touch) to see them all. -->
@@ -101,10 +89,11 @@
                 android:layout_height="30dp"
                 android:layout_marginEnd="2dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
-                android:contentDescription="@string/scroll_tabs_left"
+                android:contentDescription="@string/scroll_pinned_left"
                 android:padding="3dp"
+                android:pointerIcon="hand"
                 android:src="@drawable/ic_chevron_left"
-                android:tooltipText="@string/scroll_tabs_left"
+                android:tooltipText="@string/scroll_pinned_left"
                 android:visibility="gone" />
 
             <androidx.recyclerview.widget.RecyclerView
@@ -122,11 +111,26 @@
                 android:layout_width="24dp"
                 android:layout_height="30dp"
                 android:layout_marginStart="2dp"
+                android:layout_marginEnd="4dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
-                android:contentDescription="@string/scroll_tabs_right"
+                android:contentDescription="@string/scroll_pinned_right"
                 android:padding="3dp"
+                android:pointerIcon="hand"
                 android:src="@drawable/ic_chevron_right"
-                android:tooltipText="@string/scroll_tabs_right"
+                android:tooltipText="@string/scroll_pinned_right"
+                android:visibility="gone" />
+
+            <ImageButton
+                android:id="@+id/btnTabScrollLeft"
+                android:layout_width="24dp"
+                android:layout_height="30dp"
+                android:layout_marginEnd="2dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/scroll_tabs_left"
+                android:padding="3dp"
+                android:pointerIcon="hand"
+                android:src="@drawable/ic_chevron_left"
+                android:tooltipText="@string/scroll_tabs_left"
                 android:visibility="gone" />
 
             <androidx.recyclerview.widget.RecyclerView
@@ -145,9 +149,23 @@
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:contentDescription="@string/scroll_tabs_right"
                 android:padding="3dp"
+                android:pointerIcon="hand"
                 android:src="@drawable/ic_chevron_right"
                 android:tooltipText="@string/scroll_tabs_right"
                 android:visibility="gone" />
+
+            <ImageButton
+                android:id="@+id/btnTabNew"
+                android:layout_width="28dp"
+                android:layout_height="28dp"
+                android:layout_marginStart="4dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/new_tab"
+                android:padding="5dp"
+                android:pointerIcon="hand"
+                android:src="@drawable/ic_add"
+                android:tooltipText="@string/new_tab"
+                app:tint="@color/dextop_text_primary" />
 
         </LinearLayout>
 
@@ -370,8 +388,7 @@
             android:elevation="4dp"
             android:indeterminate="false"
             android:max="100"
-            android:progressDrawable="@android:drawable/progress_horizontal"
-            android:progressTint="@color/dextop_accent"
+            android:progressDrawable="@drawable/progress_browser"
             android:visibility="gone" />
 
         <!-- Blank / New Tab Lifetime Brave-Style Shield Impact Dashboard -->
@@ -394,7 +411,7 @@
                     android:id="@+id/blankTabShieldCard"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
-                    android:background="@drawable/bg_tab_active"
+                    android:background="@drawable/bg_card_rounded"
                     android:elevation="2dp"
                     android:orientation="vertical"
                     android:padding="16dp"
@@ -534,33 +551,45 @@
                 android:layout_height="wrap_content"
                 android:layout_marginStart="6dp"
                 android:layout_marginEnd="6dp"
+                android:fontFeatureSettings="tnum"
+                android:gravity="end"
+                android:minWidth="32dp"
                 android:text="0/0"
                 android:textColor="@color/dextop_text_secondary"
                 android:textSize="12sp" />
 
             <ImageButton
                 android:id="@+id/btnFindPrev"
-                android:layout_width="30dp"
-                android:layout_height="30dp"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
-                android:padding="4dp"
-                android:src="@drawable/ic_up" />
+                android:contentDescription="@string/find_prev"
+                android:padding="5dp"
+                android:pointerIcon="hand"
+                android:src="@drawable/ic_up"
+                android:tooltipText="@string/find_prev" />
 
             <ImageButton
                 android:id="@+id/btnFindNext"
-                android:layout_width="30dp"
-                android:layout_height="30dp"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
-                android:padding="4dp"
-                android:src="@drawable/ic_down" />
+                android:contentDescription="@string/find_next"
+                android:padding="5dp"
+                android:pointerIcon="hand"
+                android:src="@drawable/ic_down"
+                android:tooltipText="@string/find_next" />
 
             <ImageButton
                 android:id="@+id/btnFindClose"
-                android:layout_width="30dp"
-                android:layout_height="30dp"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
-                android:padding="4dp"
-                android:src="@drawable/ic_close" />
+                android:contentDescription="@string/find_close"
+                android:padding="5dp"
+                android:pointerIcon="hand"
+                android:src="@drawable/ic_close"
+                android:tooltipText="@string/find_close" />
         </LinearLayout>
 
         <!-- Resilient Tab Crash Circuit-Breaker Card -->
@@ -700,13 +729,20 @@
 
                 <TextView
                     android:id="@+id/btnMobileTabs"
-                    android:layout_width="26dp"
-                    android:layout_height="24dp"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
                     android:layout_gravity="center"
                     android:background="@drawable/bg_dex_badge"
+                    android:fontFeatureSettings="tnum"
                     android:gravity="center"
+                    android:minWidth="24dp"
+                    android:minHeight="24dp"
+                    android:paddingStart="6dp"
+                    android:paddingTop="2dp"
+                    android:paddingEnd="6dp"
+                    android:paddingBottom="2dp"
                     android:text="1"
-                    android:textColor="@color/dextop_accent"
+                    android:textColor="@color/dextop_accent_text"
                     android:textSize="11.5sp"
                     android:textStyle="bold" />
             </FrameLayout>
@@ -717,18 +753,20 @@
                 android:layout_height="match_parent"
                 android:layout_weight="1"
                 android:background="?attr/selectableItemBackgroundBorderless"
-                android:contentDescription="Share page"
+                android:contentDescription="@string/share"
                 android:padding="10dp"
-                android:src="@drawable/ic_share" />
+                android:src="@drawable/ic_share"
+                android:tooltipText="@string/share" />
 
             <ImageButton
                 android:id="@+id/btnMobileNewTab"
-                android:layout_width="44dp"
+                android:layout_width="48dp"
                 android:layout_height="match_parent"
                 android:background="?attr/selectableItemBackgroundBorderless"
-                android:contentDescription="New tab"
-                android:padding="10dp"
+                android:contentDescription="@string/new_tab"
+                android:padding="12dp"
                 android:src="@drawable/ic_add"
+                android:tooltipText="@string/new_tab"
                 android:visibility="gone" />
 
             <ImageButton
@@ -739,7 +777,8 @@
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:contentDescription="@string/more_options"
                 android:padding="10dp"
-                android:src="@drawable/ic_more_vert" />
+                android:src="@drawable/ic_more_vert"
+                android:tooltipText="@string/more_options" />
         </LinearLayout>
     </LinearLayout>
 

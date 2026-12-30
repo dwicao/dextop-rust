@@ -86,27 +86,29 @@ class ProfilesAdapter(
             binding.btnLaunchProfile.text = if (isActive) "Active ✓" else "Launch"
             binding.btnLaunchProfile.isEnabled = !isActive
 
-            // Accessibility: contentDescription for TalkBack
+            // Accessibility: contentDescription for TalkBack (unified English)
             val profileLabel = buildString {
-                append("Profil ${profile.name}. ")
+                append("Profile ${profile.name}. ")
                 if (regionParts.isNotEmpty()) append(regionParts.joinToString(" · "))
                 append(". ")
-                if (isActive) append("Aktif. ") else append("Tidak aktif. ")
-                append("Klik untuk ${if (isActive) "mengedit" else "meluncurkan"} profil.")
+                if (isActive) append("Active. ") else append("Inactive. ")
+                append("Tap to ${if (isActive) "edit" else "launch"} profile.")
             }
             binding.root.contentDescription = profileLabel
 
-            binding.viewColorDot.contentDescription = "Warna profil ${profile.name}"
+            binding.viewColorDot.contentDescription = "Color indicator for ${profile.name}"
 
             binding.btnLaunchProfile.contentDescription = if (isActive) {
-                "Profil ${profile.name} sudah aktif"
+                "Profile ${profile.name} is active"
             } else {
-                "Luncurkan profil ${profile.name}"
+                "Launch profile ${profile.name}"
             }
 
-            binding.btnEditProfile.contentDescription = "Edit profil ${profile.name}"
+            binding.btnEditProfile.contentDescription = "Edit profile ${profile.name}"
+            binding.btnEditProfile.tooltipText = "Edit profile"
 
-            binding.btnProfileMore.contentDescription = "Opsi lebih lanjut untuk profil ${profile.name}"
+            binding.btnProfileMore.contentDescription = "More options for profile ${profile.name}"
+            binding.btnProfileMore.tooltipText = "More options"
         }
     }
 

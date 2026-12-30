@@ -148,30 +148,28 @@ class DownloadsAdapter(
                 }
             }
 
-            // Accessibility: contentDescription for TalkBack
+            // Accessibility: contentDescription for TalkBack (unified English)
             val statusLabel = when (item.status) {
-                DownloadStatus.QUEUED -> "Antrean"
-                DownloadStatus.RUNNING -> "Sedang diunduh"
-                DownloadStatus.PAUSED -> "Dijeda"
-                DownloadStatus.COMPLETED -> "Selesai"
-                DownloadStatus.FAILED -> "Gagal: ${item.errorMessage.ifBlank { "Kesalahan jaringan" }}"
-                DownloadStatus.CANCELED -> "Dibatalkan"
+                DownloadStatus.QUEUED -> "Queued"
+                DownloadStatus.RUNNING -> "Downloading"
+                DownloadStatus.PAUSED -> "Paused"
+                DownloadStatus.COMPLETED -> "Completed"
+                DownloadStatus.FAILED -> "Failed: ${item.errorMessage.ifBlank { "Network error" }}"
+                DownloadStatus.CANCELED -> "Canceled"
             }
-            val downloadLabel = buildString {
-                append("Unduhan ${item.filename}. ")
-                append(statusLabel)
-                append(". $sizeText")
-            }
-            binding.root.contentDescription = downloadLabel
+            binding.root.contentDescription = "Download ${item.filename}. $statusLabel. $sizeText"
 
-            binding.btnDownloadPrimary.contentDescription = when (item.status) {
-                DownloadStatus.QUEUED, DownloadStatus.RUNNING -> "Jeda unduhan ${item.filename}"
-                DownloadStatus.PAUSED -> "Lanjutkan unduhan ${item.filename}"
-                DownloadStatus.FAILED, DownloadStatus.CANCELED -> "Coba lagi unduhan ${item.filename}"
-                DownloadStatus.COMPLETED -> "Buka unduhan ${item.filename}"
+            val primaryDesc = when (item.status) {
+                DownloadStatus.QUEUED, DownloadStatus.RUNNING -> "Pause download ${item.filename}"
+                DownloadStatus.PAUSED -> "Resume download ${item.filename}"
+                DownloadStatus.FAILED, DownloadStatus.CANCELED -> "Retry download ${item.filename}"
+                DownloadStatus.COMPLETED -> "Open download ${item.filename}"
             }
+            binding.btnDownloadPrimary.contentDescription = primaryDesc
+            binding.btnDownloadPrimary.tooltipText = primaryDesc
 
-            binding.btnDownloadRemove.contentDescription = "Hapus unduhan ${item.filename}"
+            binding.btnDownloadRemove.contentDescription = "Remove download ${item.filename}"
+            binding.btnDownloadRemove.tooltipText = "Remove"
         }
     }
 

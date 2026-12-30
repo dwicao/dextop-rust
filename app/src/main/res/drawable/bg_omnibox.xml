@@ -1,6 +1,31 @@
 <?xml version="1.0" encoding="utf-8"?>
-<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
-    <solid android:color="@color/dextop_surface_variant" />
-    <corners android:radius="10dp" />
-    <stroke android:width="1dp" android:color="@color/dextop_divider" />
-</shape>
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_focused="true">
+        <shape android:shape="rectangle">
+            <solid android:color="@color/dextop_surface" />
+            <corners android:radius="@dimen/dextop_radius_control" />
+            <stroke android:width="2dp" android:color="@color/dextop_focus_ring" />
+        </shape>
+    </item>
+    <item android:state_activated="true">
+        <shape android:shape="rectangle">
+            <solid android:color="@color/dextop_surface" />
+            <corners android:radius="@dimen/dextop_radius_control" />
+            <stroke android:width="2dp" android:color="@color/dextop_focus_ring" />
+        </shape>
+    </item>
+    <item android:state_hovered="true">
+        <shape android:shape="rectangle">
+            <solid android:color="@color/dextop_surface_variant" />
+            <corners android:radius="@dimen/dextop_radius_control" />
+            <stroke android:width="1dp" android:color="@color/dextop_outline_strong" />
+        </shape>
+    </item>
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="@color/dextop_surface_variant" />
+            <corners android:radius="@dimen/dextop_radius_control" />
+            <stroke android:width="1dp" android:color="@color/dextop_divider" />
+        </shape>
+    </item>
+</selector>

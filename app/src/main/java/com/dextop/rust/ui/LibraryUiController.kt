@@ -162,11 +162,19 @@ class LibraryUiController(
             .setTitle("History (Ctrl+H)")
             .setView(panelBinding.root)
             .setNeutralButton("Clear History") { _, _ ->
-                app.repository.clearHistory()
-                Toast.makeText(activity, "History cleared", Toast.LENGTH_SHORT).show()
+                MaterialAlertDialogBuilder(activity)
+                    .setTitle("Clear browsing history?")
+                    .setMessage("This removes all saved history entries and cannot be undone.")
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Clear") { _, _ ->
+                        app.repository.clearHistory()
+                        Toast.makeText(activity, "History cleared", Toast.LENGTH_SHORT).show()
+                    }
+                    .show()
             }
             .setPositiveButton("Close", null)
             .show()
+        ResponsiveDialog.apply(dialog)
     }
 
     private fun mergedDownloadItems(
@@ -247,11 +255,19 @@ class LibraryUiController(
                 }
             },
             onRemove = { record ->
-                if (record.torrentKind) {
-                    app.torrentManager.removeTorrent(record.torrentInfoHash)
-                } else {
-                    app.downloader.remove(record.id)
-                }
+                val kindLabel = if (record.torrentKind) "torrent" else "download"
+                MaterialAlertDialogBuilder(activity)
+                    .setTitle("Remove $kindLabel?")
+                    .setMessage("Remove \"${record.filename}\" from the list?")
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Remove") { _, _ ->
+                        if (record.torrentKind) {
+                            app.torrentManager.removeTorrent(record.torrentInfoHash)
+                        } else {
+                            app.downloader.remove(record.id)
+                        }
+                    }
+                    .show()
             }
         )
         panelBinding.panelRecyclerView.layoutManager = LinearLayoutManager(activity)
@@ -384,13 +400,31 @@ class LibraryUiController(
             "Saved Site Permissions"
         )
         val checked = booleanArrayOf(true, true, true, false)
-        MaterialAlertDialogBuilder(activity)
+        val isIsolated = !activeContextId.isNullOrBlank()
+        val builder = MaterialAlertDialogBuilder(activity)
             .setTitle("Clear Data (${activeProfile.name})")
-            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+        if (isIsolated) {
+            builder.setMessage(
+                "This isolated profile uses a dedicated GeckoView session context. " +
+                    "Clearing site data removes all cookies, cache, storage, and permissions for \"${activeProfile.name}\" only (other profiles stay signed in)."
+            )
+            builder.setNegativeButton("Cancel", null)
+            builder.setPositiveButton("Clear Profile Data") { _, _ ->
+                app.repository.clearHistory()
+                app.repository.clearAllSitePermissions()
+                app.geckoRuntime.storageController.clearDataForSessionContext(activeContextId!!)
+                Toast.makeText(
+                    activity,
+                    "Cleared all data for ${activeProfile.name}",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        } else {
+            builder.setMultiChoiceItems(labels, checked) { _, which, isChecked ->
                 checked[which] = isChecked
             }
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Clear Data") { _, _ ->
+            builder.setNegativeButton("Cancel", null)
+            builder.setPositiveButton("Clear Data") { _, _ ->
                 if (checked[0]) {
                     app.repository.clearHistory()
                 }
@@ -412,12 +446,7 @@ class LibraryUiController(
                     flags = flags or StorageController.ClearFlags.PERMISSIONS
                 }
                 if (flags != 0L) {
-                    if (!activeContextId.isNullOrBlank()) {
-                        // Isolated profile: clear ONLY this profile's session context so other profiles stay logged in.
-                        app.geckoRuntime.storageController.clearDataForSessionContext(activeContextId)
-                    } else {
-                        app.geckoRuntime.storageController.clearData(flags)
-                    }
+                    app.geckoRuntime.storageController.clearData(flags)
                 }
                 Toast.makeText(
                     activity,
@@ -425,6 +454,7 @@ class LibraryUiController(
                     Toast.LENGTH_SHORT
                 ).show()
             }
-            .show()
+        }
+        ResponsiveDialog.apply(builder.show())
     }
 }

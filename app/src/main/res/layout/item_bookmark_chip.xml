@@ -4,7 +4,7 @@
     android:layout_height="26dp"
     android:layout_gravity="center_vertical"
     android:layout_marginEnd="6dp"
-    android:background="?attr/selectableItemBackground"
+    android:background="@drawable/bg_bookmark_chip"
     android:clickable="true"
     android:focusable="true"
     android:gravity="center_vertical"

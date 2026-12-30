@@ -258,6 +258,7 @@ Tabs & Windows
 • Ctrl + Shift + T : Reopen closed tab
 • Ctrl + Shift + A : Search open tabs
 • Ctrl + Tab / Ctrl + Shift + Tab : Switch tabs
+• Ctrl + PageUp / Ctrl + PageDown : Previous / Next tab
 • Ctrl + 1..9 : Jump to tab
 • Middle-click tab : Close tab
 • Right-click / Long-press tab : Pin & close left/right tabs

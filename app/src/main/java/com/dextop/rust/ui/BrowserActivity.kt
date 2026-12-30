@@ -1147,6 +1147,9 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         // reachable via the overflow menu's Desktop Site item.
         binding.btnDesktopToggle.visibility = if (useBottomOmnibox) View.GONE else View.VISIBLE
         binding.btnBookmarkStar.visibility = if (useBottomOmnibox) View.GONE else View.VISIBLE
+        binding.etOmnibox.setHint(
+            if (useBottomOmnibox) R.string.omnibox_hint_mobile else R.string.omnibox_hint
+        )
         applyTopInsetPadding()
 
         // On compact phones, move secondary nav actions to mobileBottomBar so the omnibox stays wide.
@@ -1188,14 +1191,14 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             if (home == null) {
                 val captured = android.widget.LinearLayout.LayoutParams(params)
                 if (useBottom) {
-                    params.width = dpToPx(44)
+                    params.width = dpToPx(48)
                     params.weight = 0f
                     view.layoutParams = params
                 }
                 return captured
             }
             if (useBottom) {
-                params.width = dpToPx(44)
+                params.width = dpToPx(48)
                 params.weight = 0f
             } else {
                 params.width = home.width
@@ -1385,7 +1388,8 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                             // sehingga ItemTouchHelper dapat mulai drag tab dengan hold-mouse.
                             recyclerView.requestDisallowInterceptTouchEvent(true)
                             helper.startDrag(holder)
-                            return true
+                            // Return false so ItemTouchHelper continues receiving MOVE/UP events.
+                            return false
                         }
                     }
                 }
@@ -1410,7 +1414,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         override fun getMovementFlags(
             recyclerView: RecyclerView,
             viewHolder: RecyclerView.ViewHolder
-        ): Int = makeMovementFlags(0, ItemTouchHelper.LEFT or ItemTouchHelper.RIGHT)
+        ): Int = makeMovementFlags(ItemTouchHelper.LEFT or ItemTouchHelper.RIGHT, 0)
 
         override fun onMove(
             recyclerView: RecyclerView,
@@ -1594,6 +1598,36 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         binding.btnTabScrollRight.setOnClickListener {
             binding.tabStripRecycler.smoothScrollBy(dpToPx(220), 0)
         }
+        binding.btnTabNew.setOnClickListener { openNewTabFromUi() }
+        binding.btnTabNew.setOnLongClickListener { v ->
+            v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+            tabManager.openNewTab(
+                initialUrl = app.repository.homeUrl,
+                isPrivate = true,
+                desktopMode = defaultDesktopMode()
+            )
+            Toast.makeText(this, "New private tab", Toast.LENGTH_SHORT).show()
+            focusOmnibox()
+            true
+        }
+        // Double-click empty tab strip space to open a new tab (desktop habit).
+        val stripDblClickDetector = android.view.GestureDetector(
+            this,
+            object : android.view.GestureDetector.SimpleOnGestureListener() {
+                override fun onDoubleTap(e: MotionEvent): Boolean {
+                    openNewTabFromUi()
+                    return true
+                }
+            }
+        )
+        binding.tabStripRecycler.setOnTouchListener { rv, ev ->
+            val child = (rv as RecyclerView).findChildViewUnder(ev.x, ev.y)
+            if (child == null) stripDblClickDetector.onTouchEvent(ev) else false
+        }
+        binding.ivSecurityIcon.setOnClickListener {
+            shieldUiController.showAdShieldDialog()
+        }
+        binding.ivSecurityIcon.tooltipText = getString(R.string.site_security)
         binding.btnMobileNewTab.setOnClickListener { openNewTabFromUi() }
         binding.btnMobileNewTab.setOnLongClickListener { v ->
             v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
@@ -1788,6 +1822,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                     else -> {
                         isEnabled = false
                         onBackPressedDispatcher.onBackPressed()
+                        if (!isFinishing && !isDestroyed) isEnabled = true
                     }
                 }
             }
@@ -2013,9 +2048,17 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 "${if (adStatus.globalEnabled) "Active" else "Paused"} · $rulesText · ${adStatus.fingerprintingMode.label} FP · $dnsText"
         }
 
-        binding.btnReload.setImageResource(
-            if (tab.isLoading) R.drawable.ic_close else R.drawable.ic_refresh
+        val reloadRes = if (tab.isLoading) R.drawable.ic_close else R.drawable.ic_refresh
+        val reloadLabel = getString(if (tab.isLoading) R.string.stop else R.string.reload)
+        binding.btnReload.setImageResource(reloadRes)
+        binding.btnReload.contentDescription = reloadLabel
+        binding.btnReload.tooltipText = reloadLabel
+        val surfaceColor = ContextCompat.getColor(
+            this,
+            if (tab.isPrivate) R.color.dextop_private_surface else R.color.dextop_surface
         )
+        binding.navToolbar.setBackgroundColor(surfaceColor)
+        binding.mobileBottomBar.setBackgroundColor(surfaceColor)
         binding.progressBar.visibility = if (tab.isLoading) View.VISIBLE else View.GONE
         binding.progressBar.progress = tab.progress
 
@@ -2069,14 +2112,18 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+        if (event.action == KeyEvent.ACTION_DOWN) {
             val shortcut = ShortcutDispatcher.resolve(
                 keyCode = event.keyCode,
                 isCtrl = event.isCtrlPressed,
                 isShift = event.isShiftPressed,
                 isAlt = event.isAltPressed
             )
-            if (shortcut != null && handleShortcut(shortcut)) {
+            val allowRepeat = shortcut == BrowserShortcut.NEXT_TAB ||
+                shortcut == BrowserShortcut.PREV_TAB ||
+                shortcut == BrowserShortcut.ZOOM_IN ||
+                shortcut == BrowserShortcut.ZOOM_OUT
+            if (shortcut != null && (event.repeatCount == 0 || allowRepeat) && handleShortcut(shortcut)) {
                 return true
             }
         }
@@ -2135,6 +2182,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             BrowserShortcut.GO_HOME -> tabManager.loadInActiveTab(app.repository.homeUrl)
             BrowserShortcut.ESCAPE -> {
                 when {
+                    omniboxSuggestionsPopup?.isShowing == true -> dismissOmniboxSuggestions()
                     binding.findBarContainer.visibility == View.VISIBLE -> closeFindBar()
                     isFullscreen -> setFullscreen(false)
                     binding.etOmnibox.hasFocus() -> blurOmnibox()
@@ -2217,6 +2265,8 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
                 if (isSyncingOmniboxText || !binding.etOmnibox.hasFocus()) return
+                // Clear stale highlighted suggestion immediately so quick Enter navigates to typed text.
+                omniboxSuggestionsAdapter?.clearSelection()
                 val query = s?.toString().orEmpty()
                 omniboxDebounceJob?.cancel()
                 omniboxDebounceJob = lifecycleScope.launch {
@@ -2228,7 +2278,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
 
         binding.etOmnibox.setOnFocusChangeListener { _, hasFocus ->
             if (hasFocus) {
-                refreshOmniboxSuggestions("")
+                refreshOmniboxSuggestions(binding.etOmnibox.text?.toString().orEmpty())
             } else {
                 dismissOmniboxSuggestions()
             }
@@ -2556,9 +2606,29 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         val closed = tabManager.closeTab(tabId, dexState.effectiveDesktopUserAgent)
         if (!closed || closing == null || closing.isPrivate || closing.url.isBlank()) return
         val label = closing.title.ifBlank { closing.url }.take(28)
-        Snackbar.make(binding.rootContainer, "Closed \"$label\"", Snackbar.LENGTH_LONG)
+        binding.rootContainer.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+        val snack = Snackbar.make(binding.rootContainer, "Closed \"$label\"", Snackbar.LENGTH_LONG)
             .setAction("UNDO") { tabManager.reopenLastClosedTab() }
-            .show()
+        if (binding.mobileBottomBar.visibility == View.VISIBLE) {
+            snack.setAnchorView(binding.mobileBottomBar)
+        }
+        snack.show()
+    }
+
+    private fun showBulkCloseUndoSnackbar(count: Int, label: String) {
+        if (count <= 0) {
+            Toast.makeText(this, "No $label tabs to close", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val noun = if (count == 1) "tab" else "tabs"
+        val snack = Snackbar.make(binding.rootContainer, "Closed $count $label $noun", Snackbar.LENGTH_LONG)
+            .setAction("UNDO") {
+                repeat(count) { tabManager.reopenLastClosedTab() }
+            }
+        if (binding.mobileBottomBar.visibility == View.VISIBLE) {
+            snack.setAnchorView(binding.mobileBottomBar)
+        }
+        snack.show()
     }
 
     private fun shareCurrentPage() {
@@ -2850,9 +2920,22 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     private fun showOverflowMenu(anchor: View) {
         val popup = PopupMenu(this, anchor)
         popup.menuInflater.inflate(R.menu.menu_browser, popup.menu)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            popup.setForceShowIcon(true)
+        }
+        val activeTab = tabManager.activeTab()
+        popup.menu.findItem(R.id.action_back)?.isEnabled = activeTab?.canGoBack == true
+        popup.menu.findItem(R.id.action_forward)?.isEnabled = activeTab?.canGoForward == true
+        popup.menu.findItem(R.id.action_reload)?.title =
+            if (activeTab?.isLoading == true) "Stop Loading" else "Reload"
+        val isBookmarkedNow = activeTab != null && app.repository.isBookmarked(activeTab.url)
+        popup.menu.findItem(R.id.action_bookmark_page)?.apply {
+            title = if (isBookmarkedNow) "Remove Bookmark" else "Bookmark This Page"
+            setIcon(if (isBookmarkedNow) R.drawable.ic_star_filled else R.drawable.ic_star)
+        }
         popup.menu.findItem(R.id.action_desktop_site)?.isChecked =
-            tabManager.activeTab()?.isDesktopMode == true
-        val activeUrl = tabManager.activeTab()?.url
+            activeTab?.isDesktopMode == true
+        val activeUrl = activeTab?.url
         val activeHost = AdblockRuleMatcher.normalizeHost(activeUrl)
         val siteOverrideItemId = 9001
         if (activeHost != null) {
@@ -2860,10 +2943,10 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             val overrideLabel = when (currentOverride) {
                 true -> "Site View: Always Desktop ($activeHost)"
                 false -> "Site View: Always Mobile ($activeHost)"
-                null -> "Site View Override ($activeHost)..."
+                null -> "Site View Override ($activeHost)…"
             }
-            val groupOrder = popup.menu.findItem(R.id.action_desktop_site)?.order ?: 0
-            popup.menu.add(0, siteOverrideItemId, groupOrder + 1, overrideLabel)
+            val viewItem = popup.menu.findItem(R.id.action_desktop_site)
+            popup.menu.add(viewItem?.groupId ?: 0, siteOverrideItemId, (viewItem?.order ?: 0) + 1, overrideLabel)
         }
         popup.menu.findItem(R.id.action_toggle_bookmarks_bar)?.isChecked =
             app.repository.showBookmarksBar
@@ -2874,6 +2957,18 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
 
         popup.setOnMenuItemClickListener { item ->
             when (item.itemId) {
+                R.id.action_back -> {
+                    tabManager.activeTab()?.session?.goBack()
+                    true
+                }
+                R.id.action_forward -> {
+                    tabManager.activeTab()?.session?.goForward()
+                    true
+                }
+                R.id.action_bookmark_page -> {
+                    toggleBookmarkForCurrentPage()
+                    true
+                }
                 R.id.action_profiles_manager -> {
                     profileUiController.showProfilesManagerDialog()
                     true
@@ -3300,19 +3395,19 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 }
                 3 -> {
                     val count = tabManager.closeTabsToLeft(tabId)
-                    Toast.makeText(this, "Closed $count tab(s) to the left", Toast.LENGTH_SHORT).show()
+                    showBulkCloseUndoSnackbar(count, "to the left")
                     onMutated()
                     true
                 }
                 4 -> {
                     val count = tabManager.closeTabsToRight(tabId)
-                    Toast.makeText(this, "Closed $count tab(s) to the right", Toast.LENGTH_SHORT).show()
+                    showBulkCloseUndoSnackbar(count, "to the right")
                     onMutated()
                     true
                 }
                 5 -> {
                     val count = tabManager.closeOtherTabs(tabId)
-                    Toast.makeText(this, "Closed $count other tab(s)", Toast.LENGTH_SHORT).show()
+                    showBulkCloseUndoSnackbar(count, "other")
                     onMutated()
                     true
                 }
@@ -3378,9 +3473,11 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             val filtered = TabManager.filterTabsByQuery(tabs, currentQuery)
             adapter.update(filtered, activeId)
             searchBinding.tvTabSearchCount.text = if (currentQuery.isBlank()) {
-                "${tabs.size} open tab(s)"
+                val noun = if (tabs.size == 1) "tab" else "tabs"
+                "${tabs.size} open $noun"
             } else {
-                "Showing ${filtered.size} of ${tabs.size} open tab(s)"
+                val noun = if (tabs.size == 1) "tab" else "tabs"
+                "Showing ${filtered.size} of ${tabs.size} open $noun"
             }
             searchBinding.tvTabSearchEmpty.visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
         }
@@ -3406,8 +3503,12 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 renderFilteredTabs(tabManager.tabs.value, tabManager.activeTabId.value)
             },
             onCloseTab = { tab ->
-                tabManager.closeTab(tab.id, dexState.effectiveDesktopUserAgent)
-                renderFilteredTabs(tabManager.tabs.value, tabManager.activeTabId.value)
+                if (tab.isPinned) {
+                    Toast.makeText(this, "Unpin tab before closing", Toast.LENGTH_SHORT).show()
+                } else {
+                    closeTabWithUndo(tab.id)
+                    renderFilteredTabs(tabManager.tabs.value, tabManager.activeTabId.value)
+                }
             },
             onContextMenu = { tab, anchor ->
                 showTabContextMenu(tab.id, anchor) {
@@ -3462,6 +3563,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             .setPositiveButton("Close", null)
             .setOnDismissListener { observerJob.cancel() }
             .show()
+        ResponsiveDialog.apply(dialog)
 
         if (autoFocusSearch) {
             searchBinding.etTabSearch.requestFocus()
@@ -3813,6 +3915,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             .setPositiveButton("Close", null)
             .setOnDismissListener { observerJob.cancel() }
             .show()
+        ResponsiveDialog.apply(dialog)
     }
 
     private fun showPopularAddonsDialog() {
@@ -4454,7 +4557,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         if (isFinishing || isDestroyed) return
         val cleanUri = uri.trim()
         if (cleanUri.isBlank()) return
-        Snackbar.make(binding.rootContainer, "Popup blocked", Snackbar.LENGTH_LONG)
+        val snack = Snackbar.make(binding.rootContainer, "Popup blocked", Snackbar.LENGTH_LONG)
             .setAction("Allow") {
                 tabManager.openNewTab(
                     initialUrl = cleanUri,
@@ -4464,7 +4567,10 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                     openAdjacent = true
                 )
             }
-            .show()
+        if (binding.mobileBottomBar.visibility == View.VISIBLE) {
+            snack.setAnchorView(binding.mobileBottomBar)
+        }
+        snack.show()
     }
 
     override fun resetSessionPromptState(session: GeckoSession) {

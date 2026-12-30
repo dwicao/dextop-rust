@@ -2,7 +2,17 @@
 <resources>
     <style name="Theme.Dextop" parent="Theme.Material3.DayNight.NoActionBar">
         <item name="colorPrimary">@color/dextop_accent</item>
+        <item name="colorOnPrimary">@color/dextop_on_primary</item>
+        <item name="colorSecondaryContainer">@color/dextop_accent_soft</item>
+        <item name="colorOnSecondaryContainer">@color/dextop_accent_text</item>
         <item name="colorSurface">@color/dextop_surface</item>
+        <item name="colorOnSurface">@color/dextop_text_primary</item>
+        <item name="colorSurfaceVariant">@color/dextop_surface_variant</item>
+        <item name="colorOnSurfaceVariant">@color/dextop_text_secondary</item>
+        <item name="colorOutline">@color/dextop_divider</item>
+        <item name="colorOutlineVariant">@color/dextop_divider</item>
+        <item name="colorError">@color/dextop_error</item>
+        <item name="colorControlHighlight">@color/dextop_ripple</item>
         <item name="android:colorBackground">@color/dextop_bg</item>
         <item name="android:statusBarColor">@color/dextop_tab_strip_bg</item>
         <item name="android:navigationBarColor">@color/dextop_surface</item>

@@ -1,5 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
-<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
-    <solid android:color="@android:color/transparent" />
-    <corners android:topLeftRadius="10dp" android:topRightRadius="10dp" />
-</shape>
+<ripple xmlns:android="http://schemas.android.com/apk/res/android"
+    android:color="@color/dextop_ripple">
+    <item>
+        <selector>
+            <item android:state_focused="true">
+                <shape android:shape="rectangle">
+                    <solid android:color="@color/dextop_hover_bg" />
+                    <stroke android:width="1.5dp" android:color="@color/dextop_focus_ring" />
+                    <corners android:topLeftRadius="@dimen/dextop_radius_control" android:topRightRadius="@dimen/dextop_radius_control" />
+                </shape>
+            </item>
+            <item android:state_hovered="true">
+                <shape android:shape="rectangle">
+                    <solid android:color="@color/dextop_hover_bg" />
+                    <corners android:topLeftRadius="@dimen/dextop_radius_control" android:topRightRadius="@dimen/dextop_radius_control" />
+                </shape>
+            </item>
+            <item>
+                <shape android:shape="rectangle">
+                    <solid android:color="@android:color/transparent" />
+                    <corners android:topLeftRadius="@dimen/dextop_radius_control" android:topRightRadius="@dimen/dextop_radius_control" />
+                </shape>
+            </item>
+        </selector>
+    </item>
+</ripple>

@@ -70,11 +70,13 @@ class UpdateUiController(
             GeckoEngineChannel.NIGHTLY -> updBinding.rbEngineNightly.isChecked = true
         }
 
+        var checkJob: kotlinx.coroutines.Job? = null
         fun runCheck() {
+            checkJob?.cancel()
             updBinding.pbEngineCheck.visibility = View.VISIBLE
             updBinding.btnEngineInstallApk.isEnabled = false
             updBinding.tvEngineRemoteStatus.text = "Checking Mozilla Maven & GitHub Releases…"
-            lifecycleScope.launch {
+            checkJob = lifecycleScope.launch {
                 val report = GeckoEngineUpdater.checkEngineAndAppStatus(activity)
                 if (!isAlive()) return@launch
                 latestReport = report
@@ -136,7 +138,9 @@ class UpdateUiController(
             .setTitle("GeckoEngine & Browser Updater")
             .setView(updBinding.root)
             .setPositiveButton("Close", null)
+            .setOnDismissListener { checkJob?.cancel() }
             .show()
+        ResponsiveDialog.apply(dialog)
 
         runCheck()
     }

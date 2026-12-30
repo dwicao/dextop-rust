@@ -294,26 +294,39 @@ class TabStripAdapter(
                 )
             }
             binding.tvTabTitle.visibility = if (item.isPinned) View.GONE else View.VISIBLE
-            binding.ivTabPin.visibility = View.GONE
-
-            val displayTitle = when {
-                item.hasCrashed -> "⚠ ${item.title}"
-                item.isMuted -> "🔇 ${item.title}"
-                item.isMediaPlaying -> "🔊 ${item.title}"
-                else -> item.title
-            }
-            binding.tvTabTitle.text = displayTitle
+            binding.tvTabTitle.text = item.title.ifBlank { "Untitled" }
+            binding.ivTabPin.visibility = if (item.isPinned) View.VISIBLE else View.GONE
             binding.btnCloseTab.visibility = if (item.isPinned) View.GONE else View.VISIBLE
 
             binding.ivTabIcon.imageTintList = null
             binding.ivTabIcon.alpha = if (item.isHibernated) 0.5f else 1.0f
             binding.ivTabIcon.isClickable = (item.isMediaPlaying || item.isMuted) && onToggleMuteTab != null
-            if (item.favicon != null) {
+            if (item.hasCrashed) {
+                binding.ivTabIcon.setImageResource(R.drawable.ic_close)
+                binding.ivTabIcon.imageTintList = android.content.res.ColorStateList.valueOf(
+                    androidx.core.content.ContextCompat.getColor(
+                        binding.root.context,
+                        R.color.dextop_error
+                    )
+                )
+            } else if (item.favicon != null) {
                 binding.ivTabIcon.setImageBitmap(item.favicon)
             } else {
                 binding.ivTabIcon.setImageResource(
                     if (item.isPrivate) R.drawable.ic_incognito else R.drawable.ic_globe
                 )
+                binding.ivTabIcon.imageTintList = android.content.res.ColorStateList.valueOf(
+                    androidx.core.content.ContextCompat.getColor(
+                        binding.root.context,
+                        if (item.isPrivate) R.color.dextop_private_accent else R.color.dextop_text_secondary
+                    )
+                )
+            }
+            binding.ivTabIcon.tooltipText = when {
+                item.isMuted && onToggleMuteTab != null -> "Unmute tab"
+                item.isMediaPlaying && onToggleMuteTab != null -> "Mute tab"
+                item.hasCrashed -> "Tab crashed"
+                else -> null
             }
             binding.tabItemRoot.tooltipText = when {
                 item.url.isNotBlank() && item.title.isNotBlank() -> "${item.title}\n${item.url}"
@@ -328,46 +341,58 @@ class TabStripAdapter(
                     else -> R.drawable.bg_tab_inactive
                 }
             )
+            val titleColor = androidx.core.content.ContextCompat.getColor(
+                binding.root.context,
+                if (item.isActive && item.isPrivate) R.color.dextop_text_primary else R.color.dextop_text_primary
+            )
+            binding.tvTabTitle.setTextColor(titleColor)
+            binding.btnCloseTab.imageTintList = android.content.res.ColorStateList.valueOf(
+                androidx.core.content.ContextCompat.getColor(
+                    binding.root.context,
+                    if (item.isActive && item.isPrivate) R.color.dextop_private_accent else R.color.dextop_text_secondary
+                )
+            )
+            binding.btnCloseTab.tooltipText = "Close tab (Ctrl+W)"
 
             binding.tvTabTitle.alpha = when {
                 item.isHibernated -> 0.52f
                 item.isActive -> 1.0f
                 else -> 0.78f
             }
-            binding.btnCloseTab.alpha = if (item.isActive) 1.0f else 0.7f
+            binding.btnCloseTab.alpha = if (item.isActive) 1.0f else 0.75f
 
-            // Accessibility: contentDescription for TalkBack
+            // Accessibility: contentDescription for TalkBack (unified English)
+            val titleText = item.title.ifBlank { "Untitled" }
             val tabLabel = buildString {
-                if (item.isPrivate) append("Tab pribadi. ")
-                else append("Tab. ")
-                append(item.title.ifBlank { "Tanpa judul" })
-                if (item.isPinned) append(", disematkan")
-                if (item.isActive) append(", aktif")
-                if (item.isHibernated) append(", ditidurkan")
-                if (item.isMediaPlaying) append(", memutar media")
-                if (item.isMuted) insert(0, "Dimatikan suara. ")
-                if (item.hasCrashed) append(", mengalami crash")
+                if (item.isMuted) append("Muted. ")
+                if (item.isPrivate) append("Private tab. ") else append("Tab. ")
+                append(titleText)
+                if (item.isPinned) append(", pinned")
+                if (item.isActive) append(", active")
+                if (item.isHibernated) append(", sleeping")
+                if (item.isMediaPlaying) append(", playing media")
+                if (item.hasCrashed) append(", crashed")
             }
             binding.tabItemRoot.contentDescription = tabLabel
             binding.tabItemRoot.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES)
             binding.tabItemRoot.apply { if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) setScreenReaderFocusable(true) }
 
             binding.ivTabIcon.contentDescription = when {
-                item.isMuted && onToggleMuteTab != null -> "Nyalakan suara tab ${item.title.ifBlank { "ini" }}"
-                item.isMediaPlaying && onToggleMuteTab != null -> "Matikan suara tab ${item.title.ifBlank { "ini" }}"
-                else -> "Ikon situs ${item.title.ifBlank { "tab" }}"
+                item.isMuted && onToggleMuteTab != null -> "Unmute tab $titleText"
+                item.isMediaPlaying && onToggleMuteTab != null -> "Mute tab $titleText"
+                else -> "Site icon for $titleText"
             }
             binding.ivTabIcon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES)
 
             binding.btnCloseTab.contentDescription = if (item.isPinned) {
-                "Tab disematkan, tidak dapat ditutup"
+                "Pinned tab cannot be closed"
             } else {
-                "Tutup tab ${item.title.ifBlank { "ini" }}"
+                "Close tab $titleText"
             }
             binding.btnCloseTab.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES)
 
             binding.ivTabPin.contentDescription = if (item.isPinned) {
-                "Batalkan semat tab"
+                "Unpin tab"
             } else {
                 "Sematkan tab"
             }

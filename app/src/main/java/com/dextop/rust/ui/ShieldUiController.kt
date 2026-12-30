@@ -192,7 +192,7 @@ class ShieldUiController(
             if (app.adblockManager.addCustomBlockedDomain(raw)) {
                 dialogBinding.etCustomDomain.setText("")
                 reloadNeeded = true
-                shieldDialog.getButton(android.app.AlertDialog.BUTTON_NEUTRAL)?.text =
+                shieldDialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_NEUTRAL)?.text =
                     "Custom Rules (${app.adblockManager.status.value.customBlockedDomains.size})"
                 Toast.makeText(activity, "Added block rule", Toast.LENGTH_SHORT).show()
             } else {
@@ -208,20 +208,19 @@ class ShieldUiController(
         }
 
         dialogBinding.btnFingerprintSuite.setOnClickListener {
-            shieldDialog.dismiss()
             showFingerprintSuiteDialog()
         }
 
         dialogBinding.btnViewPrivacyStats.setOnClickListener {
-            shieldDialog.dismiss()
             showPrivacyStatsDialog()
         }
 
         shieldDialog.show()
-        shieldDialog.getButton(android.app.AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+        ResponsiveDialog.apply(shieldDialog)
+        shieldDialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
             showCustomBlocklistDialog {
                 reloadNeeded = true
-                shieldDialog.getButton(android.app.AlertDialog.BUTTON_NEUTRAL)?.text =
+                shieldDialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_NEUTRAL)?.text =
                     "Custom Rules (${app.adblockManager.status.value.customBlockedDomains.size})"
             }
         }
@@ -501,10 +500,17 @@ class ShieldUiController(
         }
 
         suiteBinding.btnRegenerateSeed.setOnClickListener {
-            val newSeed = app.adblockManager.regenerateProfileSeed()
-            reloadNeeded = true
-            renderSuite()
-            Toast.makeText(activity, "Generated new profile seed: ${newSeed.take(12)}…", Toast.LENGTH_SHORT).show()
+            MaterialAlertDialogBuilder(activity)
+                .setTitle("Regenerate profile seed?")
+                .setMessage("This changes the deterministic fingerprint seed for this profile and cannot be undone.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Regenerate") { _, _ ->
+                    val newSeed = app.adblockManager.regenerateProfileSeed()
+                    reloadNeeded = true
+                    renderSuite()
+                    Toast.makeText(activity, "Generated new profile seed: ${newSeed.take(12)}…", Toast.LENGTH_SHORT).show()
+                }
+                .show()
         }
 
         suiteBinding.btnFpScreenPreset.setOnClickListener {
@@ -716,11 +722,14 @@ class ShieldUiController(
         dnsBinding.switchObliviousHttp.setOnCheckedChangeListener { _, _ -> updateProviderFieldState() }
         dnsBinding.rgOhttpPreset.setOnCheckedChangeListener { _, _ -> updateProviderFieldState() }
 
-        MaterialAlertDialogBuilder(activity)
+        val dnsDialog = MaterialAlertDialogBuilder(activity)
             .setTitle("Use Secure DNS (DoH / Oblivious HTTP)")
             .setView(dnsBinding.root)
             .setNegativeButton("Cancel", null)
-            .setPositiveButton("Apply") { _, _ ->
+            .setPositiveButton("Apply", null)
+            .create()
+        dnsDialog.setOnShowListener {
+            dnsDialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
                 val mode = when (dnsBinding.rgDohMode.checkedRadioButtonId) {
                     R.id.rbDohStrict -> SecureDnsMode.STRICT
                     R.id.rbDohOff -> SecureDnsMode.OFF
@@ -755,16 +764,17 @@ class ShieldUiController(
                             "Enter valid https:// URLs for OHTTP Relay, Config, and Target",
                             Toast.LENGTH_LONG
                         ).show()
-                        return@setPositiveButton
+                        return@setOnClickListener
                     }
                 } else if (mode != SecureDnsMode.OFF &&
                     !ohttpEnabled &&
                     provider == SecureDnsProvider.CUSTOM &&
                     !AdblockManager.isValidHttpsEndpoint(customUri)
                 ) {
-                    Toast.makeText(activity, "Enter a valid https:// DoH URL", Toast.LENGTH_LONG).show()
-                    return@setPositiveButton
+                    dnsBinding.etCustomDohUri.error = "Enter a valid https:// DoH URL"
+                    return@setOnClickListener
                 }
+                dnsBinding.etCustomDohUri.error = null
                 app.adblockManager.setSecureDns(
                     mode = mode,
                     provider = provider,
@@ -782,8 +792,11 @@ class ShieldUiController(
                     else -> "Secure DNS active: ${provider.label}"
                 }
                 Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+                dnsDialog.dismiss()
             }
-            .show()
+        }
+        dnsDialog.show()
+        ResponsiveDialog.apply(dnsDialog)
     }
 
     fun bindShieldImpactSection(
@@ -942,8 +955,15 @@ class ShieldUiController(
         }
 
         dbgBinding.btnWebDebugClear.setOnClickListener {
-            WebDebugLogger.clear()
-            renderLog()
+            MaterialAlertDialogBuilder(activity)
+                .setTitle("Clear web debug log?")
+                .setMessage("All captured network and console entries will be cleared.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Clear") { _, _ ->
+                    WebDebugLogger.clear()
+                    renderLog()
+                }
+                .show()
         }
 
         val collectJob = lifecycleScope.launch {
