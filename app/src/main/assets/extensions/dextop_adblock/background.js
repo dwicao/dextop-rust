@@ -309,6 +309,42 @@ function buildGenericExcludeMatches() {
   return out;
 }
 
+function parseNativeJsonReply(res) {
+  if (typeof res === "string") {
+    try {
+      return JSON.parse(res);
+    } catch (e) {
+      return null;
+    }
+  }
+  return res && typeof res === "object" ? res : null;
+}
+
+function sendNativeJsonWithTimeout(payload, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error("native message timeout"));
+    }, timeoutMs);
+    browser.runtime.sendNativeMessage("dextopAdblock", payload).then(
+      (res) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(parseNativeJsonReply(res));
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 async function syncSharedGenericCssRegistration() {
   const want =
     Boolean(state.enabled) &&
@@ -333,9 +369,7 @@ async function syncSharedGenericCssRegistration() {
   }
   if (!want) return;
   try {
-    const res = await browser.runtime.sendNativeMessage("dextopAdblock", {
-      type: "getGenericCss"
-    });
+    const res = await sendNativeJsonWithTimeout({ type: "getGenericCss" }, 10000);
     const cssCode = res && typeof res.css === "string" ? res.css : "";
     if (!cssCode) {
       sharedGenericCssSignature = "";
@@ -1610,14 +1644,18 @@ async function fetchSponsorBlockSegments(videoId, isPrivate = false) {
       ? state.sponsorBlockCategories
       : DEFAULT_SB_CATEGORIES;
   try {
-    const res = await browser.runtime.sendNativeMessage("dextopAdblock", {
-      type: "fetchSponsorBlock",
-      videoId,
-      categories,
-      actionTypes: DEFAULT_SB_ACTION_TYPES
-    });
-    const ok = Boolean(res && res.ok !== false);
-    const segments = res && Array.isArray(res.segments) ? res.segments : [];
+    const res = await sendNativeJsonWithTimeout(
+      {
+        type: "fetchSponsorBlock",
+        videoId,
+        categories,
+        actionTypes: DEFAULT_SB_ACTION_TYPES
+      },
+      12000
+    );
+    if (!res) return { ok: false, segments: [] };
+    const ok = Boolean(res.ok !== false);
+    const segments = Array.isArray(res.segments) ? res.segments : [];
     return { ok, segments };
   } catch (e) {
     return { ok: false, segments: [] };

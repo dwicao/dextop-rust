@@ -1278,7 +1278,9 @@ class AdblockManager(context: Context) {
                             "fetchSponsorBlock" -> {
                                 val out = GeckoResult<Any>()
                                 if (!RustCore.available) {
-                                    out.complete(JSONObject().put("ok", false).put("segments", JSONArray()))
+                                    out.complete(
+                                        JSONObject().put("ok", false).put("segments", JSONArray()).toString()
+                                    )
                                     return out
                                 }
                                 val videoId = json.optString("videoId")
@@ -1329,19 +1331,20 @@ class AdblockManager(context: Context) {
                                             .put("segments", JSONArray())
                                             .put("error", err.message ?: "fetch failed")
                                     }
-                                    mainLooperHandler.post { out.complete(payload) }
+                                    val serialized = payload.toString()
+                                    mainLooperHandler.post { out.complete(serialized) }
                                 }
                                 out
                             }
                             "getGenericCss" -> {
                                 if (!filterListRepository.rustHeldActive || !RustCore.available) {
                                     return GeckoResult.fromValue(
-                                        JSONObject().put("revision", "empty").put("css", "") as Any
+                                        JSONObject().put("revision", "empty").put("css", "").toString() as Any
                                     )
                                 }
                                 val res = RustCore.callOrNull("abp.getGenericCss")
                                     ?: JSONObject().put("revision", "empty").put("css", "")
-                                GeckoResult.fromValue(res as Any)
+                                GeckoResult.fromValue(res.toString() as Any)
                             }
                             "setRejectedGeneric" -> {
                                 if (!filterListRepository.rustHeldActive || !RustCore.available) {
