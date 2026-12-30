@@ -38,13 +38,10 @@ pub fn is_trusted_update_url(raw_url: Option<&str>) -> bool {
     if !scheme.eq_ignore_ascii_case("https") {
         return false;
     }
-    let authority = rest
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .rsplit('@')
-        .next()
-        .unwrap_or("");
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
     // Strip :port (not for IPv6 literals, which never match allowlist).
     let host = if let Some(stripped) = authority.strip_prefix('[') {
         match stripped.find(']') {
@@ -58,9 +55,7 @@ pub fn is_trusted_update_url(raw_url: Option<&str>) -> bool {
     if host.is_empty() {
         return false;
     }
-    ALLOWED_UPDATE_HOSTS
-        .iter()
-        .any(|allowed| host == *allowed || host.ends_with(&format!(".{allowed}")))
+    ALLOWED_UPDATE_HOSTS.iter().any(|allowed| host == *allowed)
 }
 
 fn opt_str(obj: &Value, key: &str) -> String {
@@ -398,5 +393,41 @@ mod tests {
             r#"{"versionName":"1.0.99","versionCode":99,"apkUrl":"http://github.com/dwicao/dextop/releases/download/v1.0.99/Dextop.apk"}"#
         )
         .is_none());
+    }
+
+    #[test]
+    fn trusted_update_url_blocks_spoofing_and_subdomains() {
+        assert!(is_trusted_update_url(Some("https://github.com/dwicao/dextop-rust/releases/download/v1.24.1/a.apk")));
+        assert!(is_trusted_update_url(Some("https://objects.githubusercontent.com/a.apk")));
+        assert!(!is_trusted_update_url(Some("https://evil.com?@github.com/a.apk")));
+        assert!(!is_trusted_update_url(Some("https://evil.com#@github.com/a.apk")));
+        assert!(!is_trusted_update_url(Some("https://evil.com\\@github.com/a.apk")));
+        assert!(!is_trusted_update_url(Some("https://user@github.com/a.apk")));
+        assert!(!is_trusted_update_url(Some("https://evil.github.com/a.apk")));
+        assert!(!is_trusted_update_url(Some("https://notgithub.com/a.apk")));
+        assert!(!is_trusted_update_url(Some("http://github.com/a.apk")));
+        assert!(!is_trusted_update_url(None));
+        assert!(!is_trusted_update_url(Some("   ")));
+    }
+
+    #[test]
+    fn verify_file_sha256_and_expected_hex_edges() {
+        let dir = std::env::temp_dir().join(format!("dextop_upd_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("payload.bin");
+        std::fs::write(&f, b"abc").expect("write");
+        let f_s = f.to_string_lossy().into_owned();
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(verify_file_sha256(&f_s, expected).unwrap().0, true);
+        assert_eq!(
+            verify_file_sha256(&f_s, "0000000000000000000000000000000000000000000000000000000000000000").unwrap().0,
+            false
+        );
+        let missing_s = dir.join("missing.bin").to_string_lossy().into_owned();
+        assert!(verify_file_sha256(&missing_s, expected).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(parse_expected_sha256("not-a-sha").is_none());
+        assert!(parse_expected_sha256("").is_none());
     }
 }

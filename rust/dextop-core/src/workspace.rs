@@ -248,25 +248,42 @@ fn is_word_char(c: char) -> bool {
 pub fn is_destructive_command(cmd: &str) -> bool {
     let bytes = cmd.as_bytes();
 
-    // rm\s+-[^\s]*r[^\s]*\s+/(\s|$)
+    // rm\s+-[^\s]*[rR][^\s]* ... /(\*|/\s|$)
     let mut from = 0;
     while let Some(at) = find_bytes(bytes, b"rm", from) {
+        let before_ok = at == 0 || !is_word_byte(bytes[at - 1]);
         let mut i = at + 2;
-        let ws_start = i;
-        i = skip_ws_bytes(bytes, i);
-        if i > ws_start && i < bytes.len() && bytes[i] == b'-' {
-            let tok_start = i;
-            while i < bytes.len() && !is_ws_byte(bytes[i]) {
-                i += 1;
-            }
-            if bytes[tok_start..i].contains(&b'r') {
-                let ws2 = i;
+        if before_ok && i < bytes.len() && is_ws_byte(bytes[i]) {
+            let mut saw_recursive = false;
+            loop {
+                let ws_start = i;
                 i = skip_ws_bytes(bytes, i);
-                if i > ws2
-                    && i < bytes.len()
-                    && bytes[i] == b'/'
-                    && (i + 1 >= bytes.len() || is_ws_byte(bytes[i + 1]))
-                {
+                if i == ws_start || i >= bytes.len() {
+                    break;
+                }
+                if bytes[i] == b'-' {
+                    let tok_start = i;
+                    while i < bytes.len() && !is_ws_byte(bytes[i]) {
+                        i += 1;
+                    }
+                    let tok = &bytes[tok_start..i];
+                    if tok == b"--" {
+                        i = skip_ws_bytes(bytes, i);
+                        break;
+                    }
+                    if tok.contains(&b'r') || tok.contains(&b'R') {
+                        saw_recursive = true;
+                    }
+                    continue;
+                }
+                break;
+            }
+            if saw_recursive && i < bytes.len() && bytes[i] == b'/' {
+                let is_root = i + 1 >= bytes.len()
+                    || is_ws_byte(bytes[i + 1])
+                    || (bytes[i + 1] == b'*'
+                        && (i + 2 >= bytes.len() || is_ws_byte(bytes[i + 2])));
+                if is_root {
                     return true;
                 }
             }
@@ -281,8 +298,9 @@ pub fn is_destructive_command(cmd: &str) -> bool {
     // \bdd\s+if=.*of=/dev/
     let mut from = 0;
     while let Some(at) = find_bytes(bytes, b"dd", from) {
+        let before_ok = at == 0 || !is_word_byte(bytes[at - 1]);
         let i = skip_ws_bytes(bytes, at + 2);
-        if i > at + 2 && bytes[i..].starts_with(b"if=") && find_bytes(bytes, b"of=/dev/", i).is_some()
+        if before_ok && i > at + 2 && bytes[i..].starts_with(b"if=") && find_bytes(bytes, b"of=/dev/", i).is_some()
         {
             return true;
         }
@@ -353,16 +371,20 @@ pub fn is_destructive_command(cmd: &str) -> bool {
         from = at + 6;
     }
 
-    // /data/(data|user/\d+)/com\.dextop\.browser\b
-    if let Some(db) = cmd.find("/data/data/com.dextop.browser") {
-        let after = db + "/data/data/com.dextop.browser".len();
+    // /data/(data|user/\d+)/com\.dextop\.browser\b (scan ALL occurrences)
+    let mut from = 0;
+    while let Some(rel) = cmd[from..].find("/data/data/com.dextop.browser") {
+        let after = from + rel + "/data/data/com.dextop.browser".len();
         let next = cmd[after..].chars().next();
         if next.map(|c| !is_word_char(c)).unwrap_or(true) {
             return true;
         }
+        from = after;
     }
-    if let Some(u) = cmd.find("/data/user/") {
-        let rest = &cmd[u + "/data/user/".len()..];
+    let mut from = 0;
+    while let Some(rel) = cmd[from..].find("/data/user/") {
+        let base = from + rel + "/data/user/".len();
+        let rest = &cmd[base..];
         let digits: usize = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
         if digits > 0 && rest[digits..].starts_with("/com.dextop.browser") {
             let after = digits + "/com.dextop.browser".len();
@@ -371,6 +393,7 @@ pub fn is_destructive_command(cmd: &str) -> bool {
                 return true;
             }
         }
+        from = base;
     }
 
     false
@@ -440,11 +463,14 @@ pub fn is_safe_mcp_endpoint_url(raw_url: &str) -> bool {
     if scheme != "http" {
         return false;
     }
-    host == "127.0.0.1"
-        || host == "localhost"
-        || host == "::1"
-        || host.starts_with("192.168.")
-        || host.starts_with("10.")
+    if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        let oct = ip.octets();
+        return oct[0] == 10 || (oct[0] == 192 && oct[1] == 168);
+    }
+    false
 }
 
 /// Mirrors `body.replace(BEARER_TOKEN_REGEX, "Bearer ••••")` (case-insensitive).
@@ -456,7 +482,8 @@ pub fn redact_bearer_tokens(text: &str) -> String {
     let mut i = 0;
     let mut last = 0;
     while i + NEEDLE.len() <= bytes.len() {
-        if bytes[i..i + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE) {
+        let before_ok = i == 0 || !is_word_byte(bytes[i - 1]);
+        if before_ok && bytes[i..i + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE) {
             let mut j = i + NEEDLE.len();
             let ws_start = j;
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
@@ -606,6 +633,17 @@ mod tests {
         assert!(is_destructive_command("cat /data/user/0/com.dextop.browser/x"));
         assert!(!is_destructive_command("cat /data/user/0/com.dextop.browserx/x"));
         assert!(is_destructive_command(":() { :|:& }; :"));
+        assert!(is_destructive_command("rm -R /"));
+        assert!(is_destructive_command("rm -rf -- /"));
+        assert!(is_destructive_command("rm -r -f /"));
+        assert!(is_destructive_command("rm -rf /*"));
+        assert!(is_destructive_command("echo /data/data/com.dextop.browserx && rm -rf /data/data/com.dextop.browser"));
+        assert!(!is_destructive_command("form -r /"));
+        assert!(!is_destructive_command("add if=x of=/dev/null"));
+        assert!(!is_safe_mcp_endpoint_url("http://192.168.evil.com/mcp"));
+        assert!(is_safe_mcp_endpoint_url("http://192.168.1.10:8080/mcp"));
+        assert_eq!(redact_bearer_tokens("unbearerable token"), "unbearerable token");
+        assert_eq!(redact_bearer_tokens("Authorization: Bearer secret123"), "Authorization: Bearer ••••");
     }
 
     #[test]

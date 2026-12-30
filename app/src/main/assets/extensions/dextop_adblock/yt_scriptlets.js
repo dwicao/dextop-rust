@@ -190,8 +190,14 @@
           removed++;
         }
       } else if (key === "playbackTracking" && node[key] && typeof node[key] === "object") {
-        delete node[key].ptrackingUrl;
-        delete node[key].atrUrl;
+        if (Object.prototype.hasOwnProperty.call(node[key], "ptrackingUrl")) {
+          delete node[key].ptrackingUrl;
+          removed++;
+        }
+        if (Object.prototype.hasOwnProperty.call(node[key], "atrUrl")) {
+          delete node[key].atrUrl;
+          removed++;
+        }
       } else if (key === "liveChatContinuation") {
         // Never recurse into live-chat subtrees (see isLiveChatPayload).
         continue;

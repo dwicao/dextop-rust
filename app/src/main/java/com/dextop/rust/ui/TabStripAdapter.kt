@@ -36,6 +36,8 @@ class TabStripAdapter(
     var isDragging: Boolean = false
         private set
 
+    internal var skipObserverNotifyForTests: Boolean = false
+
     private var dynamicTabWidthDp: Int = 172
     private var themeContext: Context? = null
 
@@ -67,10 +69,14 @@ class TabStripAdapter(
      * [consumeStationaryLongPressMenu]). Any real move clears it via
      * [dragHadSwap].
      */
-    private var stationaryLongPressCandidate: Pair<String, View>? = null
+    private var stationaryLongPressCandidate: Pair<String, View?>? = null
 
     fun noteStationaryLongPress(tabId: String, anchor: View) {
         stationaryLongPressCandidate = tabId to anchor
+    }
+
+    internal fun noteStationaryLongPressId(tabId: String) {
+        stationaryLongPressCandidate = tabId to null
     }
 
     fun clearStationaryLongPressCandidate() {
@@ -83,7 +89,16 @@ class TabStripAdapter(
         stationaryLongPressCandidate = null
         val hadSwap = dragHadSwap
         dragHadSwap = false
-        return if (!hadSwap) candidate else null
+        val anchor = candidate?.second ?: return null
+        return if (!hadSwap) candidate.first to anchor else null
+    }
+
+    internal fun consumeStationaryLongPressId(): String? {
+        val candidate = stationaryLongPressCandidate
+        stationaryLongPressCandidate = null
+        val hadSwap = dragHadSwap
+        dragHadSwap = false
+        return if (!hadSwap) candidate?.first else null
     }
 
     private fun itemAt(position: Int): TabUiItem? = items.getOrNull(position)
@@ -115,7 +130,9 @@ class TabStripAdapter(
         }, true)
         items.clear()
         items.addAll(next)
-        diff.dispatchUpdatesTo(this)
+        if (!skipObserverNotifyForTests) {
+            diff.dispatchUpdatesTo(this)
+        }
         commitCallback?.run()
     }
 
@@ -132,7 +149,9 @@ class TabStripAdapter(
         val moved = items.removeAt(fromPosition)
         items.add(toPosition, moved)
         dragHadSwap = true
-        notifyItemMoved(fromPosition, toPosition)
+        if (!skipObserverNotifyForTests) {
+            notifyItemMoved(fromPosition, toPosition)
+        }
         return true
     }
 

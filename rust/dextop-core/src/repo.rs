@@ -512,10 +512,28 @@ pub fn parse_amo_target(slug_or_url: &str) -> Result<Option<String>, String> {
 }
 
 pub fn extract_amo_slug(url: &str) -> Option<String> {
-    let marker = "addons.mozilla.org/";
-    let lower = url.to_ascii_lowercase();
-    let idx = lower.find(marker)?;
-    let rest = &url[idx + marker.len()..];
+    let Some((scheme, after_scheme)) = url.split_once("://") else {
+        return None;
+    };
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let (authority, path_and_rest) = match after_scheme.find('/') {
+        Some(i) => (&after_scheme[..i], &after_scheme[i + 1..]),
+        None => return None,
+    };
+    let host = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if host != "addons.mozilla.org" && host != "www.addons.mozilla.org" {
+        return None;
+    }
+    let rest = path_and_rest;
     let addon_marker = "firefox/addon/";
     let rest_lower = rest.to_ascii_lowercase();
     let addon_idx = rest_lower.find(addon_marker)?;
@@ -1093,5 +1111,21 @@ mod tests {
         assert_eq!(res[0], (0, "Home".to_string()));
         assert_eq!(res[1], (-1, "Work".to_string()));
         assert_eq!(res[2], (0, "Work".to_string()));
+    }
+
+    #[test]
+    fn extract_amo_slug_requires_real_host() {
+        assert_eq!(
+            extract_amo_slug("https://addons.mozilla.org/en-US/firefox/addon/ublock-origin/").as_deref(),
+            Some("ublock-origin")
+        );
+        assert_eq!(
+            extract_amo_slug("https://evil.com/addons.mozilla.org/firefox/addon/fake"),
+            None
+        );
+        assert_eq!(
+            extract_amo_slug("ftp://addons.mozilla.org/firefox/addon/fake"),
+            None
+        );
     }
 }

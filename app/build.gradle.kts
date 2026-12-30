@@ -26,8 +26,8 @@ configure<ApplicationExtension> {
         targetSdk {
             version = release(37)
         }
-        versionCode = 52
-        versionName = "1.24.1"
+        versionCode = 53
+        versionName = "1.24.2"
 
         val geckoVersion = libs.versions.geckoview.get()
         val firefoxVersion = "${geckoVersion.substringBefore('.')}.0"
@@ -175,6 +175,7 @@ val buildRustHostForTests = if (hasCargo) {
         commandLine("cargo", "build")
         inputs.dir(rustCoreDir.resolve("src"))
         inputs.file(rustCoreDir.resolve("Cargo.toml"))
+        inputs.file(rustCoreDir.resolve("Cargo.lock"))
         outputs.file(rustHostTargetDir.resolve("debug/libdextop_core.so"))
     }
 } else {

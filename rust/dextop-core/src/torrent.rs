@@ -1114,7 +1114,7 @@ impl PiecePicker {
         } else {
             return None;
         };
-        g.in_flight[picked as usize] += 1;
+        g.in_flight[picked as usize] = g.in_flight[picked as usize].saturating_add(1);
         Some(picked)
     }
 
@@ -1375,8 +1375,10 @@ pub fn build_peer_handshake(info_hash: &[u8], peer_id: &[u8]) -> Vec<u8> {
     out[0] = 19;
     out[1..20].copy_from_slice(b"BitTorrent protocol");
     out[25] = 0x10; // BEP10 extension protocol bit (reserved[5])
-    out[28..48].copy_from_slice(&info_hash[..20]);
-    out[48..68].copy_from_slice(&peer_id[..20]);
+    let ih_len = info_hash.len().min(20);
+    let pid_len = peer_id.len().min(20);
+    out[28..28 + ih_len].copy_from_slice(&info_hash[..ih_len]);
+    out[48..48 + pid_len].copy_from_slice(&peer_id[..pid_len]);
     out
 }
 
@@ -1397,6 +1399,9 @@ pub fn parse_peer_handshake(
     }
     if &header[1..20] != b"BitTorrent protocol" {
         return Err("Bad peer protocol string".to_string());
+    }
+    if expected_info_hash.len() < 20 {
+        return Err("Invalid expected infohash length".to_string());
     }
     if &header[28..48] != &expected_info_hash[..20] {
         return Err("Infohash mismatch with peer".to_string());
@@ -1978,5 +1983,25 @@ mod tests {
     fn parse_magnet_survives_multibyte_utf8_xt() {
         let res = parse_magnet("magnet:?xt=éééééé");
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn peer_handshake_handles_short_inputs_without_panic() {
+        let short_ih = [1u8; 5];
+        let short_pid = [2u8; 3];
+        let hs = build_peer_handshake(&short_ih, &short_pid);
+        assert_eq!(hs.len(), 68);
+        assert_eq!(&hs[28..33], &short_ih);
+        assert_eq!(&hs[48..51], &short_pid);
+        assert!(parse_peer_handshake(&hs, &short_ih).is_err());
+    }
+
+    #[test]
+    fn pick_bitfield_acquire_saturates_in_flight_u16() {
+        let picker = PiecePicker::new(1, vec![true]).expect("picker");
+        picker.on_peer_bitfield(&[true]);
+        for _ in 0..3 {
+            assert_eq!(picker.pick_bitfield_acquire(&[true]), Some(0));
+        }
     }
 }

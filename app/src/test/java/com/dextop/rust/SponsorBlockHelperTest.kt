@@ -2,8 +2,10 @@ package com.dextop.rust
 
 import com.dextop.rust.adblock.SponsorBlockHelper
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SponsorBlockHelperTest {
@@ -50,5 +52,30 @@ class SponsorBlockHelperTest {
         assertNull(SponsorBlockHelper.findSkipTarget(segments, 20.0, setOf("u1")))
         assertNull(SponsorBlockHelper.findSkipTarget(segments, 50.0, emptySet()))
         assertNull(SponsorBlockHelper.findSkipTarget(segments, 45.0, emptySet()))
+    }
+
+    @Test
+    fun sponsorSegmentContainsTimeHandlesShortAndBufferBoundaries() {
+        val tiny = com.dextop.rust.adblock.SponsorSegment(
+            uuid = "tiny",
+            category = "sponsor",
+            actionType = "skip",
+            startSeconds = 10.0,
+            endSeconds = 10.3
+        )
+        assertFalse(tiny.containsTime(10.1))
+
+        val normal = com.dextop.rust.adblock.SponsorSegment(
+            uuid = "norm",
+            category = "sponsor",
+            actionType = "skip",
+            startSeconds = 10.0,
+            endSeconds = 20.0
+        )
+        assertFalse(normal.containsTime(9.99))
+        assertTrue(normal.containsTime(10.0))
+        assertTrue(normal.containsTime(19.6))
+        assertFalse(normal.containsTime(19.7))
+        assertFalse(normal.containsTime(20.0))
     }
 }

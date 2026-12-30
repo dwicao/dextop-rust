@@ -157,7 +157,10 @@ function syncDarkModePrepaintScript() {
           nativeDarkHosts.delete(host);
           continue;
         }
-        if (getSiteDarkOverride(host) !== "ON") {
+        const shadowedByOn =
+          getSiteDarkOverride(host) === "ON" ||
+          onHosts.some((on) => on === host || on.endsWith("." + host));
+        if (!shadowedByOn) {
           activeNativeDark.push(host);
         }
       }
@@ -177,6 +180,9 @@ function syncDarkModePrepaintScript() {
       } else {
         for (const h of onHosts) {
           for (const pat of toDarkHostMatchPatterns(h)) matchesSet.add(pat);
+        }
+        for (const h of offHosts) {
+          for (const pat of toDarkHostMatchPatterns(h)) excludeSet.add(pat);
         }
         for (const h of activeNativeDark) {
           for (const pat of toDarkHostMatchPatterns(h)) excludeSet.add(pat);
@@ -225,8 +231,8 @@ function shouldRewriteDarkStylesheet(pageHost) {
   if (!pageHost || typeof DextopDarkEngine === "undefined") return false;
   const ov = getSiteDarkOverride(pageHost);
   if (ov === "OFF") return false;
-  if (isNativeDarkCached(pageHost)) return false;
   if (ov === "ON") return true;
+  if (isNativeDarkCached(pageHost)) return false;
   if (state.globalDarkMode === "ALWAYS_ON") return true;
   if (state.globalDarkMode === "OFF") return false;
   return Boolean(state.systemIsDark);
@@ -550,20 +556,27 @@ function sendNativeJsonWithTimeout(payload, timeoutMs) {
       settled = true;
       reject(new Error("native message timeout"));
     }, timeoutMs);
-    browser.runtime.sendNativeMessage("dextopAdblock", payload).then(
-      (res) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(parseNativeJsonReply(res));
-      },
-      (err) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(err);
-      }
-    );
+    try {
+      browser.runtime.sendNativeMessage("dextopAdblock", payload).then(
+        (res) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(parseNativeJsonReply(res));
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      );
+    } catch (err) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    }
   });
 }
 
@@ -899,8 +912,14 @@ function pruneYoutubeAdsInObject(node, depth = 0) {
         removed++;
       }
     } else if (key === "playbackTracking" && node[key] && typeof node[key] === "object") {
-      delete node[key].ptrackingUrl;
-      delete node[key].atrUrl;
+      if (Object.prototype.hasOwnProperty.call(node[key], "ptrackingUrl")) {
+        delete node[key].ptrackingUrl;
+        removed++;
+      }
+      if (Object.prototype.hasOwnProperty.call(node[key], "atrUrl")) {
+        delete node[key].atrUrl;
+        removed++;
+      }
     } else {
       removed += pruneYoutubeAdsInObject(node[key], depth + 1);
     }

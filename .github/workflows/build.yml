@@ -16,6 +16,9 @@ on:
       - "*.md"
       - "docs/**"
   pull_request:
+    paths-ignore:
+      - "*.md"
+      - "docs/**"
   workflow_dispatch:
     inputs:
       tag:
@@ -37,6 +40,14 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+
+      - name: Verify JS extensions & manifests
+        run: |
+          for f in app/src/main/assets/extensions/dextop_adblock/*.js; do
+            node --check "$f"
+          done
+          python3 -c "import json; json.load(open('app/src/main/assets/extensions/dextop_adblock/manifest.json')); json.load(open('version.json'))"
+          node --test app/src/test/js/*.test.mjs
 
       - name: Determine release mode
         id: meta
@@ -74,20 +85,27 @@ jobs:
         with:
           targets: aarch64-linux-android
 
-      # Cache the Cargo registry plus both Gradle target dirs so the Rust
-      # dependency tree (incl. ring/rustls) is not recompiled from scratch
-      # three times per run (cargo test + host lib + Android lib).
-      - name: Cache Rust build
+      # Split Cargo registry (changes only when Cargo.lock changes) from target
+      # dirs so workflow edits do not force cold ring/rustls rebuilds.
+      - name: Cache Cargo registry
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
+          key: cargo-reg-${{ runner.os }}-${{ hashFiles('rust/dextop-core/Cargo.lock') }}
+          restore-keys: |
+            cargo-reg-${{ runner.os }}-
+
+      - name: Cache Rust build targets
+        uses: actions/cache@v4
+        with:
+          path: |
             build/rust-host
             build/rust-android
-          key: cargo-${{ runner.os }}-${{ hashFiles('rust/dextop-core/Cargo.lock', '.github/workflows/build.yml') }}
+          key: cargo-tgt-${{ runner.os }}-${{ hashFiles('rust/dextop-core/Cargo.lock', 'rust/dextop-core/Cargo.toml', 'rust/android-*.sh') }}
           restore-keys: |
-            cargo-${{ runner.os }}-
+            cargo-tgt-${{ runner.os }}-
 
       # Share Gradle's host target dir so `cargo test` and
       # buildRustHostForTests compile the host library only once.
@@ -100,18 +118,13 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x gradlew && chmod +x rust/android-clang.sh && chmod +x rust/android-ar.sh
 
+      # Both main/PR and release paths run the full test + lint + assemble gate
+      # in a single Gradle invocation.
       - name: Run tests, lint and assemble (single Gradle invocation)
-        if: steps.meta.outputs.release != 'true'
-        run: ./gradlew testDebugUnitTest lintDebug assembleRelease --parallel --build-cache
-
-      # Release path also lints: a directly pushed tag or manual dispatch must not
-      # publish unlinted code that never passed through the main/PR gate.
-      - name: Run tests and assemble (release, single Gradle invocation)
-        if: steps.meta.outputs.release == 'true'
         run: ./gradlew testDebugUnitTest lintDebug assembleRelease --parallel --build-cache
 
       - name: Print Lint Errors on Failure
-        if: failure() && steps.meta.outputs.release != 'true'
+        if: failure()
         run: |
           REPORT="app/build/intermediates/lint_intermediate_text_report/debug/lintReportDebug/lint-results-debug.txt"
           if [ -f "$REPORT" ]; then

@@ -290,4 +290,23 @@ mod tests {
             false
         ));
     }
+
+    #[test]
+    fn lossy_enums_and_user_off_beats_native_dark() {
+        assert_eq!(GlobalDarkModePolicy::from_str_lossy("always_on"), GlobalDarkModePolicy::AlwaysOn);
+        assert_eq!(GlobalDarkModePolicy::from_str_lossy("bogus"), GlobalDarkModePolicy::Auto);
+        assert_eq!(GlobalDarkModePolicy::from_str_lossy("off"), GlobalDarkModePolicy::Off);
+        assert_eq!(SiteDarkOverride::from_str_lossy("ON"), SiteDarkOverride::On);
+        assert_eq!(SiteDarkOverride::from_str_lossy("weird"), SiteDarkOverride::Auto);
+        assert_eq!(DetectedSiteTheme::from_str_lossy("dark"), DetectedSiteTheme::Dark);
+        assert_eq!(
+            resolve_effective_dark_mode(
+                GlobalDarkModePolicy::AlwaysOn,
+                true,
+                SiteDarkOverride::Off,
+                DetectedSiteTheme::Dark
+            ),
+            EffectiveDarkState::UserOff
+        );
+    }
 }

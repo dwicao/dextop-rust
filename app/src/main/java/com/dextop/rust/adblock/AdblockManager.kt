@@ -292,6 +292,10 @@ class AdblockManager(context: Context) {
         const val EXTENSION_URI = "resource://android/assets/extensions/dextop_adblock/"
         const val NATIVE_APP_ID = "dextopAdblock"
 
+        // GeckoView 162's EventDispatcher rejects raw org.json.JSONObject replies with
+        // "Error: Invalid event data for callback"; serialize sync/async JSON replies as String.
+        internal fun serializeMessageReply(payload: JSONObject): String = payload.toString()
+
         private const val PREFS_NAME = "dextop_adblock_prefs"
         private const val KEY_GLOBAL_ENABLED = "global_enabled"
         private const val KEY_COSMETIC_ENABLED = "cosmetic_enabled"
@@ -1374,7 +1378,7 @@ class AdblockManager(context: Context) {
                                             .put("segments", JSONArray())
                                             .put("error", err.message ?: "fetch failed")
                                     }
-                                    val serialized = payload.toString()
+                                    val serialized = serializeMessageReply(payload)
                                     mainLooperHandler.post { out.complete(serialized) }
                                 }
                                 out
@@ -1387,7 +1391,7 @@ class AdblockManager(context: Context) {
                                 }
                                 val res = RustCore.callOrNull("abp.getGenericCss")
                                     ?: JSONObject().put("revision", "empty").put("css", "")
-                                GeckoResult.fromValue(res.toString() as Any)
+                                GeckoResult.fromValue(serializeMessageReply(res) as Any)
                             }
                             "setRejectedGeneric" -> {
                                 if (!filterListRepository.rustHeldActive || !RustCore.available) {

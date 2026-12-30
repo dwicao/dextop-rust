@@ -1047,6 +1047,9 @@ impl SessionInner {
     }
 
     pub fn set_wanted_files(self: &Arc<Self>, files: HashSet<i64>, seed_after_complete: bool) {
+        if self.disposed.load(Ordering::SeqCst) {
+            return;
+        }
         self.seed_after_complete.store(seed_after_complete, Ordering::SeqCst);
         let meta = match self.metainfo.lock().unwrap().clone() {
             Some(m) => m,
@@ -1070,7 +1073,7 @@ impl SessionInner {
             if matches!(state, SessionState::AwaitingFiles | SessionState::Paused) {
                 self.start();
                 return;
-            } else if state == SessionState::Seeding {
+            } else if matches!(state, SessionState::Seeding | SessionState::Completed) {
                 self.bump_generation();
                 self.set_state(SessionState::Downloading);
                 let gen = self.generation();
@@ -2153,6 +2156,10 @@ impl SessionInner {
         if !picker.is_complete(piece as usize) {
             return None;
         }
+        let piece_len = meta.piece_byte_count(piece);
+        if begin < 0 || begin.saturating_add(length as i64) > piece_len {
+            return None;
+        }
         let offset = piece * meta.piece_length + begin;
         let bytes = storage.read_range(offset, length).ok()?;
         self.uploaded_total
@@ -2174,6 +2181,10 @@ impl SessionInner {
             None => return,
         };
         if piece < 0 || piece as usize >= meta.piece_count() {
+            return;
+        }
+        if picker.is_complete(piece as usize) {
+            picker.release_in_flight(piece);
             return;
         }
         if !verify_piece_single(&meta.piece_hashes[piece as usize], data) {

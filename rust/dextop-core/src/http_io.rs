@@ -733,7 +733,12 @@ fn resolve_redirect(current_url: &str, location: &str, parsed: &ParsedUrl) -> Re
         return Ok(format!("{scheme}://{path}"));
     }
     if location.starts_with('/') {
-        return Ok(format!("{scheme}://{}:{}{}", parsed.host, parsed.port, location));
+        let host_fmt = if parsed.host.contains(':') && !parsed.host.starts_with('[') {
+            format!("[{}]", parsed.host)
+        } else {
+            parsed.host.clone()
+        };
+        return Ok(format!("{scheme}://{host_fmt}:{}{}", parsed.port, location));
     }
     // Relative to current path directory.
     let cur_path = parsed.path_query.split('?').next().unwrap_or("/");
@@ -1273,7 +1278,10 @@ fn read_response_body_io(
         return Ok(out);
     }
     if let Some(len_str) = header_value(headers, "content-length") {
-        let len: usize = len_str.trim().parse().unwrap_or(0);
+        let len: usize = len_str
+            .trim()
+            .parse()
+            .map_err(|_| "invalid content-length".to_string())?;
         if len > cap {
             return Err("response body exceeds limit".to_string());
         }
@@ -1283,7 +1291,7 @@ fn read_response_body_io(
             let to_read = remaining.min(scratch.len());
             let n = reader.read_exact_into(&mut scratch[..to_read]);
             if n == 0 {
-                break;
+                return Err("truncated response body".to_string());
             }
             out.extend_from_slice(&scratch[..n]);
             remaining -= n;
@@ -1469,5 +1477,58 @@ mod tests {
             "host": "127.0.0.1",
             "port": 8080
         }))).is_err());
+    }
+
+    #[test]
+    fn resolve_redirect_brackets_ipv6_and_rejects_bad_content_length() {
+        let parsed = ParsedUrl {
+            https: false,
+            host: "::1".to_string(),
+            port: 8080,
+            path_query: "/a".to_string(),
+        };
+        assert_eq!(
+            resolve_redirect("http://[::1]:8080/a", "/b", &parsed).unwrap(),
+            "http://[::1]:8080/b"
+        );
+        // Loopback server returning invalid Content-Length and truncated body
+        for resp in [
+            "HTTP/1.1 200 OK\r\nContent-Length: abc\r\nConnection: close\r\n\r\nhello",
+            "HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nshort",
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let body_bytes = resp.as_bytes().to_vec();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    use std::io::{Read, Write};
+                    let mut req = [0u8; 512];
+                    let _ = s.read(&mut req);
+                    let _ = s.write_all(&body_bytes);
+                }
+            });
+            let url = format!("http://127.0.0.1:{}/t", addr.port());
+            let direct = ProxySpec {
+                kind: ProxyKind::Direct,
+                host: String::new(),
+                port: 0,
+                username: String::new(),
+                password: String::new(),
+            };
+            let res = http_request_proxied(
+                "GET",
+                &url,
+                &[],
+                &[],
+                &direct,
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+                2,
+                false,
+                1024,
+            );
+            let _ = handle.join();
+            assert!(res.is_err(), "expected error for bad response: {resp}");
+        }
     }
 }

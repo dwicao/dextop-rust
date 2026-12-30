@@ -367,4 +367,17 @@ mod tests {
         assert_eq!(packed[0] as usize, 25);
         assert_eq!(packed.len(), 1 + (25 * 25 + 7) / 8);
     }
+
+    #[test]
+    fn encode_matrix_versions_and_boundary_sizes() {
+        for len in [17usize, 32, 53, 78, 106, 134, 154, 192] {
+            let input = "x".repeat(len);
+            let m = encode_matrix(&input);
+            assert!(m.is_some(), "expected matrix for len={len}");
+            let (size, grid) = m.unwrap();
+            assert_eq!(grid.len(), size * size);
+            assert!(size >= 21 && (size - 21) % 4 == 0);
+        }
+        assert!(encode_matrix(&"x".repeat(193)).is_none());
+    }
 }

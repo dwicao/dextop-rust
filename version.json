@@ -1,11 +1,11 @@
 {
-  "versionName": "1.24.1",
-  "versionCode": 52,
-  "tag": "v1.24.1",
+  "versionName": "1.24.2",
+  "versionCode": 53,
+  "tag": "v1.24.2",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.1/DextopRust-v1.24.1-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.1/DextopRust-v1.24.1-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.1/DextopRust-v1.24.1-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.24.1 — Zero-Flash Smart Dark Navigation & Live Mobile/DeX System Theme Switching. (1) Eliminated the white background flash on same-site navigations with Smart Dark ON by registering a compact document_start user CSS prepaint stylesheet in background.js (excluding user-OFF and cached native-dark hosts), applying a synchronous same-origin sessionStorage hint (__dextop_dm_hint) in dark_mode.js before async IPC resolves, re-syncing on bfcache pageshow restores, and matching geckoView's compositor backdrop to Smart Dark. (2) Added instant in-place live Dark/Light theme updates for BOTH mobile and desktop/Samsung DeX UI (no Activity recreation, no tab reload): flipping Android's Dark/Light setting immediately re-tints mobileBottomBar, divider, icons, tab badge, top tab strip, TabStripAdapter, BookmarksBarAdapter, omnibox, find bar, blank-tab shield card, speed-dial chips, and system bars via createConfigurationContext, plus Application-level ComponentCallbacks so DeX external-display windows follow phone theme settings immediately. AdShield 1.0.87. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.2/DextopRust-v1.24.2-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.2/DextopRust-v1.24.2-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.2/DextopRust-v1.24.2-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.24.2 — Test Hardening, Security/Correctness Fixes & Faster CI. (1) Added zero-dependency JS test suite (30 tests via node --test covering dark_engine.js, dark_mode.js, background.js, noise_builder.js, yt_scriptlets.js, bg_play_fix.js, cosmetic.js, dex_interactions.js, desktop_spoof.js, privacy_shield.js, and manifest.json) running fail-fast in CI (<0.5s). (2) Hardened Rust & Kotlin unit test suites (TabStripAdapter drag/long-press, TabManager update-heal guard, AdblockManager GeckoView 162 JSON-string reply contract, BrowserRepository dark-mode migrations, RustSharedPreferences, TorrentRecord/Storage, OmniboxSuggestionAdapter, RustCoreSmokeTest, update/handshake/workspace/downloader/http_io/sha256/qr/dark_mode). (3) Fixed real bugs uncovered during audit: trusted-update URL spoofing & subdomain bypass, peer handshake short-slice panic & u16 in_flight saturation, reorder_by_ids mismatched length panic, AMO slug host check, Google sign-in TLD check, destructive-command & MCP endpoint & bearer-redaction guards, geolocation NaN JSON, RFC 5987 Content-Disposition '+' decoding, downloader load_meta URL check, http_io IPv6 redirects & Content-Length validation, torrent_session bounds/endgame double-count/set_wanted_files, Smart Dark ON precedence & prepaint exclusions, dark_mode.js body observer & finally state, dark_engine.js bg continuity/bailout/alpha contrast, and playbackTracking prune counting. (4) Split Cargo registry cache from build.yml, deduplicated Gradle CI step, and fixed update-geckoview.yml (chmod rust/android-ar.sh, shared CARGO_TARGET_DIR, caching, lint, JS check). AdShield 1.0.88. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-30"
 }

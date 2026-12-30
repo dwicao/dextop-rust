@@ -6,6 +6,7 @@ import com.dextop.rust.data.SearchEngine
 import com.dextop.rust.data.SuggestionSource
 import com.dextop.rust.data.UrlResolver
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -125,5 +126,17 @@ class UrlResolverTest {
         )
         assertTrue(second.none { it.url == "https://alpha.example.com/" })
         assertTrue(second.any { it.url == "https://beta.example.com/" })
+    }
+
+    @Test
+    fun stripTrackingParamsRemovesKnownTrackersAndPreservesContentParams() {
+        val cleaned = UrlResolver.stripTrackingParams(
+            "https://example.com/article?id=42&utm_source=x&fbclid=abc&gclid=def#sec"
+        )
+        assertTrue(cleaned.contains("id=42"))
+        assertTrue(cleaned.contains("#sec"))
+        assertFalse(cleaned.contains("utm_source"))
+        assertFalse(cleaned.contains("fbclid"))
+        assertFalse(cleaned.contains("gclid"))
     }
 }

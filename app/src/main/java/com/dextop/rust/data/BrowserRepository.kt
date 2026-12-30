@@ -36,6 +36,51 @@ class BrowserRepository(
 
     companion object {
         private const val PREFS_NAME = "dextop_browser_data"
+
+        internal fun parseDarkModeOverridesDoc(
+            doc: JSONObject?,
+            hostNormalizer: (String?) -> String?
+        ): Map<String, SiteDarkOverride> {
+            if (doc == null) return emptyMap()
+            return runCatching {
+                buildMap {
+                    val obj = doc.optJSONObject("overrides")
+                    if (obj != null) {
+                        val keys = obj.keys()
+                        while (keys.hasNext()) {
+                            val rawKey = keys.next()
+                            val h = hostNormalizer(rawKey) ?: continue
+                            val mode = SiteDarkOverride.fromStored(obj.optString(rawKey, ""))
+                            if (mode != SiteDarkOverride.AUTO) put(h, mode)
+                        }
+                    } else {
+                        val arr = doc.optJSONArray("hosts")
+                        if (arr != null) {
+                            for (i in 0 until arr.length()) {
+                                val h = hostNormalizer(arr.optString(i, ""))
+                                if (h != null) put(h, SiteDarkOverride.ON)
+                            }
+                        }
+                    }
+                }
+            }.getOrDefault(emptyMap())
+        }
+
+        internal fun resolveSiteDarkOverride(
+            overrides: Map<String, SiteDarkOverride>,
+            rawHostOrUrl: String?,
+            hostNormalizer: (String?) -> String?
+        ): SiteDarkOverride {
+            val host = hostNormalizer(rawHostOrUrl) ?: return SiteDarkOverride.AUTO
+            var candidate = host
+            while (candidate.isNotEmpty()) {
+                overrides[candidate]?.let { return it }
+                val dot = candidate.indexOf('.')
+                if (dot < 0) break
+                candidate = candidate.substring(dot + 1)
+            }
+            return SiteDarkOverride.AUTO
+        }
         private const val KEY_BOOKMARKS = "bookmarks_json"
         private const val KEY_HISTORY = "history_json"
         private const val KEY_DOWNLOADS = "downloads_json"
@@ -1080,18 +1125,8 @@ class BrowserRepository(
 
     // --- Per-Site Smart Dark Mode Overrides (tri-state, coalesced RustStore doc per profile) ---
 
-    fun getSiteDarkOverride(rawHostOrUrl: String?): SiteDarkOverride {
-        val host = normalizeHost(rawHostOrUrl) ?: return SiteDarkOverride.AUTO
-        val map = _darkModeOverrides.value
-        var candidate = host
-        while (candidate.isNotEmpty()) {
-            map[candidate]?.let { return it }
-            val dot = candidate.indexOf('.')
-            if (dot < 0) break
-            candidate = candidate.substring(dot + 1)
-        }
-        return SiteDarkOverride.AUTO
-    }
+    fun getSiteDarkOverride(rawHostOrUrl: String?): SiteDarkOverride =
+        resolveSiteDarkOverride(_darkModeOverrides.value, rawHostOrUrl, ::normalizeHost)
 
     fun setSiteDarkOverride(rawHostOrUrl: String?, override: SiteDarkOverride): SiteDarkOverride {
         val host = normalizeHost(rawHostOrUrl) ?: return SiteDarkOverride.AUTO
@@ -1124,31 +1159,7 @@ class BrowserRepository(
 
     private fun loadDarkModeOverrides(profileId: String = activeProfileId): Map<String, SiteDarkOverride> {
         val docName = repoDocName("dark_sites", profileId)
-        val doc = RustStore.readDoc(docName) ?: return emptyMap()
-        return runCatching {
-            buildMap {
-                // Current tri-state schema: {"overrides": {"example.com": "ON"|"OFF"}}
-                val obj = doc.optJSONObject("overrides")
-                if (obj != null) {
-                    val keys = obj.keys()
-                    while (keys.hasNext()) {
-                        val rawKey = keys.next()
-                        val h = normalizeHost(rawKey) ?: continue
-                        val mode = SiteDarkOverride.fromStored(obj.optString(rawKey, ""))
-                        if (mode != SiteDarkOverride.AUTO) put(h, mode)
-                    }
-                } else {
-                    // Legacy migration: {"hosts": ["example.com"]} -> ON
-                    val arr = doc.optJSONArray("hosts")
-                    if (arr != null) {
-                        for (i in 0 until arr.length()) {
-                            val h = normalizeHost(arr.optString(i, ""))
-                            if (h != null) put(h, SiteDarkOverride.ON)
-                        }
-                    }
-                }
-            }
-        }.getOrDefault(emptyMap())
+        return parseDarkModeOverridesDoc(RustStore.readDoc(docName), ::normalizeHost)
     }
 
     private fun normalizeOrigin(rawUrl: String?): String? {

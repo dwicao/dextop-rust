@@ -160,6 +160,9 @@
     const baseEl = document.getElementById(BASE_STYLE_ID);
     const dynEl = document.getElementById(DYN_STYLE_ID);
     const extEl = document.getElementById(EXT_STYLE_ID);
+    const baseWasDisabled = baseEl ? Boolean(baseEl.disabled) : false;
+    const dynWasDisabled = dynEl ? Boolean(dynEl.disabled) : false;
+    const extWasDisabled = extEl ? Boolean(extEl.disabled) : false;
     if (hadClass) root.classList.remove(DM_CLASS);
     if (!hadOffClass) root.classList.add(DM_OFF_CLASS);
     if (baseEl) baseEl.disabled = true;
@@ -240,9 +243,9 @@
     } catch (e) {
       // Leave unknown on error
     } finally {
-      if (baseEl) baseEl.disabled = false;
-      if (dynEl) dynEl.disabled = false;
-      if (extEl) extEl.disabled = false;
+      if (baseEl) baseEl.disabled = baseWasDisabled;
+      if (dynEl) dynEl.disabled = dynWasDisabled;
+      if (extEl) extEl.disabled = extWasDisabled;
       if (hadClass) root.classList.add(DM_CLASS);
       if (hadOffClass) {
         root.classList.add(DM_OFF_CLASS);
@@ -565,18 +568,29 @@
     });
   }
 
+  let observedRoot = false;
+  let observedBody = false;
+
   function startRootThemeObserver() {
-    if (attrObserver || typeof MutationObserver === "undefined") return;
-    attrObserver = new MutationObserver(() => {
-      scheduleReeval(false);
-    });
+    if (typeof MutationObserver === "undefined") return;
+    if (!attrObserver) {
+      attrObserver = new MutationObserver(() => {
+        scheduleReeval(false);
+      });
+    }
     const opts = {
       attributes: true,
       subtree: false,
       attributeFilter: ["class", "style", "data-theme", "data-color-mode", "data-bs-theme", "dark"]
     };
-    if (document.documentElement) attrObserver.observe(document.documentElement, opts);
-    if (document.body) attrObserver.observe(document.body, opts);
+    if (document.documentElement && !observedRoot) {
+      attrObserver.observe(document.documentElement, opts);
+      observedRoot = true;
+    }
+    if (document.body && !observedBody) {
+      attrObserver.observe(document.body, opts);
+      observedBody = true;
+    }
   }
 
   function stopRootThemeObserver() {
@@ -584,6 +598,8 @@
       try { attrObserver.disconnect(); } catch (e) {}
       attrObserver = null;
     }
+    observedRoot = false;
+    observedBody = false;
   }
 
   function applyConfig(cfg, allowFallbackFetch) {

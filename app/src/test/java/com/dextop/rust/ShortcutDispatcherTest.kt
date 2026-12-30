@@ -32,5 +32,18 @@ class ShortcutDispatcherTest {
         assertNull(ShortcutDispatcher.resolve(KeyEvent.KEYCODE_D, true, true, false))
         assertNull(ShortcutDispatcher.resolve(KeyEvent.KEYCODE_F11, false, true, false))
         assertNull(ShortcutDispatcher.resolve(KeyEvent.KEYCODE_DPAD_LEFT, false, true, true))
+
+        // Additional browser shortcuts + plain-key fast-exit
+        assertEquals(BrowserShortcut.RELOAD, ShortcutDispatcher.resolve(KeyEvent.KEYCODE_F5, false, false, false))
+        assertEquals(BrowserShortcut.FOCUS_OMNIBOX, ShortcutDispatcher.resolve(KeyEvent.KEYCODE_F6, false, false, false))
+        assertEquals(BrowserShortcut.ESCAPE, ShortcutDispatcher.resolve(KeyEvent.KEYCODE_ESCAPE, false, false, false))
+        assertEquals(BrowserShortcut.NEXT_TAB, ShortcutDispatcher.resolve(KeyEvent.KEYCODE_TAB, true, false, false))
+        assertEquals(BrowserShortcut.PREV_TAB, ShortcutDispatcher.resolve(KeyEvent.KEYCODE_TAB, true, true, false))
+        assertEquals(BrowserShortcut.RELOAD, ShortcutDispatcher.resolve(KeyEvent.KEYCODE_R, true, false, false))
+        assertEquals(BrowserShortcut.OPEN_HISTORY, ShortcutDispatcher.resolve(KeyEvent.KEYCODE_H, true, false, false))
+        assertEquals(BrowserShortcut.OPEN_DOWNLOADS, ShortcutDispatcher.resolve(KeyEvent.KEYCODE_J, true, false, false))
+        assertEquals(BrowserShortcut.ZOOM_RESET, ShortcutDispatcher.resolve(KeyEvent.KEYCODE_0, true, false, false))
+        assertEquals(BrowserShortcut.FORWARD, ShortcutDispatcher.resolve(KeyEvent.KEYCODE_DPAD_RIGHT, false, false, true))
+        assertNull(ShortcutDispatcher.resolve(KeyEvent.KEYCODE_A, false, false, false))
     }
 }

@@ -141,4 +141,14 @@ class AdblockRuleMatcherTest {
         assertTrue(strict.cookiePurging)
         assertTrue(strict.queryParameterStrippingEnabled)
     }
+
+    @Test
+    fun serializeMessageReplyReturnsJsonStringNotRawJsonObject() {
+        val raw = org.json.JSONObject().put("ok", true).put("css", ".ad{display:none}")
+        val reply: Any = com.dextop.rust.adblock.AdblockManager.serializeMessageReply(raw)
+        assertTrue("GeckoView 162 requires String replies, not JSONObject", reply is String)
+        val reparsed = org.json.JSONObject(reply as String)
+        assertTrue(reparsed.getBoolean("ok"))
+        assertEquals(".ad{display:none}", reparsed.getString("css"))
+    }
 }

@@ -170,8 +170,17 @@ pub fn is_google_sign_in_host(host: Option<&str>) -> bool {
         return false;
     }
     match it.next() {
-        None => true,
-        Some(_) => it.next().is_none() && p2.len() == 2,
+        None => p2 == "com" || p2 == "de" || p2 == "fr" || p2 == "it" || p2 == "es" || p2 == "nl" || p2 == "pl" || p2 == "ca" || p2 == "ru" || p2 == "be" || p2 == "ch" || p2 == "at" || p2 == "se" || p2 == "no" || p2 == "dk" || p2 == "fi" || p2 == "pt" || p2 == "ie" || p2 == "cz" || p2 == "hu" || p2 == "ro" || p2 == "gr" || p2 == "cl",
+        Some(p3) => {
+            it.next().is_none()
+                && matches!(p2, "co" | "com")
+                && matches!(
+                    p3,
+                    "uk" | "jp" | "id" | "in" | "kr" | "th" | "nz" | "za" | "il" | "kr"
+                        | "br" | "au" | "mx" | "ar" | "tr" | "sg" | "my" | "ph" | "vn"
+                        | "hk" | "tw" | "eg" | "pk" | "ng" | "ke" | "co" | "pe" | "ua"
+                )
+        }
     }
 }
 
@@ -723,5 +732,18 @@ mod tests {
         assert!(!is_google_sign_in_host(Some("example.com")));
         assert!(!is_google_sign_in_host(None));
         assert!(!is_google_sign_in_host(Some("")));
+        assert!(!is_google_sign_in_host(Some("accounts.google.co.evil")));
+        assert!(!is_google_sign_in_host(Some("accounts.google.zz")));
+    }
+
+    #[test]
+    fn allowlist_cache_and_edge_helpers() {
+        set_allowlisted_hosts(vec!["example.com".to_string()]);
+        assert!(!is_site_protected_cached(Some("https://sub.example.com/a"), true));
+        assert!(is_site_protected_cached(Some("https://other.org/a"), true));
+        assert!(!is_site_protected_cached(Some("https://other.org/a"), false));
+        assert_eq!(build_reduced_accept_language(None, false), "en-US,en;q=0.9");
+        assert_eq!(format_data_saved(-5), "0 B");
+        assert_eq!(format_time_saved(-100), "0 sec");
     }
 }

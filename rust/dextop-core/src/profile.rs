@@ -319,7 +319,11 @@ pub fn geolocation_valid(enabled: bool, lat: f64, lon: f64) -> bool {
 }
 
 pub fn geolocation_data_uri(lat: f64, lon: f64, accuracy_meters: f64) -> String {
-    let acc = accuracy_meters.clamp(10.0, 50_000.0);
+    let acc = if accuracy_meters.is_finite() {
+        accuracy_meters.clamp(10.0, 50_000.0)
+    } else {
+        50.0
+    };
     format!(
         "data:application/json,{{\"location\":{{\"lat\":{lat:.6},\"lng\":{lon:.6}}},\"accuracy\":{acc:.1}}}"
     )
@@ -1093,5 +1097,14 @@ mod tests {
         assert_eq!(format_authority("::1", 1080), "[::1]:1080");
         assert!(is_numeric_ip_literal("192.168.0.1"));
         assert!(!is_numeric_ip_literal("proxy.example.com"));
+    }
+
+    #[test]
+    fn geolocation_data_uri_guards_nan_accuracy() {
+        let uri = geolocation_data_uri(37.7749, -122.4194, f64::NAN);
+        assert!(uri.contains("\"accuracy\":50.0"), "got {uri}");
+        assert!(!uri.contains("NaN"));
+        let inf = geolocation_data_uri(0.0, 0.0, f64::INFINITY);
+        assert!(inf.contains("\"accuracy\":50.0"));
     }
 }

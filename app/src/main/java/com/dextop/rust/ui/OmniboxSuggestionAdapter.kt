@@ -21,6 +21,8 @@ class OmniboxSuggestionAdapter(
     // and crashed layout with "Invalid view holder adapter position".
     // The suggestion list is a handful of rows, so diffing buys
     // nothing; a whole-list swap notified while idle cannot desync.
+    internal var skipObserverNotifyForTests: Boolean = false
+
     private var items: List<OmniboxSuggestion> = emptyList()
     private var selectedIndex: Int = -1
     private var recyclerView: RecyclerView? = null
@@ -50,7 +52,7 @@ class OmniboxSuggestionAdapter(
         val snapshot = newItems.toList()
         applyWhenIdle {
             items = snapshot
-            notifyDataSetChanged()
+            if (!skipObserverNotifyForTests) notifyDataSetChanged()
         }
     }
 
@@ -66,8 +68,10 @@ class OmniboxSuggestionAdapter(
         selectedIndex = next
         if (prev != next) {
             applyWhenIdle {
-                if (prev in items.indices) notifyItemChanged(prev)
-                if (next in items.indices) notifyItemChanged(next)
+                if (!skipObserverNotifyForTests) {
+                    if (prev in items.indices) notifyItemChanged(prev)
+                    if (next in items.indices) notifyItemChanged(next)
+                }
             }
         }
         return current.getOrNull(selectedIndex)
@@ -78,7 +82,7 @@ class OmniboxSuggestionAdapter(
         selectedIndex = -1
         if (prev in items.indices) {
             applyWhenIdle {
-                if (prev in items.indices) notifyItemChanged(prev)
+                if (!skipObserverNotifyForTests && prev in items.indices) notifyItemChanged(prev)
             }
         }
     }

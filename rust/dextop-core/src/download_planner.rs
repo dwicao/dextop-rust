@@ -252,7 +252,14 @@ pub fn extract_content_disposition_filename(header: Option<&str>) -> Option<Stri
     }
 
     // filename* = <value>  (RFC 5987), preferred over filename=
-    if let Some(star) = find_case_insensitive(header, "filename*", 0) {
+    let mut star_from = 0;
+    while let Some(star) = find_case_insensitive(header, "filename*", star_from) {
+        let before_ok = star == 0
+            || matches!(header.as_bytes()[star - 1], b';' | b' ' | b'\t' | b'\r' | b'\n');
+        if !before_ok {
+            star_from = star + "filename*".len();
+            continue;
+        }
         let after = &header[star + "filename*".len()..];
         let after = after.trim_start();
         if let Some(rest) = after.strip_prefix('=') {
@@ -263,7 +270,8 @@ pub fn extract_content_disposition_filename(header: Option<&str>) -> Option<Stri
                     Some(idx) => &value[idx + 2..],
                     None => value,
                 };
-                let decoded = crate::url_resolver::url_decode_java(encoded_part)
+                // RFC 5987 percent-decoding MUST preserve literal '+' (unlike form-urlencoded).
+                let decoded = crate::url_resolver::percent_decode(encoded_part)
                     .trim()
                     .to_string();
                 if !decoded.is_empty() {
@@ -271,6 +279,7 @@ pub fn extract_content_disposition_filename(header: Option<&str>) -> Option<Stri
                 }
             }
         }
+        star_from = star + "filename*".len();
     }
 
     // filename = "quoted" | filename = token
@@ -540,5 +549,20 @@ mod tests {
             Some(false)
         );
         assert_eq!(is_retryable_message("Incomplete download: got 3 of 10"), Some(true));
+    }
+
+    #[test]
+    fn content_disposition_rfc5987_preserves_plus_and_word_boundary() {
+        assert_eq!(
+            extract_content_disposition_filename(Some("attachment; filename*=UTF-8''C++%20Guide+v1.pdf")).as_deref(),
+            Some("C++ Guide+v1.pdf")
+        );
+        assert_eq!(
+            extract_content_disposition_filename(Some("attachment; xfilename*=UTF-8''evil.exe; filename=\"good.txt\"")).as_deref(),
+            Some("good.txt")
+        );
+        assert!(is_torrent_download(Some("https://example.com/linux.torrent"), None, None));
+        assert!(is_torrent_download(Some("https://example.com/dl"), Some("application/x-bittorrent; charset=utf-8"), None));
+        assert!(!is_torrent_download(Some("https://example.com/file.zip"), Some("application/zip"), None));
     }
 }

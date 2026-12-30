@@ -980,7 +980,7 @@ fn load_meta(path: &Path, expected_final_url: &str, expected_etag: &str) -> Vec<
     }
     let saved_final = obj.get("finalUrl").and_then(|v| v.as_str()).unwrap_or("");
     if saved_final.is_empty()
-        || (!expected_final_url.is_empty() && saved_final != expected_final_url && saved_etag.is_empty())
+        || (!expected_final_url.is_empty() && saved_final != expected_final_url)
     {
         return Vec::new();
     }

@@ -51,4 +51,25 @@ mod tests {
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
     }
+
+    #[test]
+    fn sha256_file_hex_covers_empty_multichunk_and_missing() {
+        let dir = std::env::temp_dir().join(format!("dextop_sha256_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let empty = dir.join("empty.bin");
+        std::fs::write(&empty, b"").expect("write");
+        let empty_s = empty.to_string_lossy().into_owned();
+        assert_eq!(
+            sha256_file_hex(&empty_s).unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let big = dir.join("big.bin");
+        let data = vec![b'a'; 64 * 1024];
+        std::fs::write(&big, &data).expect("write");
+        let big_s = big.to_string_lossy().into_owned();
+        assert_eq!(sha256_file_hex(&big_s).unwrap(), to_hex(&sha256(&data)));
+        let missing_s = dir.join("missing.bin").to_string_lossy().into_owned();
+        assert!(sha256_file_hex(&missing_s).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

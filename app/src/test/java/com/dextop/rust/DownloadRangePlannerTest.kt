@@ -130,4 +130,12 @@ class DownloadRangePlannerTest {
         assertFalse(DownloadRangePlanner.isRetryableException(SSLHandshakeException("cert error"), isResumableHttpUrl = true))
         assertFalse(DownloadRangePlanner.isRetryableException(IOException("Server returned HTML instead of downloadable file"), isResumableHttpUrl = true))
     }
+
+    @Test
+    fun isTorrentDownloadDetectsUrlMimeAndContentDisposition() {
+        assertTrue(com.dextop.rust.data.DownloadHelper.isTorrentDownload("https://example.com/a.torrent", null, null))
+        assertTrue(com.dextop.rust.data.DownloadHelper.isTorrentDownload("https://example.com/dl", "application/x-bittorrent; charset=utf-8", null))
+        assertTrue(com.dextop.rust.data.DownloadHelper.isTorrentDownload("https://example.com/dl", null, "attachment; filename=\"linux.torrent\""))
+        assertFalse(com.dextop.rust.data.DownloadHelper.isTorrentDownload("https://example.com/file.zip", "application/zip", null))
+    }
 }

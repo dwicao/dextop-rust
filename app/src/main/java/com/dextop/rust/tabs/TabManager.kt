@@ -582,9 +582,7 @@ class TabManager(
                 // first HTTP request after force-close/update carries the right UA!
                 syncGlobalDesktopPrefs(effectiveDesktop)
                 applyDesktopSettings(session, effectiveDesktop)
-                if (skipActiveStateRestore && record.url.isNotBlank() &&
-                    !record.url.equals("about:blank", ignoreCase = true)
-                ) {
+                if (shouldArmUpdateHealBlankGuard(skipActiveStateRestore, record.url)) {
                     // Opening a session without loading its URI causes GeckoView to emit an
                     // initial onLocationChange("about:blank"); guard the tab's saved URL until
                     // update-heal dispatches the real load.
@@ -1161,6 +1159,31 @@ class TabManager(
     )
 
     companion object {
+        internal fun shouldArmUpdateHealBlankGuard(
+            skipActiveStateRestore: Boolean,
+            savedUrl: String?
+        ): Boolean =
+            skipActiveStateRestore &&
+                !savedUrl.isNullOrBlank() &&
+                !savedUrl.equals("about:blank", ignoreCase = true)
+
+        /**
+         * Returns (suppress, clearGuard) for onLocationChange during update-heal.
+         */
+        internal fun evaluateBlankLocationGuard(
+            guardTabId: String?,
+            tabId: String,
+            rawUrl: String?
+        ): Pair<Boolean, Boolean> {
+            if (guardTabId == null || tabId != guardTabId) return false to false
+            val clean = rawUrl.orEmpty()
+            return if (clean.isBlank() || clean.equals("about:blank", ignoreCase = true)) {
+                true to false
+            } else {
+                false to true
+            }
+        }
+
         /**
          * LRU-ordered hibernation victims: excludes active/pinned/loading tabs (and
          * media-playing tabs unless [includeMedia]), oldest lastActiveAtMs first.
@@ -2266,12 +2289,13 @@ class TabManager(
                 // load is an about:blank / JS-driven navigation.
                 selectPendingPopupTab(tabId)
                 val cleanUrl = url.orEmpty()
-                if (tabId == suppressBlankLocationTabId) {
-                    if (cleanUrl.isBlank() || cleanUrl.equals("about:blank", ignoreCase = true)) {
-                        return
-                    }
-                    suppressBlankLocationTabId = null
-                }
+                val (suppressBlank, clearGuard) = evaluateBlankLocationGuard(
+                    suppressBlankLocationTabId,
+                    tabId,
+                    cleanUrl
+                )
+                if (clearGuard) suppressBlankLocationTabId = null
+                if (suppressBlank) return
                 session.settings.useTrackingProtection = adblockManager.isProtectedForUrl(cleanUrl)
                 val tabSnapshot = findTab(tabId)
                 val isPriv = tabSnapshot?.isPrivate == true

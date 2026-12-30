@@ -292,7 +292,8 @@
         b *= 0.35;
         changed = true;
       } else if (L > 0.34) {
-        L = 0.28 + (L - 0.34) * 0.55;
+        // Continuous ramp [0.34..0.50] -> [0.28..0.30] matching the upper branch at L=0.50.
+        L = 0.28 + (L - 0.34) * 0.125;
         a *= 0.72;
         b *= 0.72;
         changed = true;
@@ -514,14 +515,28 @@
       if (isImp) val = val.replace(/!\s*important\s*$/i, "").trim();
 
       const res = transformValueColors(val, role);
-      if (role === "bg" && res.sample) bgSample = res.sample;
-      if (role === "fg" && prop.toLowerCase() === "color" && res.sample) {
+      const lowerProp = prop.toLowerCase();
+      if (role === "bg" && !lowerProp.startsWith("--") && res.sample) {
+        // Composite semi-transparent backgrounds over base dark canvas (#14171d)
+        // so paired contrast checks evaluate the actual visible luminance.
+        const sa = clamp(res.sample.a, 0, 1);
+        bgSample = sa < 0.999
+          ? {
+              r: Math.round(res.sample.r * sa + 20 * (1 - sa)),
+              g: Math.round(res.sample.g * sa + 23 * (1 - sa)),
+              b: Math.round(res.sample.b * sa + 29 * (1 - sa)),
+              a: 1
+            }
+          : res.sample;
+      }
+      const isTextColorProp = lowerProp === "color" || lowerProp === "-webkit-text-fill-color";
+      if (role === "fg" && isTextColorProp && res.sample) {
         fgEntry = { index: out.length, prop, sample: res.sample, isImp, text: res.text, changed: res.changed };
       }
       if (res.changed) {
         hasChanged = true;
         out.push(`${prop}:${res.text}${isImp ? "!important" : ""}`);
-      } else if (role === "fg" && prop.toLowerCase() === "color" && res.sample) {
+      } else if (role === "fg" && isTextColorProp && res.sample) {
         // Track unchanged color in case paired background requires contrast lift.
         out.push(null);
       }
@@ -710,7 +725,7 @@
     // Quick bail-out when a stylesheet cannot possibly contain color declarations.
     if (
       cssText.indexOf("#") === -1 &&
-      !/\b(rgb|hsl|color|background|border|fill|stroke|black|white|gray|grey)\b/i.test(cssText)
+      !/\b(rgb|hsl|color|background|border|outline|shadow|fill|stroke|black|white|gray|grey|ivory|silver|azure|beige|cornsilk|floralwhite|ghostwhite|honeydew|lavender|linen|mintcream|mistyrose|oldlace|seashell|snow|whitesmoke|navy|maroon|olive|teal|indigo|crimson)\b/i.test(cssText)
     ) {
       return "";
     }

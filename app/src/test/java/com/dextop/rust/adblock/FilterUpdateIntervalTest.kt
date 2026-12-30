@@ -1,6 +1,7 @@
 package com.dextop.rust.adblock
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -38,5 +39,13 @@ class FilterUpdateIntervalTest {
         )
         assertTrue(ordered.zipWithNext().all { (a, b) -> a.intervalMs < b.intervalMs })
         assertEquals(ordered, FilterUpdateInterval.entries)
+    }
+
+    @Test
+    fun filterListRepositoryHelpersDetectHtmlErrorAndDeriveLabel() {
+        assertTrue(FilterListRepository.looksLikeHtmlErrorPage("<!DOCTYPE html><html><body>404</body></html>"))
+        assertTrue(FilterListRepository.looksLikeHtmlErrorPage("   <html><head></head></html>"))
+        assertFalse(FilterListRepository.looksLikeHtmlErrorPage("! Title: EasyList\n||ads.example.com^"))
+        assertTrue(FilterListRepository.deriveCustomLabel("https://filters.example.com/custom-list.txt").isNotBlank())
     }
 }

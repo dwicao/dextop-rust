@@ -242,15 +242,16 @@ pub fn partition_after_pin_toggle(pinned_remaining: &[bool]) -> (Vec<usize>, Vec
 /// Unknown ids are ignored, duplicates apply once, unmentioned tabs keep
 /// their relative order at the end (then pin-grouped). Returns positions.
 pub fn reorder_by_ids(ids: &[String], pinned: &[bool], ordered_ids: &[String]) -> Vec<usize> {
+    let len = ids.len().min(pinned.len());
     let mut by_id: FxHashMap<&str, usize> =
-        FxHashMap::with_capacity_and_hasher(ids.len(), Default::default());
-    for (i, id) in ids.iter().enumerate() {
+        FxHashMap::with_capacity_and_hasher(len, Default::default());
+    for (i, id) in ids.iter().take(len).enumerate() {
         by_id.insert(id.as_str(), i); // last wins, like Kotlin associateBy
     }
     let mut seen: FxHashSet<&str> =
-        FxHashSet::with_capacity_and_hasher(ids.len(), Default::default());
+        FxHashSet::with_capacity_and_hasher(len, Default::default());
     let mut pinned_out: Vec<usize> = Vec::new();
-    let mut unpinned_out: Vec<usize> = Vec::with_capacity(ids.len());
+    let mut unpinned_out: Vec<usize> = Vec::with_capacity(len);
     for wanted in ordered_ids {
         if let Some(&pos) = by_id.get(wanted.as_str()) {
             if seen.insert(wanted.as_str()) {
@@ -262,7 +263,7 @@ pub fn reorder_by_ids(ids: &[String], pinned: &[bool], ordered_ids: &[String]) -
             }
         }
     }
-    for (i, id) in ids.iter().enumerate() {
+    for (i, id) in ids.iter().take(len).enumerate() {
         if !seen.contains(id.as_str()) {
             if pinned[i] {
                 pinned_out.push(i);
@@ -825,5 +826,13 @@ mod tests {
     fn viewport_mode_names() {
         assert_eq!(viewport_mode_name(true), "desktop");
         assert_eq!(viewport_mode_name(false), "mobile");
+    }
+
+    #[test]
+    fn reorder_by_ids_handles_mismatched_pinned_len_without_panic() {
+        let ids = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let pinned_short = vec![true];
+        let out = reorder_by_ids(&ids, &pinned_short, &["c".to_string(), "a".to_string()]);
+        assert_eq!(out, vec![0]);
     }
 }

@@ -99,6 +99,15 @@ jobs:
           java-version: "21"
           cache: gradle
 
+      - name: Cache Gradle build cache
+        if: steps.bump.outputs.tag != ''
+        uses: actions/cache@v4
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: ${{ runner.os }}-gradle-buildcache-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/*.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-buildcache-
+
       - name: Set up Android SDK + NDK
         if: steps.bump.outputs.tag != ''
         uses: android-actions/setup-android@v3
@@ -111,14 +120,47 @@ jobs:
         with:
           targets: aarch64-linux-android
 
+      - name: Cache Cargo registry
+        if: steps.bump.outputs.tag != ''
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-reg-${{ runner.os }}-${{ hashFiles('rust/dextop-core/Cargo.lock') }}
+          restore-keys: |
+            cargo-reg-${{ runner.os }}-
+
+      - name: Cache Rust build targets
+        if: steps.bump.outputs.tag != ''
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/rust-host
+            build/rust-android
+          key: cargo-tgt-${{ runner.os }}-${{ hashFiles('rust/dextop-core/Cargo.lock', 'rust/dextop-core/Cargo.toml', 'rust/android-*.sh') }}
+          restore-keys: |
+            cargo-tgt-${{ runner.os }}-
+
+      - name: Verify JS extensions & manifests
+        if: steps.bump.outputs.tag != ''
+        run: |
+          for f in app/src/main/assets/extensions/dextop_adblock/*.js; do
+            node --check "$f"
+          done
+          python3 -c "import json; json.load(open('app/src/main/assets/extensions/dextop_adblock/manifest.json')); json.load(open('version.json'))"
+          node --test app/src/test/js/*.test.mjs
+
       - name: Test Rust core
         if: steps.bump.outputs.tag != ''
         working-directory: rust/dextop-core
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/build/rust-host
         run: cargo test
 
       - name: Run tests & verify build
         if: steps.bump.outputs.tag != ''
-        run: chmod +x gradlew && chmod +x rust/android-clang.sh && ./gradlew testDebugUnitTest assembleRelease
+        run: chmod +x gradlew && chmod +x rust/android-clang.sh && chmod +x rust/android-ar.sh && ./gradlew testDebugUnitTest lintDebug assembleRelease --parallel --build-cache
 
       - name: Commit, push, and tag updated release
         if: steps.bump.outputs.tag != ''

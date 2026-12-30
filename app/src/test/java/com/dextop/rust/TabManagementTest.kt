@@ -336,4 +336,18 @@ class TabManagementTest {
             )
         )
     }
+
+    @Test
+    fun updateHealBlankLocationGuardProtectsSavedUrlUntilRealNavigation() {
+        assertTrue(TabManager.shouldArmUpdateHealBlankGuard(skipActiveStateRestore = true, savedUrl = "https://example.com"))
+        assertFalse(TabManager.shouldArmUpdateHealBlankGuard(skipActiveStateRestore = false, savedUrl = "https://example.com"))
+        assertFalse(TabManager.shouldArmUpdateHealBlankGuard(skipActiveStateRestore = true, savedUrl = "about:blank"))
+        assertFalse(TabManager.shouldArmUpdateHealBlankGuard(skipActiveStateRestore = true, savedUrl = "  "))
+
+        assertEquals(true to false, TabManager.evaluateBlankLocationGuard("t1", "t1", "about:blank"))
+        assertEquals(true to false, TabManager.evaluateBlankLocationGuard("t1", "t1", ""))
+        assertEquals(false to true, TabManager.evaluateBlankLocationGuard("t1", "t1", "https://example.com/loaded"))
+        assertEquals(false to false, TabManager.evaluateBlankLocationGuard("t1", "other", "about:blank"))
+        assertEquals(false to false, TabManager.evaluateBlankLocationGuard(null, "t1", "about:blank"))
+    }
 }
