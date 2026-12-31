@@ -1,11 +1,11 @@
 {
-  "versionName": "1.25.0",
-  "versionCode": 62,
-  "tag": "v1.25.0",
+  "versionName": "1.25.1",
+  "versionCode": 63,
+  "tag": "v1.25.1",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.0/DextopRust-v1.25.0-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.0/DextopRust-v1.25.0-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.0/DextopRust-v1.25.0-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.25.0 — Juxtopposed Desktop & Mobile UX Blueprint (All 4 Waves): (1) Wave 1: Unified keyboard-first Command Palette (Ctrl+Space / Ctrl+Shift+K) with Rust fuzzy scorer, DuckDuckGo-style animated Fire Burn button (active profile default, respects reduced motion), and Vivaldi-style categorized searchable Settings Hub (5 chips + live filter). (2) Wave 2: Interactive Element Zapper (zapper.js, isolated per-profile KEY_CUSTOM_COSMETIC_RULES, ephemeral in Private tabs), Per-Site Tweaks/Boosts Lite (boosts.js: font zoom 75-150%, tint presets, banner hide, capped 8KB custom CSS), and lightweight live Theme Style Presets (Classic, OLED Pure Black, Soft Glassy). (3) Wave 3: Unified Mobile Tab Hub (Open/Private/Groups with two-level chip filter/Closed restore + swipe-to-close Undo + Fire), Customizable DeX & Mobile Toolbar button slots, and Configurable Mobile Swipe Gestures (horizontal switch, swipe-up/down, optional edge back/forward). (4) Wave 4: Opt-in DeX Split-Screen (lazy second GeckoView, draggable 30-70% divider, Swap/Close), opt-in Utility Drawer (Quick Notes & Research Collections in Rust atomic store), Vim-style Link Hints (Ctrl+Shift+F), and opt-in Tab Trails tree indentation (Rust cycle-safe depths). AdShield 1.0.97. Signed with standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.1/DextopRust-v1.25.1-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.1/DextopRust-v1.25.1-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.1/DextopRust-v1.25.1-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.25.1 \u2014 Mouse back/forward side buttons no longer close the app. Mouse-sourced back/forward keys are routed through a dedicated navigation policy: held-button repeats are swallowed, overlay UI (suggestions popup, find bar, fullscreen) dismisses first, navigation is attempted during page load while the canGoBack mirror lags Gecko, and at the history stack bottom the press is a harmless no-op instead of finishing the activity. The system-back path gains the same during-load guard, and the canGoBack mirror is repaired on real navigations including same-document pushState. System back behavior is otherwise unchanged. Signed with the standard AOSP testkey.",
   "publishedAt": "2026-12-31"
 }

@@ -118,6 +118,7 @@ import com.dextop.rust.databinding.DialogWebDebugBinding
 import com.dextop.rust.databinding.IncludeShieldImpactStatsBinding
 import com.dextop.rust.databinding.PopupOmniboxSuggestionsBinding
 import com.dextop.rust.tabs.BulkCloseDirection
+import com.dextop.rust.tabs.MouseBackForwardAction
 import com.dextop.rust.extensions.ExtensionManager
 import com.dextop.rust.mcp.DextopMcpBridge
 import com.dextop.rust.mcp.DextopMcpServer
@@ -2522,6 +2523,10 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                     binding.findBarContainer.visibility == View.VISIBLE -> closeFindBar()
                     isFullscreen -> setFullscreen(false)
                     tabManager.activeTab()?.canGoBack == true -> tabManager.activeTab()?.session?.goBack()
+                    // During load the canGoBack mirror may lag Gecko's delegate;
+                    // navigating is safe (Gecko no-ops at the stack bottom) and
+                    // must not fall through to finishing the activity.
+                    tabManager.activeTab()?.isLoading == true -> tabManager.activeTab()?.session?.goBack()
                     else -> {
                         isEnabled = false
                         onBackPressedDispatcher.onBackPressed()
@@ -2973,6 +2978,49 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // Mouse back/forward side buttons arrive as KEYCODE_BACK/FORWARD.
+        // Route mouse-sourced presses through the navigation policy so they
+        // can never fall through to the system-back dispatcher and finish
+        // the activity on a stale canGoBack mirror (desktop convention:
+        // mouse back/forward never closes the window). Non-mouse keys and
+        // PASS_THROUGH fall through to the shortcut/system paths below.
+        if (event.action == KeyEvent.ACTION_DOWN &&
+            (event.keyCode == KeyEvent.KEYCODE_BACK || event.keyCode == KeyEvent.KEYCODE_FORWARD)
+        ) {
+            val activeTab = if (::tabManager.isInitialized) tabManager.activeTab() else null
+            val hasOverlayUi = omniboxSuggestionsPopup?.isShowing == true ||
+                binding.findBarContainer.visibility == View.VISIBLE || isFullscreen
+            when (
+                TabManager.resolveMouseBackForwardAction(
+                    keyCode = event.keyCode,
+                    isMouseSource = event.isFromSource(android.view.InputDevice.SOURCE_MOUSE),
+                    repeatCount = event.repeatCount,
+                    canGoBack = activeTab?.canGoBack == true,
+                    canGoForward = activeTab?.canGoForward == true,
+                    isLoading = activeTab?.isLoading == true,
+                    hasOverlayUi = hasOverlayUi
+                )
+            ) {
+                MouseBackForwardAction.NAVIGATE_BACK -> {
+                    activeTab?.session?.goBack()
+                    return true
+                }
+                MouseBackForwardAction.NAVIGATE_FORWARD -> {
+                    activeTab?.session?.goForward()
+                    return true
+                }
+                MouseBackForwardAction.DISMISS_OVERLAY -> {
+                    when {
+                        omniboxSuggestionsPopup?.isShowing == true -> dismissOmniboxSuggestions()
+                        binding.findBarContainer.visibility == View.VISIBLE -> closeFindBar()
+                        isFullscreen -> setFullscreen(false)
+                    }
+                    return true
+                }
+                MouseBackForwardAction.CONSUME_NOOP -> return true
+                MouseBackForwardAction.PASS_THROUGH -> Unit
+            }
+        }
         if (event.action == KeyEvent.ACTION_DOWN) {
             val shortcut = ShortcutDispatcher.resolve(
                 keyCode = event.keyCode,

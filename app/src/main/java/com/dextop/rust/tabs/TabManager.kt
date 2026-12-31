@@ -71,6 +71,15 @@ enum class BulkCloseDirection {
     OTHERS
 }
 
+/** Routing decision for a mouse back/forward key press; see TabManager.resolveMouseBackForwardAction. */
+enum class MouseBackForwardAction {
+    NAVIGATE_BACK,
+    NAVIGATE_FORWARD,
+    DISMISS_OVERLAY,
+    CONSUME_NOOP,
+    PASS_THROUGH
+}
+
 /**
  * Manages browser tabs, GeckoSession lifecycles, closed-tab recovery, and per-tab DeX settings.
  */
@@ -1251,6 +1260,46 @@ class TabManager(
         }
 
         /**
+         * Pure routing policy for mouse back/forward side buttons (which
+         * arrive as KEYCODE_BACK/FORWARD). Mouse navigation keys must never
+         * finish the activity (desktop convention): key repeats from a held
+         * button are swallowed, overlay UI dismisses first, and at the
+         * history stack bottom the press is a consumed no-op. During load
+         * the canGoBack mirror may lag Gecko's delegate, so navigation is
+         * attempted and Gecko no-ops if truly at the bottom. Non-mouse
+         * sources and unrelated key codes pass through untouched.
+         */
+        internal fun resolveMouseBackForwardAction(
+            keyCode: Int,
+            isMouseSource: Boolean,
+            repeatCount: Int,
+            canGoBack: Boolean,
+            canGoForward: Boolean,
+            isLoading: Boolean,
+            hasOverlayUi: Boolean
+        ): MouseBackForwardAction {
+            if (!isMouseSource) return MouseBackForwardAction.PASS_THROUGH
+            val isBack = keyCode == android.view.KeyEvent.KEYCODE_BACK
+            val isForward = keyCode == android.view.KeyEvent.KEYCODE_FORWARD
+            if (!isBack && !isForward) return MouseBackForwardAction.PASS_THROUGH
+            if (repeatCount > 0) return MouseBackForwardAction.CONSUME_NOOP
+            if (hasOverlayUi) return MouseBackForwardAction.DISMISS_OVERLAY
+            return if (isBack) {
+                if (canGoBack || isLoading) {
+                    MouseBackForwardAction.NAVIGATE_BACK
+                } else {
+                    MouseBackForwardAction.CONSUME_NOOP
+                }
+            } else {
+                if (canGoForward || isLoading) {
+                    MouseBackForwardAction.NAVIGATE_FORWARD
+                } else {
+                    MouseBackForwardAction.CONSUME_NOOP
+                }
+            }
+        }
+
+        /**
          * LRU-ordered hibernation victims: excludes active/pinned/loading tabs (and
          * media-playing tabs unless [includeMedia]), oldest lastActiveAtMs first.
          */
@@ -2296,10 +2345,17 @@ class TabManager(
                 val nextOrigin = FaviconLoader.normalizeOriginKey(url)
                 val prevOrigin = FaviconLoader.normalizeOriginKey(tabSnapshot?.url)
                 val cached = FaviconLoader.getCachedForPage(url, isPriv, activeContextId ?: "default")
+                // A real navigation (previous page was non-blank and different)
+                // means history has a previous entry; repair the canGoBack
+                // mirror until Gecko's onCanGoBack delegate confirms/corrects.
+                val prevUrl = tabSnapshot?.url.orEmpty()
+                val navigatedToNewUrl = prevUrl.isNotBlank() &&
+                    !prevUrl.equals("about:blank", ignoreCase = true) && prevUrl != url
                 updateTab(tabId) {
                     val keepExisting = prevOrigin != null && prevOrigin == nextOrigin && it.favicon != null
                     it.copy(
                         url = url,
+                        canGoBack = if (navigatedToNewUrl) true else it.canGoBack,
                         favicon = if (keepExisting) it.favicon else cached,
                         isLoading = true,
                         progress = 10,
@@ -2418,6 +2474,12 @@ class TabManager(
                         FaviconLoader.normalizeOriginKey(cleanUrl)
                     it.copy(
                         url = cleanUrl,
+                        // Same mirror repair as onPageStart, for same-document
+                        // (pushState) navigations that never fire onPageStart.
+                        canGoBack = if (it.url.isNotBlank() &&
+                            !it.url.equals("about:blank", ignoreCase = true) &&
+                            it.url != cleanUrl
+                        ) true else it.canGoBack,
                         favicon = if (sameOrigin) (it.favicon ?: cachedFavicon) else cachedFavicon,
                         title = if (it.title == "New Tab" || it.title == "Private Tab") {
                             UrlResolver.displayHost(cleanUrl).ifBlank { it.title }

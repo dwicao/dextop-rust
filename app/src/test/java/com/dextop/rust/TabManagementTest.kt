@@ -1,6 +1,8 @@
 package com.dextop.rust
 
+import android.view.KeyEvent
 import com.dextop.rust.tabs.BulkCloseDirection
+import com.dextop.rust.tabs.MouseBackForwardAction
 import com.dextop.rust.tabs.TabManager
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -349,5 +351,66 @@ class TabManagementTest {
         assertEquals(false to true, TabManager.evaluateBlankLocationGuard("t1", "t1", "https://example.com/loaded"))
         assertEquals(false to false, TabManager.evaluateBlankLocationGuard("t1", "other", "about:blank"))
         assertEquals(false to false, TabManager.evaluateBlankLocationGuard(null, "t1", "about:blank"))
+    }
+
+    @Test
+    fun resolveMouseBackForwardAction_mouseKeysNavigateAndNeverFinish() {
+        fun resolve(
+            keyCode: Int = KeyEvent.KEYCODE_BACK,
+            isMouseSource: Boolean = true,
+            repeatCount: Int = 0,
+            canGoBack: Boolean = false,
+            canGoForward: Boolean = false,
+            isLoading: Boolean = false,
+            hasOverlayUi: Boolean = false
+        ) = TabManager.resolveMouseBackForwardAction(
+            keyCode = keyCode,
+            isMouseSource = isMouseSource,
+            repeatCount = repeatCount,
+            canGoBack = canGoBack,
+            canGoForward = canGoForward,
+            isLoading = isLoading,
+            hasOverlayUi = hasOverlayUi
+        )
+
+        // History available -> navigate.
+        assertEquals(MouseBackForwardAction.NAVIGATE_BACK, resolve(canGoBack = true))
+        assertEquals(
+            MouseBackForwardAction.NAVIGATE_FORWARD,
+            resolve(keyCode = KeyEvent.KEYCODE_FORWARD, canGoForward = true)
+        )
+        // Stack bottom, not loading -> consumed no-op (must never finish).
+        assertEquals(MouseBackForwardAction.CONSUME_NOOP, resolve())
+        assertEquals(
+            MouseBackForwardAction.CONSUME_NOOP,
+            resolve(keyCode = KeyEvent.KEYCODE_FORWARD)
+        )
+        // Stale mirror during load -> attempt navigation; Gecko no-ops at bottom.
+        assertEquals(MouseBackForwardAction.NAVIGATE_BACK, resolve(isLoading = true))
+        // Held button: repeats are swallowed even with history available.
+        assertEquals(
+            MouseBackForwardAction.CONSUME_NOOP,
+            resolve(repeatCount = 3, canGoBack = true)
+        )
+        // Overlay UI takes precedence over navigation.
+        assertEquals(
+            MouseBackForwardAction.DISMISS_OVERLAY,
+            resolve(hasOverlayUi = true, canGoBack = true)
+        )
+        // Repeats are consumed before overlay handling, so a held button
+        // cannot repeatedly dismiss stacked overlays either.
+        assertEquals(
+            MouseBackForwardAction.CONSUME_NOOP,
+            resolve(repeatCount = 1, hasOverlayUi = true, canGoBack = true)
+        )
+        // Non-mouse sources and unrelated keys pass through untouched.
+        assertEquals(
+            MouseBackForwardAction.PASS_THROUGH,
+            resolve(isMouseSource = false, canGoBack = true)
+        )
+        assertEquals(
+            MouseBackForwardAction.PASS_THROUGH,
+            resolve(keyCode = KeyEvent.KEYCODE_A, canGoBack = true)
+        )
     }
 }
