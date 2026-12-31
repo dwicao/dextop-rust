@@ -362,7 +362,8 @@ class TabManagementTest {
             canGoBack: Boolean = false,
             canGoForward: Boolean = false,
             isLoading: Boolean = false,
-            hasOverlayUi: Boolean = false
+            hasOverlayUi: Boolean = false,
+            isKeyUp: Boolean = false
         ) = TabManager.resolveMouseBackForwardAction(
             keyCode = keyCode,
             isMouseSource = isMouseSource,
@@ -370,7 +371,8 @@ class TabManagementTest {
             canGoBack = canGoBack,
             canGoForward = canGoForward,
             isLoading = isLoading,
-            hasOverlayUi = hasOverlayUi
+            hasOverlayUi = hasOverlayUi,
+            isKeyUp = isKeyUp
         )
 
         // History available -> navigate.
@@ -402,6 +404,26 @@ class TabManagementTest {
         assertEquals(
             MouseBackForwardAction.CONSUME_NOOP,
             resolve(repeatCount = 1, hasOverlayUi = true, canGoBack = true)
+        )
+        // The key-up half of a handled mouse press is swallowed with its
+        // key-down, whatever the history/overlay state, so the UP event can
+        // never re-trigger navigation through the system-back callback.
+        assertEquals(
+            MouseBackForwardAction.CONSUME_NOOP,
+            resolve(isKeyUp = true, canGoBack = true)
+        )
+        assertEquals(
+            MouseBackForwardAction.CONSUME_NOOP,
+            resolve(isKeyUp = true, hasOverlayUi = true, canGoBack = true)
+        )
+        assertEquals(
+            MouseBackForwardAction.CONSUME_NOOP,
+            resolve(keyCode = KeyEvent.KEYCODE_FORWARD, isKeyUp = true, canGoForward = true)
+        )
+        // Non-mouse key-ups still pass through (system back keeps working).
+        assertEquals(
+            MouseBackForwardAction.PASS_THROUGH,
+            resolve(isKeyUp = true, isMouseSource = false, canGoBack = true)
         )
         // Non-mouse sources and unrelated keys pass through untouched.
         assertEquals(

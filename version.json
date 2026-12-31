@@ -1,11 +1,11 @@
 {
-  "versionName": "1.25.2",
-  "versionCode": 64,
-  "tag": "v1.25.2",
+  "versionName": "1.25.3",
+  "versionCode": 65,
+  "tag": "v1.25.3",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.2/DextopRust-v1.25.2-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.2/DextopRust-v1.25.2-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.2/DextopRust-v1.25.2-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.25.2 \u2014 Fixed incorrect viewport after app updates in DeX. Restored sites now lay out at the actual DeX window width: the desktop viewport floor (formerly a fixed 1280px) is capped at the current window width, so a narrow freeform window no longer renders a scaled-down 1280px layout. If an auto-DeX configuration change flips the active tab between mobile and desktop mode after its page already loaded, the tab reloads once to apply the new viewport mode instead of keeping the stale one, and the post-update heal load now re-reads the re-derived mode before loading. Wide windows keep the classic >=1280px desktop layout; phone behavior is unchanged. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.3/DextopRust-v1.25.3-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.3/DextopRust-v1.25.3-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.3/DextopRust-v1.25.3-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.25.3 \u2014 Fixed mouse back/forward buttons sometimes changing only the URL bar without navigating the page. The key-up half of a mouse side-button press is now consumed together with its key-down, so the release event can no longer trigger a second back navigation while the first is still loading and cancelling it. Mouse navigation presses are now recorded in the WebDebug log (MOUSE_NAV/BACK_NAV) so any remaining cases stay diagnosable. System back behavior is unchanged. Signed with the standard AOSP testkey.",
   "publishedAt": "2027-01-01"
 }

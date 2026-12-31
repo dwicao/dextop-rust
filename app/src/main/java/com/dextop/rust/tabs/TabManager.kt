@@ -1280,12 +1280,19 @@ class TabManager(
             canGoBack: Boolean,
             canGoForward: Boolean,
             isLoading: Boolean,
-            hasOverlayUi: Boolean
+            hasOverlayUi: Boolean,
+            isKeyUp: Boolean = false
         ): MouseBackForwardAction {
             if (!isMouseSource) return MouseBackForwardAction.PASS_THROUGH
             val isBack = keyCode == android.view.KeyEvent.KEYCODE_BACK
             val isForward = keyCode == android.view.KeyEvent.KEYCODE_FORWARD
             if (!isBack && !isForward) return MouseBackForwardAction.PASS_THROUGH
+            // The key-up half of a handled mouse press is consumed with its
+            // key-down: letting ACTION_UP fall through to the system-back
+            // callback or the focused GeckoView can issue a second goBack()
+            // while the first back-navigation is still loading, cancelling
+            // it and leaving the omnibox URL ahead of the page content.
+            if (isKeyUp) return MouseBackForwardAction.CONSUME_NOOP
             if (repeatCount > 0) return MouseBackForwardAction.CONSUME_NOOP
             if (hasOverlayUi) return MouseBackForwardAction.DISMISS_OVERLAY
             return if (isBack) {

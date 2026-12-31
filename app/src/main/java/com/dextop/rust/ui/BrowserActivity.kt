@@ -2556,11 +2556,17 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                     }
                     binding.findBarContainer.visibility == View.VISIBLE -> closeFindBar()
                     isFullscreen -> setFullscreen(false)
-                    tabManager.activeTab()?.canGoBack == true -> tabManager.activeTab()?.session?.goBack()
+                    tabManager.activeTab()?.canGoBack == true -> {
+                        WebDebugLogger.log("BACK_NAV", "system back -> goBack (canGoBack)", force = true)
+                        tabManager.activeTab()?.session?.goBack()
+                    }
                     // During load the canGoBack mirror may lag Gecko's delegate;
                     // navigating is safe (Gecko no-ops at the stack bottom) and
                     // must not fall through to finishing the activity.
-                    tabManager.activeTab()?.isLoading == true -> tabManager.activeTab()?.session?.goBack()
+                    tabManager.activeTab()?.isLoading == true -> {
+                        WebDebugLogger.log("BACK_NAV", "system back -> goBack (loading)", force = true)
+                        tabManager.activeTab()?.session?.goBack()
+                    }
                     else -> {
                         isEnabled = false
                         onBackPressedDispatcher.onBackPressed()
@@ -3016,25 +3022,36 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         // Route mouse-sourced presses through the navigation policy so they
         // can never fall through to the system-back dispatcher and finish
         // the activity on a stale canGoBack mirror (desktop convention:
-        // mouse back/forward never closes the window). Non-mouse keys and
-        // PASS_THROUGH fall through to the shortcut/system paths below.
-        if (event.action == KeyEvent.ACTION_DOWN &&
+        // mouse back/forward never closes the window). Both halves of the
+        // press are handled: the ACTION_UP is consumed with its ACTION_DOWN
+        // so it cannot re-trigger a second goBack() through the system-back
+        // callback while a back-navigation is still loading. Non-mouse keys
+        // and PASS_THROUGH fall through to the shortcut/system paths below.
+        if ((event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) &&
             (event.keyCode == KeyEvent.KEYCODE_BACK || event.keyCode == KeyEvent.KEYCODE_FORWARD)
         ) {
             val activeTab = if (::tabManager.isInitialized) tabManager.activeTab() else null
             val hasOverlayUi = omniboxSuggestionsPopup?.isShowing == true ||
                 binding.findBarContainer.visibility == View.VISIBLE || isFullscreen
-            when (
-                TabManager.resolveMouseBackForwardAction(
-                    keyCode = event.keyCode,
-                    isMouseSource = event.isFromSource(android.view.InputDevice.SOURCE_MOUSE),
-                    repeatCount = event.repeatCount,
-                    canGoBack = activeTab?.canGoBack == true,
-                    canGoForward = activeTab?.canGoForward == true,
-                    isLoading = activeTab?.isLoading == true,
-                    hasOverlayUi = hasOverlayUi
-                )
-            ) {
+            val decision = TabManager.resolveMouseBackForwardAction(
+                keyCode = event.keyCode,
+                isMouseSource = event.isFromSource(android.view.InputDevice.SOURCE_MOUSE),
+                repeatCount = event.repeatCount,
+                canGoBack = activeTab?.canGoBack == true,
+                canGoForward = activeTab?.canGoForward == true,
+                isLoading = activeTab?.isLoading == true,
+                hasOverlayUi = hasOverlayUi,
+                isKeyUp = event.action == KeyEvent.ACTION_UP
+            )
+            WebDebugLogger.log(
+                "MOUSE_NAV",
+                "action=${if (event.action == KeyEvent.ACTION_UP) "UP" else "DOWN"} key=${event.keyCode} " +
+                    "mouse=${event.isFromSource(android.view.InputDevice.SOURCE_MOUSE)} repeat=${event.repeatCount} " +
+                    "decision=$decision canGoBack=${activeTab?.canGoBack} canGoForward=${activeTab?.canGoForward} " +
+                    "loading=${activeTab?.isLoading} url=${activeTab?.url}",
+                force = true
+            )
+            when (decision) {
                 MouseBackForwardAction.NAVIGATE_BACK -> {
                     activeTab?.session?.goBack()
                     return true
