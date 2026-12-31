@@ -10,9 +10,9 @@ engines implemented in **Rust**.
 | Property | Value |
 |---|---|
 | **Application ID** | `com.dextop.rust` *(installs side-by-side with `com.dextop.browser`)* |
-| **Current Version** | `v1.25.3` (`versionCode = 65`) |
+| **Current Version** | `v1.25.4` (`versionCode = 66`) |
 | **GeckoView Engine** | `162.0.20261204170453` (`geckoview-omni`) |
-| **Built-in AdShield** | `adblock@dextop.browser` (`1.0.100`) |
+| **Built-in AdShield** | `adblock@dextop.browser` (`1.0.101`) |
 | **Android SDK / ABI** | `minSdk 26` · `compileSdk 37` · `targetSdk 37` · `arm64-v8a` only |
 | **Signing** | Standard AOSP `testkey` (V2 + V3, no V1) · `16 KB` ELF page aligned |
 | **Toolchain** | JDK 21 · AGP `9.4.1` · Kotlin `2.4.10` · NDK `27.0.12077973` · Rust 2021 |

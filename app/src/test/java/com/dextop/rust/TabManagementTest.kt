@@ -2,6 +2,7 @@ package com.dextop.rust
 
 import android.view.KeyEvent
 import com.dextop.rust.tabs.BulkCloseDirection
+import com.dextop.rust.tabs.HistoryNavDirection
 import com.dextop.rust.tabs.MouseBackForwardAction
 import com.dextop.rust.tabs.TabManager
 import org.junit.Assert.assertEquals
@@ -434,5 +435,86 @@ class TabManagementTest {
             MouseBackForwardAction.PASS_THROUGH,
             resolve(keyCode = KeyEvent.KEYCODE_A, canGoBack = true)
         )
+    }
+
+    @Test
+    fun mouseNavCoalescingAndHistoryTraversalGuards() {
+        // Same direction within bounce/dual-event window is coalesced.
+        org.junit.Assert.assertTrue(
+            TabManager.shouldCoalesceMouseNav(
+                lastAtMs = 1_000L,
+                nowMs = 1_080L,
+                lastDir = HistoryNavDirection.BACK,
+                dir = HistoryNavDirection.BACK
+            )
+        )
+        // Same direction after window expires is allowed.
+        assertFalse(
+            TabManager.shouldCoalesceMouseNav(
+                lastAtMs = 1_000L,
+                nowMs = 1_250L,
+                lastDir = HistoryNavDirection.BACK,
+                dir = HistoryNavDirection.BACK
+            )
+        )
+        // Reversing direction (BACK -> FORWARD) is never suppressed.
+        assertFalse(
+            TabManager.shouldCoalesceMouseNav(
+                lastAtMs = 1_000L,
+                nowMs = 1_020L,
+                lastDir = HistoryNavDirection.BACK,
+                dir = HistoryNavDirection.FORWARD
+            )
+        )
+
+        // DesktopUrlRewriter skips during active Back/Forward traversal only.
+        org.junit.Assert.assertTrue(
+            TabManager.shouldSkipDesktopRewriteForHistoryNav(
+                pendingDir = HistoryNavDirection.BACK,
+                pendingAtMs = 2_000L,
+                nowMs = 2_500L
+            )
+        )
+        assertFalse(
+            TabManager.shouldSkipDesktopRewriteForHistoryNav(
+                pendingDir = HistoryNavDirection.BACK,
+                pendingAtMs = 2_000L,
+                nowMs = 6_000L
+            )
+        )
+        assertFalse(
+            TabManager.shouldSkipDesktopRewriteForHistoryNav(
+                pendingDir = null,
+                pendingAtMs = 0L,
+                nowMs = 2_500L
+            )
+        )
+
+        // Do not force canGoBack = true while traversing BACK.
+        assertFalse(
+            TabManager.shouldForceCanGoBackOnNav(
+                pendingDir = HistoryNavDirection.BACK,
+                pendingAtMs = 3_000L,
+                nowMs = 3_400L
+            )
+        )
+        org.junit.Assert.assertTrue(
+            TabManager.shouldForceCanGoBackOnNav(
+                pendingDir = HistoryNavDirection.FORWARD,
+                pendingAtMs = 3_000L,
+                nowMs = 3_400L
+            )
+        )
+        org.junit.Assert.assertTrue(
+            TabManager.shouldForceCanGoBackOnNav(
+                pendingDir = null,
+                pendingAtMs = 0L,
+                nowMs = 3_400L
+            )
+        )
+
+        // Sanitized log helper never exposes query strings or private URLs.
+        assertEquals("[private]", TabManager.sanitizeNavUrlForLog("https://github.com/secret?token=abc", true))
+        assertEquals("https://github.com", TabManager.sanitizeNavUrlForLog("https://github.com/owner/repo?tab=issues", false))
     }
 }

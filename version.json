@@ -1,11 +1,11 @@
 {
-  "versionName": "1.25.3",
-  "versionCode": 65,
-  "tag": "v1.25.3",
+  "versionName": "1.25.4",
+  "versionCode": 66,
+  "tag": "v1.25.4",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.3/DextopRust-v1.25.3-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.3/DextopRust-v1.25.3-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.3/DextopRust-v1.25.3-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.25.3 \u2014 Fixed mouse back/forward buttons sometimes changing only the URL bar without navigating the page. The key-up half of a mouse side-button press is now consumed together with its key-down, so the release event can no longer trigger a second back navigation while the first is still loading and cancelling it. Mouse navigation presses are now recorded in the WebDebug log (MOUSE_NAV/BACK_NAV) so any remaining cases stay diagnosable. System back behavior is unchanged. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.4/DextopRust-v1.25.4-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.4/DextopRust-v1.25.4-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.4/DextopRust-v1.25.4-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.25.4 — Fix mouse side-button Back/Forward (URL-only desync & closing app in DeX) and fix restored tab instant zoom-in after closing/reopening the app. (1) Intercept MotionEvent ACTION_BUTTON_PRESS/RELEASE for BUTTON_BACK and BUTTON_FORWARD before GeckoView, coalesce duplicate MotionEvent+KeyEvent/bounce triggers within 180ms (same direction only), swallow synthetic KEYCODE_BACK paired with recent mouse side-button press, and prevent Back from closing the app in Samsung DeX desktop mode. (2) Centralize navigateBack/navigateForward(userInteraction=true), skip DesktopUrlRewriter during history traversal, stop forcing canGoBack=true during BACK traversal, attach read-only HistoryDelegate for authoritative history indices, and mirror sanitized DextopNav traces to logcat. (3) Stop restoring serialized GeckoSession.SessionState zoom/resolution matrices on cold start and hibernated tab wake (always load tab URL cleanly with current viewport settings, fixing permanently zoomed-in restored tabs even across reloads). AdShield 1.0.101. Signed with standard AOSP testkey.",
   "publishedAt": "2027-01-01"
 }

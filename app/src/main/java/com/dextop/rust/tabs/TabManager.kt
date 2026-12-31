@@ -80,6 +80,11 @@ enum class MouseBackForwardAction {
     PASS_THROUGH
 }
 
+enum class HistoryNavDirection {
+    BACK,
+    FORWARD
+}
+
 /**
  * Manages browser tabs, GeckoSession lifecycles, closed-tab recovery, and per-tab DeX settings.
  */
@@ -223,6 +228,7 @@ class TabManager(
     }
 
     private val closedTabStack = ArrayDeque<ClosedTabRecord>()
+    private val pendingHistoryNav = mutableMapOf<String, Pair<HistoryNavDirection, Long>>()
     private val _closedTabs = MutableStateFlow<List<ClosedTabRecord>>(emptyList())
     val closedTabs: StateFlow<List<ClosedTabRecord>> = _closedTabs.asStateFlow()
 
@@ -405,15 +411,14 @@ class TabManager(
             session.open(runtime)
             openedNow = true
             if (restoreContent) {
-                val state = tab.sessionState
-                if (state != null) {
-                    session.restoreState(state)
-                } else if (tab.url.isNotBlank()) {
+                // Always load the tab's URL cleanly instead of calling session.restoreState(),
+                // because GeckoView serializes visual-viewport zoom/resolution matrices into
+                // SessionState — restoring them leaves the tab stuck zoomed-in even after reload.
+                if (tab.url.isNotBlank()) {
                     session.loadUri(tab.url)
+                } else {
+                    tab.sessionState?.let { session.restoreState(it) }
                 }
-                // restoreState() can resurrect UA/viewport settings serialized with the old
-                // state; re-assert this tab's mode so a stale snapshot cannot flip an
-                // Always-Desktop (or Mobile) tab back after an app update.
                 applyDesktopSettings(session, tab.isDesktopMode)
                 WebDebugLogger.log(
                     "DESKTOP_MODE",
@@ -445,7 +450,10 @@ class TabManager(
             isDesktopMode = tab.isDesktopMode,
             isPinned = tab.isPinned,
             groupId = tab.groupId,
-            sessionStateJson = if (tab.id == activeId) tab.sessionState?.toString() else null
+            // Do not serialize GeckoSession.SessionState across cold starts: it embeds
+            // computed visual-viewport zoom/resolution matrices that leave restored tabs
+            // permanently zoomed-in even after reload.
+            sessionStateJson = null
         )
     }
 
@@ -596,18 +604,11 @@ class TabManager(
         )
         val rawActiveIdx = snapshot.activeIndex.coerceIn(snapshot.tabs.indices)
         val restored = snapshot.tabs.mapIndexed { index, record ->
-            // Only the foreground tab needs its serialized session state at cold start.
-            // Parsing it for every background tab is expensive (up to ~131 KB each) and those
-            // tabs are hibernated anyway — they simply reload their URL when first selected.
-            // After an APK update (skipActiveStateRestore = true), skip restoring the active
-            // tab's serialized state so stale zoom/resolution matrices are not resurrected.
-            val parsedState = if (index == rawActiveIdx && !skipActiveStateRestore) {
-                record.sessionStateJson?.let { raw ->
-                    runCatching { GeckoSession.SessionState.fromString(raw) }.getOrNull()
-                }
-            } else {
-                null
-            }
+            // Never call GeckoSession.restoreState() on cold start: serialized SessionState
+            // embeds stale visual-viewport zoom/resolution matrices that stay stuck even on
+            // reload (forcing users to reopen the URL in a new tab). Always boot with a fresh
+            // loadUri(record.url) using the current window's desktop/mobile viewport settings.
+            val parsedState: GeckoSession.SessionState? = null
             val siteOverride = repository.getSiteDesktopOverride(record.url)
             val effectiveDesktop = resolveEffectiveDesktopMode(
                 preference = pref,
@@ -646,12 +647,8 @@ class TabManager(
                     suppressBlankLocationTabId = tab.id
                 }
                 session.open(runtime)
-                if (!skipActiveStateRestore) {
-                    if (parsedState != null) {
-                        session.restoreState(parsedState)
-                    } else if (record.url.isNotBlank()) {
-                        session.loadUri(record.url)
-                    }
+                if (!skipActiveStateRestore && record.url.isNotBlank()) {
+                    session.loadUri(record.url)
                 }
                 // Never trust settings serialized into restored state (see ensureSessionOpened).
                 applyDesktopSettings(session, effectiveDesktop)
@@ -1142,6 +1139,7 @@ class TabManager(
         mediaVideoDims.remove(tabId)
         mediaHasVideoTabs.remove(tabId)
         loadRetryAttempts.remove(tabId)
+        pendingHistoryNav.remove(tabId)
     }
 
     private fun clearSessionDelegates(session: GeckoSession) {
@@ -1149,6 +1147,7 @@ class TabManager(
             session.contentDelegate = null
             session.progressDelegate = null
             session.navigationDelegate = null
+            session.historyDelegate = null
             session.mediaSessionDelegate = null
             session.contentBlockingDelegate = null
             session.promptDelegate = null
@@ -1238,6 +1237,68 @@ class TabManager(
     )
 
     companion object {
+        internal const val MOUSE_NAV_COALESCE_WINDOW_MS = 180L
+        internal const val HISTORY_TRAVERSAL_WINDOW_MS = 3_000L
+
+        /**
+         * Coalesces duplicate Back/Forward triggers arriving from mouse switch bounce
+         * or dual MotionEvent (BUTTON_BACK) + synthesized KeyEvent (KEYCODE_BACK) delivery.
+         * Opposite-direction reversals (BACK -> FORWARD) are never suppressed.
+         */
+        internal fun shouldCoalesceMouseNav(
+            lastAtMs: Long,
+            nowMs: Long,
+            lastDir: HistoryNavDirection?,
+            dir: HistoryNavDirection,
+            windowMs: Long = MOUSE_NAV_COALESCE_WINDOW_MS
+        ): Boolean {
+            if (lastDir != dir || lastAtMs <= 0L) return false
+            val elapsed = nowMs - lastAtMs
+            return elapsed in 0L until windowMs
+        }
+
+        /**
+         * Skips DesktopUrlRewriter during an active Back/Forward traversal so returning
+         * to a mobile URL already in history does not cancel the traversal or trap Back.
+         */
+        internal fun shouldSkipDesktopRewriteForHistoryNav(
+            pendingDir: HistoryNavDirection?,
+            pendingAtMs: Long,
+            nowMs: Long,
+            windowMs: Long = HISTORY_TRAVERSAL_WINDOW_MS
+        ): Boolean {
+            if (pendingDir == null || pendingAtMs <= 0L) return false
+            val elapsed = nowMs - pendingAtMs
+            return elapsed in 0L until windowMs
+        }
+
+        /**
+         * Prevents onPageStart/onLocationChange from falsely repairing canGoBack = true
+         * while Gecko is traversing BACK toward the bottom of the history stack.
+         */
+        internal fun shouldForceCanGoBackOnNav(
+            pendingDir: HistoryNavDirection?,
+            pendingAtMs: Long,
+            nowMs: Long,
+            windowMs: Long = HISTORY_TRAVERSAL_WINDOW_MS
+        ): Boolean {
+            if (pendingDir != HistoryNavDirection.BACK || pendingAtMs <= 0L) return true
+            val elapsed = nowMs - pendingAtMs
+            return elapsed < 0L || elapsed >= windowMs
+        }
+
+        internal fun sanitizeNavUrlForLog(rawUrl: String?, isPrivate: Boolean): String {
+            if (isPrivate) return "[private]"
+            val clean = rawUrl?.trim().orEmpty()
+            if (clean.isEmpty()) return ""
+            return runCatching {
+                val uri = java.net.URI(clean)
+                val scheme = uri.scheme ?: return@runCatching clean.substringBefore('?').take(64)
+                val host = uri.host ?: return@runCatching "$scheme:..."
+                "$scheme://$host"
+            }.getOrElse { clean.substringBefore('?').take(64) }
+        }
+
         internal fun shouldArmUpdateHealBlankGuard(
             skipActiveStateRestore: Boolean,
             savedUrl: String?
@@ -1741,6 +1802,30 @@ class TabManager(
             desktopMode = record.isDesktopMode,
             select = true
         )
+    }
+
+    fun navigateBack(source: String = "ui"): Boolean {
+        val tab = activeTab() ?: return false
+        val now = android.os.SystemClock.elapsedRealtime()
+        pendingHistoryNav[tab.id] = HistoryNavDirection.BACK to now
+        val urlLog = sanitizeNavUrlForLog(tab.url, tab.isPrivate)
+        val msg = "navigateBack src=$source canGoBack=${tab.canGoBack} canGoForward=${tab.canGoForward} loading=${tab.isLoading} url=$urlLog"
+        WebDebugLogger.log("BACK_NAV", msg, force = true)
+        android.util.Log.d("DextopNav", msg)
+        tab.session.goBack(true)
+        return true
+    }
+
+    fun navigateForward(source: String = "ui"): Boolean {
+        val tab = activeTab() ?: return false
+        val now = android.os.SystemClock.elapsedRealtime()
+        pendingHistoryNav[tab.id] = HistoryNavDirection.FORWARD to now
+        val urlLog = sanitizeNavUrlForLog(tab.url, tab.isPrivate)
+        val msg = "navigateForward src=$source canGoBack=${tab.canGoBack} canGoForward=${tab.canGoForward} loading=${tab.isLoading} url=$urlLog"
+        WebDebugLogger.log("BACK_NAV", msg, force = true)
+        android.util.Log.d("DextopNav", msg)
+        tab.session.goForward(true)
+        return true
     }
 
     fun loadInActiveTab(rawInput: String) {
@@ -2350,6 +2435,28 @@ class TabManager(
             }
         }
 
+        session.historyDelegate = object : GeckoSession.HistoryDelegate {
+            override fun onHistoryStateChange(
+                session: GeckoSession,
+                historyList: GeckoSession.HistoryDelegate.HistoryList
+            ) {
+                val idx = historyList.currentIndex
+                val total = historyList.size
+                val canBack = idx > 0
+                val canFwd = idx >= 0 && idx < total - 1
+                updateTab(tabId) {
+                    if (it.canGoBack == canBack && it.canGoForward == canFwd) it
+                    else it.copy(canGoBack = canBack, canGoForward = canFwd)
+                }
+                if (tabId == _activeTabId.value) {
+                    val t = findTab(tabId)
+                    val msg = "HIST_STATE idx=$idx/$total canBack=$canBack canFwd=$canFwd url=${sanitizeNavUrlForLog(t?.url, t?.isPrivate == true)}"
+                    android.util.Log.d("DextopNav", msg)
+                    WebDebugLogger.log("HIST_STATE", msg, force = false)
+                }
+            }
+        }
+
         session.progressDelegate = object : GeckoSession.ProgressDelegate {
             override fun onPageStart(session: GeckoSession, url: String) {
                 // Popup tab from onNewSession: Gecko has opened its
@@ -2368,15 +2475,27 @@ class TabManager(
                 val cached = FaviconLoader.getCachedForPage(url, isPriv, activeContextId ?: "default")
                 // A real navigation (previous page was non-blank and different)
                 // means history has a previous entry; repair the canGoBack
-                // mirror until Gecko's onCanGoBack delegate confirms/corrects.
+                // mirror until Gecko's onCanGoBack delegate confirms/corrects,
+                // EXCEPT while traversing BACK (which would falsely pin canGoBack=true).
                 val prevUrl = tabSnapshot?.url.orEmpty()
                 val navigatedToNewUrl = prevUrl.isNotBlank() &&
                     !prevUrl.equals("about:blank", ignoreCase = true) && prevUrl != url
+                val pendingNav = pendingHistoryNav[tabId]
+                val allowForceBack = shouldForceCanGoBackOnNav(
+                    pendingDir = pendingNav?.first,
+                    pendingAtMs = pendingNav?.second ?: 0L,
+                    nowMs = android.os.SystemClock.elapsedRealtime()
+                )
+                if (tabId == _activeTabId.value) {
+                    val msg = "onPageStart dir=${pendingNav?.first ?: "NONE"} url=${sanitizeNavUrlForLog(url, isPriv)}"
+                    android.util.Log.d("DextopNav", msg)
+                    WebDebugLogger.log("BACK_NAV", msg, force = false)
+                }
                 updateTab(tabId) {
                     val keepExisting = prevOrigin != null && prevOrigin == nextOrigin && it.favicon != null
                     it.copy(
                         url = url,
-                        canGoBack = if (navigatedToNewUrl) true else it.canGoBack,
+                        canGoBack = if (navigatedToNewUrl && allowForceBack) true else it.canGoBack,
                         favicon = if (keepExisting) it.favicon else cached,
                         isLoading = true,
                         progress = 10,
@@ -2402,6 +2521,13 @@ class TabManager(
 
             override fun onPageStop(session: GeckoSession, success: Boolean) {
                 if (success) loadRetryAttempts.remove(tabId)
+                val finishedNav = pendingHistoryNav.remove(tabId)
+                if (tabId == _activeTabId.value && finishedNav != null) {
+                    val t = findTab(tabId)
+                    val msg = "onPageStop dir=${finishedNav.first} ok=$success canGoBack=${t?.canGoBack} canGoForward=${t?.canGoForward} url=${sanitizeNavUrlForLog(t?.url, t?.isPrivate == true)}"
+                    android.util.Log.d("DextopNav", msg)
+                    WebDebugLogger.log("BACK_NAV", msg, force = true)
+                }
                 updateTab(tabId) {
                     it.copy(
                         isLoading = false,
@@ -2489,6 +2615,17 @@ class TabManager(
                 session.settings.useTrackingProtection = adblockManager.isProtectedForUrl(cleanUrl)
                 val tabSnapshot = findTab(tabId)
                 val isPriv = tabSnapshot?.isPrivate == true
+                val pendingNav = pendingHistoryNav[tabId]
+                val allowForceBack = shouldForceCanGoBackOnNav(
+                    pendingDir = pendingNav?.first,
+                    pendingAtMs = pendingNav?.second ?: 0L,
+                    nowMs = android.os.SystemClock.elapsedRealtime()
+                )
+                if (tabId == _activeTabId.value) {
+                    val msg = "onLocationChange dir=${pendingNav?.first ?: "NONE"} gesture=$hasUserGesture url=${sanitizeNavUrlForLog(cleanUrl, isPriv)}"
+                    android.util.Log.d("DextopNav", msg)
+                    WebDebugLogger.log("BACK_NAV", msg, force = pendingNav != null)
+                }
                 val cachedFavicon = FaviconLoader.getCachedForPage(cleanUrl, isPriv, activeContextId ?: "default")
                 updateTab(tabId) {
                     val sameOrigin = FaviconLoader.normalizeOriginKey(it.url) ==
@@ -2497,7 +2634,7 @@ class TabManager(
                         url = cleanUrl,
                         // Same mirror repair as onPageStart, for same-document
                         // (pushState) navigations that never fire onPageStart.
-                        canGoBack = if (it.url.isNotBlank() &&
+                        canGoBack = if (allowForceBack && it.url.isNotBlank() &&
                             !it.url.equals("about:blank", ignoreCase = true) &&
                             it.url != cleanUrl
                         ) true else it.canGoBack,
@@ -2565,9 +2702,16 @@ class TabManager(
                 }
 
                 val currentTab = findTab(tabId)
+                val pendingNav = pendingHistoryNav[tabId]
+                val isHistoryTraversal = shouldSkipDesktopRewriteForHistoryNav(
+                    pendingDir = pendingNav?.first,
+                    pendingAtMs = pendingNav?.second ?: 0L,
+                    nowMs = android.os.SystemClock.elapsedRealtime()
+                )
                 if (currentTab?.isDesktopMode == true &&
                     isHttpOrHttps &&
                     !request.isRedirect &&
+                    !isHistoryTraversal &&
                     request.target != GeckoSession.NavigationDelegate.TARGET_WINDOW_NEW
                 ) {
                     val rewritten = DesktopUrlRewriter.rewriteToDesktopIfNeeded(uri)
@@ -2766,10 +2910,10 @@ class TabManager(
                 runCatching { deadSession.open(runtime) }
             }
             if (deadSession.isOpen) {
-                if (!isCrash && tab.sessionState != null) {
-                    runCatching { deadSession.restoreState(tab.sessionState) }
-                } else if (tab.url.isNotBlank()) {
+                if (tab.url.isNotBlank()) {
                     runCatching { deadSession.loadUri(tab.url) }
+                } else if (!isCrash && tab.sessionState != null) {
+                    runCatching { deadSession.restoreState(tab.sessionState) }
                 }
                 applyDesktopSettings(deadSession, tab.isDesktopMode)
                 syncActiveTabForExtensions()

@@ -2365,17 +2365,17 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
 
         binding.btnBack.setOnClickListener {
-            tabManager.activeTab()?.session?.goBack()
+            tabManager.navigateBack("toolbar_back")
         }
         binding.btnForward.setOnClickListener {
-            tabManager.activeTab()?.session?.goForward()
+            tabManager.navigateForward("toolbar_fwd")
         }
         binding.btnReload.setOnClickListener {
             val tab = tabManager.activeTab() ?: return@setOnClickListener
             if (tab.isLoading) tab.session.stop() else tabManager.reloadActiveTab(bypassCache = false)
         }
-        binding.btnMobileBack.setOnClickListener { tabManager.activeTab()?.session?.goBack() }
-        binding.btnMobileForward.setOnClickListener { tabManager.activeTab()?.session?.goForward() }
+        binding.btnMobileBack.setOnClickListener { tabManager.navigateBack("mobile_back") }
+        binding.btnMobileForward.setOnClickListener { tabManager.navigateForward("mobile_fwd") }
         binding.btnMobileHome.setOnClickListener { tabManager.loadInActiveTab(app.repository.homeUrl) }
         binding.btnMobileTabsCell.setOnClickListener {
             showSearchTabsDialog(autoFocusSearch = false)
@@ -2546,9 +2546,95 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         binding.geckoView.requestFocus()
     }
 
+    private var lastMouseNavAtMs: Long = 0L
+    private var lastMouseNavDir: com.dextop.rust.tabs.HistoryNavDirection? = null
+    private var lastMouseMotionNavAtMs: Long = 0L
+    private var lastMouseMotionNavDir: com.dextop.rust.tabs.HistoryNavDirection? = null
+
+    private fun isDesktopModeWindow(): Boolean =
+        ::dexState.isInitialized && (dexState.isSamsungDex || dexState.isDeskUiMode)
+
+    @android.annotation.SuppressLint("GestureBackNavigation")
+    private fun handleMouseSideButtonNavigation(
+        dir: com.dextop.rust.tabs.HistoryNavDirection,
+        sourceLabel: String
+    ): Boolean {
+        val activeTab = if (::tabManager.isInitialized) tabManager.activeTab() else null
+        val now = android.os.SystemClock.elapsedRealtime()
+        val hasOverlayUi = omniboxSuggestionsPopup?.isShowing == true ||
+            binding.findBarContainer.visibility == View.VISIBLE || isFullscreen
+        if (TabManager.shouldCoalesceMouseNav(lastMouseNavAtMs, now, lastMouseNavDir, dir)) {
+            android.util.Log.d(
+                "DextopNav",
+                "COALESCE src=$sourceLabel dir=$dir dt=${now - lastMouseNavAtMs}ms"
+            )
+            WebDebugLogger.log("MOUSE_NAV", "COALESCE src=$sourceLabel dir=$dir dt=${now - lastMouseNavAtMs}ms", force = true)
+            return true
+        }
+        val keyCode = if (dir == com.dextop.rust.tabs.HistoryNavDirection.BACK) {
+            KeyEvent.KEYCODE_BACK
+        } else {
+            KeyEvent.KEYCODE_FORWARD
+        }
+        val decision = TabManager.resolveMouseBackForwardAction(
+            keyCode = keyCode,
+            isMouseSource = true,
+            repeatCount = 0,
+            canGoBack = activeTab?.canGoBack == true,
+            canGoForward = activeTab?.canGoForward == true,
+            isLoading = activeTab?.isLoading == true,
+            hasOverlayUi = hasOverlayUi,
+            isKeyUp = false
+        )
+        val logMsg = "src=$sourceLabel dir=$dir decision=$decision " +
+            "canGoBack=${activeTab?.canGoBack} canGoForward=${activeTab?.canGoForward} " +
+            "loading=${activeTab?.isLoading} url=${TabManager.sanitizeNavUrlForLog(activeTab?.url, activeTab?.isPrivate == true)}"
+        android.util.Log.d("DextopNav", logMsg)
+        WebDebugLogger.log("MOUSE_NAV", logMsg, force = true)
+        when (decision) {
+            MouseBackForwardAction.NAVIGATE_BACK -> {
+                lastMouseNavAtMs = now
+                lastMouseNavDir = dir
+                tabManager.navigateBack(sourceLabel)
+            }
+            MouseBackForwardAction.NAVIGATE_FORWARD -> {
+                lastMouseNavAtMs = now
+                lastMouseNavDir = dir
+                tabManager.navigateForward(sourceLabel)
+            }
+            MouseBackForwardAction.DISMISS_OVERLAY -> {
+                lastMouseNavAtMs = now
+                lastMouseNavDir = dir
+                when {
+                    omniboxSuggestionsPopup?.isShowing == true -> dismissOmniboxSuggestions()
+                    binding.findBarContainer.visibility == View.VISIBLE -> closeFindBar()
+                    isFullscreen -> setFullscreen(false)
+                }
+            }
+            MouseBackForwardAction.CONSUME_NOOP,
+            MouseBackForwardAction.PASS_THROUGH -> Unit
+        }
+        return true
+    }
+
     private fun setupBackNavigation() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                val activeTab = if (::tabManager.isInitialized) tabManager.activeTab() else null
+                val now = android.os.SystemClock.elapsedRealtime()
+                val recentMouseMotionBack = lastMouseMotionNavDir == com.dextop.rust.tabs.HistoryNavDirection.BACK &&
+                    (now - lastMouseMotionNavAtMs) in 0L..450L
+                val recentMouseNavBack = lastMouseNavDir == com.dextop.rust.tabs.HistoryNavDirection.BACK &&
+                    (now - lastMouseNavAtMs) in 0L..450L
+                android.util.Log.d(
+                    "DextopNav",
+                    "systemBack canGoBack=${activeTab?.canGoBack} loading=${activeTab?.isLoading} " +
+                        "dex=${isDesktopModeWindow()} recentMotion=$recentMouseMotionBack recentMouse=$recentMouseNavBack"
+                )
+                if (recentMouseMotionBack || recentMouseNavBack) {
+                    WebDebugLogger.log("BACK_NAV", "system back swallowed (paired with mouse side button)", force = true)
+                    return
+                }
                 when {
                     omniboxSuggestionsPopup?.isShowing == true || binding.etOmnibox.hasFocus() -> {
                         dismissOmniboxSuggestions()
@@ -2556,16 +2642,18 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                     }
                     binding.findBarContainer.visibility == View.VISIBLE -> closeFindBar()
                     isFullscreen -> setFullscreen(false)
-                    tabManager.activeTab()?.canGoBack == true -> {
-                        WebDebugLogger.log("BACK_NAV", "system back -> goBack (canGoBack)", force = true)
-                        tabManager.activeTab()?.session?.goBack()
+                    activeTab?.canGoBack == true -> {
+                        tabManager.navigateBack("system_back_can")
                     }
                     // During load the canGoBack mirror may lag Gecko's delegate;
                     // navigating is safe (Gecko no-ops at the stack bottom) and
                     // must not fall through to finishing the activity.
-                    tabManager.activeTab()?.isLoading == true -> {
-                        WebDebugLogger.log("BACK_NAV", "system back -> goBack (loading)", force = true)
-                        tabManager.activeTab()?.session?.goBack()
+                    activeTab?.isLoading == true -> {
+                        tabManager.navigateBack("system_back_loading")
+                    }
+                    // Desktop convention: in Samsung DeX, Back must never close the browser window.
+                    isDesktopModeWindow() -> {
+                        WebDebugLogger.log("BACK_NAV", "system back consumed at bottom in DeX", force = true)
                     }
                     else -> {
                         isEnabled = false
@@ -2941,6 +3029,32 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     }
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        // Intercept mouse side buttons (BTN_SIDE / BTN_EXTRA -> BUTTON_BACK / BUTTON_FORWARD)
+        // BEFORE they reach GeckoView so raw mouse button 3/4 cannot race with synthesized
+        // KEYCODE_BACK / KEYCODE_FORWARD events or trigger double history traversal.
+        val isPointerSrc = ev.isFromSource(android.view.InputDevice.SOURCE_MOUSE) ||
+            ev.isFromSource(android.view.InputDevice.SOURCE_CLASS_POINTER)
+        if (isPointerSrc &&
+            (ev.actionMasked == MotionEvent.ACTION_BUTTON_PRESS ||
+                ev.actionMasked == MotionEvent.ACTION_BUTTON_RELEASE)
+        ) {
+            val btn = ev.actionButton
+            val dir = when (btn) {
+                MotionEvent.BUTTON_BACK -> com.dextop.rust.tabs.HistoryNavDirection.BACK
+                MotionEvent.BUTTON_FORWARD -> com.dextop.rust.tabs.HistoryNavDirection.FORWARD
+                else -> null
+            }
+            if (dir != null) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                lastMouseMotionNavAtMs = now
+                lastMouseMotionNavDir = dir
+                if (ev.actionMasked == MotionEvent.ACTION_BUTTON_PRESS) {
+                    return handleMouseSideButtonNavigation(dir, "motion_press")
+                }
+                android.util.Log.d("DextopNav", "motion_release dir=$dir btn=$btn consumed=true")
+                return true
+            }
+        }
         if (::sidebarUiController.isInitialized) {
             if (sidebarUiController.handleScrollEvent(ev)) {
                 return true
@@ -3017,59 +3131,77 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
     }
 
+    @android.annotation.SuppressLint("GestureBackNavigation")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        // Mouse back/forward side buttons arrive as KEYCODE_BACK/FORWARD.
-        // Route mouse-sourced presses through the navigation policy so they
-        // can never fall through to the system-back dispatcher and finish
-        // the activity on a stale canGoBack mirror (desktop convention:
-        // mouse back/forward never closes the window). Both halves of the
-        // press are handled: the ACTION_UP is consumed with its ACTION_DOWN
-        // so it cannot re-trigger a second goBack() through the system-back
-        // callback while a back-navigation is still loading. Non-mouse keys
-        // and PASS_THROUGH fall through to the shortcut/system paths below.
+        // Mouse back/forward side buttons arrive as KEYCODE_BACK/FORWARD (sometimes
+        // right after MotionEvent ACTION_BUTTON_PRESS, and on some DeX setups via a
+        // synthetic non-SOURCE_MOUSE device right after BUTTON_BACK). Route both
+        // halves through the unified coalescing gate so a single click executes
+        // exactly one navigation and never closes the app.
         if ((event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) &&
             (event.keyCode == KeyEvent.KEYCODE_BACK || event.keyCode == KeyEvent.KEYCODE_FORWARD)
         ) {
             val activeTab = if (::tabManager.isInitialized) tabManager.activeTab() else null
-            val hasOverlayUi = omniboxSuggestionsPopup?.isShowing == true ||
-                binding.findBarContainer.visibility == View.VISIBLE || isFullscreen
-            val decision = TabManager.resolveMouseBackForwardAction(
-                keyCode = event.keyCode,
-                isMouseSource = event.isFromSource(android.view.InputDevice.SOURCE_MOUSE),
-                repeatCount = event.repeatCount,
-                canGoBack = activeTab?.canGoBack == true,
-                canGoForward = activeTab?.canGoForward == true,
-                isLoading = activeTab?.isLoading == true,
-                hasOverlayUi = hasOverlayUi,
-                isKeyUp = event.action == KeyEvent.ACTION_UP
+            val isMouseSrc = event.isFromSource(android.view.InputDevice.SOURCE_MOUSE)
+            val isKeyUp = event.action == KeyEvent.ACTION_UP
+            val dir = if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+                com.dextop.rust.tabs.HistoryNavDirection.BACK
+            } else {
+                com.dextop.rust.tabs.HistoryNavDirection.FORWARD
+            }
+            val now = android.os.SystemClock.elapsedRealtime()
+            val pairedWithRecentMotion = lastMouseMotionNavDir == dir &&
+                (now - lastMouseMotionNavAtMs) in 0L..450L
+
+            val devName = runCatching { event.device?.name.orEmpty() }.getOrDefault("")
+            android.util.Log.d(
+                "DextopNav",
+                "keyEvent act=${if (isKeyUp) "UP" else "DOWN"} key=${event.keyCode} src=0x${event.source.toString(16)} " +
+                    "mouse=$isMouseSrc pairedMotion=$pairedWithRecentMotion rep=${event.repeatCount} dev=$devName"
             )
-            WebDebugLogger.log(
-                "MOUSE_NAV",
-                "action=${if (event.action == KeyEvent.ACTION_UP) "UP" else "DOWN"} key=${event.keyCode} " +
-                    "mouse=${event.isFromSource(android.view.InputDevice.SOURCE_MOUSE)} repeat=${event.repeatCount} " +
-                    "decision=$decision canGoBack=${activeTab?.canGoBack} canGoForward=${activeTab?.canGoForward} " +
-                    "loading=${activeTab?.isLoading} url=${activeTab?.url}",
-                force = true
-            )
-            when (decision) {
-                MouseBackForwardAction.NAVIGATE_BACK -> {
-                    activeTab?.session?.goBack()
-                    return true
-                }
-                MouseBackForwardAction.NAVIGATE_FORWARD -> {
-                    activeTab?.session?.goForward()
-                    return true
-                }
-                MouseBackForwardAction.DISMISS_OVERLAY -> {
-                    when {
-                        omniboxSuggestionsPopup?.isShowing == true -> dismissOmniboxSuggestions()
-                        binding.findBarContainer.visibility == View.VISIBLE -> closeFindBar()
-                        isFullscreen -> setFullscreen(false)
+
+            if (pairedWithRecentMotion) {
+                if (isKeyUp) return true
+                return handleMouseSideButtonNavigation(dir, "key_paired_motion")
+            }
+
+            if (isMouseSrc) {
+                val hasOverlayUi = omniboxSuggestionsPopup?.isShowing == true ||
+                    binding.findBarContainer.visibility == View.VISIBLE || isFullscreen
+                val decision = TabManager.resolveMouseBackForwardAction(
+                    keyCode = event.keyCode,
+                    isMouseSource = true,
+                    repeatCount = event.repeatCount,
+                    canGoBack = activeTab?.canGoBack == true,
+                    canGoForward = activeTab?.canGoForward == true,
+                    isLoading = activeTab?.isLoading == true,
+                    hasOverlayUi = hasOverlayUi,
+                    isKeyUp = isKeyUp
+                )
+                WebDebugLogger.log(
+                    "MOUSE_NAV",
+                    "action=${if (isKeyUp) "UP" else "DOWN"} key=${event.keyCode} " +
+                        "mouse=true repeat=${event.repeatCount} dev=$devName " +
+                        "decision=$decision canGoBack=${activeTab?.canGoBack} canGoForward=${activeTab?.canGoForward} " +
+                        "loading=${activeTab?.isLoading} url=${TabManager.sanitizeNavUrlForLog(activeTab?.url, activeTab?.isPrivate == true)}",
+                    force = true
+                )
+                return when (decision) {
+                    MouseBackForwardAction.NAVIGATE_BACK -> handleMouseSideButtonNavigation(dir, "key_mouse")
+                    MouseBackForwardAction.NAVIGATE_FORWARD -> handleMouseSideButtonNavigation(dir, "key_mouse")
+                    MouseBackForwardAction.DISMISS_OVERLAY -> {
+                        lastMouseNavAtMs = now
+                        lastMouseNavDir = dir
+                        when {
+                            omniboxSuggestionsPopup?.isShowing == true -> dismissOmniboxSuggestions()
+                            binding.findBarContainer.visibility == View.VISIBLE -> closeFindBar()
+                            isFullscreen -> setFullscreen(false)
+                        }
+                        true
                     }
-                    return true
+                    MouseBackForwardAction.CONSUME_NOOP -> true
+                    MouseBackForwardAction.PASS_THROUGH -> false
                 }
-                MouseBackForwardAction.CONSUME_NOOP -> return true
-                MouseBackForwardAction.PASS_THROUGH -> Unit
             }
         }
         if (event.action == KeyEvent.ACTION_DOWN) {
@@ -3139,8 +3271,8 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                     Toast.makeText(this, "Sidebar tabs are available in Samsung DeX mode", Toast.LENGTH_SHORT).show()
                 }
             }
-            BrowserShortcut.BACK -> if (active?.canGoBack == true) active.session.goBack()
-            BrowserShortcut.FORWARD -> if (active?.canGoForward == true) active.session.goForward()
+            BrowserShortcut.BACK -> if (active?.canGoBack == true) tabManager.navigateBack("shortcut_back")
+            BrowserShortcut.FORWARD -> if (active?.canGoForward == true) tabManager.navigateForward("shortcut_fwd")
             BrowserShortcut.ZOOM_IN -> adjustZoom(0.1f)
             BrowserShortcut.ZOOM_OUT -> adjustZoom(-0.1f)
             BrowserShortcut.ZOOM_RESET -> resetZoom()
