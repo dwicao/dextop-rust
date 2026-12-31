@@ -235,6 +235,8 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     private var lastCaptionRightReservePx = 0
     private var lastCutoutLeftPx = 0
     private var lastCutoutRightPx = 0
+    private var lastGeckoWheelX = Float.NaN
+    private var lastGeckoWheelY = Float.NaN
     private var isInPipMode = false
     private var isImeVisible = false
     // While >0 (file picker, SAF dialogs, ...), PiP auto-enter is
@@ -286,6 +288,20 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     private var menuBtnHomeParams: android.widget.LinearLayout.LayoutParams? = null
 
     companion object {
+        internal fun shouldSyncHoverBeforeWheel(
+            hasLast: Boolean,
+            lastX: Float,
+            lastY: Float,
+            x: Float,
+            y: Float,
+            thresholdPx: Float
+        ): Boolean {
+            if (!hasLast) return true
+            val dx = x - lastX
+            val dy = y - lastY
+            return (dx * dx + dy * dy) >= (thresholdPx * thresholdPx)
+        }
+
         internal fun chooseViewportBackdropColor(
             reportedState: String?,
             override: SiteDarkOverride,
@@ -1468,6 +1484,8 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     override fun onPause() {
         // No hibernation on pause: switching away briefly must not kill live tabs.
         // Real memory pressure is handled in onTrimMemory.
+        lastGeckoWheelX = Float.NaN
+        lastGeckoWheelY = Float.NaN
         if (::sidebarUiController.isInitialized) sidebarUiController.onPause()
         if (::tabManager.isInitialized) tabManager.persistOpenTabsNow()
         super.onPause()
@@ -2795,7 +2813,74 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             }
             sidebarUiController.handlePointerMotion(ev)
         }
+        syncGeckoHoverBeforeScroll(ev)
         return super.dispatchGenericMotionEvent(ev)
+    }
+
+    /**
+     * Ensures GeckoView's PanZoomController / WheelTransaction sees the latest cursor
+     * coordinates before processing ACTION_SCROLL so multi-column web apps (e.g.
+     * Standard Notes, Slack, Gmail) immediately scroll whichever pane is under the pointer.
+     */
+    private fun syncGeckoHoverBeforeScroll(ev: MotionEvent) {
+        if (ev.actionMasked != MotionEvent.ACTION_SCROLL) return
+        if (!ev.isFromSource(android.view.InputDevice.SOURCE_CLASS_POINTER)) return
+        if (!::binding.isInitialized || binding.geckoView.visibility != View.VISIBLE) return
+        val gv = binding.geckoView
+        val loc = IntArray(2)
+        gv.getLocationInWindow(loc)
+        val localX = ev.x - loc[0]
+        val localY = ev.y - loc[1]
+        if (localX < 0f || localY < 0f || localX >= gv.width || localY >= gv.height) return
+
+        val hasLast = !lastGeckoWheelX.isNaN() && !lastGeckoWheelY.isNaN()
+        val moved = shouldSyncHoverBeforeWheel(
+            hasLast = hasLast,
+            lastX = lastGeckoWheelX,
+            lastY = lastGeckoWheelY,
+            x = ev.x,
+            y = ev.y,
+            thresholdPx = dpToPx(8).toFloat()
+        )
+        lastGeckoWheelX = ev.x
+        lastGeckoWheelY = ev.y
+        if (!moved) return
+
+        val props = arrayOf(
+            MotionEvent.PointerProperties().apply {
+                id = 0
+                toolType = MotionEvent.TOOL_TYPE_MOUSE
+            }
+        )
+        val coords = arrayOf(
+            MotionEvent.PointerCoords().apply {
+                x = localX
+                y = localY
+                pressure = 0f
+                size = 0f
+            }
+        )
+        val hoverEv = MotionEvent.obtain(
+            ev.downTime,
+            ev.eventTime,
+            MotionEvent.ACTION_HOVER_MOVE,
+            1,
+            props,
+            coords,
+            ev.metaState,
+            ev.buttonState,
+            1f,
+            1f,
+            ev.deviceId,
+            0,
+            android.view.InputDevice.SOURCE_MOUSE,
+            0
+        )
+        try {
+            gv.dispatchGenericMotionEvent(hoverEv)
+        } finally {
+            hoverEv.recycle()
+        }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {

@@ -66,6 +66,32 @@ class SidebarTabAdapter(
 
     private var compactMode: Boolean = false
     private var themeContext: Context? = null
+    private var hoveredTabId: String? = null
+
+    fun currentHoveredTabId(): String? = hoveredTabId
+
+    /**
+     * Single-source-of-truth hover tracking driven by outer row hit-testing in
+     * [SidebarUiController], avoiding the classic Android ViewGroup hover loop
+     * where showing a child close button triggers HOVER_EXIT on the parent row.
+     */
+    fun setHoveredTabId(tabId: String?) {
+        val prev = hoveredTabId
+        if (prev == tabId) return
+        hoveredTabId = tabId
+        if (prev != null) {
+            val prevIdx = rows.indexOfFirst { it is SidebarRow.TabRow && it.item.id == prev }
+            if (prevIdx >= 0 && !skipObserverNotifyForTests) {
+                notifyItemChanged(prevIdx, PAYLOAD_HOVER_CHANGED)
+            }
+        }
+        if (tabId != null) {
+            val nextIdx = rows.indexOfFirst { it is SidebarRow.TabRow && it.item.id == tabId }
+            if (nextIdx >= 0 && !skipObserverNotifyForTests) {
+                notifyItemChanged(nextIdx, PAYLOAD_HOVER_CHANGED)
+            }
+        }
+    }
 
     fun setThemeContext(context: Context) {
         themeContext = context
@@ -196,6 +222,21 @@ class SidebarTabAdapter(
         }
     }
 
+    override fun onBindViewHolder(
+        holder: RecyclerView.ViewHolder,
+        position: Int,
+        payloads: MutableList<Any>,
+    ) {
+        if (payloads.contains(PAYLOAD_HOVER_CHANGED) && holder is ExpandedTabViewHolder) {
+            val row = rows.getOrNull(position) as? SidebarRow.TabRow
+            if (row != null) {
+                holder.updateCloseVisibility(row.item)
+                return
+            }
+        }
+        super.onBindViewHolder(holder, position, payloads)
+    }
+
     private fun bindTabIconAndBadge(
         item: TabStripAdapter.TabUiItem,
         themeCtx: Context,
@@ -259,8 +300,6 @@ class SidebarTabAdapter(
 
     private fun attachTabPointerListeners(
         root: View,
-        closeButton: View?,
-        isActive: () -> Boolean,
         resolveTabId: () -> String?,
     ) {
         root.setOnClickListener {
@@ -290,31 +329,15 @@ class SidebarTabAdapter(
                 false
             }
         }
-        if (closeButton != null) {
-            root.setOnHoverListener { _, event ->
-                when (event.actionMasked) {
-                    MotionEvent.ACTION_HOVER_ENTER -> {
-                        closeButton.visibility = View.VISIBLE
-                    }
-                    MotionEvent.ACTION_HOVER_EXIT -> {
-                        if (!isActive()) closeButton.visibility = View.GONE
-                    }
-                }
-                false
-            }
-        }
     }
 
     private inner class ExpandedTabViewHolder(
         private val binding: ItemSidebarTabBinding,
     ) : RecyclerView.ViewHolder(binding.root) {
-        private var boundIsActive = false
 
         init {
             attachTabPointerListeners(
                 root = binding.sidebarTabRoot,
-                closeButton = binding.btnSidebarCloseTab,
-                isActive = { boundIsActive },
                 resolveTabId = {
                     val pos = bindingAdapterPosition
                     val row = if (pos in rows.indices) rows[pos] as? SidebarRow.TabRow else null
@@ -339,9 +362,17 @@ class SidebarTabAdapter(
             }
         }
 
+        fun updateCloseVisibility(item: TabStripAdapter.TabUiItem) {
+            binding.btnSidebarCloseTab.visibility =
+                if (shouldShowCloseButton(item.isActive, item.id == hoveredTabId)) {
+                    View.VISIBLE
+                } else {
+                    View.INVISIBLE
+                }
+        }
+
         fun bind(row: SidebarRow.TabRow) {
             val item = row.item
-            boundIsActive = item.isActive
             binding.sidebarTabRoot.tag = item.id
             binding.btnSidebarCloseTab.tag = item.id
 
@@ -381,7 +412,7 @@ class SidebarTabAdapter(
                 else -> 0.82f
             }
 
-            binding.btnSidebarCloseTab.visibility = if (item.isActive) View.VISIBLE else View.GONE
+            updateCloseVisibility(item)
             binding.btnSidebarCloseTab.imageTintList = ColorStateList.valueOf(
                 ContextCompat.getColor(
                     themeCtx,
@@ -408,8 +439,6 @@ class SidebarTabAdapter(
         init {
             attachTabPointerListeners(
                 root = binding.sidebarCompactRoot,
-                closeButton = null,
-                isActive = { false },
                 resolveTabId = {
                     val pos = bindingAdapterPosition
                     val row = if (pos in rows.indices) rows[pos] as? SidebarRow.TabRow else null
@@ -575,6 +604,10 @@ class SidebarTabAdapter(
         internal const val VIEW_TYPE_TAB = 0
         internal const val VIEW_TYPE_TAB_COMPACT = 1
         internal const val VIEW_TYPE_GROUP_HEADER = 2
+        internal const val PAYLOAD_HOVER_CHANGED = "hover_changed"
+
+        internal fun shouldShowCloseButton(isActive: Boolean, isHovered: Boolean): Boolean =
+            isActive || isHovered
 
         /**
          * Pure row builder for unpinned vertical sidebar tabs:

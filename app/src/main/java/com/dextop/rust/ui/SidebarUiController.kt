@@ -288,6 +288,7 @@ class SidebarUiController(
             cancelHoverCallbacks()
             isHoverExpanded = false
             isPointerOverSidebar = false
+            tabsAdapter.setHoveredTabId(null)
             binding.sidebarLayoutSpacerStart.visibility = View.GONE
             binding.sidebarLayoutSpacerEnd.visibility = View.GONE
             binding.tabSidebarPanel.visibility = View.GONE
@@ -366,6 +367,22 @@ class SidebarUiController(
 
         val span = if (expanded) DexEnvironment.computePinnedGridSpan(currentWidthDp) else 1
         pinnedLayoutManager?.spanCount = span
+        // Match sidebarPinnedRecycler's 4dp horizontal padding in compact mode so unpinned
+        // compact tiles center identically inside the 48dp rail instead of hugging the left edge.
+        val tabsHorizPad = dpToPx(if (expanded) 0 else 4)
+        if (binding.sidebarTabsRecycler.paddingStart != tabsHorizPad ||
+            binding.sidebarTabsRecycler.paddingEnd != tabsHorizPad
+        ) {
+            binding.sidebarTabsRecycler.setPaddingRelative(
+                tabsHorizPad,
+                binding.sidebarTabsRecycler.paddingTop,
+                tabsHorizPad,
+                binding.sidebarTabsRecycler.paddingBottom
+            )
+        }
+        if (!expanded) {
+            tabsAdapter.setHoveredTabId(null)
+        }
         pinnedAdapter.setCompactMode(!expanded)
         tabsAdapter.setCompactMode(!expanded)
         updatePinnedSectionMaxHeight()
@@ -471,7 +488,12 @@ class SidebarUiController(
             if (dy != 0) {
                 when (resolveScrollTarget(insidePanel = true, insidePinned = insidePinned, pinnedVisible = pinnedVisible)) {
                     ScrollTarget.PINNED -> binding.sidebarPinnedRecycler.scrollBy(0, dy)
-                    ScrollTarget.TABS -> binding.sidebarTabsRecycler.scrollBy(0, dy)
+                    ScrollTarget.TABS -> {
+                        binding.sidebarTabsRecycler.scrollBy(0, dy)
+                        if (currentMode == SidebarTabMode.SIDEBAR || isHoverExpanded) {
+                            updateHoveredTabAt(x, y)
+                        }
+                    }
                     ScrollTarget.NONE -> Unit
                 }
             }
@@ -480,9 +502,61 @@ class SidebarUiController(
         return true
     }
 
+    /**
+     * Hit-tests the outer bounds of visible tab rows in window coordinates so hovering over
+     * a row's close button or clickable audio favicon never triggers HOVER_EXIT flicker.
+     */
+    private fun updateHoveredTabAt(windowX: Float, windowY: Float) {
+        if (!sidebarActive || (currentMode != SidebarTabMode.SIDEBAR && !isHoverExpanded)) {
+            tabsAdapter.setHoveredTabId(null)
+            return
+        }
+        val rv = binding.sidebarTabsRecycler
+        val rvLoc = IntArray(2)
+        rv.getLocationInWindow(rvLoc)
+        if (!containsPoint(rvLoc[0], rvLoc[1], rv.width, rv.height, windowX, windowY)) {
+            tabsAdapter.setHoveredTabId(null)
+            return
+        }
+        var hitTabId: String? = null
+        val childLoc = IntArray(2)
+        for (i in 0 until rv.childCount) {
+            val child = rv.getChildAt(i) ?: continue
+            child.getLocationInWindow(childLoc)
+            if (containsPoint(childLoc[0], childLoc[1], child.width, child.height, windowX, windowY)) {
+                val pos = rv.getChildAdapterPosition(child)
+                val row = if (pos != RecyclerView.NO_POSITION) {
+                    tabsAdapter.currentRows.getOrNull(pos) as? SidebarTabAdapter.SidebarRow.TabRow
+                } else {
+                    null
+                }
+                hitTabId = row?.item?.id
+                break
+            }
+        }
+        tabsAdapter.setHoveredTabId(hitTabId)
+    }
+
     /** Called from BrowserActivity.dispatchGenericMotionEvent so hover works smoothly over child rows. */
     fun handlePointerMotion(event: MotionEvent) {
-        if (!sidebarActive || currentMode != SidebarTabMode.COMPACT || !hoverExpandEnabled || isResizing) {
+        if (!sidebarActive || isResizing) return
+
+        // Update single-source-of-truth hoveredTabId in both expanded and hover-expanded compact modes.
+        when (event.actionMasked) {
+            MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
+                updateHoveredTabAt(event.x, event.y)
+            }
+            MotionEvent.ACTION_HOVER_EXIT -> {
+                val rv = binding.sidebarTabsRecycler
+                val rvLoc = IntArray(2)
+                rv.getLocationInWindow(rvLoc)
+                if (!containsPoint(rvLoc[0], rvLoc[1], rv.width, rv.height, event.x, event.y)) {
+                    tabsAdapter.setHoveredTabId(null)
+                }
+            }
+        }
+
+        if (currentMode != SidebarTabMode.COMPACT || !hoverExpandEnabled) {
             return
         }
         when (event.actionMasked) {
@@ -717,6 +791,7 @@ class SidebarUiController(
 
     fun onPause() {
         cancelHoverCallbacks()
+        tabsAdapter.setHoveredTabId(null)
         if (isHoverExpanded) {
             isHoverExpanded = false
             isPointerOverSidebar = false

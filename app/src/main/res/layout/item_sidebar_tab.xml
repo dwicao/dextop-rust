@@ -74,5 +74,5 @@
         android:pointerIcon="hand"
         android:src="@drawable/ic_close"
         android:tooltipText="@string/close_tab"
-        android:visibility="gone" />
+        android:visibility="invisible" />
 </LinearLayout>

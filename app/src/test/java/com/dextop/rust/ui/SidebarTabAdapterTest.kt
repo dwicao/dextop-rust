@@ -230,4 +230,54 @@ class SidebarTabAdapterTest {
             )
         )
     }
+
+    @Test
+    fun hoverCloseButtonPreWheelSyncAndCompactAlignment() {
+        assertFalse(SidebarTabAdapter.shouldShowCloseButton(isActive = false, isHovered = false))
+        assertTrue(SidebarTabAdapter.shouldShowCloseButton(isActive = true, isHovered = false))
+        assertTrue(SidebarTabAdapter.shouldShowCloseButton(isActive = false, isHovered = true))
+
+        val adapter = newAdapter()
+        adapter.submitList(
+            SidebarTabAdapter.buildRowsFromItems(
+                items = listOf(tabItem("a"), tabItem("b")),
+                groups = emptyList(),
+                groupIdsByTabId = emptyMap()
+            )
+        )
+        assertEquals(null, adapter.currentHoveredTabId())
+        adapter.setHoveredTabId("a")
+        assertEquals("a", adapter.currentHoveredTabId())
+        adapter.setHoveredTabId("a") // idempotent no-op
+        assertEquals("a", adapter.currentHoveredTabId())
+        adapter.setHoveredTabId("b")
+        assertEquals("b", adapter.currentHoveredTabId())
+        adapter.setHoveredTabId(null)
+        assertEquals(null, adapter.currentHoveredTabId())
+
+        // Pre-wheel hover sync triggers on first wheel or >= threshold jump, skips tiny jitter.
+        assertTrue(BrowserActivity.shouldSyncHoverBeforeWheel(false, 0f, 0f, 100f, 200f, 8f))
+        assertFalse(BrowserActivity.shouldSyncHoverBeforeWheel(true, 100f, 200f, 103f, 204f, 8f))
+        assertTrue(BrowserActivity.shouldSyncHoverBeforeWheel(true, 100f, 200f, 108f, 200f, 8f))
+        assertTrue(BrowserActivity.shouldSyncHoverBeforeWheel(true, 900f, 400f, 150f, 400f, 8f))
+
+        // Static guards: no child-fighting root.setOnHoverListener, and compact tiles match pinned width/padding.
+        val adapterFile = listOf(
+            File("src/main/java/com/dextop/rust/ui/SidebarTabAdapter.kt"),
+            File("app/src/main/java/com/dextop/rust/ui/SidebarTabAdapter.kt")
+        ).firstOrNull { it.isFile } ?: error("Could not locate SidebarTabAdapter.kt")
+        assertFalse(
+            "SidebarTabAdapter must not use root.setOnHoverListener (causes close button flicker)",
+            adapterFile.readText().contains("root.setOnHoverListener")
+        )
+
+        val compactFile = listOf(
+            File("src/main/res/layout/item_sidebar_tab_compact.xml"),
+            File("app/src/main/res/layout/item_sidebar_tab_compact.xml")
+        ).firstOrNull { it.isFile } ?: error("Could not locate item_sidebar_tab_compact.xml")
+        val compactXml = compactFile.readText()
+        assertTrue(compactXml.contains("android:layout_width=\"match_parent\""))
+        assertTrue(compactXml.contains("android:layout_width=\"18dp\""))
+        assertTrue(compactXml.contains("android:scaleType=\"fitCenter\""))
+    }
 }

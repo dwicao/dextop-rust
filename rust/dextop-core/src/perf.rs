@@ -279,6 +279,11 @@ pub fn gecko_perf_prefs_for_ram(total_mem_mb: i64) -> Vec<GeckoPerfPref> {
         GeckoPerfPref::int_pref("nglayout.initialpaint.delay", 0),
         // Aggressive timer throttling on inactive background tabs so the active tab stays smooth.
         GeckoPerfPref::int_pref("dom.min_background_timeout_value", 10_000),
+        // Break stale wheel-scroll latching immediately when the cursor moves between
+        // multi-column panes (e.g. Standard Notes, Slack, Gmail) on DeX.
+        // Use 50ms (not 0) to avoid any legacy special-case interpreting 0 as no timeout.
+        GeckoPerfPref::int_pref("mousewheel.transaction.timeout", 50),
+        GeckoPerfPref::int_pref("mousewheel.transaction.ignoremovedelay", 0),
         // RAM-scaled media & image decode buffering.
         GeckoPerfPref::int_pref("media.cache_size", media_cache_kb),
         GeckoPerfPref::int_pref("image.cache.size", image_cache_bytes),
@@ -363,6 +368,8 @@ mod tests {
         assert!(low.iter().any(|p| p.name == "network.prefetch-next" && !p.bool_val));
         let high = gecko_perf_prefs_for_ram(12_000);
         assert!(high.iter().any(|p| p.name == "browser.cache.memory.capacity" && p.int_val == 65_536));
+        assert!(prefs.iter().any(|p| p.name == "mousewheel.transaction.timeout" && p.int_val == 50));
+        assert!(prefs.iter().any(|p| p.name == "mousewheel.transaction.ignoremovedelay" && p.int_val == 0));
     }
 
     #[test]

@@ -1,11 +1,11 @@
 {
-  "versionName": "1.24.9",
-  "versionCode": 60,
-  "tag": "v1.24.9",
+  "versionName": "1.24.10",
+  "versionCode": 61,
+  "tag": "v1.24.10",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.9/DextopRust-v1.24.9-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.9/DextopRust-v1.24.9-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.9/DextopRust-v1.24.9-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.24.9 — Fix mouse scroll wheel routing for Samsung DeX Sidebar Tabs. (1) Routed ACTION_SCROLL strictly by window pointer coordinates in SidebarUiController.handleScrollEvent() before GeckoView dispatch: hovering over the sidebar scrolls only the hovered tab list (pinned grid or open tabs) and consumes the event so scrolling never leaks to the website; hovering outside the sidebar scrolls only the website. (2) Switched sidebar hover hit-testing to window coordinates (event.x/y + getLocationInWindow) for exact freeform DeX window alignment. (3) Added dynamic max-height capping and vertical scrollbar on sidebarPinnedRecycler so many pinned tabs scroll independently without starving open tabs. (4) Added pure JVM unit tests in SidebarTabAdapterTest. AdShield 1.0.95. Signed with standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.10/DextopRust-v1.24.10-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.10/DextopRust-v1.24.10-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.10/DextopRust-v1.24.10-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.24.10 — Fix multi-column web wheel scrolling, flashing sidebar close button, and compact unpinned icon alignment. (1) Lowered Gecko mousewheel.transaction.timeout (1500ms -> 50ms) and mousewheel.transaction.ignoremovedelay (100ms -> 0ms) in Rust core (perf.rs) and added lightweight pre-wheel ACTION_HOVER_MOVE sync over GeckoView when the cursor moves >=8dp so multi-column web apps (e.g. Standard Notes) immediately scroll whichever pane is under the cursor. (2) Replaced child-fighting root.setOnHoverListener on sidebar tabs with single-source-of-truth hoveredTabId outer-row hit-testing, payload-only close-button updates, and View.INVISIBLE layout stability (zero flashing or title jitter). (3) Fixed compact unpinned tab tile alignment (match_parent width + 4dp RecyclerView padding matching pinned tabs) and upgraded compact favicons to centered 18dp fitCenter. AdShield 1.0.96. Signed with standard AOSP testkey.",
   "publishedAt": "2026-12-31"
 }
