@@ -163,6 +163,71 @@ class SidebarTabAdapterTest {
         val kt = browserActivityFile.readText()
         assertTrue(kt.contains("navCaptionActionButtons"))
         assertTrue(kt.contains("applyCaptionBarGeometry()"))
+        assertTrue(kt.contains("sidebarUiController.handleScrollEvent(ev)"))
         assertTrue(kt.contains("sidebarUiController.handlePointerMotion(ev)"))
+        val scrollIdx = kt.indexOf("sidebarUiController.handleScrollEvent(ev)")
+        val superIdx = kt.indexOf("super.dispatchGenericMotionEvent(ev)")
+        assertTrue("handleScrollEvent must run before super.dispatchGenericMotionEvent", scrollIdx in 0 until superIdx)
+    }
+
+    @Test
+    fun scrollRoutingAndPinnedHeightCapBehaveCorrectly() {
+        assertTrue(SidebarUiController.containsPoint(10, 20, 200, 400, 10f, 20f))
+        assertTrue(SidebarUiController.containsPoint(10, 20, 200, 400, 209.9f, 419.9f))
+        assertFalse(SidebarUiController.containsPoint(10, 20, 200, 400, 210f, 50f))
+        assertFalse(SidebarUiController.containsPoint(10, 20, 0, 400, 10f, 20f))
+
+        // Wheel down (negative AXIS_VSCROLL) yields positive dy; wheel up yields negative dy.
+        assertEquals(64, SidebarUiController.computeWheelScrollDy(-1f, 64))
+        assertEquals(-64, SidebarUiController.computeWheelScrollDy(1f, 64))
+        assertEquals(1, SidebarUiController.computeWheelScrollDy(-0.005f, 64))
+        assertEquals(-1, SidebarUiController.computeWheelScrollDy(0.005f, 64))
+        assertEquals(0, SidebarUiController.computeWheelScrollDy(0f, 64))
+
+        assertEquals(
+            SidebarUiController.ScrollTarget.NONE,
+            SidebarUiController.resolveScrollTarget(insidePanel = false, insidePinned = false, pinnedVisible = true)
+        )
+        assertEquals(
+            SidebarUiController.ScrollTarget.PINNED,
+            SidebarUiController.resolveScrollTarget(insidePanel = true, insidePinned = true, pinnedVisible = true)
+        )
+        assertEquals(
+            SidebarUiController.ScrollTarget.TABS,
+            SidebarUiController.resolveScrollTarget(insidePanel = true, insidePinned = true, pinnedVisible = false)
+        )
+        assertEquals(
+            SidebarUiController.ScrollTarget.TABS,
+            SidebarUiController.resolveScrollTarget(insidePanel = true, insidePinned = false, pinnedVisible = true)
+        )
+
+        // Small pinned list stays WRAP_CONTENT.
+        assertEquals(
+            SidebarUiController.WRAP_CONTENT_PX,
+            SidebarUiController.computePinnedSectionHeightPx(
+                panelHeightPx = 900,
+                chromeHeightPx = 90,
+                pinnedCount = 4,
+                spanCount = 4,
+                rowHeightPx = 38,
+                unpinnedCount = 12,
+                minTabsHeightPx = 96,
+                minPinnedHeightPx = 76
+            )
+        )
+        // Large compact pinned stack is capped (~38% of panel) so open tabs keep scrolling space.
+        assertEquals(
+            342,
+            SidebarUiController.computePinnedSectionHeightPx(
+                panelHeightPx = 900,
+                chromeHeightPx = 120,
+                pinnedCount = 20,
+                spanCount = 1,
+                rowHeightPx = 38,
+                unpinnedCount = 15,
+                minTabsHeightPx = 96,
+                minPinnedHeightPx = 76
+            )
+        )
     }
 }

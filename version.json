@@ -1,11 +1,11 @@
 {
-  "versionName": "1.24.8",
-  "versionCode": 59,
-  "tag": "v1.24.8",
+  "versionName": "1.24.9",
+  "versionCode": 60,
+  "tag": "v1.24.9",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.8/DextopRust-v1.24.8-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.8/DextopRust-v1.24.8-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.8/DextopRust-v1.24.8-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.24.8 — Samsung DeX Sidebar Tabs & Compact Sidebar Tabs. (1) Added vertical Sidebar Tabs (expanded, resizable 180-340dp) and Compact Sidebar Tabs (48dp icon-only rail with smooth hover-to-expand overlay that never reflows GeckoView), strictly gated to Samsung DeX / Desktop Windowing mode. (2) When active, the horizontal tab strip hides and the URL bar + navigation controls move into the single top window/caption bar (~42dp, reclaiming ~44dp vertical height) with full caption-button padding and drag exclusion rects. (3) Sidebar includes multi-column pinned tabs grid, collapsible tab group headers, audio/mute badges, hibernate dimming, vertical drag-to-reorder, right-click/middle-click actions, left/right placement, Settings/Tabs & Windows pickers, toolbar toggle button, and Ctrl+Shift+, shortcut (Rust-backed policy & geometry in dex.rs). (4) Added SidebarTabAdapterTest and Rust unit tests. AdShield 1.0.94. Signed with standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.9/DextopRust-v1.24.9-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.9/DextopRust-v1.24.9-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.9/DextopRust-v1.24.9-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.24.9 — Fix mouse scroll wheel routing for Samsung DeX Sidebar Tabs. (1) Routed ACTION_SCROLL strictly by window pointer coordinates in SidebarUiController.handleScrollEvent() before GeckoView dispatch: hovering over the sidebar scrolls only the hovered tab list (pinned grid or open tabs) and consumes the event so scrolling never leaks to the website; hovering outside the sidebar scrolls only the website. (2) Switched sidebar hover hit-testing to window coordinates (event.x/y + getLocationInWindow) for exact freeform DeX window alignment. (3) Added dynamic max-height capping and vertical scrollbar on sidebarPinnedRecycler so many pinned tabs scroll independently without starving open tabs. (4) Added pure JVM unit tests in SidebarTabAdapterTest. AdShield 1.0.95. Signed with standard AOSP testkey.",
   "publishedAt": "2026-12-31"
 }

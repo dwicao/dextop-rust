@@ -4,6 +4,7 @@ import android.animation.ValueAnimator
 import android.content.Context
 import android.content.res.ColorStateList
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -27,6 +28,7 @@ import com.dextop.rust.profiles.BrowserProfile
 import com.dextop.rust.tabs.BrowserTab
 import com.dextop.rust.tabs.TabManager
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 /**
@@ -144,6 +146,11 @@ class SidebarUiController(
         }
 
         setupResizeHandle()
+        binding.tabSidebarPanel.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            if ((bottom - top) != (oldBottom - oldTop)) {
+                updatePinnedSectionMaxHeight()
+            }
+        }
     }
 
     private fun setupResizeHandle() {
@@ -361,6 +368,7 @@ class SidebarUiController(
         pinnedLayoutManager?.spanCount = span
         pinnedAdapter.setCompactMode(!expanded)
         tabsAdapter.setCompactMode(!expanded)
+        updatePinnedSectionMaxHeight()
     }
 
     private fun applyWidthImmediate(widthDp: Int, updateSpacer: Boolean) {
@@ -383,6 +391,7 @@ class SidebarUiController(
         if (currentMode == SidebarTabMode.SIDEBAR || isHoverExpanded) {
             pinnedLayoutManager?.spanCount = DexEnvironment.computePinnedGridSpan(widthDp)
         }
+        updatePinnedSectionMaxHeight()
     }
 
     private fun setHoverExpanded(expand: Boolean) {
@@ -418,6 +427,59 @@ class SidebarUiController(
         }
     }
 
+    /**
+     * Routes mouse/trackpad ACTION_SCROLL strictly based on pointer window coordinates:
+     * - Outside [ActivityBrowserBinding.tabSidebarPanel]: returns false so GeckoView scrolls the website.
+     * - Inside the sidebar panel: scrolls the hovered tab list (pinned grid or open tabs) and always
+     *   consumes the event so scrolling never leaks through to the website underneath.
+     */
+    fun handleScrollEvent(event: MotionEvent): Boolean {
+        if (!sidebarActive || binding.tabSidebarPanel.visibility != View.VISIBLE) return false
+        if (event.actionMasked != MotionEvent.ACTION_SCROLL) return false
+        if (!event.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) return false
+
+        val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+        val hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+        if (vScroll == 0f && hScroll == 0f) return false
+
+        val x = event.x
+        val y = event.y
+        val panelLoc = IntArray(2)
+        binding.tabSidebarPanel.getLocationInWindow(panelLoc)
+        val insidePanel = containsPoint(
+            panelLoc[0], panelLoc[1],
+            binding.tabSidebarPanel.width, binding.tabSidebarPanel.height,
+            x, y
+        )
+        if (!insidePanel) return false
+
+        isPointerOverSidebar = true
+        if (vScroll != 0f) {
+            val pinnedVisible = binding.sidebarPinnedRecycler.visibility == View.VISIBLE
+            val insidePinned = if (pinnedVisible) {
+                val pinnedLoc = IntArray(2)
+                binding.sidebarPinnedRecycler.getLocationInWindow(pinnedLoc)
+                containsPoint(
+                    pinnedLoc[0], pinnedLoc[1],
+                    binding.sidebarPinnedRecycler.width, binding.sidebarPinnedRecycler.height,
+                    x, y
+                )
+            } else {
+                false
+            }
+            val dy = computeWheelScrollDy(vScroll, dpToPx(64))
+            if (dy != 0) {
+                when (resolveScrollTarget(insidePanel = true, insidePinned = insidePinned, pinnedVisible = pinnedVisible)) {
+                    ScrollTarget.PINNED -> binding.sidebarPinnedRecycler.scrollBy(0, dy)
+                    ScrollTarget.TABS -> binding.sidebarTabsRecycler.scrollBy(0, dy)
+                    ScrollTarget.NONE -> Unit
+                }
+            }
+        }
+        // Always consume wheel events inside the sidebar so they never chain into the website.
+        return true
+    }
+
     /** Called from BrowserActivity.dispatchGenericMotionEvent so hover works smoothly over child rows. */
     fun handlePointerMotion(event: MotionEvent) {
         if (!sidebarActive || currentMode != SidebarTabMode.COMPACT || !hoverExpandEnabled || isResizing) {
@@ -426,13 +488,12 @@ class SidebarUiController(
         when (event.actionMasked) {
             MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
                 val loc = IntArray(2)
-                binding.tabSidebarPanel.getLocationOnScreen(loc)
-                val x = event.rawX
-                val y = event.rawY
-                val inside = x >= loc[0] &&
-                    x <= loc[0] + binding.tabSidebarPanel.width &&
-                    y >= loc[1] &&
-                    y <= loc[1] + binding.tabSidebarPanel.height
+                binding.tabSidebarPanel.getLocationInWindow(loc)
+                val inside = containsPoint(
+                    loc[0], loc[1],
+                    binding.tabSidebarPanel.width, binding.tabSidebarPanel.height,
+                    event.x, event.y
+                )
                 if (inside != isPointerOverSidebar) {
                     isPointerOverSidebar = inside
                     if (inside) {
@@ -450,13 +511,12 @@ class SidebarUiController(
             MotionEvent.ACTION_HOVER_EXIT -> {
                 // Only collapse if pointer really exited the panel (not just entering a child).
                 val loc = IntArray(2)
-                binding.tabSidebarPanel.getLocationOnScreen(loc)
-                val x = event.rawX
-                val y = event.rawY
-                val stillInside = x >= loc[0] &&
-                    x <= loc[0] + binding.tabSidebarPanel.width &&
-                    y >= loc[1] &&
-                    y <= loc[1] + binding.tabSidebarPanel.height
+                binding.tabSidebarPanel.getLocationInWindow(loc)
+                val stillInside = containsPoint(
+                    loc[0], loc[1],
+                    binding.tabSidebarPanel.width, binding.tabSidebarPanel.height,
+                    event.x, event.y
+                )
                 if (!stillInside) {
                     isPointerOverSidebar = false
                     binding.tabSidebarPanel.removeCallbacks(hoverEnterRunnable)
@@ -495,6 +555,38 @@ class SidebarUiController(
                     binding.sidebarTabsRecycler.smoothScrollToPosition(activePos)
                 }
             }
+        }
+        updatePinnedSectionMaxHeight()
+    }
+
+    private fun updatePinnedSectionMaxHeight() {
+        val pinnedCount = pinnedAdapter.itemCount
+        if (pinnedCount <= 0) return
+        val panelHeight = binding.tabSidebarPanel.height
+        if (panelHeight <= 0) return
+        val headerHeight = if (binding.sidebarHeaderRow.visibility == View.VISIBLE) {
+            binding.sidebarHeaderRow.height.takeIf { it > 0 } ?: dpToPx(38)
+        } else {
+            binding.sidebarCompactHeader.height.takeIf { it > 0 } ?: dpToPx(70)
+        }
+        val footerHeight = (binding.sidebarFooterRow.height.takeIf { it > 0 } ?: dpToPx(40)) +
+            (if (binding.btnSidebarCompactSearch.visibility == View.VISIBLE) dpToPx(38) else 0) +
+            dpToPx(10)
+        val spanCount = (pinnedLayoutManager?.spanCount ?: 1).coerceAtLeast(1)
+        val targetHeight = computePinnedSectionHeightPx(
+            panelHeightPx = panelHeight,
+            chromeHeightPx = headerHeight + footerHeight,
+            pinnedCount = pinnedCount,
+            spanCount = spanCount,
+            rowHeightPx = dpToPx(38),
+            unpinnedCount = tabsAdapter.itemCount,
+            minTabsHeightPx = dpToPx(96),
+            minPinnedHeightPx = dpToPx(76)
+        )
+        val lp = binding.sidebarPinnedRecycler.layoutParams
+        if (lp != null && lp.height != targetHeight) {
+            lp.height = targetHeight
+            binding.sidebarPinnedRecycler.layoutParams = lp
         }
     }
 
@@ -648,4 +740,75 @@ class SidebarUiController(
     }
 
     private fun dpToPx(dp: Int): Int = (dp * activity.resources.displayMetrics.density).roundToInt()
+
+    internal enum class ScrollTarget { NONE, PINNED, TABS }
+
+    companion object {
+        internal const val WRAP_CONTENT_PX = ViewGroup.LayoutParams.WRAP_CONTENT
+
+        internal fun containsPoint(
+            left: Int,
+            top: Int,
+            width: Int,
+            height: Int,
+            x: Float,
+            y: Float,
+        ): Boolean {
+            if (width <= 0 || height <= 0) return false
+            return x >= left && x < left + width && y >= top && y < top + height
+        }
+
+        /**
+         * Converts Android MotionEvent.AXIS_VSCROLL (positive = scroll up, negative = scroll down)
+         * into RecyclerView.scrollBy dy pixels, preserving tiny non-zero trackpad deltas.
+         */
+        internal fun computeWheelScrollDy(vScroll: Float, stepPx: Int): Int {
+            if (vScroll == 0f || stepPx <= 0) return 0
+            val dy = (-vScroll * stepPx).roundToInt()
+            return if (dy == 0) {
+                if (vScroll > 0f) -1 else 1
+            } else {
+                dy
+            }
+        }
+
+        internal fun resolveScrollTarget(
+            insidePanel: Boolean,
+            insidePinned: Boolean,
+            pinnedVisible: Boolean,
+        ): ScrollTarget = when {
+            !insidePanel -> ScrollTarget.NONE
+            pinnedVisible && insidePinned -> ScrollTarget.PINNED
+            else -> ScrollTarget.TABS
+        }
+
+        /**
+         * Caps the pinned-tabs grid height so many pinned tabs scroll independently instead of
+         * starving the unpinned tabs list below them.
+         */
+        internal fun computePinnedSectionHeightPx(
+            panelHeightPx: Int,
+            chromeHeightPx: Int,
+            pinnedCount: Int,
+            spanCount: Int,
+            rowHeightPx: Int,
+            unpinnedCount: Int,
+            minTabsHeightPx: Int,
+            minPinnedHeightPx: Int,
+        ): Int {
+            if (panelHeightPx <= 0 || pinnedCount <= 0 || rowHeightPx <= 0) return WRAP_CONTENT_PX
+            val safeSpan = spanCount.coerceAtLeast(1)
+            val rows = ceil(pinnedCount.toDouble() / safeSpan.toDouble()).toInt().coerceAtLeast(1)
+            val contentPx = rows * rowHeightPx
+            val availablePx = (panelHeightPx - chromeHeightPx).coerceAtLeast(rowHeightPx)
+            val capPx = if (unpinnedCount > 0) {
+                val maxSharePx = maxOf((panelHeightPx * 0.38f).roundToInt(), minPinnedHeightPx)
+                val reserveForTabsPx = (availablePx - minTabsHeightPx).coerceAtLeast(rowHeightPx)
+                minOf(maxSharePx, reserveForTabsPx)
+            } else {
+                availablePx
+            }
+            return if (contentPx > capPx) capPx else WRAP_CONTENT_PX
+        }
+    }
 }

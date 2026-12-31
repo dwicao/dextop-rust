@@ -902,11 +902,13 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:clipToPadding="false"
+                    android:defaultFocusHighlightEnabled="false"
                     android:overScrollMode="never"
                     android:paddingStart="4dp"
                     android:paddingEnd="4dp"
                     android:paddingTop="2dp"
                     android:paddingBottom="2dp"
+                    android:scrollbars="vertical"
                     android:visibility="gone" />
 
                 <View

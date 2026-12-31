@@ -2790,6 +2790,9 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
         if (::sidebarUiController.isInitialized) {
+            if (sidebarUiController.handleScrollEvent(ev)) {
+                return true
+            }
             sidebarUiController.handlePointerMotion(ev)
         }
         return super.dispatchGenericMotionEvent(ev)
