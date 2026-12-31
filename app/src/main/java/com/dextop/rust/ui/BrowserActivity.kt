@@ -171,6 +171,9 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     private lateinit var bookmarksBarAdapter: BookmarksBarAdapter
     private var lastObservedProfileId: String = ""
     private var pendingExtensionReadyCallback: (() -> Unit)? = null
+
+    /** True while the post-update heal load is pending; suppresses flip-reloads until it fires. */
+    private var updateHealPending: Boolean = false
     private var pendingAllowlistChangedCallback: ((String) -> Unit)? = null
 
     /**
@@ -723,6 +726,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             )
         }
         if (needsUpdateHeal && restored) {
+            updateHealPending = true
             // First start after an APK update: skip restoring stale serialized zoom/resolution
             // matrices, reset fontSizeFactor to 1.0, re-assert desktop settings, and load the
             // active tab URL cleanly once after layout + global prefs + extension are ready.
@@ -747,7 +751,11 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                     healed = true
                     binding.geckoView.post {
                         if (!isFinishing && !isDestroyed) {
-                            tabManager.syncGlobalDesktopPrefs(activeDesktop) {
+                            // Re-read the mode at load time: a DeX config change during the
+                            // heal wait may have re-derived it via syncDesktopModeForAutoDex.
+                            val currentDesktop = tabManager.activeTab()?.isDesktopMode ?: activeDesktop
+                            tabManager.syncGlobalDesktopPrefs(currentDesktop) {
+                                updateHealPending = false
                                 val tab = tabManager.activeTab()
                                 if (tab != null && (healTabId == null || tab.id == healTabId)) {
                                     val url = healTargetUrl
@@ -1648,6 +1656,9 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     }
 
     private fun refreshDexEnvironment(config: Configuration = resources.configuration) {
+        val beforeTab = tabManager.activeTab()
+        val beforeTabId = beforeTab?.id
+        val beforeDesktopMode = beforeTab?.isDesktopMode
         dexState = DexEnvironment.inspect(
             context = this,
             config = config,
@@ -1665,6 +1676,29 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 "layout=${dexState.effectiveDesktopLayout} samsungDex=${dexState.isSamsungDex} external=${dexState.hasExternalDisplay}",
         )
         applyDexChromeLayout()
+        // If the auto-DeX sync flipped the active tab's mode after its page
+        // already loaded, Gecko keeps the stale viewport mode until the next
+        // navigation — reload once so the restored page picks up the new
+        // mode. Skipped during the post-update heal window (its pending
+        // load already uses the re-derived settings) and mid-load.
+        val afterTab = tabManager.activeTab()
+        if (
+            !updateHealPending &&
+            afterTab != null &&
+            afterTab.id == beforeTabId &&
+            beforeDesktopMode != null &&
+            afterTab.isDesktopMode != beforeDesktopMode &&
+            afterTab.session.isOpen &&
+            !afterTab.isLoading &&
+            afterTab.url.isNotBlank() &&
+            !afterTab.url.equals("about:blank", ignoreCase = true)
+        ) {
+            WebDebugLogger.log(
+                "DESKTOP_MODE",
+                "refreshDex mode flip $beforeDesktopMode->${afterTab.isDesktopMode} tab=${afterTab.id} reload",
+            )
+            tabManager.reloadActiveTab(bypassCache = false)
+        }
     }
 
     private fun applyDexChromeLayout() {

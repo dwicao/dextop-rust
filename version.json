@@ -1,11 +1,11 @@
 {
-  "versionName": "1.25.1",
-  "versionCode": 63,
-  "tag": "v1.25.1",
+  "versionName": "1.25.2",
+  "versionCode": 64,
+  "tag": "v1.25.2",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.1/DextopRust-v1.25.1-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.1/DextopRust-v1.25.1-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.1/DextopRust-v1.25.1-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.25.1 \u2014 Mouse back/forward side buttons no longer close the app. Mouse-sourced back/forward keys are routed through a dedicated navigation policy: held-button repeats are swallowed, overlay UI (suggestions popup, find bar, fullscreen) dismisses first, navigation is attempted during page load while the canGoBack mirror lags Gecko, and at the history stack bottom the press is a harmless no-op instead of finishing the activity. The system-back path gains the same during-load guard, and the canGoBack mirror is repaired on real navigations including same-document pushState. System back behavior is otherwise unchanged. Signed with the standard AOSP testkey.",
-  "publishedAt": "2026-12-31"
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.2/DextopRust-v1.25.2-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.2/DextopRust-v1.25.2-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.2/DextopRust-v1.25.2-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.25.2 \u2014 Fixed incorrect viewport after app updates in DeX. Restored sites now lay out at the actual DeX window width: the desktop viewport floor (formerly a fixed 1280px) is capped at the current window width, so a narrow freeform window no longer renders a scaled-down 1280px layout. If an auto-DeX configuration change flips the active tab between mobile and desktop mode after its page already loaded, the tab reloads once to apply the new viewport mode instead of keeping the stale one, and the post-update heal load now re-reads the re-derived mode before loading. Wide windows keep the classic >=1280px desktop layout; phone behavior is unchanged. Signed with the standard AOSP testkey.",
+  "publishedAt": "2027-01-01"
 }

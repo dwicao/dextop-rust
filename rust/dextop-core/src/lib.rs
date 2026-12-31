@@ -3574,6 +3574,7 @@ fn shield_config_from_json(cfg: &Value) -> fingerprint::ShieldConfig {
             .unwrap_or(100.0),
         proxy_active: get_bool("proxyActive", false),
         custom_user_agent: get_str("customUserAgent", ""),
+        window_width_dp: cfg.get("windowWidthDp").and_then(|v| v.as_i64()).unwrap_or(0),
     }
 }
 

@@ -164,6 +164,19 @@ class FingerprintProfileConfigTest {
     }
 
     @Test
+    fun resolveDesktopViewportWidthPx_capsFloorAtWindowWidth() {
+        // Unknown window keeps the classic desktop-layout floor.
+        assertEquals(1280, FingerprintProfileEngine.resolveDesktopViewportWidthPx(0))
+        assertEquals(1280, FingerprintProfileEngine.resolveDesktopViewportWidthPx(-5))
+        // Narrow windows cap the floor so the layout fits the window.
+        assertEquals(360, FingerprintProfileEngine.resolveDesktopViewportWidthPx(360))
+        assertEquals(768, FingerprintProfileEngine.resolveDesktopViewportWidthPx(768))
+        // Wide windows keep the 1280px minimum desktop layout.
+        assertEquals(1280, FingerprintProfileEngine.resolveDesktopViewportWidthPx(1280))
+        assertEquals(1280, FingerprintProfileEngine.resolveDesktopViewportWidthPx(1920))
+    }
+
+    @Test
     fun buildNativeGeckoPrefs_keepsNativeStealthZeroTamperAndOffClean() {
         val stealthStandard = FingerprintShieldConfig(
             desktopMode = true,

@@ -9,6 +9,21 @@ pub const DESKTOP_VIEWPORT_WIDTH_PX: i64 = 1280;
 pub const DESKTOP_POINTER_CAPABILITIES_FINE_HOVER: i64 = 6;
 pub const POINTING_DEVICE_MOUSE: i64 = 1;
 
+/// Effective `browser.viewport.desktopWidth` floor for forced-desktop
+/// viewport pages: Gecko lays them out at
+/// `max(window CSS width, this floor)`. Capping the floor at the current
+/// window width keeps narrow freeform (DeX) windows from rendering a
+/// 1280px desktop layout scaled down into a smaller window, while wide
+/// windows keep the classic >=1280px desktop layout. A non-positive
+/// width means "unknown window" (pre-activity sync) and keeps 1280.
+pub fn desktop_viewport_width_px(window_css_width: i64) -> i64 {
+    if window_css_width <= 0 {
+        DESKTOP_VIEWPORT_WIDTH_PX
+    } else {
+        window_css_width.min(DESKTOP_VIEWPORT_WIDTH_PX)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum PrefValue {
     Str(String),
@@ -281,6 +296,8 @@ pub struct ShieldConfig {
     pub geolocation_accuracy_meters: f64,
     pub proxy_active: bool,
     pub custom_user_agent: String,
+    /// Current activity window width in dp (≈ CSS px); 0 = unknown.
+    pub window_width_dp: i64,
 }
 
 fn color_scheme_value(override_name: &str) -> i64 {
@@ -346,9 +363,11 @@ pub fn build_native_gecko_prefs(
     // and setting devPixelsPerPx asynchronously fights it (causing mid-load zoom jumps
     // and double-scaling on UHD_4K / post-update cold starts).
     prefs.push(spec("layout.css.devPixelsPerPx", None));
+    // Cap the desktop floor at the current window width so a narrow
+    // freeform (DeX) window fits its layout instead of scaling down 1280px.
     prefs.push(spec(
         "browser.viewport.desktopWidth",
-        i(DESKTOP_VIEWPORT_WIDTH_PX),
+        i(desktop_viewport_width_px(config.window_width_dp)),
     ));
 
     // 03. WebGL
@@ -722,7 +741,26 @@ mod tests {
             geolocation_accuracy_meters: 100.0,
             proxy_active: false,
             custom_user_agent: String::new(),
+            window_width_dp: 0,
         }
+    }
+
+    #[test]
+    fn desktop_viewport_width_caps_floor_at_window() {
+        assert_eq!(desktop_viewport_width_px(0), 1280);
+        assert_eq!(desktop_viewport_width_px(-1), 1280);
+        assert_eq!(desktop_viewport_width_px(360), 360);
+        assert_eq!(desktop_viewport_width_px(768), 768);
+        assert_eq!(desktop_viewport_width_px(1280), 1280);
+        assert_eq!(desktop_viewport_width_px(1920), 1280);
+
+        let mut cfg = base_config();
+        cfg.window_width_dp = 768;
+        let prefs = build_native_gecko_prefs(&cfg, "161.0", "162.0.20261204170453", "en-US");
+        assert_eq!(
+            pref(&prefs, "browser.viewport.desktopWidth"),
+            Some(&PrefValue::Int(768))
+        );
     }
 
     #[test]

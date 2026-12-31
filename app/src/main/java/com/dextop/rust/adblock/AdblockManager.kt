@@ -656,6 +656,10 @@ class AdblockManager(context: Context) {
     @Volatile
     private var lastSyncedNativePrefSpecs: List<GeckoPrefSpec>? = null
 
+    /** Last activity-window width (dp) reported by TabManager; 0 = unknown yet. */
+    @Volatile
+    private var lastWindowWidthDp: Int = 0
+
     /** Set during cold start so pref/bridge work is deferred until after the first frame. */
     @Volatile
     var deferNativeSync: Boolean = false
@@ -1258,8 +1262,12 @@ class AdblockManager(context: Context) {
     fun syncNativeFingerprintPrefs(
         desktopMode: Boolean = lastDesktopModeForSync,
         force: Boolean = false,
-        onApplied: (() -> Unit)? = null
+        onApplied: (() -> Unit)? = null,
+        windowWidthDp: Int? = null
     ) {
+        // Window width caps the desktop-viewport floor; remember the last
+        // reported width so deferred and settings-driven re-syncs keep it.
+        if (windowWidthDp != null) lastWindowWidthDp = windowWidthDp
         if (deferNativeSync) {
             onApplied?.invoke()
             return
@@ -1267,7 +1275,7 @@ class AdblockManager(context: Context) {
         val desktopChanged = lastDesktopModeForSync != desktopMode
         lastDesktopModeForSync = desktopMode
         val snap = _status.value
-        val config = snap.toShieldConfig(desktopMode)
+        val config = snap.toShieldConfig(desktopMode).copy(windowWidthDp = lastWindowWidthDp)
         val proxyActive = snap.activeProxy.isEnabled
         // Re-configuring the local proxy opens/rebinds sockets; only do it when the config changed.
         val localProxyPort = if (lastAppliedProxy == snap.activeProxy) {

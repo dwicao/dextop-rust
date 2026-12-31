@@ -1076,7 +1076,11 @@ class TabManager(
             fingerprintingMode = snap.fingerprintingMode,
             customUserAgent = snap.customUserAgent
         )
-        adblockManager.syncNativeFingerprintPrefs(desktopMode, onApplied = onApplied)
+        adblockManager.syncNativeFingerprintPrefs(
+            desktopMode,
+            onApplied = onApplied,
+            windowWidthDp = uiContext.resources.configuration.screenWidthDp
+        )
     }
 
     private fun BrowserTab.toHibernateCandidate(): HibernateCandidate = HibernateCandidate(
@@ -1971,6 +1975,8 @@ class TabManager(
         }
     }
 
+    private var lastViewportWidthSyncDp: Int = -1
+
     fun refreshViewportMode() {
         val widthDp = uiContext.resources.configuration.screenWidthDp
         var desktopTabs = 0
@@ -1981,9 +1987,17 @@ class TabManager(
                 tab.session.settings.viewportMode = viewportMode
             }
         }
+        // Keep the desktop-viewport floor capped at the current window
+        // width: a narrow freeform (DeX) window otherwise renders a 1280px
+        // desktop layout scaled down. Spec equality inside the sync makes
+        // unchanged mode+width a no-op.
+        if (widthDp != lastViewportWidthSyncDp) {
+            lastViewportWidthSyncDp = widthDp
+            adblockManager.syncNativeFingerprintPrefs(windowWidthDp = widthDp)
+        }
         WebDebugLogger.log(
             "DESKTOP_MODE",
-            "refreshViewport widthDp=$widthDp tabs=${_tabs.value.size} desktopTabs=$desktopTabs",
+            "refreshViewport widthDp=$widthDp floor=${FingerprintProfileEngine.resolveDesktopViewportWidthPx(widthDp)} tabs=${_tabs.value.size} desktopTabs=$desktopTabs",
         )
     }
 

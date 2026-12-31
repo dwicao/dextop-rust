@@ -122,7 +122,9 @@ data class FingerprintShieldConfig(
     val geolocationLon: Double = 0.0,
     val geolocationAccuracyMeters: Double = 100.0,
     val proxyActive: Boolean = false,
-    val customUserAgent: String = ""
+    val customUserAgent: String = "",
+    /** Current activity window width in dp (≈ CSS px); 0 = unknown. */
+    val windowWidthDp: Int = 0
 )
 
 /**
@@ -160,6 +162,17 @@ object FingerprintProfileEngine {
     const val DEFAULT_STORAGE_QUOTA_KB = 10_485_760 // 10 GiB standard desktop quota
     /** Minimum CSS viewport for desktop-mode pages; Gecko uses max(window width, this). */
     const val DESKTOP_VIEWPORT_WIDTH_PX = 1280
+
+    /**
+     * Effective `browser.viewport.desktopWidth` floor: the 1280px desktop
+     * layout minimum capped at the current window width, so narrow
+     * freeform (DeX) windows fit their layout instead of scaling a 1280px
+     * layout down. Non-positive width (unknown window) keeps 1280.
+     * Mirrors `fingerprint::desktop_viewport_width_px` in Rust core.
+     */
+    fun resolveDesktopViewportWidthPx(windowWidthDp: Int): Int =
+        if (windowWidthDp <= 0) DESKTOP_VIEWPORT_WIDTH_PX
+        else minOf(windowWidthDp, DESKTOP_VIEWPORT_WIDTH_PX)
     const val DESKTOP_POINTER_CAPABILITIES_FINE_HOVER = 6 // Fine (2) | Hover (4)
     const val POINTING_DEVICE_MOUSE = 1 // PointingDeviceKinds::Mouse
 
@@ -384,6 +397,7 @@ object FingerprintProfileEngine {
                 .put("geolocationAccuracyMeters", config.geolocationAccuracyMeters)
                 .put("proxyActive", config.proxyActive)
                 .put("customUserAgent", config.customUserAgent)
+                .put("windowWidthDp", config.windowWidthDp)
             val arr = RustCore.call(
                 "fingerprint.nativePrefs",
                 JSONObject()
