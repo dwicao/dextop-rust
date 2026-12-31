@@ -1,11 +1,11 @@
 {
-  "versionName": "1.24.7",
-  "versionCode": 58,
-  "tag": "v1.24.7",
+  "versionName": "1.24.8",
+  "versionCode": 59,
+  "tag": "v1.24.8",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.7/DextopRust-v1.24.7-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.7/DextopRust-v1.24.7-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.7/DextopRust-v1.24.7-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.24.7 — Fix greyish focus highlight overlay over web pages in Samsung DeX / non-touch mode. (1) Moved viewport backdrop color updates from binding.geckoView.setBackgroundColor() to its parent FrameLayout (geckoViewportContainer) so GeckoView's internal state_focused StateListDrawable is never overwritten with a plain ColorDrawable. (2) Explicitly disabled android:defaultFocusHighlightEnabled on the main GeckoView and on programmatically created extension-popup GeckoViews (keeping web viewports focusable for keyboard input and preserving focus rings on toolbar controls). (3) Added a static regression guard in DialogAndBackdropGuardTest. AdShield 1.0.93. Signed with standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.8/DextopRust-v1.24.8-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.8/DextopRust-v1.24.8-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.8/DextopRust-v1.24.8-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.24.8 — Samsung DeX Sidebar Tabs & Compact Sidebar Tabs. (1) Added vertical Sidebar Tabs (expanded, resizable 180-340dp) and Compact Sidebar Tabs (48dp icon-only rail with smooth hover-to-expand overlay that never reflows GeckoView), strictly gated to Samsung DeX / Desktop Windowing mode. (2) When active, the horizontal tab strip hides and the URL bar + navigation controls move into the single top window/caption bar (~42dp, reclaiming ~44dp vertical height) with full caption-button padding and drag exclusion rects. (3) Sidebar includes multi-column pinned tabs grid, collapsible tab group headers, audio/mute badges, hibernate dimming, vertical drag-to-reorder, right-click/middle-click actions, left/right placement, Settings/Tabs & Windows pickers, toolbar toggle button, and Ctrl+Shift+, shortcut (Rust-backed policy & geometry in dex.rs). (4) Added SidebarTabAdapterTest and Rust unit tests. AdShield 1.0.94. Signed with standard AOSP testkey.",
   "publishedAt": "2026-12-31"
 }

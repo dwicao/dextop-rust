@@ -47,6 +47,7 @@ pub mod keycode {
     pub const NUMPAD_0: i32 = 144;
     pub const NUMPAD_ADD: i32 = 157;
     pub const NUMPAD_SUBTRACT: i32 = 156;
+    pub const COMMA: i32 = 55;
 }
 
 pub fn resolve_shortcut(key_code: i32, is_ctrl: bool, is_shift: bool, is_alt: bool) -> Option<&'static str> {
@@ -97,6 +98,7 @@ pub fn resolve_shortcut(key_code: i32, is_ctrl: bool, is_shift: bool, is_alt: bo
         J => no_shift("OPEN_DOWNLOADS"),
         B => if is_shift { Some("TOGGLE_BOOKMARKS_BAR") } else { None },
         A => if is_shift { Some("SEARCH_TABS") } else { None },
+        COMMA => if is_shift { Some("TOGGLE_SIDEBAR_TABS") } else { None },
         EQUALS | PLUS | NUMPAD_ADD => Some("ZOOM_IN"),
         MINUS | NUMPAD_SUBTRACT => no_shift("ZOOM_OUT"),
         ZERO | NUMPAD_0 => no_shift("ZOOM_RESET"),
@@ -168,6 +170,44 @@ pub fn should_use_bottom_omnibox(
         return false;
     }
     forced || (!effective_desktop_layout && is_portrait)
+}
+
+pub const SIDEBAR_WIDTH_MIN_DP: i64 = 180;
+pub const SIDEBAR_WIDTH_MAX_DP: i64 = 340;
+pub const SIDEBAR_WIDTH_DEFAULT_DP: i64 = 236;
+pub const SIDEBAR_COMPACT_WIDTH_DP: i64 = 48;
+
+/// Sidebar/compact vertical tabs are strictly gated to Samsung DeX / Desktop Windowing.
+pub fn should_use_sidebar_tabs(
+    mode: &str, // TOP | SIDEBAR | COMPACT
+    samsung_dex: bool,
+    desk_ui_mode: bool,
+    in_caption_bar_mode: bool,
+    hide_all_chrome: bool,
+    bottom_omnibox_mode: bool,
+) -> bool {
+    if hide_all_chrome || bottom_omnibox_mode {
+        return false;
+    }
+    if !(samsung_dex || desk_ui_mode || in_caption_bar_mode) {
+        return false;
+    }
+    matches!(mode, "SIDEBAR" | "COMPACT")
+}
+
+/// Clamps the expanded vertical tab sidebar width (dp).
+pub fn clamp_sidebar_width_dp(width_dp: i64) -> i64 {
+    if width_dp <= 0 {
+        SIDEBAR_WIDTH_DEFAULT_DP
+    } else {
+        width_dp.clamp(SIDEBAR_WIDTH_MIN_DP, SIDEBAR_WIDTH_MAX_DP)
+    }
+}
+
+/// Computes how many favicon-only pinned tab tiles fit per row inside the expanded sidebar.
+pub fn compute_pinned_grid_span(sidebar_width_dp: i64) -> i64 {
+    let clamped = clamp_sidebar_width_dp(sidebar_width_dp);
+    ((clamped - 16) / 44).clamp(1, 7)
 }
 
 /// Computes left/right horizontal reserves (px) to keep tabs clear of Samsung
@@ -273,6 +313,7 @@ Navigation & View
 • Ctrl + + / Ctrl + - / Ctrl + 0 : Zoom
 • Ctrl + D : Bookmark page
 • Ctrl + Shift + B : Toggle Bookmarks Bar
+• Ctrl + Shift + , : Toggle Sidebar / Compact tabs
 • Ctrl + H : History  |  Ctrl + J : Downloads
 • F11 : Fullscreen  |  Esc : Exit / Dismiss"
 }
@@ -391,5 +432,32 @@ mod tests {
             None
         );
         assert!(format_shortcuts_help().contains("Ctrl + Shift + M"));
+        assert!(format_shortcuts_help().contains("Ctrl + Shift + ,"));
+    }
+
+    #[test]
+    fn sidebar_tabs_policy_and_geometry() {
+        assert_eq!(resolve_shortcut(COMMA, true, true, false), Some("TOGGLE_SIDEBAR_TABS"));
+        assert_eq!(resolve_shortcut(COMMA, true, false, false), None);
+
+        // Strictly gated to Samsung DeX / Desktop Windowing.
+        assert!(!should_use_sidebar_tabs("SIDEBAR", false, false, false, false, false));
+        assert!(!should_use_sidebar_tabs("COMPACT", false, false, false, false, false));
+        assert!(!should_use_sidebar_tabs("TOP", true, true, true, false, false));
+        assert!(!should_use_sidebar_tabs("SIDEBAR", true, true, true, true, false));
+        assert!(!should_use_sidebar_tabs("SIDEBAR", true, true, true, false, true));
+
+        assert!(should_use_sidebar_tabs("SIDEBAR", true, false, false, false, false));
+        assert!(should_use_sidebar_tabs("COMPACT", false, true, false, false, false));
+        assert!(should_use_sidebar_tabs("SIDEBAR", false, false, true, false, false));
+
+        assert_eq!(clamp_sidebar_width_dp(0), 236);
+        assert_eq!(clamp_sidebar_width_dp(100), 180);
+        assert_eq!(clamp_sidebar_width_dp(260), 260);
+        assert_eq!(clamp_sidebar_width_dp(500), 340);
+
+        assert_eq!(compute_pinned_grid_span(180), 3);
+        assert_eq!(compute_pinned_grid_span(236), 5);
+        assert_eq!(compute_pinned_grid_span(340), 7);
     }
 }

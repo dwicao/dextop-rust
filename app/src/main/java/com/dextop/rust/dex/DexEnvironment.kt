@@ -15,6 +15,17 @@ enum class DesktopModePreference {
     MOBILE
 }
 
+enum class SidebarTabMode(val label: String) {
+    TOP("Top"),
+    SIDEBAR("Sidebar"),
+    COMPACT("Compact")
+}
+
+enum class SidebarSide(val label: String) {
+    LEFT("Left"),
+    RIGHT("Right")
+}
+
 data class DexState(
     val isSamsungDex: Boolean,
     val isDeskUiMode: Boolean,
@@ -32,6 +43,10 @@ data class DexState(
 object DexEnvironment {
 
     internal const val WIDE_VIEWPORT_DP = 600
+    internal const val SIDEBAR_WIDTH_MIN_DP = 180
+    internal const val SIDEBAR_WIDTH_MAX_DP = 340
+    internal const val SIDEBAR_WIDTH_DEFAULT_DP = 236
+    internal const val SIDEBAR_COMPACT_WIDTH_DP = 48
     private const val SEM_DESKTOP_MODE_ENABLED_VALUE = 1
 
     /**
@@ -119,6 +134,60 @@ object DexEnvironment {
         }
         if (hideAllChrome || isInCaptionBarMode) return false
         return forced || (!effectiveDesktopLayout && isPortrait)
+    }
+
+    /**
+     * Sidebar/compact vertical tabs are strictly gated to Samsung DeX / Desktop Windowing
+     * (`isSamsungDex || isDeskUiMode || isInCaptionBarMode`). Backed by Rust `dextop-core::dex`.
+     */
+    internal fun shouldUseSidebarTabs(
+        mode: SidebarTabMode,
+        isSamsungDex: Boolean,
+        isDeskUiMode: Boolean,
+        isInCaptionBarMode: Boolean,
+        hideAllChrome: Boolean,
+        bottomOmniboxMode: Boolean,
+    ): Boolean {
+        if (RustCore.available) {
+            val res = RustCore.callOrNull(
+                "dex.shouldUseSidebarTabs",
+                JSONObject()
+                    .put("mode", mode.name)
+                    .put("samsungDex", isSamsungDex)
+                    .put("deskUiMode", isDeskUiMode)
+                    .put("inCaptionBarMode", isInCaptionBarMode)
+                    .put("hideAllChrome", hideAllChrome)
+                    .put("bottomOmniboxMode", bottomOmniboxMode)
+            )
+            if (res != null) return res.optBoolean("result")
+        }
+        if (hideAllChrome || bottomOmniboxMode) return false
+        if (!(isSamsungDex || isDeskUiMode || isInCaptionBarMode)) return false
+        return mode == SidebarTabMode.SIDEBAR || mode == SidebarTabMode.COMPACT
+    }
+
+    internal fun clampSidebarWidthDp(widthDp: Int): Int {
+        if (RustCore.available) {
+            val res = RustCore.callOrNull(
+                "dex.clampSidebarWidthDp",
+                JSONObject().put("widthDp", widthDp)
+            )
+            if (res != null) return res.optInt("widthDp", SIDEBAR_WIDTH_DEFAULT_DP)
+        }
+        return if (widthDp <= 0) SIDEBAR_WIDTH_DEFAULT_DP
+        else widthDp.coerceIn(SIDEBAR_WIDTH_MIN_DP, SIDEBAR_WIDTH_MAX_DP)
+    }
+
+    internal fun computePinnedGridSpan(sidebarWidthDp: Int): Int {
+        if (RustCore.available) {
+            val res = RustCore.callOrNull(
+                "dex.computePinnedGridSpan",
+                JSONObject().put("sidebarWidthDp", sidebarWidthDp)
+            )
+            if (res != null) return res.optInt("span", 4).coerceAtLeast(1)
+        }
+        val clamped = clampSidebarWidthDp(sidebarWidthDp)
+        return ((clamped - 16) / 44).coerceIn(1, 7)
     }
 
     fun inspect(

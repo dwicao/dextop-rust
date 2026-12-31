@@ -984,6 +984,22 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 arg_bool(args, "isPortrait"),
             )
         })),
+        "dex.shouldUseSidebarTabs" => Ok(json!({
+            "result": dex::should_use_sidebar_tabs(
+                arg_opt_str(args, "mode").as_deref().unwrap_or("TOP"),
+                arg_bool(args, "samsungDex"),
+                arg_bool(args, "deskUiMode"),
+                arg_bool(args, "inCaptionBarMode"),
+                arg_bool(args, "hideAllChrome"),
+                arg_bool(args, "bottomOmniboxMode"),
+            )
+        })),
+        "dex.clampSidebarWidthDp" => Ok(json!({
+            "widthDp": dex::clamp_sidebar_width_dp(arg_i64_default(args, "widthDp", 0))
+        })),
+        "dex.computePinnedGridSpan" => Ok(json!({
+            "span": dex::compute_pinned_grid_span(arg_i64_default(args, "sidebarWidthDp", 0))
+        })),
         "dex.computeCaptionReserves" => {
             let empty_vec = Vec::new();
             let raw_rects = args

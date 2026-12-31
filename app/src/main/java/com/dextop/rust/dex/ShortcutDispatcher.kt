@@ -18,6 +18,7 @@ enum class BrowserShortcut {
     OPEN_HISTORY,
     OPEN_DOWNLOADS,
     TOGGLE_BOOKMARKS_BAR,
+    TOGGLE_SIDEBAR_TABS,
     BACK,
     FORWARD,
     ZOOM_IN,

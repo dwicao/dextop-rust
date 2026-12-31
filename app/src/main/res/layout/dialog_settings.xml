@@ -53,6 +53,16 @@
             android:text="DeX Layout &amp; UA Mode" />
 
         <Button
+            android:id="@+id/btnSettingTabLayout"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:gravity="start|center_vertical"
+            android:minHeight="48dp"
+            android:text="Tab Layout (DeX)  ·  Top" />
+
+        <Button
             android:id="@+id/btnSettingSearchEngine"
             style="@style/Widget.Material3.Button.TonalButton"
             android:layout_width="match_parent"

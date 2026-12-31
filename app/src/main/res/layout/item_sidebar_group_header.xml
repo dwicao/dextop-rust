@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/sidebarGroupHeaderRoot"
+    android:layout_width="match_parent"
+    android:layout_height="28dp"
+    android:layout_marginStart="6dp"
+    android:layout_marginEnd="6dp"
+    android:layout_marginTop="4dp"
+    android:layout_marginBottom="1dp"
+    android:background="@drawable/bg_sidebar_tab_inactive"
+    android:clickable="true"
+    android:focusable="true"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:paddingStart="8dp"
+    android:paddingEnd="6dp"
+    android:pointerIcon="hand">
+
+    <View
+        android:id="@+id/viewGroupHeaderDot"
+        android:layout_width="8dp"
+        android:layout_height="8dp"
+        android:layout_marginEnd="6dp"
+        android:background="@drawable/bg_profile_dot" />
+
+    <TextView
+        android:id="@+id/tvGroupHeaderName"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:ellipsize="end"
+        android:maxLines="1"
+        android:text="Group"
+        android:textColor="@color/dextop_text_secondary"
+        android:textSize="11.5sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/tvGroupHeaderCount"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="4dp"
+        android:layout_marginEnd="2dp"
+        android:text="0"
+        android:textColor="@color/dextop_text_secondary"
+        android:textSize="10.5sp" />
+
+    <ImageView
+        android:id="@+id/ivGroupHeaderChevron"
+        android:layout_width="14dp"
+        android:layout_height="14dp"
+        android:contentDescription="@null"
+        android:importantForAccessibility="no"
+        android:src="@drawable/ic_down" />
+</LinearLayout>

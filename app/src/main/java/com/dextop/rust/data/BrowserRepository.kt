@@ -4,6 +4,9 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.dextop.rust.RustCore
 import com.dextop.rust.dex.DesktopModePreference
+import com.dextop.rust.dex.DexEnvironment
+import com.dextop.rust.dex.SidebarSide
+import com.dextop.rust.dex.SidebarTabMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -91,6 +94,10 @@ class BrowserRepository(
         private const val KEY_LAST_SEEN_VERSION_CODE = "last_seen_version_code"
         private const val KEY_SHOW_BOOKMARKS_BAR = "show_bookmarks_bar"
         private const val KEY_BOTTOM_NAVIGATION_FORCED = "bottom_navigation_forced"
+        private const val KEY_SIDEBAR_TAB_MODE = "sidebar_tab_mode"
+        private const val KEY_SIDEBAR_SIDE = "sidebar_side"
+        private const val KEY_SIDEBAR_WIDTH_DP = "sidebar_width_dp"
+        private const val KEY_SIDEBAR_HOVER_EXPAND = "sidebar_hover_expand"
         private const val KEY_DESKTOP_SITE_CHOICE = "desktop_site_choice"
         private const val KEY_DESKTOP_SITE_CHOICE_PHONE = "desktop_site_choice_phone"
         private const val KEY_DESKTOP_SITE_CHOICE_DEX = "desktop_site_choice_dex"
@@ -244,6 +251,40 @@ class BrowserRepository(
         get() = prefs.getBoolean(KEY_BOTTOM_NAVIGATION_FORCED, false)
         set(value) {
             prefs.edit().putBoolean(KEY_BOTTOM_NAVIGATION_FORCED, value).apply()
+        }
+
+    var sidebarTabMode: SidebarTabMode
+        get() = runCatching {
+            SidebarTabMode.valueOf(
+                prefs.getString(KEY_SIDEBAR_TAB_MODE, SidebarTabMode.TOP.name)!!
+            )
+        }.getOrDefault(SidebarTabMode.TOP)
+        set(value) {
+            prefs.edit().putString(KEY_SIDEBAR_TAB_MODE, value.name).apply()
+        }
+
+    var sidebarSide: SidebarSide
+        get() = runCatching {
+            SidebarSide.valueOf(
+                prefs.getString(KEY_SIDEBAR_SIDE, SidebarSide.LEFT.name)!!
+            )
+        }.getOrDefault(SidebarSide.LEFT)
+        set(value) {
+            prefs.edit().putString(KEY_SIDEBAR_SIDE, value.name).apply()
+        }
+
+    var sidebarWidthDp: Int
+        get() = DexEnvironment.clampSidebarWidthDp(
+            prefs.getInt(KEY_SIDEBAR_WIDTH_DP, DexEnvironment.SIDEBAR_WIDTH_DEFAULT_DP)
+        )
+        set(value) {
+            prefs.edit().putInt(KEY_SIDEBAR_WIDTH_DP, DexEnvironment.clampSidebarWidthDp(value)).apply()
+        }
+
+    var sidebarHoverExpand: Boolean
+        get() = prefs.getBoolean(KEY_SIDEBAR_HOVER_EXPAND, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_SIDEBAR_HOVER_EXPAND, value).apply()
         }
 
     /**

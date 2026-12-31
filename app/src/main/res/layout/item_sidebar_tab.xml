@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/sidebarTabRoot"
+    android:layout_width="match_parent"
+    android:layout_height="36dp"
+    android:layout_marginStart="6dp"
+    android:layout_marginEnd="6dp"
+    android:layout_marginTop="1dp"
+    android:layout_marginBottom="1dp"
+    android:background="@drawable/bg_sidebar_tab_inactive"
+    android:clickable="true"
+    android:focusable="true"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:paddingStart="8dp"
+    android:paddingEnd="4dp"
+    android:pointerIcon="hand">
+
+    <View
+        android:id="@+id/viewSidebarGroupAccent"
+        android:layout_width="3dp"
+        android:layout_height="18dp"
+        android:layout_marginEnd="6dp"
+        android:visibility="gone" />
+
+    <FrameLayout
+        android:id="@+id/sidebarTabIconContainer"
+        android:layout_width="18dp"
+        android:layout_height="18dp"
+        android:layout_marginEnd="8dp">
+
+        <ImageView
+            android:id="@+id/ivSidebarTabIcon"
+            android:layout_width="16dp"
+            android:layout_height="16dp"
+            android:layout_gravity="center"
+            android:pointerIcon="hand"
+            android:scaleType="centerCrop"
+            android:src="@drawable/ic_globe" />
+
+        <ImageView
+            android:id="@+id/ivSidebarTabAudioBadge"
+            android:layout_width="10dp"
+            android:layout_height="10dp"
+            android:layout_gravity="bottom|end"
+            android:background="@drawable/bg_profile_dot"
+            android:backgroundTint="@color/dextop_surface"
+            android:contentDescription="@null"
+            android:importantForAccessibility="no"
+            android:padding="1dp"
+            android:src="@drawable/ic_volume_up"
+            android:visibility="gone" />
+    </FrameLayout>
+
+    <TextView
+        android:id="@+id/tvSidebarTabTitle"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:ellipsize="end"
+        android:maxLines="1"
+        android:text="New Tab"
+        android:textColor="@color/dextop_text_primary"
+        android:textSize="12.5sp" />
+
+    <ImageButton
+        android:id="@+id/btnSidebarCloseTab"
+        android:layout_width="24dp"
+        android:layout_height="24dp"
+        android:layout_marginStart="2dp"
+        android:background="?attr/selectableItemBackgroundBorderless"
+        android:contentDescription="@string/close_tab"
+        android:padding="5dp"
+        android:pointerIcon="hand"
+        android:src="@drawable/ic_close"
+        android:tooltipText="@string/close_tab"
+        android:visibility="gone" />
+</LinearLayout>

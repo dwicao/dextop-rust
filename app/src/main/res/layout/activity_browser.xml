@@ -181,6 +181,18 @@
             android:paddingEnd="6dp">
 
             <ImageButton
+                android:id="@+id/btnSidebarToggle"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/sidebar_toggle"
+                android:padding="6dp"
+                android:pointerIcon="hand"
+                android:src="@drawable/ic_sidebar"
+                android:tooltipText="@string/sidebar_toggle"
+                android:visibility="gone" />
+
+            <ImageButton
                 android:id="@+id/btnBack"
                 android:layout_width="34dp"
                 android:layout_height="34dp"
@@ -380,12 +392,31 @@
             android:background="@color/dextop_divider" />
     </LinearLayout>
 
-    <!-- Web Content Viewport + Floating Find Bar -->
+    <!-- DeX Vertical Sidebar Split + Web Content Viewport -->
     <FrameLayout
-        android:id="@+id/geckoViewportContainer"
+        android:id="@+id/contentSplitContainer"
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1">
+
+        <LinearLayout
+            android:id="@+id/contentSplitRow"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:orientation="horizontal">
+
+            <View
+                android:id="@+id/sidebarLayoutSpacerStart"
+                android:layout_width="48dp"
+                android:layout_height="match_parent"
+                android:visibility="gone" />
+
+            <!-- Web Content Viewport + Floating Find Bar -->
+            <FrameLayout
+                android:id="@+id/geckoViewportContainer"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1">
 
         <org.mozilla.geckoview.GeckoView
             android:id="@+id/geckoView"
@@ -710,6 +741,290 @@
                     android:text="Logs" />
             </LinearLayout>
         </LinearLayout>
+            </FrameLayout>
+
+            <View
+                android:id="@+id/sidebarLayoutSpacerEnd"
+                android:layout_width="48dp"
+                android:layout_height="match_parent"
+                android:visibility="gone" />
+        </LinearLayout>
+
+        <!-- Single Vertical Sidebar Panel (Samsung DeX only): docked over fixed spacer or hover-expanded overlay -->
+        <FrameLayout
+            android:id="@+id/tabSidebarPanel"
+            android:layout_width="236dp"
+            android:layout_height="match_parent"
+            android:layout_gravity="start"
+            android:background="@color/dextop_tab_strip_bg"
+            android:clickable="true"
+            android:defaultFocusHighlightEnabled="false"
+            android:focusable="false"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:id="@+id/sidebarContentColumn"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:orientation="vertical">
+
+                <!-- Expanded Sidebar Header -->
+                <LinearLayout
+                    android:id="@+id/sidebarHeaderRow"
+                    android:layout_width="match_parent"
+                    android:layout_height="38dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="8dp"
+                    android:paddingEnd="6dp">
+
+                    <TextView
+                        android:id="@+id/sidebarDexBadge"
+                        android:layout_width="wrap_content"
+                        android:layout_height="22dp"
+                        android:layout_marginEnd="6dp"
+                        android:background="@drawable/bg_dex_badge"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingStart="7dp"
+                        android:paddingEnd="7dp"
+                        android:pointerIcon="hand"
+                        android:text="@string/dex_badge_active"
+                        android:textColor="@color/dextop_accent"
+                        android:textSize="11sp"
+                        android:textStyle="bold"
+                        android:tooltipText="DeX &amp; Viewport Mode" />
+
+                    <LinearLayout
+                        android:id="@+id/sidebarProfilePill"
+                        android:layout_width="0dp"
+                        android:layout_height="24dp"
+                        android:layout_marginEnd="4dp"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_profile_pill"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal"
+                        android:paddingStart="7dp"
+                        android:paddingEnd="7dp"
+                        android:pointerIcon="hand"
+                        android:tooltipText="Switch Stealth Profile &amp; Proxy">
+
+                        <View
+                            android:id="@+id/viewSidebarProfileDot"
+                            android:layout_width="8dp"
+                            android:layout_height="8dp"
+                            android:background="@drawable/bg_profile_dot" />
+
+                        <TextView
+                            android:id="@+id/tvSidebarProfileName"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="5dp"
+                            android:ellipsize="end"
+                            android:maxLines="1"
+                            android:text="Default"
+                            android:textColor="@color/dextop_text_primary"
+                            android:textSize="11sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+
+                    <ImageButton
+                        android:id="@+id/btnSidebarSearchTabs"
+                        android:layout_width="28dp"
+                        android:layout_height="28dp"
+                        android:background="?attr/selectableItemBackgroundBorderless"
+                        android:contentDescription="@string/search_tabs"
+                        android:padding="5dp"
+                        android:pointerIcon="hand"
+                        android:src="@drawable/ic_search"
+                        android:tooltipText="@string/search_tabs" />
+
+                    <ImageButton
+                        android:id="@+id/btnSidebarCollapse"
+                        android:layout_width="28dp"
+                        android:layout_height="28dp"
+                        android:background="?attr/selectableItemBackgroundBorderless"
+                        android:contentDescription="@string/sidebar_collapse"
+                        android:padding="4dp"
+                        android:pointerIcon="hand"
+                        android:src="@drawable/ic_chevron_left"
+                        android:tooltipText="@string/sidebar_collapse" />
+                </LinearLayout>
+
+                <!-- Compact Rail Header -->
+                <LinearLayout
+                    android:id="@+id/sidebarCompactHeader"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_horizontal"
+                    android:orientation="vertical"
+                    android:paddingTop="4dp"
+                    android:paddingBottom="2dp"
+                    android:visibility="gone">
+
+                    <ImageButton
+                        android:id="@+id/btnSidebarCompactExpand"
+                        android:layout_width="34dp"
+                        android:layout_height="34dp"
+                        android:background="?attr/selectableItemBackgroundBorderless"
+                        android:contentDescription="@string/sidebar_expand"
+                        android:padding="7dp"
+                        android:pointerIcon="hand"
+                        android:src="@drawable/ic_chevron_right"
+                        android:tooltipText="@string/sidebar_expand" />
+
+                    <FrameLayout
+                        android:id="@+id/btnSidebarCompactProfile"
+                        android:layout_width="34dp"
+                        android:layout_height="30dp"
+                        android:background="?attr/selectableItemBackgroundBorderless"
+                        android:clickable="true"
+                        android:contentDescription="@string/profile_menu"
+                        android:focusable="true"
+                        android:pointerIcon="hand"
+                        android:tooltipText="Switch Stealth Profile &amp; Proxy">
+
+                        <View
+                            android:id="@+id/viewSidebarCompactProfileDot"
+                            android:layout_width="10dp"
+                            android:layout_height="10dp"
+                            android:layout_gravity="center"
+                            android:background="@drawable/bg_profile_dot" />
+                    </FrameLayout>
+                </LinearLayout>
+
+                <!-- Pinned Tabs Grid (multi-column expanded / 1-column compact) -->
+                <androidx.recyclerview.widget.RecyclerView
+                    android:id="@+id/sidebarPinnedRecycler"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:clipToPadding="false"
+                    android:overScrollMode="never"
+                    android:paddingStart="4dp"
+                    android:paddingEnd="4dp"
+                    android:paddingTop="2dp"
+                    android:paddingBottom="2dp"
+                    android:visibility="gone" />
+
+                <View
+                    android:id="@+id/sidebarPinnedDivider"
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:layout_marginStart="8dp"
+                    android:layout_marginEnd="8dp"
+                    android:layout_marginTop="3dp"
+                    android:layout_marginBottom="3dp"
+                    android:background="@color/dextop_divider"
+                    android:visibility="gone" />
+
+                <!-- Vertical Tabs & Collapsible Groups -->
+                <androidx.recyclerview.widget.RecyclerView
+                    android:id="@+id/sidebarTabsRecycler"
+                    android:layout_width="match_parent"
+                    android:layout_height="0dp"
+                    android:layout_weight="1"
+                    android:clipToPadding="false"
+                    android:overScrollMode="never"
+                    android:paddingTop="2dp"
+                    android:paddingBottom="4dp"
+                    android:scrollbars="vertical" />
+
+                <View
+                    android:id="@+id/sidebarFooterDivider"
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:background="@color/dextop_divider" />
+
+                <!-- Footer: + New Tab (+ compact search icon) -->
+                <LinearLayout
+                    android:id="@+id/sidebarFooterRow"
+                    android:layout_width="match_parent"
+                    android:layout_height="40dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="6dp"
+                    android:paddingEnd="6dp">
+
+                    <LinearLayout
+                        android:id="@+id/btnSidebarNewTab"
+                        android:layout_width="0dp"
+                        android:layout_height="32dp"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_sidebar_tab_inactive"
+                        android:clickable="true"
+                        android:contentDescription="@string/new_tab"
+                        android:focusable="true"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal"
+                        android:paddingStart="8dp"
+                        android:paddingEnd="8dp"
+                        android:pointerIcon="hand"
+                        android:tooltipText="@string/new_tab">
+
+                        <ImageView
+                            android:id="@+id/ivSidebarNewTabIcon"
+                            android:layout_width="18dp"
+                            android:layout_height="18dp"
+                            android:contentDescription="@null"
+                            android:importantForAccessibility="no"
+                            android:src="@drawable/ic_add"
+                            app:tint="@color/dextop_text_primary" />
+
+                        <TextView
+                            android:id="@+id/tvSidebarNewTabLabel"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="8dp"
+                            android:layout_weight="1"
+                            android:maxLines="1"
+                            android:text="New Tab"
+                            android:textColor="@color/dextop_text_primary"
+                            android:textSize="12.5sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/tvSidebarTabCount"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="1"
+                            android:textColor="@color/dextop_text_secondary"
+                            android:textSize="11sp" />
+                    </LinearLayout>
+                </LinearLayout>
+
+                <ImageButton
+                    android:id="@+id/btnSidebarCompactSearch"
+                    android:layout_width="34dp"
+                    android:layout_height="34dp"
+                    android:layout_gravity="center_horizontal"
+                    android:layout_marginBottom="4dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/search_tabs"
+                    android:padding="7dp"
+                    android:pointerIcon="hand"
+                    android:src="@drawable/ic_search"
+                    android:tooltipText="@string/search_tabs"
+                    android:visibility="gone" />
+            </LinearLayout>
+
+            <View
+                android:id="@+id/sidebarEdgeDivider"
+                android:layout_width="1dp"
+                android:layout_height="match_parent"
+                android:layout_gravity="end"
+                android:background="@color/dextop_divider" />
+
+            <View
+                android:id="@+id/sidebarResizeHandle"
+                android:layout_width="6dp"
+                android:layout_height="match_parent"
+                android:layout_gravity="end"
+                android:contentDescription="@string/sidebar_resize"
+                android:pointerIcon="horizontal_double_arrow" />
+        </FrameLayout>
     </FrameLayout>
 
     <!-- Adaptive Mobile Bottom Navigation Bar (shown on compact phone layouts only) -->

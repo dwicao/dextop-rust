@@ -1,0 +1,168 @@
+package com.dextop.rust.ui
+
+import com.dextop.rust.data.TabGroup
+import com.dextop.rust.dex.DexEnvironment
+import com.dextop.rust.dex.SidebarTabMode
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+class SidebarTabAdapterTest {
+
+    private fun tabItem(
+        id: String,
+        active: Boolean = false,
+        group: TabGroup? = null,
+    ) = TabStripAdapter.TabUiItem(
+        id = id,
+        title = "Tab $id",
+        favicon = null,
+        isPrivate = false,
+        isPinned = false,
+        isActive = active,
+        url = "https://example.com/$id",
+        groupColorHex = group?.colorHex,
+        groupName = group?.name,
+    )
+
+    private fun newAdapter() = SidebarTabAdapter(
+        isPinnedGrid = false,
+        onSelectTab = {},
+        onCloseTab = {},
+        onTabContextMenu = { _, _ -> },
+    ).apply { skipObserverNotifyForTests = true }
+
+    @Test
+    fun buildRowsEmitsGroupHeadersAndKeepsActiveTabWhenCollapsed() {
+        val gOpen = TabGroup(id = "g1", name = "Work", colorHex = "#2563EB", collapsed = false)
+        val gClosed = TabGroup(id = "g2", name = "Research", colorHex = "#16A34A", collapsed = true)
+
+        val items = listOf(
+            tabItem("a"),
+            tabItem("b", group = gOpen),
+            tabItem("c", group = gOpen),
+            tabItem("d", group = gClosed),
+            tabItem("e", active = true, group = gClosed),
+            tabItem("f"),
+        )
+        val groupIds = mapOf(
+            "a" to null,
+            "b" to "g1",
+            "c" to "g1",
+            "d" to "g2",
+            "e" to "g2",
+            "f" to null,
+        )
+
+        val rows = SidebarTabAdapter.buildRowsFromItems(items, listOf(gOpen, gClosed), groupIds)
+        assertEquals(
+            listOf(
+                "tab:a",
+                "group:g1",
+                "tab:b",
+                "tab:c",
+                "group:g2",
+                "tab:e",
+                "tab:f",
+            ),
+            rows.map { it.stableKey }
+        )
+
+        val closedHeader = rows[4] as SidebarTabAdapter.SidebarRow.GroupHeader
+        assertEquals(2, closedHeader.memberCount)
+        assertTrue(closedHeader.hasActiveTab)
+
+        val openHeader = rows[1] as SidebarTabAdapter.SidebarRow.GroupHeader
+        assertEquals(2, openHeader.memberCount)
+        assertFalse(openHeader.hasActiveTab)
+    }
+
+    @Test
+    fun dragReorderSkipsGroupHeadersAndPreservesShiftSemantics() {
+        val gOpen = TabGroup(id = "g1", name = "Docs", colorHex = "#2563EB", collapsed = false)
+        val rows = SidebarTabAdapter.buildRowsFromItems(
+            items = listOf(
+                tabItem("a", group = gOpen),
+                tabItem("b", group = gOpen),
+                tabItem("c"),
+            ),
+            groups = listOf(gOpen),
+            groupIdsByTabId = mapOf("a" to "g1", "b" to "g1", "c" to null)
+        )
+        val adapter = newAdapter()
+        adapter.submitList(rows)
+
+        adapter.beginDragSession()
+        // Cannot drag or target the GroupHeader at index 0.
+        assertFalse(adapter.isTabRow(0))
+        assertFalse(adapter.swapDuringDrag(0, 2))
+        assertFalse(adapter.swapDuringDrag(2, 0))
+
+        // Reorder tabs [a, b, c] -> [c, a, b] across positions 1..3.
+        assertTrue(adapter.swapDuringDrag(3, 1))
+        val dropped = adapter.endDragSession()
+        assertEquals(listOf("c", "a", "b"), dropped)
+    }
+
+    @Test
+    fun sidebarPolicyFallbackIsStrictlyDexOnly() {
+        assertFalse(
+            DexEnvironment.shouldUseSidebarTabs(
+                mode = SidebarTabMode.SIDEBAR,
+                isSamsungDex = false,
+                isDeskUiMode = false,
+                isInCaptionBarMode = false,
+                hideAllChrome = false,
+                bottomOmniboxMode = false
+            )
+        )
+        assertTrue(
+            DexEnvironment.shouldUseSidebarTabs(
+                mode = SidebarTabMode.COMPACT,
+                isSamsungDex = false,
+                isDeskUiMode = false,
+                isInCaptionBarMode = true,
+                hideAllChrome = false,
+                bottomOmniboxMode = false
+            )
+        )
+        assertFalse(
+            DexEnvironment.shouldUseSidebarTabs(
+                mode = SidebarTabMode.SIDEBAR,
+                isSamsungDex = true,
+                isDeskUiMode = true,
+                isInCaptionBarMode = true,
+                hideAllChrome = true,
+                bottomOmniboxMode = false
+            )
+        )
+        assertEquals(180, DexEnvironment.clampSidebarWidthDp(100))
+        assertEquals(236, DexEnvironment.clampSidebarWidthDp(0))
+        assertEquals(340, DexEnvironment.clampSidebarWidthDp(900))
+        assertEquals(5, DexEnvironment.computePinnedGridSpan(236))
+    }
+
+    @Test
+    fun browserActivityWiresSidebarCaptionGeometryAndSinglePanel() {
+        val layoutFile = listOf(
+            File("src/main/res/layout/activity_browser.xml"),
+            File("app/src/main/res/layout/activity_browser.xml")
+        ).firstOrNull { it.isFile } ?: error("Could not locate activity_browser.xml")
+        val xml = layoutFile.readText()
+        assertTrue(xml.contains("android:id=\"@+id/btnSidebarToggle\""))
+        assertTrue(xml.contains("android:id=\"@+id/tabSidebarPanel\""))
+        assertTrue(xml.contains("android:id=\"@+id/sidebarLayoutSpacerStart\""))
+        assertTrue(xml.contains("android:id=\"@+id/sidebarLayoutSpacerEnd\""))
+
+        val browserActivityFile = listOf(
+            File("src/main/java/com/dextop/rust/ui/BrowserActivity.kt"),
+            File("app/src/main/java/com/dextop/rust/ui/BrowserActivity.kt")
+        ).firstOrNull { it.isFile } ?: error("Could not locate BrowserActivity.kt")
+        val kt = browserActivityFile.readText()
+        assertTrue(kt.contains("navCaptionActionButtons"))
+        assertTrue(kt.contains("applyCaptionBarGeometry()"))
+        assertTrue(kt.contains("sidebarUiController.handlePointerMotion(ev)"))
+    }
+}

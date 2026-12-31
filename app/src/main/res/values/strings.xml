@@ -34,4 +34,8 @@
     <string name="dex_badge_active">DeX</string>
     <string name="dex_badge_desktop">Desktop</string>
     <string name="dex_badge_mobile">Mobile</string>
+    <string name="sidebar_toggle">Toggle sidebar tabs (Ctrl+Shift+,)</string>
+    <string name="sidebar_collapse">Collapse sidebar</string>
+    <string name="sidebar_expand">Expand sidebar</string>
+    <string name="sidebar_resize">Drag to resize sidebar</string>
 </resources>

@@ -10,9 +10,9 @@ engines implemented in **Rust**.
 | Property | Value |
 |---|---|
 | **Application ID** | `com.dextop.rust` *(installs side-by-side with `com.dextop.browser`)* |
-| **Current Version** | `v1.24.7` (`versionCode = 58`) |
+| **Current Version** | `v1.24.8` (`versionCode = 59`) |
 | **GeckoView Engine** | `162.0.20261204170453` (`geckoview-omni`) |
-| **Built-in AdShield** | `adblock@dextop.browser` (`1.0.93`) |
+| **Built-in AdShield** | `adblock@dextop.browser` (`1.0.94`) |
 | **Android SDK / ABI** | `minSdk 26` · `compileSdk 37` · `targetSdk 37` · `arm64-v8a` only |
 | **Signing** | Standard AOSP `testkey` (V2 + V3, no V1) · `16 KB` ELF page aligned |
 | **Toolchain** | JDK 21 · AGP `9.4.1` · Kotlin `2.4.10` · NDK `27.0.12077973` · Rust 2021 |
@@ -67,6 +67,7 @@ Owns only Android/GeckoView integration: `BrowserActivity`, `TabManager`,
 ### Browsing, Tabs & Adaptive Mobile / Samsung DeX UI
 
 - **Adaptive Chrome:** Full desktop tab strip, inline `+` New Tab button, double-click empty strip to open tab, and bookmarks bar on Samsung DeX / wide windows; compact bottom navigation bar and portrait bottom omnibox on phones.
+- **Samsung DeX Sidebar & Compact Sidebar Tabs (`Ctrl+Shift+,`):** DeX/Desktop-Windowing-only vertical tab layouts (Expanded resizable `180–340dp` sidebar or `48dp` icon-only rail with hover-to-expand overlay that never reflows GeckoView). Moves the URL bar and toolbar controls into the single top window/caption bar (~`42dp`, reclaiming ~`44dp` vertical space), supports Left/Right placement, multi-column pinned grid, collapsible tab group headers, drag-to-reorder, and live dark/light theming.
 - **Favicon-Only Pinned Tabs:** Compact `36dp` pinned tabs with centered `16dp` favicons (no pin icon clutter) and a slim `2dp` bottom group color bar when grouped.
 - **Native Tab Groups:** Named, colored, collapsible groups persisted per profile alongside open tabs, with group accent bars, Tab Search labels, and batched group closing with Undo.
 - **Drag-to-Reorder & Context Menus:** Single-source-of-truth `TabStripAdapter` (`RecyclerView.Adapter` + `DiffUtil`, shift via `removeAt` + `add`), stationary long-press menus, mouse middle-click close, and right-click menus.

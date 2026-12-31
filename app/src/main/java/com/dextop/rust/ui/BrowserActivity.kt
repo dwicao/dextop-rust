@@ -157,6 +157,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     private lateinit var libraryUiController: LibraryUiController
     private lateinit var updateUiController: UpdateUiController
     private lateinit var dexUiController: DexUiController
+    private lateinit var sidebarUiController: SidebarUiController
     private lateinit var tabStripAdapter: TabStripAdapter
     private lateinit var pinnedTabStripAdapter: TabStripAdapter
     private lateinit var bookmarksBarAdapter: BookmarksBarAdapter
@@ -228,6 +229,12 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     private lateinit var dexState: DexState
     private var isFullscreen = false
     private var isInCaptionBarMode = false
+    private var sidebarTabsActive = false
+    private var lastCaptionTopPx = 0
+    private var lastCaptionLeftReservePx = 0
+    private var lastCaptionRightReservePx = 0
+    private var lastCutoutLeftPx = 0
+    private var lastCutoutRightPx = 0
     private var isInPipMode = false
     private var isImeVisible = false
     // While >0 (file picker, SAF dialogs, ...), PiP auto-enter is
@@ -609,6 +616,29 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             promptInstallApk = { apkFile -> libraryUiController.promptInstallApk(apkFile) },
             showDownloadsDialog = { libraryUiController.showDownloadsDialog() }
         )
+        sidebarUiController = SidebarUiController(
+            activity = this,
+            binding = binding,
+            app = app,
+            tabManager = tabManager,
+            onOpenNewTab = { openNewTabFromUi() },
+            onOpenNewPrivateTab = {
+                tabManager.openNewTab(
+                    initialUrl = app.repository.homeUrl,
+                    isPrivate = true,
+                    desktopMode = defaultDesktopMode()
+                )
+                Toast.makeText(this, "New private tab", Toast.LENGTH_SHORT).show()
+                focusOmnibox()
+            },
+            onCloseTab = { tabId -> closeTabWithUndo(tabId) },
+            onShowTabContextMenu = { tabId, anchor -> showTabContextMenu(tabId, anchor) },
+            onShowSearchTabs = { showSearchTabsDialog() },
+            onShowDexModeDialog = { dexUiController.showDexModeDialog() },
+            onShowProfilesDialog = { profileUiController.showProfilesManagerDialog() },
+            onLayoutChanged = { applyDexChromeLayout() }
+        )
+        sidebarUiController.setup()
         lastObservedProfileId = app.profileManager.activeProfile.value.id
 
         setupRecyclerViews()
@@ -990,6 +1020,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             binding.btnTabScrollLeft,
             binding.btnTabScrollRight,
             binding.btnTabNew,
+            binding.btnSidebarToggle,
             binding.btnBack,
             binding.btnForward,
             binding.btnReload,
@@ -1055,6 +1086,9 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
         if (::bookmarksBarAdapter.isInitialized) {
             bookmarksBarAdapter.setThemeContext(themeCtx)
+        }
+        if (::sidebarUiController.isInitialized) {
+            sidebarUiController.applyLiveTheme(themeCtx, isPrivate)
         }
         omniboxSuggestionsAdapter?.setThemeContext(themeCtx)
         runCatching { omniboxSuggestionsPopup?.dismiss() }
@@ -1182,37 +1216,23 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                     }
                 }
 
-                val stripParams = binding.tabStripRow.layoutParams
-                val targetHeight = maxOf(captionInsets.top, dpToPx(38))
-                if (stripParams.height != targetHeight) {
-                    stripParams.height = targetHeight
-                    binding.tabStripRow.layoutParams = stripParams
-                }
-                binding.tabStripRow.setPaddingRelative(
-                    leftReserve + dpToPx(6),
-                    0,
-                    rightReserve + dpToPx(8),
-                    0
-                )
-                binding.tabStripRow.post { updateCaptionExclusionRects() }
+                lastCaptionTopPx = captionInsets.top
+                lastCaptionLeftReservePx = leftReserve
+                lastCaptionRightReservePx = rightReserve
+                lastCutoutLeftPx = cutoutInsets.left
+                lastCutoutRightPx = cutoutInsets.right
+                applyCaptionBarGeometry()
             } else {
                 // Standard phone / pre-API 35 mode: sit cleanly below caption/status bars
                 isInCaptionBarMode = false
+                lastCaptionTopPx = 0
+                lastCaptionLeftReservePx = 0
+                lastCaptionRightReservePx = 0
+                lastCutoutLeftPx = cutoutInsets.left
+                lastCutoutRightPx = cutoutInsets.right
                 chromeTopInsetPx = maxOf(captionInsets.top, statusInsets.top, cutoutInsets.top)
                 applyTopInsetPadding()
-                val stripParams = binding.tabStripRow.layoutParams
-                val defaultHeight = dpToPx(38)
-                if (stripParams.height != defaultHeight) {
-                    stripParams.height = defaultHeight
-                    binding.tabStripRow.layoutParams = stripParams
-                }
-                binding.tabStripRow.setPaddingRelative(
-                    cutoutInsets.left + dpToPx(6),
-                    0,
-                    cutoutInsets.right + dpToPx(8),
-                    0
-                )
-                updateCaptionExclusionRects()
+                applyCaptionBarGeometry()
             }
 
             if (prevCaptionBarMode != isInCaptionBarMode &&
@@ -1236,10 +1256,83 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             binding.btnTabScrollRight
         )
     }
+    private val navCaptionActionButtons: List<View> by lazy {
+        listOf(
+            binding.btnSidebarToggle,
+            binding.btnBack,
+            binding.btnForward,
+            binding.btnReload,
+            binding.omniboxContainer,
+            binding.btnExtensions,
+            binding.btnDownloads,
+            binding.btnMenu
+        )
+    }
     private var captionExclusionsCleared = false
     private var lastTabStripExclusionRects: List<Rect>? = null
     private var lastPinnedTabStripExclusionRects: List<Rect>? = null
     private val lastCaptionButtonRects = mutableMapOf<View, List<Rect>>()
+
+    private fun applyCaptionBarGeometry() {
+        val defaultStripHeight = dpToPx(38)
+        val defaultNavHeight = dpToPx(46)
+        if (isInCaptionBarMode && !isFullscreen && !isInPipMode) {
+            if (sidebarTabsActive) {
+                val navParams = binding.navToolbar.layoutParams
+                val navHeight = maxOf(lastCaptionTopPx, dpToPx(42))
+                if (navParams.height != navHeight) {
+                    navParams.height = navHeight
+                    binding.navToolbar.layoutParams = navParams
+                }
+                binding.navToolbar.setPaddingRelative(
+                    lastCaptionLeftReservePx + dpToPx(6),
+                    0,
+                    lastCaptionRightReservePx + dpToPx(8),
+                    0
+                )
+                binding.navToolbar.post { updateCaptionExclusionRects() }
+            } else {
+                val navParams = binding.navToolbar.layoutParams
+                if (navParams.height != defaultNavHeight) {
+                    navParams.height = defaultNavHeight
+                    binding.navToolbar.layoutParams = navParams
+                }
+                binding.navToolbar.setPaddingRelative(dpToPx(6), 0, dpToPx(6), 0)
+                val stripParams = binding.tabStripRow.layoutParams
+                val stripHeight = maxOf(lastCaptionTopPx, defaultStripHeight)
+                if (stripParams.height != stripHeight) {
+                    stripParams.height = stripHeight
+                    binding.tabStripRow.layoutParams = stripParams
+                }
+                binding.tabStripRow.setPaddingRelative(
+                    lastCaptionLeftReservePx + dpToPx(6),
+                    0,
+                    lastCaptionRightReservePx + dpToPx(8),
+                    0
+                )
+                binding.tabStripRow.post { updateCaptionExclusionRects() }
+            }
+        } else {
+            val navParams = binding.navToolbar.layoutParams
+            if (navParams.height != defaultNavHeight) {
+                navParams.height = defaultNavHeight
+                binding.navToolbar.layoutParams = navParams
+            }
+            binding.navToolbar.setPaddingRelative(dpToPx(6), 0, dpToPx(6), 0)
+            val stripParams = binding.tabStripRow.layoutParams
+            if (stripParams.height != defaultStripHeight) {
+                stripParams.height = defaultStripHeight
+                binding.tabStripRow.layoutParams = stripParams
+            }
+            binding.tabStripRow.setPaddingRelative(
+                lastCutoutLeftPx + dpToPx(6),
+                0,
+                lastCutoutRightPx + dpToPx(8),
+                0
+            )
+            updateCaptionExclusionRects()
+        }
+    }
 
     private fun updateCaptionExclusionRects(force: Boolean = false) {
         if (force) {
@@ -1263,9 +1356,38 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             captionActionButtons.forEach { btn ->
                 ViewCompat.setSystemGestureExclusionRects(btn, emptyList())
             }
+            navCaptionActionButtons.forEach { btn ->
+                ViewCompat.setSystemGestureExclusionRects(btn, emptyList())
+            }
             return
         }
         captionExclusionsCleared = false
+
+        if (sidebarTabsActive) {
+            ViewCompat.setSystemGestureExclusionRects(binding.tabStripRecycler, emptyList())
+            ViewCompat.setSystemGestureExclusionRects(binding.pinnedTabStripRecycler, emptyList())
+            captionActionButtons.forEach { btn ->
+                ViewCompat.setSystemGestureExclusionRects(btn, emptyList())
+            }
+            navCaptionActionButtons.forEach { btn ->
+                val rects = if (btn.visibility == View.VISIBLE && btn.width > 0 && btn.height > 0) {
+                    listOf(Rect(0, 0, btn.width, btn.height))
+                } else {
+                    emptyList()
+                }
+                if (lastCaptionButtonRects[btn] != rects) {
+                    lastCaptionButtonRects[btn] = rects
+                    ViewCompat.setSystemGestureExclusionRects(btn, rects)
+                }
+            }
+            return
+        } else {
+            navCaptionActionButtons.forEach { btn ->
+                if (lastCaptionButtonRects.remove(btn) != null) {
+                    ViewCompat.setSystemGestureExclusionRects(btn, emptyList())
+                }
+            }
+        }
 
         // Exclude interactive tabs and action buttons from Desktop Windowing / Samsung DeX caption drag
         // capture so clicks reach the browser tabs while empty header space remains draggable.
@@ -1346,6 +1468,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     override fun onPause() {
         // No hibernation on pause: switching away briefly must not kill live tabs.
         // Real memory pressure is handled in onTrimMemory.
+        if (::sidebarUiController.isInitialized) sidebarUiController.onPause()
         if (::tabManager.isInitialized) tabManager.persistOpenTabsNow()
         super.onPause()
     }
@@ -1423,6 +1546,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             attachedOpenTabListener?.let { app.adblockManager.removeOpenTabListener(it) }
         }
         if (::promptHelper.isInitialized) promptHelper.destroy()
+        if (::sidebarUiController.isInitialized) sidebarUiController.onDestroy()
         if (pipReceiverRegistered) {
             runCatching { unregisterReceiver(pipActionsReceiver) }
             pipReceiverRegistered = false
@@ -1518,6 +1642,36 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
 
         binding.chromeContainer.visibility =
             if (hideAllChrome || useBottomOmnibox) View.GONE else View.VISIBLE
+
+        val dexEligible = dexState.isSamsungDex || dexState.isDeskUiMode || isInCaptionBarMode
+        val useSidebar = DexEnvironment.shouldUseSidebarTabs(
+            mode = app.repository.sidebarTabMode,
+            isSamsungDex = dexState.isSamsungDex,
+            isDeskUiMode = dexState.isDeskUiMode,
+            isInCaptionBarMode = isInCaptionBarMode,
+            hideAllChrome = hideAllChrome,
+            bottomOmniboxMode = useBottomOmnibox
+        )
+        val sidebarChanged = useSidebar != sidebarTabsActive
+        sidebarTabsActive = useSidebar
+        binding.btnSidebarToggle.visibility =
+            if (dexEligible && !hideAllChrome && !useBottomOmnibox) View.VISIBLE else View.GONE
+        binding.tabStripRow.visibility =
+            if (hideAllChrome || useBottomOmnibox || useSidebar) View.GONE else View.VISIBLE
+        if (::sidebarUiController.isInitialized) {
+            sidebarUiController.updateDexBadgeText(binding.dexModeBadge.text)
+            sidebarUiController.applyState(
+                active = useSidebar,
+                mode = app.repository.sidebarTabMode,
+                side = app.repository.sidebarSide,
+                widthDp = app.repository.sidebarWidthDp,
+                hoverExpand = app.repository.sidebarHoverExpand
+            )
+        }
+        applyCaptionBarGeometry()
+        if (sidebarChanged) {
+            binding.navToolbar.post { updateCaptionExclusionRects(force = true) }
+        }
 
         // In portrait-bottom mode the bar rides above the keyboard
         // (it holds the omnibox); elsewhere it hides while typing.
@@ -2043,6 +2197,25 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         binding.dexModeBadge.setOnClickListener {
             dexUiController.showDexModeDialog()
         }
+        binding.btnSidebarToggle.setOnClickListener {
+            sidebarUiController.toggleFromShortcutOrButton()
+        }
+        binding.btnSidebarToggle.setOnLongClickListener { v ->
+            v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+            sidebarUiController.showQuickModeMenu(v)
+            true
+        }
+        binding.btnSidebarToggle.setOnGenericMotionListener { v, ev ->
+            if (ev.action == MotionEvent.ACTION_BUTTON_PRESS &&
+                ev.isFromSource(android.view.InputDevice.SOURCE_MOUSE) &&
+                ev.actionButton == MotionEvent.BUTTON_SECONDARY
+            ) {
+                sidebarUiController.showQuickModeMenu(v)
+                true
+            } else {
+                false
+            }
+        }
         binding.btnProfileSwitcher.setOnClickListener {
             profileUiController.showProfilesManagerDialog()
         }
@@ -2343,6 +2516,9 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                             activeProfile.name
                         }
                         binding.btnProfileSwitcher.post { updateCaptionExclusionRects() }
+                        if (::sidebarUiController.isInitialized) {
+                            sidebarUiController.bindProfile(activeProfile)
+                        }
                         if (lastObservedProfileId.isNotEmpty() && activeProfile.id != lastObservedProfileId) {
                             lastObservedProfileId = activeProfile.id
                             if (tabManager.activeContextId != activeProfile.geckoContextId) {
@@ -2381,8 +2557,9 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                         tabManager.activeTabId,
                         tabManager.tabGroups
                     ) { tabs, activeId, groups ->
-                        Triple(TabStripAdapter.fromTabs(tabs, activeId, groups), activeId, tabs)
-                    }.distinctUntilChanged().collect { (stripItems, activeId, allTabs) ->
+                        Pair(TabStripAdapter.fromTabs(tabs, activeId, groups), Triple(activeId, tabs, groups))
+                    }.distinctUntilChanged().collect { (stripItems, meta) ->
+                        val (activeId, allTabs, groups) = meta
                         binding.btnMobileTabs.text = allTabs.size.toString()
                         val activeTabNow = allTabs.firstOrNull { it.id == activeId }
                         updateSecureWindowFlag(activeTabNow?.isPrivate == true)
@@ -2390,6 +2567,9 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                             ensurePrivateTabUnlockedIfNeeded()
                         } else if (binding.geckoView.visibility != View.VISIBLE) {
                             binding.geckoView.visibility = View.VISIBLE
+                        }
+                        if (::sidebarUiController.isInitialized) {
+                            sidebarUiController.submitTabs(allTabs, activeId, groups)
                         }
                         val pinnedItems = stripItems.filter { it.isPinned }
                         val unpinnedItems = stripItems.filterNot { it.isPinned }
@@ -2547,6 +2727,9 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         )
         binding.navToolbar.setBackgroundColor(surfaceColor)
         binding.mobileBottomBar.setBackgroundColor(surfaceColor)
+        if (::sidebarUiController.isInitialized) {
+            sidebarUiController.applyLiveTheme(themeCtx, tab.isPrivate)
+        }
         @Suppress("DEPRECATION")
         window.navigationBarColor = surfaceColor
         applyViewportBackdropColor(resolveViewportBackdropColor())
@@ -2603,6 +2786,13 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         binding.btnBookmarkStar.setImageResource(
             if (isBookmarked) R.drawable.ic_star_filled else R.drawable.ic_star
         )
+    }
+
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (::sidebarUiController.isInitialized) {
+            sidebarUiController.handlePointerMotion(ev)
+        }
+        return super.dispatchGenericMotionEvent(ev)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -2663,6 +2853,15 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             BrowserShortcut.TOGGLE_BOOKMARKS_BAR -> {
                 app.repository.showBookmarksBar = !app.repository.showBookmarksBar
                 applyDexChromeLayout()
+            }
+            BrowserShortcut.TOGGLE_SIDEBAR_TABS -> {
+                val eligible = ::dexState.isInitialized &&
+                    (dexState.isSamsungDex || dexState.isDeskUiMode || isInCaptionBarMode)
+                if (eligible) {
+                    sidebarUiController.toggleFromShortcutOrButton()
+                } else {
+                    Toast.makeText(this, "Sidebar tabs are available in Samsung DeX mode", Toast.LENGTH_SHORT).show()
+                }
             }
             BrowserShortcut.BACK -> if (active?.canGoBack == true) active.session.goBack()
             BrowserShortcut.FORWARD -> if (active?.canGoForward == true) active.session.goForward()
@@ -4023,7 +4222,8 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             "Search Tabs",
             "Reopen Closed Tab",
             "New DeX Window",
-            "Put Inactive Tabs to Sleep"
+            "Put Inactive Tabs to Sleep",
+            "Tab Layout (DeX)…"
         )
         MaterialAlertDialogBuilder(this)
             .setTitle("Tabs & Windows")
@@ -4040,6 +4240,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                             Toast.LENGTH_SHORT
                         ).show()
                     }
+                    4 -> sidebarUiController.showTabLayoutDialog()
                 }
             }
             .setNegativeButton("Close", null)
@@ -4061,6 +4262,8 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 DesktopModePreference.MOBILE -> "Mobile"
             }
             sBinding.btnSettingDexMode.text = "DeX Layout & UA Mode  ·  $dexLabel"
+            sBinding.btnSettingTabLayout.text =
+                "Tab Layout (DeX)  ·  ${app.repository.sidebarTabMode.label}"
             sBinding.btnSettingSearchEngine.text = "Search Engine  ·  ${app.repository.searchEngine.label}"
             sBinding.btnSettingHomePage.text = "New Tab & Home Page"
             val flState = app.adblockManager.filterListState.value
@@ -4126,6 +4329,10 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         sBinding.btnSettingDexMode.setOnClickListener {
             dialog.dismiss()
             dexUiController.showDexModeDialog()
+        }
+        sBinding.btnSettingTabLayout.setOnClickListener {
+            dialog.dismiss()
+            sidebarUiController.showTabLayoutDialog()
         }
         sBinding.btnSettingSearchEngine.setOnClickListener {
             dialog.dismiss()
