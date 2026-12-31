@@ -995,6 +995,20 @@
                             android:textColor="@color/dextop_text_secondary"
                             android:textSize="11sp" />
                     </LinearLayout>
+
+                    <ImageButton
+                        android:id="@+id/btnSidebarUtilityDrawer"
+                        android:layout_width="32dp"
+                        android:layout_height="32dp"
+                        android:layout_marginStart="4dp"
+                        android:background="?attr/selectableItemBackgroundBorderless"
+                        android:contentDescription="Notes and Collections"
+                        android:padding="6dp"
+                        android:pointerIcon="hand"
+                        android:src="@drawable/ic_star"
+                        android:tooltipText="Utility Drawer (Notes &amp; Collections)"
+                        android:visibility="gone"
+                        app:tint="@color/dextop_text_primary" />
                 </LinearLayout>
 
                 <ImageButton

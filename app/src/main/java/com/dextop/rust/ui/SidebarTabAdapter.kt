@@ -49,6 +49,7 @@ class SidebarTabAdapter(
         data class TabRow(
             val item: TabStripAdapter.TabUiItem,
             val isInGroup: Boolean,
+            val trailDepth: Int = 0,
         ) : SidebarRow() {
             override val stableKey: String = "tab:${item.id}"
         }
@@ -378,7 +379,9 @@ class SidebarTabAdapter(
 
             val themeCtx = themeContext ?: binding.root.context
             val density = binding.root.resources.displayMetrics.density
-            val startPadPx = ((if (row.isInGroup) 14 else 8) * density).roundToInt()
+            val basePadDp = if (row.isInGroup) 14 else 8
+            val trailPadDp = row.trailDepth.coerceIn(0, 4) * 12
+            val startPadPx = ((basePadDp + trailPadDp) * density).roundToInt()
             binding.sidebarTabRoot.setPaddingRelative(
                 startPadPx,
                 binding.sidebarTabRoot.paddingTop,
@@ -619,6 +622,7 @@ class SidebarTabAdapter(
             tabs: List<BrowserTab>,
             activeTabId: String?,
             groups: List<TabGroup>,
+            tabTrailsEnabled: Boolean = false,
         ): List<SidebarRow> {
             val groupMap = if (groups.isEmpty()) emptyMap() else groups.associateBy { it.id }
             val items = tabs.map { tab ->
@@ -640,7 +644,54 @@ class SidebarTabAdapter(
                 )
             }
             val groupIdsByTabId = tabs.associate { it.id to it.groupId }
-            return buildRowsFromItems(items, groups, groupIdsByTabId)
+            val depthsByTabId = if (tabTrailsEnabled && tabs.any { it.openerTabId != null }) {
+                computeTrailDepthsMap(tabs, maxDepth = 4)
+            } else {
+                emptyMap()
+            }
+            return buildRowsFromItems(items, groups, groupIdsByTabId, depthsByTabId)
+        }
+
+        internal fun computeTrailDepthsMap(tabs: List<BrowserTab>, maxDepth: Int = 4): Map<String, Int> {
+            if (tabs.isEmpty()) return emptyMap()
+            if (com.dextop.rust.RustCore.available) {
+                val ids = org.json.JSONArray().apply { tabs.forEach { put(it.id) } }
+                val openers = org.json.JSONArray().apply {
+                    tabs.forEach { put(it.openerTabId ?: org.json.JSONObject.NULL) }
+                }
+                val res = com.dextop.rust.RustCore.callOrNull(
+                    "tabs.trailDepths",
+                    org.json.JSONObject()
+                        .put("ids", ids)
+                        .put("openerIds", openers)
+                        .put("maxDepth", maxDepth)
+                )
+                val arr = res?.optJSONArray("depths")
+                if (arr != null && arr.length() == tabs.size) {
+                    return buildMap {
+                        for (i in tabs.indices) {
+                            put(tabs[i].id, arr.optInt(i, 0).coerceIn(0, maxDepth))
+                        }
+                    }
+                }
+            }
+            val byId = tabs.associateBy { it.id }
+            return buildMap {
+                for (tab in tabs) {
+                    var d = 0
+                    var cur: BrowserTab? = tab
+                    val seen = mutableSetOf(tab.id)
+                    while (d < maxDepth) {
+                        val parentId = cur?.openerTabId ?: break
+                        if (parentId in seen) break
+                        val parent = byId[parentId] ?: break
+                        seen.add(parentId)
+                        d++
+                        cur = parent
+                    }
+                    put(tab.id, d)
+                }
+            }
         }
 
         /** Pure JVM-testable variant of [buildRows] without requiring live [GeckoSession] instances. */
@@ -648,6 +699,7 @@ class SidebarTabAdapter(
             items: List<TabStripAdapter.TabUiItem>,
             groups: List<TabGroup>,
             groupIdsByTabId: Map<String, String?>,
+            trailDepthsByTabId: Map<String, Int> = emptyMap(),
         ): List<SidebarRow> {
             val groupMap = if (groups.isEmpty()) emptyMap() else groups.associateBy { it.id }
             val counts = mutableMapOf<String, Int>()
@@ -675,7 +727,13 @@ class SidebarTabAdapter(
                 if (grp != null && grp.collapsed && !item.isActive) {
                     continue
                 }
-                result.add(SidebarRow.TabRow(item = item, isInGroup = grp != null))
+                result.add(
+                    SidebarRow.TabRow(
+                        item = item,
+                        isInGroup = grp != null,
+                        trailDepth = trailDepthsByTabId[item.id] ?: 0
+                    )
+                )
             }
             return result
         }

@@ -128,6 +128,16 @@ class SidebarUiController(
         binding.sidebarProfilePill.setOnClickListener { onShowProfilesDialog() }
         binding.btnSidebarCompactProfile.setOnClickListener { onShowProfilesDialog() }
         binding.btnSidebarSearchTabs.setOnClickListener { onShowSearchTabs() }
+        binding.btnSidebarUtilityDrawer.setOnClickListener {
+            val active = tabManager.activeTab()
+            UtilityDrawerController.showMenu(
+                activity = activity,
+                app = app,
+                currentTitle = active?.title.orEmpty(),
+                currentUrl = active?.url.orEmpty(),
+                onOpenUrl = { url -> tabManager.loadInActiveTab(url) }
+            )
+        }
         binding.btnSidebarCompactSearch.setOnClickListener { onShowSearchTabs() }
         binding.btnSidebarCollapse.setOnClickListener {
             app.repository.sidebarTabMode = SidebarTabMode.COMPACT
@@ -612,11 +622,22 @@ class SidebarUiController(
         val pinnedTabs = tabs.filter { it.isPinned }
         val unpinnedTabs = tabs.filterNot { it.isPinned }
         val pinnedRows = SidebarTabAdapter.buildPinnedRows(pinnedTabs, activeId, groups)
-        val unpinnedRows = SidebarTabAdapter.buildRows(unpinnedTabs, activeId, groups)
+        val unpinnedRows = SidebarTabAdapter.buildRows(
+            unpinnedTabs,
+            activeId,
+            groups,
+            tabTrailsEnabled = app.repository.tabTrailsEnabled
+        )
 
         val hasPinned = pinnedRows.isNotEmpty()
         binding.sidebarPinnedRecycler.visibility = if (hasPinned) View.VISIBLE else View.GONE
         binding.sidebarPinnedDivider.visibility = if (hasPinned) View.VISIBLE else View.GONE
+        binding.btnSidebarUtilityDrawer.visibility =
+            if ((currentMode == SidebarTabMode.SIDEBAR || isHoverExpanded) && app.repository.dexUtilityDrawerEnabled) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
 
         pinnedAdapter.submitList(pinnedRows)
         tabsAdapter.submitList(unpinnedRows) {

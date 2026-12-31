@@ -1708,6 +1708,51 @@ function connectNativeBridge() {
             })
             .catch(() => {});
         } catch (e) {}
+      } else if (msg.type === "startZapper" || msg.type === "stopZapper" || msg.type === "toggleLinkHints") {
+        const fwdType =
+          msg.type === "startZapper"
+            ? "dextopStartZapper"
+            : msg.type === "stopZapper"
+            ? "dextopStopZapper"
+            : "dextopToggleLinkHints";
+        try {
+          browser.tabs
+            .query({ active: true })
+            .then((tabs) => {
+              if (!Array.isArray(tabs)) return;
+              for (const t of tabs) {
+                if (t && typeof t.id === "number") {
+                  browser.tabs.sendMessage(t.id, { type: fwdType }).catch(() => {});
+                }
+              }
+            })
+            .catch(() => {});
+        } catch (e) {}
+      } else if (msg.type === "applySiteBoost") {
+        const targetHost = String(msg.host || "");
+        const boost = msg.boost || null;
+        try {
+          browser.tabs
+            .query({})
+            .then((tabs) => {
+              if (!Array.isArray(tabs)) return;
+              for (const t of tabs) {
+                if (t && typeof t.id === "number") {
+                  browser.tabs
+                    .sendMessage(t.id, { type: "dextopApplySiteBoost", host: targetHost, boost })
+                    .catch(() => {});
+                }
+              }
+            })
+            .catch(() => {});
+        } catch (e) {}
+      } else if (msg.type === "siteBoostResponse" && msg.requestId) {
+        const pending = pendingSiteBoosts.get(msg.requestId);
+        if (pending) {
+          pendingSiteBoosts.delete(msg.requestId);
+          clearTimeout(pending.timer);
+          pending.resolve({ boost: msg.boost || null });
+        }
       } else if (msg.type === "mcpExec" && msg.requestId) {
         const requestId = String(msg.requestId);
         const targetUrl = String(msg.targetUrl || "");
@@ -2575,7 +2620,51 @@ browser.runtime.onMessage.addListener((message, sender) => {
     return Promise.resolve({ ok: true });
   }
 
+  if (
+    message.type === "zapperRuleAdd" ||
+    message.type === "zapperRuleUndo" ||
+    message.type === "zapperRuleReset"
+  ) {
+    const incognito = Boolean(sender && sender.tab && sender.tab.incognito);
+    if (!incognito && message.persist !== false && nativePort) {
+      try {
+        nativePort.postMessage({
+          type: message.type,
+          host: String(message.host || ""),
+          selector: String(message.selector || "")
+        });
+      } catch (e) {}
+    }
+    return Promise.resolve({ ok: true, persisted: !incognito && message.persist !== false });
+  }
+
+  if (message.type === "getSiteBoost") {
+    const incognito = Boolean(sender && sender.tab && sender.tab.incognito);
+    if (incognito || !nativePort) {
+      return Promise.resolve({ boost: null });
+    }
+    const host = String(message.host || "");
+    if (!host) return Promise.resolve({ boost: null });
+    const requestId = "bst_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pendingSiteBoosts.delete(requestId);
+        resolve({ boost: null });
+      }, 1200);
+      pendingSiteBoosts.set(requestId, { resolve, timer });
+      try {
+        nativePort.postMessage({ type: "getSiteBoost", requestId, host });
+      } catch (e) {
+        clearTimeout(timer);
+        pendingSiteBoosts.delete(requestId);
+        resolve({ boost: null });
+      }
+    });
+  }
+
   return undefined;
 });
+
+const pendingSiteBoosts = new Map();
 
 connectNativeBridge();

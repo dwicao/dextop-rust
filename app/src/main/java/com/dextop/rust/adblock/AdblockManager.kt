@@ -341,7 +341,8 @@ class AdblockManager(context: Context) {
         private const val KEY_ALLOWLIST = "allowlisted_hosts"
         private const val KEY_OHTTP_BYPASS = "ohttp_bypass_domains"
         private const val MAX_OHTTP_BYPASS_DOMAINS = 64
-        private const val KEY_CUSTOM_RULES = "custom_blocked_domains"
+        internal const val KEY_CUSTOM_RULES = "custom_blocked_domains"
+        internal const val KEY_CUSTOM_COSMETIC_RULES = "custom_cosmetic_rules"
         private const val MAX_RECENT_DOMAINS = 25
         private const val MAX_TOP_DOMAINS = 40
 
@@ -1812,6 +1813,7 @@ class AdblockManager(context: Context) {
                 val host = json.optString("host")
                 val includeFilteredGeneric = json.optBoolean("includeFilteredGeneric", false)
                 if (requestId.isBlank()) return
+                val customCss = buildCustomCosmeticCssForHost(host)
                 if (filterListRepository.rustHeldActive && RustCore.available) {
                     val res = RustCore.callOrNull(
                         "abp.resolveSiteCosmetic",
@@ -1819,11 +1821,17 @@ class AdblockManager(context: Context) {
                             .put("host", host)
                             .put("includeFilteredGeneric", includeFilteredGeneric)
                     )
+                    val baseSiteCss = res?.optString("siteCss").orEmpty()
+                    val mergedSiteCss = when {
+                        customCss.isBlank() -> baseSiteCss
+                        baseSiteCss.isBlank() -> customCss
+                        else -> "$baseSiteCss\n$customCss"
+                    }
                     postToExtensionPort(
                         JSONObject()
                             .put("type", "siteCosmeticResponse")
                             .put("requestId", requestId)
-                            .put("siteCss", res?.optString("siteCss").orEmpty())
+                            .put("siteCss", mergedSiteCss)
                             .put("genericCss", res?.optString("genericCss").orEmpty())
                             .put("excludedSelectors", res?.optJSONArray("excludedSelectors") ?: JSONArray())
                     )
@@ -1831,13 +1839,44 @@ class AdblockManager(context: Context) {
                 }
                 val snapshot = filterListRepository.currentSnapshot
                 val res = snapshot.resolveSiteCosmetic(host)
+                val mergedSiteCss = when {
+                    customCss.isBlank() -> res.siteCss
+                    res.siteCss.isBlank() -> customCss
+                    else -> "${res.siteCss}\n$customCss"
+                }
                 postToExtensionPort(
                     JSONObject()
                         .put("type", "siteCosmeticResponse")
                         .put("requestId", requestId)
-                        .put("siteCss", res.siteCss)
+                        .put("siteCss", mergedSiteCss)
                         .put("genericCss", "")
                         .put("excludedSelectors", JSONArray(res.excludedGenericSelectors))
+                )
+            }
+            "zapperRuleAdd" -> {
+                val host = json.optString("host")
+                val selector = json.optString("selector")
+                addCustomCosmeticRule(host, selector)
+            }
+            "zapperRuleUndo" -> {
+                val host = json.optString("host")
+                val selector = json.optString("selector")
+                removeCustomCosmeticRule(host, selector)
+            }
+            "zapperRuleReset" -> {
+                val host = json.optString("host")
+                clearCustomCosmeticRulesForHost(host)
+            }
+            "getSiteBoost" -> {
+                val requestId = json.optString("requestId")
+                val host = json.optString("host")
+                if (requestId.isBlank()) return
+                val boostJson = siteBoostProvider?.invoke(host)?.takeUnless { it.isDefault }?.toJson()
+                postToExtensionPort(
+                    JSONObject()
+                        .put("type", "siteBoostResponse")
+                        .put("requestId", requestId)
+                        .put("boost", boostJson ?: JSONObject.NULL)
                 )
             }
         }
@@ -2497,11 +2536,111 @@ class AdblockManager(context: Context) {
         return removed
     }
 
+    @Volatile
+    var siteBoostProvider: ((String) -> com.dextop.rust.data.SiteBoostConfig?)? = null
+
+    private fun customCosmeticPrefKey(profileId: String = activeProfileId): String =
+        scopedPrefKey(profileId, KEY_CUSTOM_COSMETIC_RULES)
+
+    fun customCosmeticRules(profileId: String = activeProfileId): Set<String> =
+        prefs.getStringSet(customCosmeticPrefKey(profileId), emptySet())?.toSet() ?: emptySet()
+
+    fun addCustomCosmeticRule(rawHost: String, rawSelector: String): Boolean {
+        val host = AdblockRuleMatcher.normalizeHost(rawHost) ?: return false
+        val sel = rawSelector.trim()
+        if (sel.isEmpty() || sel.length > 256) return false
+        val validated = if (RustCore.available) {
+            val res = RustCore.callOrNull(
+                "abp.validateCustomCosmetic",
+                JSONObject().put("host", host).put("selector", sel)
+            )
+            if (res?.optBoolean("valid", false) == true) res.optString("rule") else null
+        } else {
+            val lower = sel.lowercase(Locale.ROOT)
+            if (sel.contains('{') || sel.contains('}') || sel.contains(';') ||
+                lower in setOf("*", "html", "body", ":root", "head")
+            ) null else "$host##$sel"
+        } ?: return false
+        val key = customCosmeticPrefKey()
+        val current = prefs.getStringSet(key, emptySet())?.toMutableSet() ?: mutableSetOf()
+        val added = current.add(validated)
+        if (added) {
+            prefs.edit().putStringSet(key, current).apply()
+        }
+        return added
+    }
+
+    fun removeCustomCosmeticRule(rawHost: String, rawSelector: String): Boolean {
+        val host = AdblockRuleMatcher.normalizeHost(rawHost) ?: return false
+        val rule = "$host##${rawSelector.trim()}"
+        val key = customCosmeticPrefKey()
+        val current = prefs.getStringSet(key, emptySet())?.toMutableSet() ?: mutableSetOf()
+        val removed = current.remove(rule)
+        if (removed) {
+            prefs.edit().putStringSet(key, current).apply()
+        }
+        return removed
+    }
+
+    fun clearCustomCosmeticRulesForHost(rawHost: String): Int {
+        val host = AdblockRuleMatcher.normalizeHost(rawHost) ?: return 0
+        val prefix = "$host##"
+        val key = customCosmeticPrefKey()
+        val current = prefs.getStringSet(key, emptySet())?.toMutableSet() ?: mutableSetOf()
+        val before = current.size
+        current.removeAll { it.startsWith(prefix) }
+        val removed = before - current.size
+        if (removed > 0) {
+            prefs.edit().putStringSet(key, current).apply()
+        }
+        return removed
+    }
+
+    fun buildCustomCosmeticCssForHost(rawHost: String): String {
+        val rules = customCosmeticRules()
+        if (rules.isEmpty()) return ""
+        val host = AdblockRuleMatcher.normalizeHost(rawHost) ?: return ""
+        if (RustCore.available) {
+            val arr = JSONArray().apply { rules.forEach(::put) }
+            val res = RustCore.callOrNull(
+                "abp.buildCustomCosmeticCss",
+                JSONObject().put("host", host).put("rules", arr)
+            )
+            if (res != null) return res.optString("css", "")
+        }
+        val prefix = "$host##"
+        val sels = rules.filter { it.startsWith(prefix) }.map { it.removePrefix(prefix) }.filter { it.isNotBlank() }
+        return if (sels.isEmpty()) "" else "${sels.joinToString(",")}{display:none!important}"
+    }
+
+    fun sendStartZapper() {
+        postToExtensionPort(JSONObject().put("type", "startZapper"))
+    }
+
+    fun sendStopZapper() {
+        postToExtensionPort(JSONObject().put("type", "stopZapper"))
+    }
+
+    fun sendToggleLinkHints() {
+        postToExtensionPort(JSONObject().put("type", "toggleLinkHints"))
+    }
+
+    fun sendApplySiteBoost(host: String, config: com.dextop.rust.data.SiteBoostConfig) {
+        val norm = config.normalized()
+        postToExtensionPort(
+            JSONObject()
+                .put("type", "applySiteBoost")
+                .put("host", host)
+                .put("boost", if (norm.isDefault) JSONObject.NULL else norm.toJson())
+        )
+    }
+
     fun clearProfileAdblockData(profileId: String) {
         if (profileId.isBlank() || profileId == BrowserProfile.DEFAULT_PROFILE_ID) return
         prefs.edit()
             .remove(scopedPrefKey(profileId, KEY_ALLOWLIST))
             .remove(scopedPrefKey(profileId, KEY_CUSTOM_RULES))
+            .remove(scopedPrefKey(profileId, KEY_CUSTOM_COSMETIC_RULES))
             .remove(scopedPrefKey(profileId, KEY_OHTTP_BYPASS))
             .apply()
     }

@@ -1650,6 +1650,26 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             let chunk_size = arg_i64_default(args, "chunkSize", 150).max(1) as usize;
             Ok(json!({"css": abp_engine::build_chunked_cosmetic_css(&selectors, chunk_size)}))
         }
+        "abp.validateCustomCosmetic" => {
+            let raw_selector = arg_opt_str(args, "selector").unwrap_or_default();
+            let raw_host = arg_opt_str(args, "host").unwrap_or_default();
+            let sanitized = abp_engine::sanitize_custom_cosmetic_selector(&raw_selector);
+            let norm_host = adblock::normalize_host(Some(&raw_host));
+            match (norm_host, sanitized) {
+                (Some(h), Some(s)) => Ok(json!({
+                    "valid": true,
+                    "host": h,
+                    "selector": s,
+                    "rule": format!("{h}##{s}")
+                })),
+                _ => Ok(json!({"valid": false})),
+            }
+        }
+        "abp.buildCustomCosmeticCss" => {
+            let host = arg_opt_str(args, "host").unwrap_or_default();
+            let rules = arg_str_vec(args, "rules");
+            Ok(json!({"css": abp_engine::build_custom_cosmetic_css(&host, &rules)}))
+        }
 
         // TabManager pure decisions
         "tabs.orderHibernateVictims" => {
@@ -1739,6 +1759,31 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             let urls = to_strings("urls");
             Ok(json!({
                 "indices": tabs::filter_tab_indices(&titles, &urls, &arg_str(args, "query")?)
+            }))
+        }
+        "tabs.scorePalette" => {
+            let titles = arg_str_vec(args, "titles");
+            let subtitles = arg_str_vec(args, "subtitles");
+            let query = arg_opt_str(args, "query").unwrap_or_default();
+            let max_results = arg_i64_default(args, "maxResults", 30).max(1) as usize;
+            Ok(json!({
+                "indices": tabs::score_command_palette_entries(&titles, &subtitles, &query, max_results)
+            }))
+        }
+        "tabs.trailDepths" => {
+            let ids = arg_str_vec(args, "ids");
+            let opener_ids: Vec<Option<String>> = args
+                .get("openerIds")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .map(|x| x.as_str().map(|s| s.to_string()).filter(|s| !s.is_empty()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let max_depth = arg_i64_default(args, "maxDepth", 4).max(0) as usize;
+            Ok(json!({
+                "depths": tabs::compute_tab_trail_depths(&ids, &opener_ids, max_depth)
             }))
         }
         "tabs.shouldAutoSync" => Ok(json!({

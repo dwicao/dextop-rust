@@ -48,6 +48,7 @@ pub mod keycode {
     pub const NUMPAD_ADD: i32 = 157;
     pub const NUMPAD_SUBTRACT: i32 = 156;
     pub const COMMA: i32 = 55;
+    pub const SPACE: i32 = 62;
 }
 
 pub fn resolve_shortcut(key_code: i32, is_ctrl: bool, is_shift: bool, is_alt: bool) -> Option<&'static str> {
@@ -90,9 +91,12 @@ pub fn resolve_shortcut(key_code: i32, is_ctrl: bool, is_shift: bool, is_alt: bo
         TAB => Some(if is_shift { "PREV_TAB" } else { "NEXT_TAB" }),
         PAGE_DOWN => no_shift("NEXT_TAB"),
         PAGE_UP => no_shift("PREV_TAB"),
-        L | K | E => no_shift("FOCUS_OMNIBOX"),
+        L => Some(if is_shift { "TOGGLE_SPLIT_VIEW" } else { "FOCUS_OMNIBOX" }),
+        K => Some(if is_shift { "COMMAND_PALETTE" } else { "FOCUS_OMNIBOX" }),
+        E => no_shift("FOCUS_OMNIBOX"),
+        SPACE => no_shift("COMMAND_PALETTE"),
         R => Some(if is_shift { "HARD_RELOAD" } else { "RELOAD" }),
-        F => no_shift("FIND_IN_PAGE"),
+        F => Some(if is_shift { "LINK_HINTS" } else { "FIND_IN_PAGE" }),
         D => no_shift("BOOKMARK_PAGE"),
         H => no_shift("OPEN_HISTORY"),
         J => no_shift("OPEN_DOWNLOADS"),
@@ -297,6 +301,7 @@ Tabs & Windows
 • Ctrl + W / Ctrl + F4 : Close tab
 • Ctrl + Shift + T : Reopen closed tab
 • Ctrl + Shift + A : Search open tabs
+• Ctrl + Space / Ctrl + Shift + K : Command Palette
 • Ctrl + Tab / Ctrl + Shift + Tab : Switch tabs
 • Ctrl + PageUp / Ctrl + PageDown : Previous / Next tab
 • Ctrl + 1..9 : Jump to tab
@@ -314,6 +319,8 @@ Navigation & View
 • Ctrl + D : Bookmark page
 • Ctrl + Shift + B : Toggle Bookmarks Bar
 • Ctrl + Shift + , : Toggle Sidebar / Compact tabs
+• Ctrl + Shift + L : Toggle Split View (DeX)
+• Ctrl + Shift + F : Vim-style link hints
 • Ctrl + H : History  |  Ctrl + J : Downloads
 • F11 : Fullscreen  |  Esc : Exit / Dismiss"
 }
@@ -433,6 +440,11 @@ mod tests {
         );
         assert!(format_shortcuts_help().contains("Ctrl + Shift + M"));
         assert!(format_shortcuts_help().contains("Ctrl + Shift + ,"));
+        assert!(format_shortcuts_help().contains("Ctrl + Space"));
+        assert_eq!(resolve_shortcut(SPACE, true, false, false), Some("COMMAND_PALETTE"));
+        assert_eq!(resolve_shortcut(K, true, true, false), Some("COMMAND_PALETTE"));
+        assert_eq!(resolve_shortcut(L, true, true, false), Some("TOGGLE_SPLIT_VIEW"));
+        assert_eq!(resolve_shortcut(F, true, true, false), Some("LINK_HINTS"));
     }
 
     #[test]

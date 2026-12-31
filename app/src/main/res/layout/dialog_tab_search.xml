@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="vertical"
@@ -11,12 +12,80 @@
     <EditText
         android:id="@+id/etTabSearch"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
+        android:layout_height="44dp"
+        android:background="@drawable/bg_omnibox"
         android:hint="Search open tabs by title or URL…"
         android:imeOptions="actionSearch"
         android:inputType="text"
+        android:paddingStart="12dp"
+        android:paddingEnd="12dp"
         android:singleLine="true"
-        android:textSize="14sp" />
+        android:textColor="@color/dextop_text_primary"
+        android:textColorHint="@color/dextop_text_secondary"
+        android:textSize="13.5sp" />
+
+    <!-- Unified Tab Hub Segments: Open / Private / Groups / Closed -->
+    <HorizontalScrollView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:scrollbars="none">
+
+        <com.google.android.material.chip.ChipGroup
+            android:id="@+id/tabHubSegmentChips"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            app:singleLine="true"
+            app:singleSelection="true"
+            app:selectionRequired="true">
+
+            <com.google.android.material.chip.Chip
+                android:id="@+id/chipHubOpen"
+                style="@style/Widget.Material3.Chip.Filter"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:checked="true"
+                android:text="Open" />
+
+            <com.google.android.material.chip.Chip
+                android:id="@+id/chipHubPrivate"
+                style="@style/Widget.Material3.Chip.Filter"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Private" />
+
+            <com.google.android.material.chip.Chip
+                android:id="@+id/chipHubGroups"
+                style="@style/Widget.Material3.Chip.Filter"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Groups" />
+
+            <com.google.android.material.chip.Chip
+                android:id="@+id/chipHubClosed"
+                style="@style/Widget.Material3.Chip.Filter"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Closed" />
+        </com.google.android.material.chip.ChipGroup>
+    </HorizontalScrollView>
+
+    <!-- Two-level group filter chips (shown when Groups segment selected) -->
+    <HorizontalScrollView
+        android:id="@+id/tabHubGroupStrip"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:scrollbars="none"
+        android:visibility="gone">
+
+        <com.google.android.material.chip.ChipGroup
+            android:id="@+id/tabHubGroupChips"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            app:singleLine="true"
+            app:singleSelection="true" />
+    </HorizontalScrollView>
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -34,19 +103,32 @@
             android:insetTop="0dp"
             android:insetBottom="0dp"
             android:text="+ New Tab"
-            android:textSize="12.5sp" />
+            android:textSize="12sp" />
 
         <Button
             android:id="@+id/btnTabSearchNewPrivate"
             style="@style/Widget.Material3.Button.OutlinedButton"
             android:layout_width="0dp"
             android:layout_height="40dp"
-            android:layout_marginStart="8dp"
+            android:layout_marginStart="6dp"
             android:layout_weight="1"
             android:insetTop="0dp"
             android:insetBottom="0dp"
-            android:text="Private Tab"
-            android:textSize="12.5sp" />
+            android:text="Private"
+            android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/btnTabHubFire"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="wrap_content"
+            android:layout_height="40dp"
+            android:layout_marginStart="6dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:minWidth="64dp"
+            android:text="Fire"
+            android:textColor="@color/dextop_error"
+            android:textSize="12sp" />
     </LinearLayout>
 
     <TextView

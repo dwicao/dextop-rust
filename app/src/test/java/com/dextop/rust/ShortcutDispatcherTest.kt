@@ -44,6 +44,10 @@ class ShortcutDispatcherTest {
         assertEquals(BrowserShortcut.OPEN_DOWNLOADS, ShortcutDispatcher.resolve(KeyEvent.KEYCODE_J, true, false, false))
         assertEquals(BrowserShortcut.ZOOM_RESET, ShortcutDispatcher.resolve(KeyEvent.KEYCODE_0, true, false, false))
         assertEquals(BrowserShortcut.FORWARD, ShortcutDispatcher.resolve(KeyEvent.KEYCODE_DPAD_RIGHT, false, false, true))
+        assertEquals(BrowserShortcut.COMMAND_PALETTE, ShortcutDispatcher.resolve(KeyEvent.KEYCODE_SPACE, true, false, false))
+        assertEquals(BrowserShortcut.COMMAND_PALETTE, ShortcutDispatcher.resolve(KeyEvent.KEYCODE_K, true, true, false))
+        assertEquals(BrowserShortcut.TOGGLE_SPLIT_VIEW, ShortcutDispatcher.resolve(KeyEvent.KEYCODE_L, true, true, false))
+        assertEquals(BrowserShortcut.LINK_HINTS, ShortcutDispatcher.resolve(KeyEvent.KEYCODE_F, true, true, false))
         assertNull(ShortcutDispatcher.resolve(KeyEvent.KEYCODE_A, false, false, false))
     }
 }

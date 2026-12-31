@@ -1702,6 +1702,57 @@ fn sanitize_tsv(raw: &str) -> Cow<'_, str> {
     Cow::Owned(raw.replace('\t', " ").replace('\n', " ").replace('\r', " "))
 }
 
+/// Validates and normalizes a user-created cosmetic selector from Element Zapper.
+/// Rejects empty, overly broad (`*`, `html`, `body`, `:root`), or CSS-injection strings.
+pub fn sanitize_custom_cosmetic_selector(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return None;
+    }
+    if trimmed.contains('{') || trimmed.contains('}') || trimmed.contains(';') || trimmed.contains('\n') || trimmed.contains('\r') {
+        return None;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if matches!(lowered.as_str(), "*" | "html" | "body" | ":root" | "head" | "html > body" | "html>body") {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Parses a single `host##selector` custom cosmetic rule into `(normalized_host, selector)`.
+pub fn parse_custom_cosmetic_rule(raw: &str) -> Option<(String, String)> {
+    let (host_raw, sel_raw) = raw.split_once("##")?;
+    let host = crate::adblock::normalize_host(Some(host_raw.trim()))?;
+    let sel = sanitize_custom_cosmetic_selector(sel_raw)?;
+    Some((host, sel))
+}
+
+/// Builds deterministic CSS hiding rules for a target host from per-profile custom `host##selector` entries.
+pub fn build_custom_cosmetic_css(host_raw: &str, rules: &[String]) -> String {
+    let host = match crate::adblock::normalize_host(Some(host_raw)) {
+        Some(h) => h,
+        None => return String::new(),
+    };
+    if rules.is_empty() {
+        return String::new();
+    }
+    let candidates: FxHashSet<String> = domain_candidates(&host).into_iter().collect();
+    let mut selectors = OrderedSet::default();
+    for rule in rules {
+        if let Some((rule_host, sel)) = parse_custom_cosmetic_rule(rule) {
+            if candidates.contains(&rule_host) {
+                selectors.insert(&sel);
+            }
+        }
+    }
+    let list = selectors.into_vec();
+    if list.is_empty() {
+        String::new()
+    } else {
+        build_chunked_cosmetic_css(&list, 64)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2062,5 +2113,28 @@ mod tests {
         assert_eq!(meta.network_rule_count, 1);
         let _ = crate::store::delete("abpcache_rev-gz-limit-test");
         release_held();
+    }
+
+    #[test]
+    fn custom_cosmetic_rules_sanitize_and_match_subdomains() {
+        assert!(sanitize_custom_cosmetic_selector("body").is_none());
+        assert!(sanitize_custom_cosmetic_selector("*").is_none());
+        assert!(sanitize_custom_cosmetic_selector("div{color:red}").is_none());
+        assert_eq!(
+            sanitize_custom_cosmetic_selector(".cookie-banner"),
+            Some(".cookie-banner".to_string())
+        );
+
+        let rules = vec![
+            "example.com##.promo-bar".to_string(),
+            "other.com##.skip-me".to_string(),
+            "example.com##body".to_string(),
+            "sub.example.com###sticky-cta".to_string(),
+        ];
+        let css = build_custom_cosmetic_css("https://sub.example.com/article", &rules);
+        assert!(css.contains(".promo-bar"));
+        assert!(css.contains("#sticky-cta"));
+        assert!(!css.contains(".skip-me"));
+        assert!(!css.contains("body{"));
     }
 }

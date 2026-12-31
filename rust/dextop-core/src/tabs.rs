@@ -309,6 +309,141 @@ pub fn filter_tab_indices(titles: &[String], urls: &[String], query: &str) -> Ve
         .collect()
 }
 
+/// Computes fuzzy subsequence/prefix/substring ranking for the Command Palette.
+/// Returns indices sorted by descending score (deterministic tie-break by input order).
+pub fn score_command_palette_entries(
+    titles: &[String],
+    subtitles: &[String],
+    query: &str,
+    max_results: usize,
+) -> Vec<usize> {
+    let n = titles.len().min(subtitles.len());
+    if n == 0 || max_results == 0 {
+        return Vec::new();
+    }
+    let clean = query.trim().to_lowercase();
+    if clean.is_empty() {
+        return (0..n).take(max_results).collect();
+    }
+    let tokens: Vec<&str> = clean.split_whitespace().filter(|t| !t.is_empty()).collect();
+    if tokens.is_empty() {
+        return (0..n).take(max_results).collect();
+    }
+
+    let subseq_score = |haystack: &str, needle: &str| -> Option<i64> {
+        if needle.is_empty() {
+            return Some(0);
+        }
+        if haystack.starts_with(needle) {
+            return Some(120 - (haystack.len() as i64).min(40));
+        }
+        if let Some(pos) = haystack.find(needle) {
+            let word_bonus = if pos == 0 || !haystack.as_bytes()[pos - 1].is_ascii_alphanumeric() {
+                30
+            } else {
+                0
+            };
+            return Some(80 + word_bonus - (pos as i64).min(30));
+        }
+        let mut h_chars = haystack.char_indices();
+        let mut first_pos: Option<usize> = None;
+        let mut prev_pos: Option<usize> = None;
+        let mut streak: i64 = 0;
+        let mut bonus: i64 = 0;
+        for nc in needle.chars() {
+            let mut matched = None;
+            for (pos, hc) in h_chars.by_ref() {
+                if hc == nc {
+                    matched = Some(pos);
+                    break;
+                }
+            }
+            let pos = matched?;
+            if first_pos.is_none() {
+                first_pos = Some(pos);
+            }
+            if let Some(p) = prev_pos {
+                if pos == p + 1 {
+                    streak += 1;
+                    bonus += streak * 4;
+                } else {
+                    streak = 0;
+                }
+            }
+            prev_pos = Some(pos);
+        }
+        let span = prev_pos.unwrap_or(0).saturating_sub(first_pos.unwrap_or(0)) as i64;
+        Some((45 + bonus - span.min(35)).max(1))
+    };
+
+    let mut scored: Vec<(i64, usize)> = Vec::new();
+    for i in 0..n {
+        let t = titles[i].to_lowercase();
+        let s = subtitles[i].to_lowercase();
+        let mut total: i64 = 0;
+        let mut all_match = true;
+        for tok in &tokens {
+            let ts = subseq_score(&t, tok).map(|v| v * 2);
+            let ss = subseq_score(&s, tok);
+            match (ts, ss) {
+                (Some(a), Some(b)) => total += a.max(b) + (a.min(b) / 4),
+                (Some(a), None) => total += a,
+                (None, Some(b)) => total += b,
+                (None, None) => {
+                    all_match = false;
+                    break;
+                }
+            }
+        }
+        if all_match {
+            scored.push((total, i));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().take(max_results).map(|(_, i)| i).collect()
+}
+
+/// Computes visual tree indentation depth for opt-in Tab "Trails".
+/// Strictly cycle-safe and capped at `max_depth`.
+pub fn compute_tab_trail_depths(
+    ids: &[String],
+    opener_ids: &[Option<String>],
+    max_depth: usize,
+) -> Vec<usize> {
+    let n = ids.len().min(opener_ids.len());
+    if n == 0 || max_depth == 0 {
+        return vec![0; n];
+    }
+    let mut index_by_id = std::collections::HashMap::with_capacity(n);
+    for (idx, id) in ids.iter().take(n).enumerate() {
+        index_by_id.insert(id.as_str(), idx);
+    }
+    let mut out = vec![0usize; n];
+    for i in 0..n {
+        let mut depth = 0usize;
+        let mut cur = i;
+        let mut seen = vec![i];
+        while depth < max_depth {
+            let parent_id = match opener_ids[cur].as_deref() {
+                Some(p) if !p.is_empty() => p,
+                _ => break,
+            };
+            let parent_idx = match index_by_id.get(parent_id) {
+                Some(&p) if p != cur => p,
+                _ => break,
+            };
+            if seen.contains(&parent_idx) {
+                break;
+            }
+            seen.push(parent_idx);
+            depth += 1;
+            cur = parent_idx;
+        }
+        out[i] = depth;
+    }
+    out
+}
+
 pub fn should_auto_sync_tab(has_manual_override: bool, tab_desktop_mode: bool, target_desktop_mode: bool) -> bool {
     !has_manual_override && tab_desktop_mode != target_desktop_mode
 }
@@ -855,5 +990,44 @@ mod tests {
         let html = build_load_error_html(Some("https://example.com"), "UNKNOWN_HOST", "NETWORK", -2, false, 0);
         assert!(html.contains("Domain Lookup Failed"));
         assert!(html.contains("Secure DNS / OHTTP"));
+    }
+
+    #[test]
+    fn command_palette_fuzzy_scorer_ranks_prefix_and_subsequence() {
+        let titles = vec![
+            "History".to_string(),
+            "New Private Tab".to_string(),
+            "Hide Distracting Items".to_string(),
+            "Command Palette".to_string(),
+        ];
+        let subs = vec![
+            "Ctrl+H".to_string(),
+            "Ctrl+Shift+N".to_string(),
+            "Element Zapper".to_string(),
+            "Ctrl+Space".to_string(),
+        ];
+        assert_eq!(score_command_palette_entries(&titles, &subs, "", 2), vec![0, 1]);
+        assert_eq!(score_command_palette_entries(&titles, &subs, "zap", 5), vec![2]);
+        assert_eq!(score_command_palette_entries(&titles, &subs, "priv tab", 5), vec![1]);
+        assert_eq!(score_command_palette_entries(&titles, &subs, "cmd", 5), vec![3]);
+        assert!(score_command_palette_entries(&titles, &subs, "zzzz", 5).is_empty());
+    }
+
+    #[test]
+    fn tab_trail_depths_cap_and_break_cycles() {
+        let ids = vec!["a", "b", "c", "d", "e", "x", "y"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>();
+        let openers = vec![
+            None,
+            Some("a".to_string()),
+            Some("b".to_string()),
+            Some("c".to_string()),
+            Some("d".to_string()),
+            Some("y".to_string()),
+            Some("x".to_string()),
+        ];
+        assert_eq!(compute_tab_trail_depths(&ids, &openers, 3), vec![0, 1, 2, 3, 3, 1, 1]);
     }
 }

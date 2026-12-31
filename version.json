@@ -1,11 +1,11 @@
 {
-  "versionName": "1.24.10",
-  "versionCode": 61,
-  "tag": "v1.24.10",
+  "versionName": "1.25.0",
+  "versionCode": 62,
+  "tag": "v1.25.0",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.10/DextopRust-v1.24.10-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.10/DextopRust-v1.24.10-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.24.10/DextopRust-v1.24.10-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.24.10 — Fix multi-column web wheel scrolling, flashing sidebar close button, and compact unpinned icon alignment. (1) Lowered Gecko mousewheel.transaction.timeout (1500ms -> 50ms) and mousewheel.transaction.ignoremovedelay (100ms -> 0ms) in Rust core (perf.rs) and added lightweight pre-wheel ACTION_HOVER_MOVE sync over GeckoView when the cursor moves >=8dp so multi-column web apps (e.g. Standard Notes) immediately scroll whichever pane is under the cursor. (2) Replaced child-fighting root.setOnHoverListener on sidebar tabs with single-source-of-truth hoveredTabId outer-row hit-testing, payload-only close-button updates, and View.INVISIBLE layout stability (zero flashing or title jitter). (3) Fixed compact unpinned tab tile alignment (match_parent width + 4dp RecyclerView padding matching pinned tabs) and upgraded compact favicons to centered 18dp fitCenter. AdShield 1.0.96. Signed with standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.0/DextopRust-v1.25.0-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.0/DextopRust-v1.25.0-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.0/DextopRust-v1.25.0-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.25.0 — Juxtopposed Desktop & Mobile UX Blueprint (All 4 Waves): (1) Wave 1: Unified keyboard-first Command Palette (Ctrl+Space / Ctrl+Shift+K) with Rust fuzzy scorer, DuckDuckGo-style animated Fire Burn button (active profile default, respects reduced motion), and Vivaldi-style categorized searchable Settings Hub (5 chips + live filter). (2) Wave 2: Interactive Element Zapper (zapper.js, isolated per-profile KEY_CUSTOM_COSMETIC_RULES, ephemeral in Private tabs), Per-Site Tweaks/Boosts Lite (boosts.js: font zoom 75-150%, tint presets, banner hide, capped 8KB custom CSS), and lightweight live Theme Style Presets (Classic, OLED Pure Black, Soft Glassy). (3) Wave 3: Unified Mobile Tab Hub (Open/Private/Groups with two-level chip filter/Closed restore + swipe-to-close Undo + Fire), Customizable DeX & Mobile Toolbar button slots, and Configurable Mobile Swipe Gestures (horizontal switch, swipe-up/down, optional edge back/forward). (4) Wave 4: Opt-in DeX Split-Screen (lazy second GeckoView, draggable 30-70% divider, Swap/Close), opt-in Utility Drawer (Quick Notes & Research Collections in Rust atomic store), Vim-style Link Hints (Ctrl+Shift+F), and opt-in Tab Trails tree indentation (Rust cycle-safe depths). AdShield 1.0.97. Signed with standard AOSP testkey.",
   "publishedAt": "2026-12-31"
 }

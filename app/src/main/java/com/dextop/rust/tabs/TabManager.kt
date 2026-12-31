@@ -174,6 +174,7 @@ class TabManager(
                 pushed++
             }
         }
+        syncClosedTabsFlow()
         _tabGroups.value = _tabGroups.value.filterNot { it.id == groupId }
         val cleanedRemaining = remaining.map { if (it.groupId == groupId) it.copy(groupId = null) else it }
         closingIds.forEach { cleanupTabState(it) }
@@ -213,6 +214,12 @@ class TabManager(
     }
 
     private val closedTabStack = ArrayDeque<ClosedTabRecord>()
+    private val _closedTabs = MutableStateFlow<List<ClosedTabRecord>>(emptyList())
+    val closedTabs: StateFlow<List<ClosedTabRecord>> = _closedTabs.asStateFlow()
+
+    private fun syncClosedTabsFlow() {
+        _closedTabs.value = closedTabStack.toList()
+    }
     private val recentDesktopRewrites = mutableMapOf<String, Pair<String, Long>>()
     private val recentPopupTimestamps = mutableMapOf<String, ArrayDeque<Long>>()
     // Tabs created by NavigationDelegate.onNewSession (window.open /
@@ -533,6 +540,7 @@ class TabManager(
         recentPopupTimestamps.clear()
         pendingPopupTabIds.clear()
         closedTabStack.clear()
+        syncClosedTabsFlow()
         loadRetryAttempts.clear()
         _tabs.value = emptyList()
         _activeTabId.value = null
@@ -681,18 +689,21 @@ class TabManager(
         isPrivate: Boolean = false,
         desktopMode: Boolean = true,
         select: Boolean = true,
-        openAdjacent: Boolean = false
+        openAdjacent: Boolean = false,
+        openerTabId: String? = null
     ): BrowserTab {
         val resolvedUrl = initialUrl?.trim()?.takeIf { it.isNotEmpty() }
             ?.let { UrlResolver.resolveInput(it, repository.searchEngine) }
         val effectiveDesktopMode = desktopMode
         val session = createConfiguredSession(isPrivate = isPrivate, desktopMode = effectiveDesktopMode)
+        val resolvedOpenerId = openerTabId ?: if (openAdjacent) _activeTabId.value else null
         val tab = BrowserTab(
             session = session,
             isPrivate = isPrivate,
             isDesktopMode = effectiveDesktopMode,
             hasManualDesktopOverride = false,
             url = resolvedUrl.orEmpty(),
+            openerTabId = resolvedOpenerId,
             lastActiveAtMs = System.currentTimeMillis()
         )
         wireSessionDelegates(tab.id, session)
@@ -821,6 +832,7 @@ class TabManager(
             if (closedTabStack.size > 20) {
                 closedTabStack.removeLast()
             }
+            syncClosedTabsFlow()
         }
 
         val updated = list.filterNot { it.id == tabId }
@@ -1188,6 +1200,7 @@ class TabManager(
                 pushed++
             }
         }
+        if (pushed > 0) syncClosedTabsFlow()
         val activeWasClosed = _activeTabId.value in closingIds
         _tabs.value = current.filterNot { it.id in closingIds }
         closingIds.forEach { cleanupTabState(it) }
@@ -1656,8 +1669,12 @@ class TabManager(
 
     }
 
-    fun reopenLastClosedTab(): BrowserTab? {
-        val record = closedTabStack.removeFirstOrNull() ?: return null
+    fun reopenLastClosedTab(): BrowserTab? = reopenClosedTabAt(0)
+
+    fun reopenClosedTabAt(index: Int): BrowserTab? {
+        if (index < 0 || index >= closedTabStack.size) return null
+        val record = closedTabStack.removeAt(index)
+        syncClosedTabsFlow()
         return openNewTab(
             initialUrl = record.url,
             isPrivate = record.isPrivate,
@@ -1950,6 +1967,7 @@ class TabManager(
         recentPopupTimestamps.clear()
         pendingPopupTabIds.clear()
         closedTabStack.clear()
+        syncClosedTabsFlow()
         val oldTabs = _tabs.value
         _tabs.value = emptyList()
         _activeTabId.value = null
@@ -1982,6 +2000,7 @@ class TabManager(
         recentPopupTimestamps.clear()
         pendingPopupTabIds.clear()
         closedTabStack.clear()
+        syncClosedTabsFlow()
         onMediaVideoInfoChanged = null
         _tabs.value.forEach {
             clearSessionDelegates(it.session)

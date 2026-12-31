@@ -16,6 +16,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.graphics.Color
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Rect
@@ -88,6 +89,10 @@ import com.dextop.rust.data.DownloadRecord
 import com.dextop.rust.data.DownloadStatus
 import com.dextop.rust.data.SearchEngine
 import com.dextop.rust.data.SiteDarkOverride
+import com.dextop.rust.data.SwipeGestureAction
+import com.dextop.rust.data.ThemeStylePreset
+import com.dextop.rust.data.ToolbarSlots
+import com.google.android.material.chip.Chip
 import com.dextop.rust.data.UrlResolver
 import java.io.File
 import com.dextop.rust.databinding.ActivityBrowserBinding
@@ -158,6 +163,8 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
     private lateinit var updateUiController: UpdateUiController
     private lateinit var dexUiController: DexUiController
     private lateinit var sidebarUiController: SidebarUiController
+    private lateinit var fireBurnController: FireBurnController
+    private lateinit var splitViewController: SplitViewController
     private lateinit var tabStripAdapter: TabStripAdapter
     private lateinit var pinnedTabStripAdapter: TabStripAdapter
     private lateinit var bookmarksBarAdapter: BookmarksBarAdapter
@@ -655,6 +662,23 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             onLayoutChanged = { applyDexChromeLayout() }
         )
         sidebarUiController.setup()
+        fireBurnController = FireBurnController(
+            activity = this,
+            app = app,
+            tabManager = tabManager,
+            overlayParent = binding.contentSplitContainer,
+            onAfterBurn = { applyDexChromeLayout() }
+        )
+        splitViewController = SplitViewController(
+            activity = this,
+            app = app,
+            tabManager = tabManager,
+            viewportHost = binding.geckoViewportContainer,
+            primaryGeckoView = binding.geckoView
+        )
+        app.adblockManager.siteBoostProvider = { host ->
+            if (tabManager.activeTab()?.isPrivate == true) null else app.repository.getSiteBoost(host)
+        }
         lastObservedProfileId = app.profileManager.activeProfile.value.id
 
         setupRecyclerViews()
@@ -1000,16 +1024,27 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         val textPrimaryList = ColorStateList.valueOf(textPrimary)
 
         val isPrivate = ::tabManager.isInitialized && (tabManager.activeTab()?.isPrivate == true)
-        val activeSurface = if (isPrivate) privateSurfaceColor else surfaceColor
+        val stylePreset = if (::app.isInitialized) app.repository.themeStylePreset else ThemeStylePreset.CLASSIC
+        val isDarkUi = (nightMask == Configuration.UI_MODE_NIGHT_YES)
+        val effectiveBg = if (isDarkUi && stylePreset == ThemeStylePreset.OLED_BLACK) Color.BLACK else bgColor
+        val effectiveSurface = when {
+            isPrivate -> privateSurfaceColor
+            isDarkUi && stylePreset == ThemeStylePreset.OLED_BLACK -> Color.BLACK
+            stylePreset == ThemeStylePreset.SOFT_GLASSY ->
+                Color.argb(232, Color.red(surfaceColor), Color.green(surfaceColor), Color.blue(surfaceColor))
+            else -> surfaceColor
+        }
+        val effectiveTabStrip = if (isDarkUi && stylePreset == ThemeStylePreset.OLED_BLACK) Color.BLACK else tabStripBgColor
+        val activeSurface = effectiveSurface
 
-        window.statusBarColor = tabStripBgColor
+        window.statusBarColor = effectiveTabStrip
         window.navigationBarColor = activeSurface
 
-        binding.rootContainer.setBackgroundColor(bgColor)
-        binding.chromeContainer.setBackgroundColor(surfaceColor)
-        binding.tabStripRow.setBackgroundColor(tabStripBgColor)
+        binding.rootContainer.setBackgroundColor(effectiveBg)
+        binding.chromeContainer.setBackgroundColor(effectiveSurface)
+        binding.tabStripRow.setBackgroundColor(effectiveTabStrip)
         binding.navToolbar.setBackgroundColor(activeSurface)
-        binding.bookmarksBarRecycler.setBackgroundColor(surfaceColor)
+        binding.bookmarksBarRecycler.setBackgroundColor(effectiveSurface)
         binding.chromeBottomDivider.setBackgroundColor(dividerColor)
 
         binding.mobileBottomBar.setBackgroundColor(activeSurface)
@@ -1549,6 +1584,8 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         activeOverflowPopup = null
         runCatching { activeExtensionPopupDialog?.dismiss() }
         activeExtensionPopupDialog = null
+        if (::splitViewController.isInitialized) splitViewController.close()
+        if (::app.isInitialized) app.adblockManager.siteBoostProvider = null
         if (::tabManager.isInitialized) tabManager.persistOpenTabsNow()
         if (::app.isInitialized) {
             // Break app-singleton -> Activity references cleanly across multi-window DeX instances.
@@ -1756,17 +1793,24 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
 
         binding.mobileOmniboxSlot.visibility = if (useBottomOmnibox) View.VISIBLE else View.GONE
+        val mobileSlots = app.repository.mobileToolbarSlots
         val mobileSecondaryVisibility = if (useBottomOmnibox) View.GONE else View.VISIBLE
-        binding.btnMobileHome.visibility = mobileSecondaryVisibility
-        binding.btnMobileShare.visibility = mobileSecondaryVisibility
+        binding.btnMobileHome.visibility =
+            if (!useBottomOmnibox && "home" in mobileSlots) View.VISIBLE else View.GONE
+        binding.btnMobileShare.visibility =
+            if (!useBottomOmnibox && "share" in mobileSlots) View.VISIBLE else View.GONE
         binding.btnMobileForward.visibility = mobileSecondaryVisibility
         binding.btnMobileBack.visibility = mobileSecondaryVisibility
-        binding.btnMobileNewTab.visibility = if (useBottomOmnibox) View.VISIBLE else View.GONE
+        binding.btnMobileNewTab.visibility =
+            if (useBottomOmnibox && "new_tab" in mobileSlots) View.VISIBLE else View.GONE
         applyBottomBarCellWidths(useBottomOmnibox)
         // Reclaim omnibox width in the bottom bar; the toggle stays
         // reachable via the overflow menu's Desktop Site item.
-        binding.btnDarkModeToggle.visibility = if (useBottomOmnibox) View.GONE else View.VISIBLE
-        binding.btnDesktopToggle.visibility = if (useBottomOmnibox) View.GONE else View.VISIBLE
+        val dexSlots = app.repository.dexToolbarSlots
+        binding.btnDarkModeToggle.visibility =
+            if (useBottomOmnibox || "dark_mode" !in dexSlots) View.GONE else View.VISIBLE
+        binding.btnDesktopToggle.visibility =
+            if (useBottomOmnibox || "desktop" !in dexSlots) View.GONE else View.VISIBLE
         binding.btnBookmarkStar.visibility = if (useBottomOmnibox) View.GONE else View.VISIBLE
         binding.etOmnibox.setHint(
             if (useBottomOmnibox) R.string.omnibox_hint_mobile else R.string.omnibox_hint
@@ -1781,8 +1825,10 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
         binding.btnBack.visibility = topSecondaryVisibility
         binding.btnForward.visibility = topSecondaryVisibility
-        binding.btnExtensions.visibility = topSecondaryVisibility
-        binding.btnDownloads.visibility = topSecondaryVisibility
+        binding.btnExtensions.visibility =
+            if (topSecondaryVisibility == View.VISIBLE && "extensions" in dexSlots) View.VISIBLE else View.GONE
+        binding.btnDownloads.visibility =
+            if (topSecondaryVisibility == View.VISIBLE && "downloads" in dexSlots) View.VISIBLE else View.GONE
 
         val showBookmarksBar =
             !hideAllChrome &&
@@ -2806,6 +2852,49 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         )
     }
 
+    private var edgeSwipeStartX = 0f
+    private var edgeSwipeStartY = 0f
+    private var edgeSwipeActive = false
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (bottomOmniboxMode && ::app.isInitialized && app.repository.mobileEdgeSwipeBackEnabled) {
+            val edgeZonePx = dpToPx(24).toFloat()
+            val minSwipePx = dpToPx(72).toFloat()
+            val w = binding.rootContainer.width.toFloat().coerceAtLeast(1f)
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    if (ev.rawX <= edgeZonePx || ev.rawX >= w - edgeZonePx) {
+                        edgeSwipeStartX = ev.rawX
+                        edgeSwipeStartY = ev.rawY
+                        edgeSwipeActive = true
+                    } else {
+                        edgeSwipeActive = false
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (edgeSwipeActive) {
+                        edgeSwipeActive = false
+                        val dx = ev.rawX - edgeSwipeStartX
+                        val dy = kotlin.math.abs(ev.rawY - edgeSwipeStartY)
+                        if (kotlin.math.abs(dx) >= minSwipePx && kotlin.math.abs(dx) > dy * 1.5f) {
+                            val active = tabManager.activeTab()
+                            if (edgeSwipeStartX <= edgeZonePx && dx > 0 && active?.canGoBack == true) {
+                                active.session.goBack()
+                                return true
+                            }
+                            if (edgeSwipeStartX >= w - edgeZonePx && dx < 0 && active?.canGoForward == true) {
+                                active.session.goForward()
+                                return true
+                            }
+                        }
+                    }
+                }
+                MotionEvent.ACTION_CANCEL -> edgeSwipeActive = false
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
         if (::sidebarUiController.isInitialized) {
             if (sidebarUiController.handleScrollEvent(ev)) {
@@ -2958,6 +3047,20 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             BrowserShortcut.ZOOM_RESET -> resetZoom()
             BrowserShortcut.TOGGLE_FULLSCREEN -> setFullscreen(!isFullscreen)
             BrowserShortcut.SEARCH_TABS -> showSearchTabsDialog()
+            BrowserShortcut.COMMAND_PALETTE -> showCommandPalette()
+            BrowserShortcut.TOGGLE_SPLIT_VIEW -> {
+                val eligible = ::dexState.isInitialized &&
+                    (dexState.isSamsungDex || dexState.isDeskUiMode || isInCaptionBarMode || dexState.isWideViewport)
+                if (eligible) {
+                    splitViewController.toggle()
+                } else {
+                    Toast.makeText(this, "Split View is available in Samsung DeX / wide mode", Toast.LENGTH_SHORT).show()
+                }
+            }
+            BrowserShortcut.LINK_HINTS -> {
+                app.adblockManager.sendToggleLinkHints()
+                Toast.makeText(this, "Link hints toggled (Esc to cancel)", Toast.LENGTH_SHORT).show()
+            }
             BrowserShortcut.NEW_WINDOW -> openNewDexWindow()
             BrowserShortcut.TOGGLE_DESKTOP_MODE -> dexUiController.toggleDesktopModeFromUi()
             BrowserShortcut.GO_HOME -> tabManager.loadInActiveTab(app.repository.homeUrl)
@@ -3755,6 +3858,23 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 showSiteDesktopOverrideDialog(h)
             }
         }
+        infoBinding.btnSiteInfoZapElement.setOnClickListener {
+            dialog.dismiss()
+            app.adblockManager.sendStartZapper()
+            Toast.makeText(
+                this,
+                if (tab.isPrivate) "Zapper active (session only in Private tab)" else "Tap an element to hide it",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        infoBinding.btnSiteInfoTweaks.setOnClickListener {
+            if (normalizedHost != null) {
+                dialog.dismiss()
+                SiteBoostDialog.show(this, app, normalizedHost, tab.isPrivate)
+            } else {
+                Toast.makeText(this, "Open a website first to tweak it", Toast.LENGTH_SHORT).show()
+            }
+        }
         infoBinding.btnSiteInfoCopyClean.setOnClickListener {
             copyCleanCurrentUrl()
         }
@@ -4205,6 +4325,14 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             popup.dismiss()
             showTabsToolsDialog()
         }
+        mBinding.menuItemCommandPalette.setOnClickListener {
+            popup.dismiss()
+            showCommandPalette()
+        }
+        mBinding.menuItemFireBurn.setOnClickListener {
+            popup.dismiss()
+            fireBurnController.trigger()
+        }
         mBinding.menuItemSettings.setOnClickListener {
             popup.dismiss()
             showSettingsDialog()
@@ -4335,13 +4463,123 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             .show()
     }
 
+    private fun showCommandPalette() {
+        val active = tabManager.activeTab()
+        val entries = mutableListOf<CommandPaletteEntry>()
+        entries += CommandPaletteEntry("ACTION", "New Tab", "Open a new browsing tab", "Ctrl+T") { openNewTabFromUi() }
+        entries += CommandPaletteEntry("ACTION", "New Private Tab", "Browse without saving history", "Ctrl+Shift+N") {
+            tabManager.openNewTab(initialUrl = app.repository.homeUrl, isPrivate = true, desktopMode = defaultDesktopMode())
+            focusOmnibox()
+        }
+        entries += CommandPaletteEntry("ACTION", "Fire Burn Tabs & Data", "Wipe tabs and browsing data") { fireBurnController.trigger() }
+        entries += CommandPaletteEntry("ACTION", "Hide Distracting Items", "Interactive Element Zapper") {
+            app.adblockManager.sendStartZapper()
+        }
+        if (active != null) {
+            val host = AdblockRuleMatcher.normalizeHost(active.url)
+            if (host != null) {
+                entries += CommandPaletteEntry("ACTION", "Site Tweaks (Boosts)", "Zoom, tint, banners, CSS for $host") {
+                    SiteBoostDialog.show(this, app, host, active.isPrivate)
+                }
+            }
+        }
+        entries += CommandPaletteEntry("ACTION", "Toggle Split View (DeX)", "Side-by-side browsing", "Ctrl+Shift+L") {
+            splitViewController.toggle()
+        }
+        entries += CommandPaletteEntry("ACTION", "Link Hints (Vim Mode)", "Keyboard click hints", "Ctrl+Shift+F") {
+            app.adblockManager.sendToggleLinkHints()
+        }
+        entries += CommandPaletteEntry("ACTION", "Utility Drawer", "Quick Notes & Research Collections") {
+            UtilityDrawerController.showMenu(this, app, active?.title.orEmpty(), active?.url.orEmpty()) { u ->
+                tabManager.loadInActiveTab(u)
+            }
+        }
+        entries += CommandPaletteEntry("ACTION", "Unified Tab Hub", "Open, Private, Groups, Closed", "Ctrl+Shift+A") {
+            showSearchTabsDialog()
+        }
+        entries += CommandPaletteEntry("ACTION", "Toggle Desktop / Mobile Site", "Switch site view mode", "Ctrl+Shift+M") {
+            dexUiController.toggleDesktopModeFromUi()
+        }
+        entries += CommandPaletteEntry("ACTION", "Toggle Smart Dark Mode", "Cycle site/global dark theme") {
+            showSiteDarkModeDialog(active?.url.orEmpty())
+        }
+        entries += CommandPaletteEntry("ACTION", "Bookmarks", "Manage saved bookmarks") { libraryUiController.showBookmarksDialog() }
+        entries += CommandPaletteEntry("ACTION", "History", "Browse visit history", "Ctrl+H") { libraryUiController.showHistoryDialog() }
+        entries += CommandPaletteEntry("ACTION", "Downloads", "Manage downloads", "Ctrl+J") { libraryUiController.showDownloadsDialog() }
+        entries += CommandPaletteEntry("ACTION", "Settings", "Searchable categorized settings") { showSettingsDialog() }
+
+        tabManager.tabs.value.forEach { tab ->
+            entries += CommandPaletteEntry(
+                kindLabel = if (tab.isPrivate) "PRIV" else "TAB",
+                title = tab.title.ifBlank { "Untitled Tab" },
+                subtitle = tab.url.ifBlank { "New Tab" }
+            ) {
+                tabManager.selectTab(tab.id)
+            }
+        }
+        app.repository.bookmarks.value.take(100).forEach { bm ->
+            entries += CommandPaletteEntry("BOOK", bm.title.ifBlank { bm.url }, bm.url) {
+                tabManager.loadInActiveTab(bm.url)
+            }
+        }
+        app.repository.history.value.take(60).forEach { h ->
+            entries += CommandPaletteEntry("HIST", h.title.ifBlank { h.url }, h.url) {
+                tabManager.loadInActiveTab(h.url)
+            }
+        }
+
+        CommandPaletteDialog.show(this, entries) { query ->
+            tabManager.loadInActiveTab(query)
+        }
+    }
+
     private fun showSettingsDialog() {
         val sBinding = DialogSettingsBinding.inflate(LayoutInflater.from(currentThemeContext()))
+        val sections = listOf(
+            sBinding.chipSettingsAppearance.id to sBinding.sectionSettingsAppearance,
+            sBinding.chipSettingsTabs.id to sBinding.sectionSettingsTabs,
+            sBinding.chipSettingsPrivacy.id to sBinding.sectionSettingsPrivacy,
+            sBinding.chipSettingsMedia.id to sBinding.sectionSettingsMedia,
+            sBinding.chipSettingsSystem.id to sBinding.sectionSettingsSystem
+        )
+
+        fun applyCategoryAndSearch() {
+            val q = sBinding.etSettingsSearch.text?.toString()?.trim()?.lowercase().orEmpty()
+            val selectedId = sBinding.settingsCategoryChips.checkedChipId
+            if (q.isEmpty()) {
+                sBinding.tvSettingsSearchEmpty.visibility = View.GONE
+                sections.forEach { (chipId, sec) ->
+                    sec.visibility = if (chipId == selectedId) View.VISIBLE else View.GONE
+                    for (i in 0 until sec.childCount) {
+                        sec.getChildAt(i).visibility = View.VISIBLE
+                    }
+                }
+                return
+            }
+            var totalMatches = 0
+            sections.forEach { (_, sec) ->
+                var secMatches = 0
+                for (i in 0 until sec.childCount) {
+                    val child = sec.getChildAt(i)
+                    val label = (child as? android.widget.TextView)?.text?.toString().orEmpty().lowercase()
+                    val match = label.contains(q)
+                    child.visibility = if (match) View.VISIBLE else View.GONE
+                    if (match) secMatches++
+                }
+                sec.visibility = if (secMatches > 0) View.VISIBLE else View.GONE
+                totalMatches += secMatches
+            }
+            sBinding.tvSettingsSearchEmpty.visibility = if (totalMatches == 0) View.VISIBLE else View.GONE
+        }
+
         fun refreshLabels() {
             val st = app.adblockManager.status.value
             sBinding.btnSettingDarkMode.text = "Smart Dark Mode  ·  ${st.globalDarkModePolicy.label}"
+            sBinding.btnSettingThemePreset.text = "Theme Style  ·  ${app.repository.themeStylePreset.label}"
             sBinding.switchSettingBottomNav.isChecked = app.repository.bottomNavigationForced
             sBinding.switchSettingBookmarksBar.isChecked = app.repository.showBookmarksBar
+            sBinding.switchSettingTabTrails.isChecked = app.repository.tabTrailsEnabled
+            sBinding.switchSettingUtilityDrawer.isChecked = app.repository.dexUtilityDrawerEnabled
             sBinding.switchSettingPrivateLock.isChecked = st.privateLockEnabled
 
             val dexLabel = when (app.repository.desktopModePreference) {
@@ -4364,10 +4602,22 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             }
             sBinding.btnSettingSecureDns.text = "Secure DNS  ·  $dnsLabel"
             sBinding.btnSettingProfiles.text = "Profiles & Proxies  ·  ${app.profileManager.activeProfile.value.name}"
+            sBinding.btnSettingFireResetConfirm.text =
+                if (app.repository.fireSkipConfirm) "Fire Burn Confirm: Off (Tap to re-enable)" else "Fire Burn Confirm: On"
             sBinding.btnSettingDefaultBrowser.text =
                 if (isDefaultBrowser()) "Default Browser (Active ✓)" else "Set as Default Browser"
         }
         refreshLabels()
+        applyCategoryAndSearch()
+
+        sBinding.settingsCategoryChips.setOnCheckedStateChangeListener { _, _ ->
+            applyCategoryAndSearch()
+        }
+        sBinding.etSettingsSearch.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) = applyCategoryAndSearch()
+        })
 
         val dialog = MaterialAlertDialogBuilder(this)
             .setTitle("Settings")
@@ -4397,6 +4647,21 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 .setNegativeButton("Cancel", null)
                 .show()
         }
+        sBinding.btnSettingThemePreset.setOnClickListener {
+            val presets = ThemeStylePreset.entries
+            val labels = presets.map { it.label }.toTypedArray()
+            val cur = presets.indexOf(app.repository.themeStylePreset).coerceAtLeast(0)
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Theme Style Preset")
+                .setSingleChoiceItems(labels, cur) { dlg, which ->
+                    app.repository.themeStylePreset = presets[which]
+                    applyLiveThemeColors(resources.configuration, force = true)
+                    refreshLabels()
+                    dlg.dismiss()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
         sBinding.switchSettingBottomNav.setOnCheckedChangeListener { _, isChecked ->
             app.repository.bottomNavigationForced = isChecked
             applyDexChromeLayout()
@@ -4404,6 +4669,20 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         sBinding.switchSettingBookmarksBar.setOnCheckedChangeListener { _, isChecked ->
             app.repository.showBookmarksBar = isChecked
             applyDexChromeLayout()
+        }
+        sBinding.switchSettingTabTrails.setOnCheckedChangeListener { _, isChecked ->
+            app.repository.tabTrailsEnabled = isChecked
+            sidebarUiController.submitTabs(tabManager.tabs.value, tabManager.activeTabId.value, tabManager.tabGroups.value)
+        }
+        sBinding.switchSettingUtilityDrawer.setOnCheckedChangeListener { _, isChecked ->
+            app.repository.dexUtilityDrawerEnabled = isChecked
+            sidebarUiController.submitTabs(tabManager.tabs.value, tabManager.activeTabId.value, tabManager.tabGroups.value)
+        }
+        sBinding.btnSettingCustomizeToolbar.setOnClickListener {
+            ToolbarAndGesturesDialog.showToolbarCustomizer(this, app) { applyDexChromeLayout() }
+        }
+        sBinding.btnSettingMobileGestures.setOnClickListener {
+            ToolbarAndGesturesDialog.showMobileGestures(this, app)
         }
         sBinding.switchSettingPrivateLock.setOnCheckedChangeListener { _, isChecked ->
             app.adblockManager.setPrivateLockEnabled(isChecked)
@@ -4448,9 +4727,21 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             dialog.dismiss()
             shieldUiController.showPrivacyStatsDialog()
         }
+        sBinding.btnSettingFireBurn.setOnClickListener {
+            dialog.dismiss()
+            fireBurnController.trigger()
+        }
+        sBinding.btnSettingFireResetConfirm.setOnClickListener {
+            app.repository.fireSkipConfirm = !app.repository.fireSkipConfirm
+            refreshLabels()
+        }
         sBinding.btnSettingClearData.setOnClickListener {
             dialog.dismiss()
             libraryUiController.showClearBrowsingDataDialog()
+        }
+        sBinding.btnSettingOpenDownloads.setOnClickListener {
+            dialog.dismiss()
+            libraryUiController.showDownloadsDialog()
         }
         sBinding.btnSettingDefaultBrowser.setOnClickListener {
             dialog.dismiss()
@@ -4726,6 +5017,9 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         val isActiveTab = tab.id == tabManager.activeTabId.value
         menu.menu.add(0, 6, 0, "Reload tab")
         menu.menu.add(0, 7, 1, "Duplicate tab")
+        if (::dexState.isInitialized && (dexState.isSamsungDex || dexState.isDeskUiMode || isInCaptionBarMode)) {
+            menu.menu.add(0, 13, 2, "Open in Split View")
+        }
         menu.menu.add(0, 8, 2, if (tab.isMuted) "Unmute tab" else "Mute tab")
         menu.menu.add(0, 9, 3, "Put tab to sleep").isEnabled = !isActiveTab && !tab.isHibernated
         menu.menu.add(0, 1, 4, if (tab.isPinned) "Unpin tab" else "Pin tab")
@@ -4749,6 +5043,11 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                 }
                 7 -> {
                     tabManager.duplicateTab(tabId)
+                    onMutated()
+                    true
+                }
+                13 -> {
+                    if (tab.url.isNotBlank()) splitViewController.open(tab.url)
                     onMutated()
                     true
                 }
@@ -4900,6 +5199,16 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             .show()
     }
 
+    private fun executeSwipeAction(action: SwipeGestureAction) {
+        when (action) {
+            SwipeGestureAction.DISABLED -> Unit
+            SwipeGestureAction.TAB_HUB -> showSearchTabsDialog(autoFocusSearch = false)
+            SwipeGestureAction.COMMAND_PALETTE -> showCommandPalette()
+            SwipeGestureAction.RELOAD -> tabManager.reloadActiveTab(bypassCache = false)
+            SwipeGestureAction.FOCUS_OMNIBOX -> focusOmnibox()
+        }
+    }
+
     private fun setupMobileBottomBarSwipeGestures() {
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
         val swipeThreshold = maxOf(dpToPx(40), touchSlop * 2)
@@ -4923,15 +5232,26 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                     tracking = false
                     val dx = event.rawX - startX
                     val dy = event.rawY - startY
-                    if (tabManager.tabs.value.size > 1 &&
-                        kotlin.math.abs(dx) >= swipeThreshold &&
-                        kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.4f
-                    ) {
-                        v.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
-                        if (dx < 0) tabManager.selectNextTab() else tabManager.selectPreviousTab()
-                        true
-                    } else {
-                        false
+                    val absDx = kotlin.math.abs(dx)
+                    val absDy = kotlin.math.abs(dy)
+                    when {
+                        app.repository.mobileHorizontalTabSwipeEnabled &&
+                            tabManager.tabs.value.size > 1 &&
+                            absDx >= swipeThreshold &&
+                            absDx > absDy * 1.4f -> {
+                            v.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                            if (dx < 0) tabManager.selectNextTab() else tabManager.selectPreviousTab()
+                            true
+                        }
+                        absDy >= swipeThreshold && absDy > absDx * 1.4f -> {
+                            val act = if (dy < 0) app.repository.mobileSwipeUpAction else app.repository.mobileSwipeDownAction
+                            if (act != SwipeGestureAction.DISABLED) {
+                                v.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                                executeSwipeAction(act)
+                                true
+                            } else false
+                        }
+                        else -> false
                     }
                 }
                 MotionEvent.ACTION_CANCEL -> {
@@ -4950,18 +5270,135 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         lateinit var dialog: androidx.appcompat.app.AlertDialog
 
         var currentQuery = ""
+        var selectedSegment = searchBinding.chipHubOpen.id
+        var selectedGroupId: String? = null
         lateinit var adapter: TabSearchAdapter
+        var currentDisplayedTabs: List<com.dextop.rust.tabs.BrowserTab> = emptyList()
+
+        val closedAdapter = object : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+            private var closedItems: List<com.dextop.rust.tabs.ClosedTabRecord> = emptyList()
+            fun submit(items: List<com.dextop.rust.tabs.ClosedTabRecord>) {
+                closedItems = items
+                notifyDataSetChanged()
+            }
+            override fun onCreateViewHolder(parent: android.view.ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+                val tv = android.widget.TextView(currentThemeContext()).apply {
+                    val padH = dpToPx(12)
+                    val padV = dpToPx(10)
+                    setPadding(padH, padV, padH, padV)
+                    textSize = 13f
+                    setTextColor(ContextCompat.getColor(currentThemeContext(), R.color.dextop_text_primary))
+                    setBackgroundResource(android.R.drawable.list_selector_background)
+                    layoutParams = RecyclerView.LayoutParams(
+                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                        android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                }
+                return object : RecyclerView.ViewHolder(tv) {}
+            }
+            override fun getItemCount(): Int = closedItems.size
+            override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
+                val rec = closedItems[position]
+                val tv = holder.itemView as android.widget.TextView
+                tv.text = "${rec.title.ifBlank { rec.url }}\n${rec.url}"
+                tv.setOnClickListener {
+                    tabManager.reopenClosedTabAt(position)
+                    dialog.dismiss()
+                }
+            }
+        }
+
+        fun rebuildGroupChips() {
+            val groups = tabManager.tabGroups.value
+            searchBinding.tabHubGroupChips.removeAllViews()
+            if (groups.isEmpty() || selectedSegment != searchBinding.chipHubGroups.id) {
+                searchBinding.tabHubGroupStrip.visibility = View.GONE
+                return
+            }
+            searchBinding.tabHubGroupStrip.visibility = View.VISIBLE
+            val allChip = Chip(currentThemeContext()).apply {
+                text = "All groups"
+                isCheckable = true
+                isChecked = selectedGroupId == null
+                setOnClickListener {
+                    selectedGroupId = null
+                    selectedSegment = searchBinding.chipHubGroups.id
+                    searchBinding.rvTabSearch.adapter = adapter
+                    val tabs = tabManager.tabs.value
+                    val base = tabs.filter { it.groupId != null }
+                    val filtered = TabManager.filterTabsByQuery(base, currentQuery)
+                    currentDisplayedTabs = filtered
+                    adapter.update(filtered, tabManager.activeTabId.value)
+                    searchBinding.tvTabSearchCount.text = "${filtered.size} grouped tabs"
+                    searchBinding.tvTabSearchEmpty.visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
+                }
+            }
+            searchBinding.tabHubGroupChips.addView(allChip)
+            groups.forEach { grp ->
+                val chip = Chip(currentThemeContext()).apply {
+                    text = grp.name
+                    isCheckable = true
+                    isChecked = selectedGroupId == grp.id
+                    setOnClickListener {
+                        selectedGroupId = grp.id
+                        val tabs = tabManager.tabs.value
+                        val base = tabs.filter { it.groupId == grp.id }
+                        val filtered = TabManager.filterTabsByQuery(base, currentQuery)
+                        currentDisplayedTabs = filtered
+                        adapter.update(filtered, tabManager.activeTabId.value)
+                        searchBinding.tvTabSearchCount.text = "${filtered.size} in ${grp.name}"
+                        searchBinding.tvTabSearchEmpty.visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
+                    }
+                }
+                searchBinding.tabHubGroupChips.addView(chip)
+            }
+        }
 
         fun renderFilteredTabs(tabs: List<com.dextop.rust.tabs.BrowserTab>, activeId: String?) {
-            val filtered = TabManager.filterTabsByQuery(tabs, currentQuery)
-            adapter.update(filtered, activeId)
-            searchBinding.tvTabSearchCount.text = if (currentQuery.isBlank()) {
-                val noun = if (tabs.size == 1) "tab" else "tabs"
-                "${tabs.size} open $noun"
-            } else {
-                val noun = if (tabs.size == 1) "tab" else "tabs"
-                "Showing ${filtered.size} of ${tabs.size} open $noun"
+            if (selectedSegment == searchBinding.chipHubClosed.id) {
+                searchBinding.tabHubGroupStrip.visibility = View.GONE
+                if (searchBinding.rvTabSearch.adapter !== closedAdapter) {
+                    searchBinding.rvTabSearch.adapter = closedAdapter
+                }
+                val closed = tabManager.closedTabs.value
+                val q = currentQuery.trim().lowercase()
+                val filteredClosed = if (q.isEmpty()) closed else closed.filter {
+                    it.title.lowercase().contains(q) || it.url.lowercase().contains(q)
+                }
+                closedAdapter.submit(filteredClosed)
+                searchBinding.tvTabSearchCount.text =
+                    "${filteredClosed.size} recently closed · tap to restore"
+                searchBinding.tvTabSearchEmpty.text = "No recently closed tabs."
+                searchBinding.tvTabSearchEmpty.visibility = if (filteredClosed.isEmpty()) View.VISIBLE else View.GONE
+                currentDisplayedTabs = emptyList()
+                return
             }
+
+            if (searchBinding.rvTabSearch.adapter !== adapter) {
+                searchBinding.rvTabSearch.adapter = adapter
+            }
+            rebuildGroupChips()
+            val baseTabs = when (selectedSegment) {
+                searchBinding.chipHubPrivate.id -> tabs.filter { it.isPrivate }
+                searchBinding.chipHubGroups.id -> tabs.filter {
+                    if (selectedGroupId != null) it.groupId == selectedGroupId else it.groupId != null
+                }
+                else -> tabs
+            }
+            val filtered = TabManager.filterTabsByQuery(baseTabs, currentQuery)
+            currentDisplayedTabs = filtered
+            adapter.update(filtered, activeId)
+            val lockSuffix = if (selectedSegment == searchBinding.chipHubPrivate.id &&
+                app.adblockManager.status.value.privateLockEnabled
+            ) " · 🔒 Lock ON" else ""
+            searchBinding.tvTabSearchCount.text = if (currentQuery.isBlank()) {
+                val noun = if (filtered.size == 1) "tab" else "tabs"
+                "${filtered.size} $noun$lockSuffix"
+            } else {
+                val noun = if (baseTabs.size == 1) "tab" else "tabs"
+                "Showing ${filtered.size} of ${baseTabs.size} $noun$lockSuffix"
+            }
+            searchBinding.tvTabSearchEmpty.text = "No matching tabs found."
             searchBinding.tvTabSearchEmpty.visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
         }
 
@@ -5005,6 +5442,43 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         searchBinding.rvTabSearch.setHasFixedSize(true)
         searchBinding.rvTabSearch.itemAnimator = null
         searchBinding.rvTabSearch.adapter = adapter
+        ItemTouchHelper(object : ItemTouchHelper.SimpleCallback(
+            0,
+            ItemTouchHelper.LEFT or ItemTouchHelper.RIGHT
+        ) {
+            override fun onMove(
+                rv: RecyclerView,
+                vh: RecyclerView.ViewHolder,
+                target: RecyclerView.ViewHolder
+            ): Boolean = false
+
+            override fun onSwiped(vh: RecyclerView.ViewHolder, direction: Int) {
+                if (selectedSegment == searchBinding.chipHubClosed.id) {
+                    renderFilteredTabs(tabManager.tabs.value, tabManager.activeTabId.value)
+                    return
+                }
+                val pos = vh.bindingAdapterPosition
+                val tab = currentDisplayedTabs.getOrNull(pos)
+                if (tab == null || tab.isPinned) {
+                    if (tab?.isPinned == true) {
+                        Toast.makeText(this@BrowserActivity, "Unpin tab before closing", Toast.LENGTH_SHORT).show()
+                    }
+                    adapter.notifyItemChanged(pos)
+                    return
+                }
+                closeTabWithUndo(tab.id)
+                renderFilteredTabs(tabManager.tabs.value, tabManager.activeTabId.value)
+            }
+        }).attachToRecyclerView(searchBinding.rvTabSearch)
+        searchBinding.tabHubSegmentChips.setOnCheckedStateChangeListener { _, checkedIds ->
+            selectedSegment = checkedIds.firstOrNull() ?: searchBinding.chipHubOpen.id
+            if (selectedSegment != searchBinding.chipHubGroups.id) selectedGroupId = null
+            renderFilteredTabs(tabManager.tabs.value, tabManager.activeTabId.value)
+        }
+        searchBinding.btnTabHubFire.setOnClickListener {
+            dialog.dismiss()
+            fireBurnController.trigger()
+        }
         searchBinding.rvTabSearch.layoutParams = searchBinding.rvTabSearch.layoutParams.apply {
             height = (resources.displayMetrics.heightPixels * 0.42f).toInt().coerceIn(dpToPx(240), dpToPx(440))
         }
@@ -5025,7 +5499,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         }
 
         val observerJob = lifecycleScope.launch {
-            combine(tabManager.tabs, tabManager.activeTabId) { tabs, activeId ->
+            combine(tabManager.tabs, tabManager.activeTabId, tabManager.closedTabs) { tabs, activeId, _ ->
                 tabs to activeId
             }.collect { (tabs, activeId) ->
                 renderFilteredTabs(tabs, activeId)

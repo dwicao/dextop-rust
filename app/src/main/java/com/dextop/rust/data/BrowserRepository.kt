@@ -104,6 +104,16 @@ class BrowserRepository(
         private const val KEY_SAVED_TABS = "saved_open_tabs_json"
         private const val KEY_SITE_PERMISSIONS = "site_permissions_json"
         private const val KEY_SITE_DESKTOP_OVERRIDES = "site_desktop_overrides_json"
+        private const val KEY_THEME_STYLE_PRESET = "theme_style_preset"
+        private const val KEY_FIRE_SKIP_CONFIRM = "fire_skip_confirm"
+        private const val KEY_TAB_TRAILS_ENABLED = "tab_trails_enabled"
+        private const val KEY_DEX_UTILITY_DRAWER_ENABLED = "dex_utility_drawer_enabled"
+        private const val KEY_DEX_TOOLBAR_SLOTS = "dex_toolbar_slots"
+        private const val KEY_MOBILE_TOOLBAR_SLOTS = "mobile_toolbar_slots"
+        private const val KEY_MOBILE_HORIZ_TAB_SWIPE = "mobile_horiz_tab_swipe"
+        private const val KEY_MOBILE_SWIPE_UP_ACTION = "mobile_swipe_up_action"
+        private const val KEY_MOBILE_SWIPE_DOWN_ACTION = "mobile_swipe_down_action"
+        private const val KEY_MOBILE_EDGE_SWIPE_BACK = "mobile_edge_swipe_back"
         private const val MAX_HISTORY_ITEMS = 300
         private const val MAX_DOWNLOAD_ITEMS = 100
         private const val MAX_SAVED_TABS = 40
@@ -239,6 +249,132 @@ class BrowserRepository(
         set(value) {
             prefs.edit().putBoolean(KEY_SHOW_BOOKMARKS_BAR, value).apply()
         }
+
+    var themeStylePreset: ThemeStylePreset
+        get() = ThemeStylePreset.fromStored(prefs.getString(KEY_THEME_STYLE_PRESET, ThemeStylePreset.CLASSIC.name))
+        set(value) {
+            prefs.edit().putString(KEY_THEME_STYLE_PRESET, value.name).apply()
+        }
+
+    var fireSkipConfirm: Boolean
+        get() = prefs.getBoolean(KEY_FIRE_SKIP_CONFIRM, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_FIRE_SKIP_CONFIRM, value).apply()
+        }
+
+    var tabTrailsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_TAB_TRAILS_ENABLED, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_TAB_TRAILS_ENABLED, value).apply()
+        }
+
+    var dexUtilityDrawerEnabled: Boolean
+        get() = prefs.getBoolean(KEY_DEX_UTILITY_DRAWER_ENABLED, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_DEX_UTILITY_DRAWER_ENABLED, value).apply()
+        }
+
+    var dexToolbarSlots: Set<String>
+        get() = prefs.getStringSet(KEY_DEX_TOOLBAR_SLOTS, ToolbarSlots.DEFAULT_DEX_SLOTS)?.toSet()
+            ?: ToolbarSlots.DEFAULT_DEX_SLOTS
+        set(value) {
+            prefs.edit().putStringSet(KEY_DEX_TOOLBAR_SLOTS, value.toSet()).apply()
+        }
+
+    var mobileToolbarSlots: Set<String>
+        get() = prefs.getStringSet(KEY_MOBILE_TOOLBAR_SLOTS, ToolbarSlots.DEFAULT_MOBILE_SLOTS)?.toSet()
+            ?: ToolbarSlots.DEFAULT_MOBILE_SLOTS
+        set(value) {
+            prefs.edit().putStringSet(KEY_MOBILE_TOOLBAR_SLOTS, value.toSet()).apply()
+        }
+
+    var mobileHorizontalTabSwipeEnabled: Boolean
+        get() = prefs.getBoolean(KEY_MOBILE_HORIZ_TAB_SWIPE, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_MOBILE_HORIZ_TAB_SWIPE, value).apply()
+        }
+
+    var mobileSwipeUpAction: SwipeGestureAction
+        get() = SwipeGestureAction.fromStored(
+            prefs.getString(KEY_MOBILE_SWIPE_UP_ACTION, SwipeGestureAction.TAB_HUB.name),
+            SwipeGestureAction.TAB_HUB
+        )
+        set(value) {
+            prefs.edit().putString(KEY_MOBILE_SWIPE_UP_ACTION, value.name).apply()
+        }
+
+    var mobileSwipeDownAction: SwipeGestureAction
+        get() = SwipeGestureAction.fromStored(
+            prefs.getString(KEY_MOBILE_SWIPE_DOWN_ACTION, SwipeGestureAction.RELOAD.name),
+            SwipeGestureAction.RELOAD
+        )
+        set(value) {
+            prefs.edit().putString(KEY_MOBILE_SWIPE_DOWN_ACTION, value.name).apply()
+        }
+
+    var mobileEdgeSwipeBackEnabled: Boolean
+        get() = prefs.getBoolean(KEY_MOBILE_EDGE_SWIPE_BACK, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_MOBILE_EDGE_SWIPE_BACK, value).apply()
+        }
+
+    fun getSiteBoost(hostRaw: String?, profileId: String = activeProfileId): SiteBoostConfig? {
+        val host = com.dextop.rust.adblock.AdblockRuleMatcher.normalizeHost(hostRaw) ?: return null
+        val doc = RustStore.readDoc(repoDocName("site_boosts", profileId)) ?: return null
+        val boostsObj = doc.optJSONObject("boosts") ?: return null
+        var candidate = host
+        while (candidate.isNotEmpty()) {
+            val item = boostsObj.optJSONObject(candidate)
+            if (item != null) return SiteBoostConfig.fromJson(item)
+            val dot = candidate.indexOf('.')
+            if (dot < 0) break
+            candidate = candidate.substring(dot + 1)
+        }
+        return null
+    }
+
+    fun setSiteBoost(hostRaw: String?, config: SiteBoostConfig, profileId: String = activeProfileId) {
+        val host = com.dextop.rust.adblock.AdblockRuleMatcher.normalizeHost(hostRaw) ?: return
+        val docName = repoDocName("site_boosts", profileId)
+        val doc = RustStore.readDoc(docName) ?: JSONObject()
+        val boostsObj = doc.optJSONObject("boosts") ?: JSONObject()
+        val norm = config.normalized()
+        if (norm.isDefault) {
+            boostsObj.remove(host)
+        } else {
+            boostsObj.put(host, norm.toJson())
+        }
+        doc.put("boosts", boostsObj)
+        RustStore.writeDoc(docName, doc, sync = false)
+    }
+
+    fun loadQuickNotes(profileId: String = activeProfileId): List<QuickNote> {
+        val arr = RustStore.readDoc(repoDocName("notes", profileId))?.optJSONArray("items") ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                QuickNote.fromJson(arr.optJSONObject(i))?.let(::add)
+            }
+        }
+    }
+
+    fun saveQuickNotes(notes: List<QuickNote>, profileId: String = activeProfileId) {
+        val arr = JSONArray().apply { notes.take(200).forEach { put(it.toJson()) } }
+        RustStore.writeDoc(repoDocName("notes", profileId), JSONObject().put("items", arr), sync = false)
+    }
+
+    fun loadCollections(profileId: String = activeProfileId): List<ResearchCollection> {
+        val arr = RustStore.readDoc(repoDocName("collections", profileId))?.optJSONArray("items") ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                ResearchCollection.fromJson(arr.optJSONObject(i))?.let(::add)
+            }
+        }
+    }
+
+    fun saveCollections(collections: List<ResearchCollection>, profileId: String = activeProfileId) {
+        val arr = JSONArray().apply { collections.take(50).forEach { put(it.toJson()) } }
+        RustStore.writeDoc(repoDocName("collections", profileId), JSONObject().put("items", arr), sync = false)
+    }
 
     /**
      * Manual Bottom Navigation override (overflow menu toggle). When
