@@ -10,6 +10,21 @@
 //! WITHOUT `single-thread`, so `Engine` is `Send + Sync` and can be
 //! queried directly from any JNI thread through a read lock.
 //! See THIRD_PARTY_NOTICES.md for MPL attribution.
+//!
+//! Capability matrix vs the crate (audited v1.25.9):
+//! - Network block/allow/important/exception/regex/PSL: full.
+//! - Cosmetic static (hide selectors, generichide, exceptions): full.
+//! - Cosmetic dynamic class/id: full (bare selectors wrapped here).
+//! - Procedural cosmetic: parsed by the crate, executed JS-side
+//!   (css-selector/has-text/matches-attr/matches-css*/min-text-length/
+//!   upward operators; hide/remove/style/remove-attr/remove-class).
+//! - Scriptlets: plumbing wired; no scriptlet bodies bundled
+//!   (AdGuard scriptlets are ES modules needing their build pipeline;
+//!   vendoring deferred to a dedicated cycle).
+//! - Redirect: bundled subset names/aliases only; unknown names
+//!   degrade to a plain block. $removeparam: full. $csp: wired.
+//! - $rewrite (`abp-resource:`): not supported by the crate parser.
+//! - CNAME uncloaking: no crate API (caller/DNS layer); accepted gap.
 
 use adblock::{
     lists::{FilterSet, ParseOptions},
@@ -44,6 +59,7 @@ fn cache_name(revision: &str) -> Option<String> {
 /// rules inject nothing rather than running unvetted snippets blind.
 struct SubsetMeta {
     name: &'static str,
+    aliases: &'static [&'static str],
     mime: MimeType,
     mime_str: &'static str,
     text_body: Option<&'static str>,
@@ -52,50 +68,126 @@ struct SubsetMeta {
 /// Standard 1x1 transparent GIF (base64).
 const GIF_1X1_B64: &str = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
 
+/// Builds a minimal valid MP4 (ftyp/free/mdat/moov+mvhd skeleton,
+/// 160 bytes) and returns it base64-encoded. Constructed box-by-box
+/// at runtime so no long magic literal can drift.
+fn mp4_1s_base64() -> String {
+    fn bx(out: &mut Vec<u8>, typ: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
+        out.extend_from_slice(typ);
+        out.extend_from_slice(payload);
+    }
+    let mut data: Vec<u8> = Vec::with_capacity(160);
+    let mut ftyp: Vec<u8> = Vec::new();
+    ftyp.extend_from_slice(b"isom");
+    ftyp.extend_from_slice(&512u32.to_be_bytes());
+    ftyp.extend_from_slice(b"isomiso2mp41");
+    bx(&mut data, b"ftyp", &ftyp);
+    bx(&mut data, b"free", &[]);
+    bx(&mut data, b"mdat", &[]);
+    let mut mvhd: Vec<u8> = Vec::with_capacity(100);
+    mvhd.extend_from_slice(&0u32.to_be_bytes()); // version/flags
+    mvhd.extend_from_slice(&0u32.to_be_bytes()); // creation time
+    mvhd.extend_from_slice(&0u32.to_be_bytes()); // modification time
+    mvhd.extend_from_slice(&1000u32.to_be_bytes()); // timescale
+    mvhd.extend_from_slice(&1000u32.to_be_bytes()); // duration (1s)
+    mvhd.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // rate 1.0
+    mvhd.extend_from_slice(&0x0100u16.to_be_bytes()); // volume 1.0
+    mvhd.extend_from_slice(&0u16.to_be_bytes()); // reserved
+    mvhd.extend_from_slice(&[0u8; 8]); // reserved
+    for v in [0x0001_0000i32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
+        mvhd.extend_from_slice(&v.to_be_bytes());
+    }
+    mvhd.extend_from_slice(&[0u8; 24]); // predefined
+    mvhd.extend_from_slice(&2u32.to_be_bytes()); // next_track_id
+    let mut moov: Vec<u8> = Vec::new();
+    bx(&mut moov, b"mvhd", &mvhd);
+    bx(&mut data, b"moov", &moov);
+    base64_encode(&data)
+}
+
 const SUBSET_META: &[SubsetMeta] = &[
     SubsetMeta {
         name: "noop.js",
+        // Brave-style bare names and common tracker script names that
+        // filter lists redirect to a no-op script.
+        aliases: &[
+            "noopjs",
+            "chartbeat.js",
+            "googletagmanager_gtm.js",
+            "fingerprint2.js",
+        ],
         mime: MimeType::ApplicationJavascript,
         mime_str: "application/javascript",
         text_body: Some("(function(){}());"),
     },
     SubsetMeta {
         name: "noop.txt",
+        aliases: &["nooptext"],
         mime: MimeType::TextPlain,
         mime_str: "text/plain",
         text_body: Some(""),
     },
     SubsetMeta {
         name: "noop.html",
+        aliases: &[],
         mime: MimeType::TextHtml,
         mime_str: "text/html",
         text_body: Some("<!doctype html><title></title>"),
     },
     SubsetMeta {
+        name: "noopjson",
+        aliases: &["noop.json"],
+        mime: MimeType::ApplicationJson,
+        mime_str: "application/json",
+        text_body: Some("{}"),
+    },
+    SubsetMeta {
         name: "1x1.gif",
+        aliases: &[],
         mime: MimeType::ImageGif,
         mime_str: "image/gif",
+        text_body: None,
+    },
+    SubsetMeta {
+        name: "noopmp4-1s",
+        aliases: &["blank-mp4"],
+        mime: MimeType::VideoMp4,
+        mime_str: "video/mp4",
         text_body: None,
     },
 ];
 
 fn subset_content_b64(meta: &SubsetMeta) -> String {
-    match meta.text_body {
-        Some(body) => base64_encode(body.as_bytes()),
-        None => GIF_1X1_B64.to_string(),
+    match meta.name {
+        "1x1.gif" => GIF_1X1_B64.to_string(),
+        "noopmp4-1s" => mp4_1s_base64(),
+        _ => base64_encode(meta.text_body.unwrap_or("").as_bytes()),
+    }
+}
+
+fn subset_redirect_body(meta: &SubsetMeta) -> String {
+    match meta.name {
+        "1x1.gif" => GIF_1X1_B64.to_string(),
+        "noopmp4-1s" => mp4_1s_base64(),
+        _ => meta.text_body.unwrap_or("").to_string(),
     }
 }
 
 fn subset_resources() -> Vec<Resource> {
     SUBSET_META
         .iter()
-        .map(|m| Resource {
-            name: m.name.to_string(),
-            aliases: vec![m.name.to_string()],
-            kind: ResourceType::Mime(m.mime.clone()),
-            content: subset_content_b64(m),
-            dependencies: Vec::new(),
-            permission: Default::default(),
+        .map(|m| {
+            let mut aliases: Vec<String> = vec![m.name.to_string()];
+            aliases.extend(m.aliases.iter().map(|a| a.to_string()));
+            Resource {
+                name: m.name.to_string(),
+                aliases,
+                kind: ResourceType::Mime(m.mime.clone()),
+                content: subset_content_b64(m),
+                dependencies: Vec::new(),
+                permission: Default::default(),
+            }
         })
         .collect()
 }
@@ -231,10 +323,7 @@ pub fn check_detail(
             Some(meta) => (
                 Some(meta.name.to_string()),
                 Some(meta.mime_str.to_string()),
-                Some(match meta.text_body {
-                    Some(text) => text.to_string(),
-                    None => GIF_1X1_B64.to_string(),
-                }),
+                Some(subset_redirect_body(meta)),
             ),
             None => (None, None, None),
         },
@@ -271,7 +360,7 @@ pub struct CosmeticInfo {
     pub exceptions: Vec<String>,
     pub injected_script: String,
     pub generichide: bool,
-    pub procedural_count: usize,
+    pub procedural_actions: Vec<String>,
 }
 
 pub fn cosmetic_info(engine: &Engine, url: &str) -> CosmeticInfo {
@@ -280,13 +369,40 @@ pub fn cosmetic_info(engine: &Engine, url: &str) -> CosmeticInfo {
     hide_selectors.sort();
     let mut exceptions: Vec<String> = res.exceptions.into_iter().collect();
     exceptions.sort();
+    let mut procedural_actions: Vec<String> = res.procedural_actions.into_iter().collect();
+    procedural_actions.sort();
     CosmeticInfo {
         hide_selectors,
         exceptions,
         injected_script: res.injected_script,
         generichide: res.generichide,
-        procedural_count: res.procedural_actions.len(),
+        procedural_actions,
     }
+}
+
+/// Wraps a bare selector as a hide rule. Entries already carrying a
+/// declaration block (pure-CSS `:style()` rules flattened by the
+/// engine into full rules) pass through unchanged — wrapping them
+/// again would corrupt the stylesheet.
+fn wrap_selector(selector: &str) -> String {
+    if selector.contains('{') {
+        selector.to_string()
+    } else {
+        format!("{selector} {{ display: none !important; }}")
+    }
+}
+
+/// CSP directives for a document request from `$csp` rules (None when
+/// no directive matches).
+pub fn csp_directives(engine: &Engine, url: &str) -> Option<String> {
+    let request = Request::new(url, url, "document", "get").ok()?;
+    engine.get_csp_directives(&request)
+}
+
+pub fn csp_for_held(url: &str) -> Option<String> {
+    let g = HELD.read().ok()?;
+    let h = g.as_ref()?;
+    csp_directives(&h.engine, url)
 }
 
 pub fn cosmetic_for_held(url: &str) -> Option<CosmeticInfo> {
@@ -306,12 +422,17 @@ pub fn hidden_css_for_held(classes: &[String], ids: &[String], exceptions: &[Str
         return String::new();
     };
     let exc: HashSet<String> = exceptions.iter().cloned().collect();
+    // The engine returns bare selectors; wrap each as a hide rule so
+    // the result is injectable CSS text.
     h.engine
         .hidden_class_id_selectors(
             classes.iter().map(|s| s.as_str()),
             ids.iter().map(|s| s.as_str()),
             &exc,
         )
+        .iter()
+        .map(|s| wrap_selector(s))
+        .collect::<Vec<String>>()
         .join("\n")
 }
 
@@ -549,5 +670,78 @@ example.com##.ad-slot\n\
             r.rewritten_url.as_deref(),
             Some("https://track.example.com/p?keep=1")
         );
+    }
+
+    #[test]
+    fn dynamic_selectors_wrapped_as_css() {
+        // Engine returns bare selectors; wrap_selector must turn them
+        // into injectable hide rules, leaving full rules untouched.
+        let engine = build_engine(&[COSMETIC_CORPUS.to_string()]);
+        let plain: HashSet<String> = HashSet::new();
+        let raw =
+            engine.hidden_class_id_selectors(["generic-ad"], Vec::<&str>::new(), &plain);
+        let wrapped: Vec<String> = raw.iter().map(|s| wrap_selector(s)).collect();
+        assert!(
+            wrapped
+                .iter()
+                .any(|css| css.contains(".generic-ad { display: none !important; }")),
+            "wrapped={wrapped:?}"
+        );
+        assert_eq!(
+            wrap_selector(".x { color: red; }"),
+            ".x { color: red; }"
+        );
+    }
+
+    #[test]
+    fn style_and_procedural_representation() {
+        let corpus = "\
+example.com##.banner:style(margin: 0px)\n\
+example.com##.promo:has-text(Sponsored)\n";
+        let engine = build_engine(&[corpus.to_string()]);
+        let info = cosmetic_info(&engine, "https://example.com/page");
+        // :style() may surface as full CSS rules via the dynamic
+        // class/id path rather than in hide_selectors/procedural.
+        let exc: HashSet<String> = info.exceptions.iter().cloned().collect();
+        let styles =
+            engine.hidden_class_id_selectors(["banner"], Vec::<&str>::new(), &exc);
+        let joined = info
+            .hide_selectors
+            .iter()
+            .chain(info.procedural_actions.iter())
+            .chain(styles.iter())
+            .cloned()
+            .collect::<Vec<String>>()
+            .join("\n");
+        assert!(joined.contains("margin"), "joined={joined}");
+        assert!(
+            info.procedural_actions.iter().any(|a| a.contains("Sponsored")),
+            "procedural={:?}",
+            info.procedural_actions
+        );
+    }
+
+    #[test]
+    fn csp_directives_match() {
+        let engine =
+            build_engine(&["||example.com^$csp=script-src 'none'\n".to_string()]);
+        let csp = csp_directives(&engine, "https://example.com/page")
+            .expect("csp directives for example.com document");
+        assert!(csp.contains("script-src"), "csp={csp}");
+        assert!(csp_directives(&engine, "https://other.site/page").is_none());
+    }
+
+    #[test]
+    fn redirect_alias_and_mp4_subset() {
+        let corpus = "\
+||ads.example.com^$redirect=noopjs\n\
+||v.example.com^$redirect=noopmp4-1s\n";
+        let engine = build_engine(&[corpus.to_string()]);
+        let d = check_detail(&engine, "https://ads.example.com/x.js", "news.site", "script");
+        assert_eq!(d.redirect_name.as_deref(), Some("noop.js"));
+        let m = check_detail(&engine, "https://v.example.com/v.mp4", "news.site", "media");
+        assert_eq!(m.redirect_name.as_deref(), Some("noopmp4-1s"));
+        assert_eq!(m.redirect_mime.as_deref(), Some("video/mp4"));
+        assert!(m.redirect_body.unwrap_or_default().starts_with("AAAAHGZ0eXB"));
     }
 }

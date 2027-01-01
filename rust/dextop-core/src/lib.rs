@@ -1703,14 +1703,14 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                     "exceptions": info.exceptions,
                     "injectedScript": info.injected_script,
                     "generichide": info.generichide,
-                    "proceduralCount": info.procedural_count,
+                    "proceduralActions": info.procedural_actions,
                 })),
                 None => Ok(json!({
                     "hideSelectors": [],
                     "exceptions": [],
                     "injectedScript": "",
                     "generichide": false,
-                    "proceduralCount": 0,
+                    "proceduralActions": [],
                 })),
             }
         }
@@ -1721,6 +1721,10 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             Ok(json!({
                 "css": brave_engine::hidden_css_for_held(&classes, &ids, &exceptions),
             }))
+        }
+        "abp.braveCsp" => {
+            let url = arg_str(args, "url").unwrap_or_default();
+            Ok(json!({ "csp": brave_engine::csp_for_held(&url) }))
         }
         "abp.setRejectedGeneric" => {
             let revision = arg_str(args, "revision").unwrap_or_default();

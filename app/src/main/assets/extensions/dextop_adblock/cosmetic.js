@@ -312,7 +312,10 @@
   // page (initial scan + mutations) to the engine, inject returned
   // stylesheets. Skipped entirely under generichide (info.generichide).
   function startBraveCosmeticObserver(info) {
-    if (braveObserver || !info || info.generichide) return;
+    if (braveObserver || !info) return;
+    const braveProcedural = Array.isArray(info.proceduralActions) ? info.proceduralActions : [];
+    if (braveProcedural.length) applyBraveProcedural(braveProcedural, document);
+    if (info.generichide) return;
     const exceptions = Array.isArray(info.exceptions) ? info.exceptions : [];
     const sentClasses = new Set();
     const sentIds = new Set();
@@ -381,7 +384,10 @@
             }
           } else {
             for (const node of m.addedNodes) {
-              if (node.nodeType === 1) collect(node);
+              if (node.nodeType === 1) {
+                collect(node);
+                if (braveProcedural.length) applyBraveProcedural(braveProcedural, node);
+              }
             }
           }
           if (pendingClasses.size + pendingIds.size >= 2000) break;
@@ -395,6 +401,146 @@
         attributeFilter: ["class", "id"]
       });
     } catch (e) {}
+  }
+
+  function parseProceduralRegex(s) {
+    if (typeof s !== "string" || s.length < 2 || s[0] !== "/") return null;
+    const last = s.lastIndexOf("/");
+    if (last <= 0) return null;
+    try {
+      return new RegExp(s.slice(1, last), s.slice(last + 1).replace(/[^gimsuy]/g, ""));
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function applyStyleDeclarations(el, styleText) {
+    for (const decl of String(styleText).split(";")) {
+      const colon = decl.indexOf(":");
+      if (colon < 0) continue;
+      const prop = decl.slice(0, colon).trim();
+      let val = decl.slice(colon + 1).trim();
+      if (!prop || !val) continue;
+      let important = false;
+      if (val.endsWith("!important")) {
+        important = true;
+        val = val.slice(0, -10).trim();
+      }
+      try {
+        el.style.setProperty(prop, val, important ? "important" : "");
+      } catch (e) {}
+    }
+  }
+
+  // Minimal Brave procedural-cosmetic executor. Operators arrive as
+  // JSON {type, arg} (adjacently tagged, kebab-case) from the engine;
+  // unsupported operators (xpath, matches-path) abort that filter.
+  function applyProceduralFilter(spec, root) {
+    const ops = Array.isArray(spec.selector) ? spec.selector : [];
+    let elements = null;
+    for (const op of ops) {
+      const type = op && op.type;
+      const arg = op && "arg" in op ? String(op.arg) : "";
+      if (type === "css-selector") {
+        elements = [];
+        try {
+          elements = [...root.querySelectorAll(arg)];
+        } catch (e) {
+          return;
+        }
+        try {
+          if (root !== document && root.matches && root.matches(arg)) elements.unshift(root);
+        } catch (e) {}
+      } else if (!elements) {
+        return;
+      } else if (type === "has-text") {
+        const re = parseProceduralRegex(arg);
+        elements = elements.filter((el) => {
+          const t = el.textContent || "";
+          return re ? re.test(t) : t.toLowerCase().includes(arg.toLowerCase());
+        });
+      } else if (type === "min-text-length") {
+        const n = parseInt(arg, 10) || 0;
+        elements = elements.filter((el) => (el.textContent || "").trim().length >= n);
+      } else if (type === "matches-attr") {
+        const eq = arg.indexOf("=");
+        if (eq < 0) return;
+        const name = arg.slice(0, eq).trim();
+        const val = arg.slice(eq + 1).trim();
+        const re = parseProceduralRegex(val);
+        elements = elements.filter((el) => {
+          const v = el.getAttribute(name);
+          return v !== null && (re ? re.test(v) : v === val);
+        });
+      } else if (
+        type === "matches-css" ||
+        type === "matches-css-before" ||
+        type === "matches-css-after"
+      ) {
+        const colon = arg.indexOf(":");
+        if (colon < 0) return;
+        const prop = arg.slice(0, colon).trim();
+        const val = arg.slice(colon + 1).trim();
+        const pseudo =
+          type === "matches-css-before" ? "::before" : type === "matches-css-after" ? "::after" : null;
+        const re = parseProceduralRegex(val);
+        elements = elements.filter((el) => {
+          try {
+            const v = getComputedStyle(el, pseudo).getPropertyValue(prop);
+            return re ? re.test(v) : v === val;
+          } catch (e) {
+            return false;
+          }
+        });
+      } else if (type === "upward") {
+        const depth = Math.max(1, parseInt(arg, 10) || 1);
+        const seen = new Set();
+        const up = [];
+        for (const el of elements) {
+          let cur = el;
+          for (let i = 0; i < depth && cur; i++) cur = cur.parentElement;
+          if (cur && !seen.has(cur)) {
+            seen.add(cur);
+            up.push(cur);
+          }
+        }
+        elements = up;
+      } else {
+        return;
+      }
+    }
+    if (!elements || !elements.length) return;
+    const action = spec.action;
+    for (const el of elements) {
+      try {
+        if (!action) {
+          el.style.setProperty("display", "none", "important");
+        } else if (action.type === "remove") {
+          el.remove();
+        } else if (action.type === "style") {
+          applyStyleDeclarations(el, String(action.arg || ""));
+        } else if (action.type === "remove-attr") {
+          el.removeAttribute(String(action.arg || ""));
+        } else if (action.type === "remove-class") {
+          el.classList.remove(String(action.arg || ""));
+        }
+      } catch (e) {}
+    }
+  }
+
+  function applyBraveProcedural(actions, root) {
+    if (!Array.isArray(actions) || !actions.length) return;
+    for (const raw of actions) {
+      let spec;
+      try {
+        spec = JSON.parse(raw);
+      } catch (e) {
+        continue;
+      }
+      try {
+        applyProceduralFilter(spec, root);
+      } catch (e) {}
+    }
   }
 
   function injectStyle(id, css) {

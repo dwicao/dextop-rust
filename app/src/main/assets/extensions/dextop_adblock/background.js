@@ -696,6 +696,30 @@ function sendAbpMatchDetailWithTimeout(payload, timeoutMs = ABP_MATCH_TIMEOUT_MS
   });
 }
 
+function sendAbpCspWithTimeout(url, timeoutMs = 500) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (csp) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(typeof csp === "string" && csp ? csp : null);
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    try {
+      browser.runtime.sendNativeMessage("dextopAdblock", { type: "abpCsp", u: url }).then(
+        (res) => {
+          const parsed = parseNativeJsonReply(res);
+          finish(parsed && parsed.csp);
+        },
+        () => finish(null)
+      );
+    } catch (e) {
+      finish(null);
+    }
+  });
+}
+
 function buildRedirectDataUrl(detail) {
   const body = detail && typeof detail.redirectBody === "string" ? detail.redirectBody : null;
   if (body === null || body.length > 524288) return null;
@@ -1768,7 +1792,9 @@ function connectNativeBridge() {
             exceptions: Array.isArray(msg.exceptions) ? msg.exceptions.map((s) => String(s)) : [],
             injectedScript: typeof msg.injectedScript === "string" ? msg.injectedScript : "",
             generichide: Boolean(msg.generichide),
-            proceduralCount: Number(msg.proceduralCount) || 0
+            proceduralActions: Array.isArray(msg.proceduralActions)
+              ? msg.proceduralActions.map((s) => String(s)).slice(0, 512)
+              : []
           });
         }
       } else if (msg.type === "braveHiddenSelectorsResponse" && msg.requestId) {
@@ -2266,6 +2292,44 @@ browser.webRequest.onBeforeRequest.addListener(
   { urls: ["http://*/*", "https://*/*"] },
   ["blocking"]
 );
+
+// $csp rules: append Brave-computed directives to document responses.
+try {
+  browser.webRequest.onHeadersReceived.addListener(
+    (details) => {
+      if (!state.enabled) return {};
+      if (details.type !== "main_frame" && details.type !== "sub_frame") return {};
+      const url = details.url || "";
+      if (!url.startsWith("http://") && !url.startsWith("https://")) return {};
+      return sendAbpCspWithTimeout(url).then((directives) => {
+        if (!directives) return {};
+        const headers = Array.isArray(details.responseHeaders)
+          ? details.responseHeaders.slice()
+          : [];
+        let idx = -1;
+        for (let i = 0; i < headers.length; i++) {
+          const h = headers[i];
+          if (h && typeof h.name === "string" && h.name.toLowerCase() === "content-security-policy") {
+            idx = i;
+            break;
+          }
+        }
+        if (idx >= 0) {
+          const h = Object.assign({}, headers[idx]);
+          if (!String(h.value || "").includes(directives)) {
+            h.value = `${h.value || ""}; ${directives}`;
+          }
+          headers[idx] = h;
+        } else {
+          headers.push({ name: "Content-Security-Policy", value: directives });
+        }
+        return { responseHeaders: headers };
+      });
+    },
+    { urls: ["http://*/*", "https://*/*"] },
+    ["blocking", "responseHeaders"]
+  );
+} catch (e) {}
 
 const DEFAULT_SB_CATEGORIES = [
   "sponsor",

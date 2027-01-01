@@ -25,9 +25,12 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 ring = "0.17"
 webpki-roots = "0.26"
 # Brave adblock engine (MPL-2.0; see THIRD_PARTY_NOTICES.md). Features:
-# embedded-domain-resolver + full-regex-handling, but NOT single-thread,
-# so Engine is Send+Sync and can live behind a process-wide RwLock.
-adblock = { version = "0.14", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+# embedded-domain-resolver + full-regex-handling + css-validation (without
+# css-validation, validate_css_selector is a stub and procedural operators
+# like :has-text/:xpath stay embedded in the CSS selector string, silently
+# breaking those rules), but NOT single-thread, so Engine is Send+Sync and
+# can live behind a process-wide RwLock.
+adblock = { version = "0.14", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling", "css-validation"] }
 
 [profile.release]
 opt-level = 3

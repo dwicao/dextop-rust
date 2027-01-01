@@ -1494,6 +1494,17 @@ class AdblockManager(context: Context) {
                                     ?: JSONObject().put("code", 4)
                                 GeckoResult.fromValue(serializeMessageReply(res) as Any)
                             }
+                            "abpCsp" -> {
+                                if (!filterListRepository.rustHeldActive || !RustCore.available) {
+                                    return GeckoResult.fromValue(
+                                        JSONObject().put("csp", "").toString() as Any
+                                    )
+                                }
+                                val args = JSONObject().put("url", json.optString("u"))
+                                val res = RustCore.callOrNull("abp.braveCsp", args)
+                                    ?: JSONObject().put("csp", "")
+                                GeckoResult.fromValue(serializeMessageReply(res) as Any)
+                            }
                             "fetchSponsorBlock" -> {
                                 val out = GeckoResult<Any>()
                                 if (!RustCore.available) {
@@ -1865,7 +1876,10 @@ class AdblockManager(context: Context) {
                 for (i in 0 until hideSelectors.length()) {
                     val sel = hideSelectors.optString(i)
                     if (sel.isNotBlank()) {
-                        css.append(sel).append(" { display: none !important; }\n")
+                        // Entries already carrying a declaration block
+                        // (pure-CSS :style() rules) pass through as-is.
+                        if (sel.contains("{")) css.append(sel).append("\n")
+                        else css.append(sel).append(" { display: none !important; }\n")
                     }
                 }
                 val customCss = buildCustomCosmeticCssForHost(
@@ -1881,7 +1895,7 @@ class AdblockManager(context: Context) {
                         .put("exceptions", res.optJSONArray("exceptions") ?: JSONArray())
                         .put("injectedScript", res.optString("injectedScript"))
                         .put("generichide", res.optBoolean("generichide"))
-                        .put("proceduralCount", res.optInt("proceduralCount"))
+                        .put("proceduralActions", res.optJSONArray("proceduralActions") ?: JSONArray())
                 )
             }
             "getBraveHiddenSelectors" -> {
