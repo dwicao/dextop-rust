@@ -1451,13 +1451,17 @@ pub fn load_and_hold(revision: &str) -> Option<HeldMeta> {
         }
     }
     let compiled = load_snapshot_cache(revision)?;
-    Some(hold_snapshot(revision, compiled))
+    let meta = hold_snapshot(revision, compiled);
+    // Warm the Brave engine from its serialized cache for this revision.
+    let _ = crate::brave_engine::load_and_hold(revision);
+    Some(meta)
 }
 
 pub fn release_held() {
     if let Ok(mut g) = HELD_SNAPSHOT.write() {
         *g = None;
     }
+    crate::brave_engine::release();
 }
 
 /// Slices the held generic selector string by UTF-16 code units so
@@ -1526,6 +1530,14 @@ pub fn held_match_request(
 ) -> u8 {
     if let Ok(g) = HELD_SNAPSHOT.read() {
         if let Some(h) = g.as_ref() {
+            if let Some(code) = crate::brave_engine::match_for_revision(
+                &h.revision,
+                raw_url,
+                origin_host,
+                req_type,
+            ) {
+                return code;
+            }
             return h.net_matcher.match_request(raw_url, req_host, origin_host, req_type);
         }
     }
@@ -1657,6 +1669,11 @@ pub fn compile_from_store_and_gz_and_hold(
             sources.push((id.clone(), text.clone()));
         }
     }
+    // Brave engine (MPL-2.0, see brave_engine) built from the same texts;
+    // held_match_request prefers it and falls back to the legacy
+    // NetMatcher compiled below.
+    let brave_texts: Vec<String> = sources.iter().map(|(_, t)| t.clone()).collect();
+    crate::brave_engine::build_and_hold(revision, &brave_texts);
     let compiled = parse_and_compile(&sources, revision);
     drop(sources);
     save_snapshot_cache(revision, &compiled);

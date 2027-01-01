@@ -8,6 +8,7 @@
 
 pub mod abp_engine;
 pub mod abp_matcher;
+pub mod brave_engine;
 pub mod adblock;
 pub mod dark_mode;
 pub mod dex;
