@@ -34,7 +34,8 @@ object DownloadHelper {
         response: WebResponse,
         @Suppress("UNUSED_PARAMETER") repository: BrowserRepository,
         refererUrl: String? = null,
-        isPrivate: Boolean = false
+        isPrivate: Boolean = false,
+        mirrorUrls: List<String> = emptyList()
     ): DownloadRecord? {
         val uriString = response.uri
         val hasLiveBody = response.body != null
@@ -87,7 +88,8 @@ object DownloadHelper {
             mimeType = rawContentType,
             headers = headers,
             isPrivate = isPrivate,
-            initialStream = initialStream
+            initialStream = initialStream,
+            mirrorUrls = mirrorUrls
         )
     }
 
@@ -98,6 +100,8 @@ object DownloadHelper {
         mimeType: String = "application/octet-stream",
         refererUrl: String? = null,
         isPrivate: Boolean = false,
+        mirrorUrls: List<String> = emptyList(),
+        // onComplete stays last: existing callers pass it as a trailing lambda.
         onComplete: ((DownloadRecord) -> Unit)? = null
     ): DownloadRecord? {
         if (!url.startsWith("http://", ignoreCase = true) &&
@@ -115,7 +119,8 @@ object DownloadHelper {
             mimeType = mimeType,
             headers = headers,
             isPrivate = isPrivate,
-            onComplete = onComplete
+            onComplete = onComplete,
+            mirrorUrls = mirrorUrls
         )
     }
 

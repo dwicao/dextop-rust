@@ -107,6 +107,12 @@ class BrowserRepository(
         private const val KEY_THEME_STYLE_PRESET = "theme_style_preset"
         private const val KEY_FIRE_SKIP_CONFIRM = "fire_skip_confirm"
         private const val KEY_TAB_TRAILS_ENABLED = "tab_trails_enabled"
+        private const val KEY_DL_MAX_CONCURRENT = "dl_max_concurrent"
+        private const val KEY_DL_SPEED_LIMIT_BPS = "dl_speed_limit_bps"
+        private const val KEY_DL_PER_DOWNLOAD_BPS = "dl_per_download_bps"
+        private const val KEY_DL_SCHED_START_MIN = "dl_sched_start_min"
+        private const val KEY_DL_SCHED_END_MIN = "dl_sched_end_min"
+        private const val KEY_DL_CATEGORIES_ENABLED = "dl_categories_enabled"
         private const val KEY_DEX_UTILITY_DRAWER_ENABLED = "dex_utility_drawer_enabled"
         private const val KEY_DEX_TOOLBAR_SLOTS = "dex_toolbar_slots"
         private const val KEY_MOBILE_TOOLBAR_SLOTS = "mobile_toolbar_slots"
@@ -228,6 +234,48 @@ class BrowserRepository(
         get() = prefs.getString(KEY_HOME_URL, UrlResolver.DEFAULT_HOME_URL) ?: UrlResolver.DEFAULT_HOME_URL
         set(value) {
             prefs.edit().putString(KEY_HOME_URL, value.ifBlank { UrlResolver.DEFAULT_HOME_URL }).apply()
+        }
+
+    /** Max simultaneous downloads (queue cap); 0 = unlimited. Default 3. */
+    var maxConcurrentDownloads: Int
+        get() = prefs.getInt(KEY_DL_MAX_CONCURRENT, 3)
+        set(value) {
+            prefs.edit().putInt(KEY_DL_MAX_CONCURRENT, value).apply()
+        }
+
+    /** Global speed cap in bytes/sec; 0 = off. */
+    var downloadSpeedLimitBps: Long
+        get() = prefs.getLong(KEY_DL_SPEED_LIMIT_BPS, 0L)
+        set(value) {
+            prefs.edit().putLong(KEY_DL_SPEED_LIMIT_BPS, value).apply()
+        }
+
+    /** Per-download speed cap in bytes/sec; 0 = off. */
+    var downloadPerDownloadLimitBps: Long
+        get() = prefs.getLong(KEY_DL_PER_DOWNLOAD_BPS, 0L)
+        set(value) {
+            prefs.edit().putLong(KEY_DL_PER_DOWNLOAD_BPS, value).apply()
+        }
+
+    /** Scheduler window start, minutes since midnight; -1 = disabled. */
+    var downloadScheduleStartMin: Int
+        get() = prefs.getInt(KEY_DL_SCHED_START_MIN, -1)
+        set(value) {
+            prefs.edit().putInt(KEY_DL_SCHED_START_MIN, value).apply()
+        }
+
+    /** Scheduler window end (exclusive), minutes since midnight; -1 = disabled. */
+    var downloadScheduleEndMin: Int
+        get() = prefs.getInt(KEY_DL_SCHED_END_MIN, -1)
+        set(value) {
+            prefs.edit().putInt(KEY_DL_SCHED_END_MIN, value).apply()
+        }
+
+    /** File-type category subfolders for completed downloads. */
+    var downloadCategoriesEnabled: Boolean
+        get() = prefs.getBoolean(KEY_DL_CATEGORIES_ENABLED, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_DL_CATEGORIES_ENABLED, value).apply()
         }
 
     var desktopModePreference: DesktopModePreference
@@ -997,6 +1045,10 @@ class BrowserRepository(
                 if (item.requestHeaders.isNotEmpty()) {
                     put("requestHeaders", JSONObject(item.requestHeaders))
                 }
+                if (item.mirrorUrls.isNotEmpty()) {
+                    put("mirrorUrls", JSONArray(item.mirrorUrls))
+                }
+                put("waitingForSchedule", item.waitingForSchedule)
             })
         }
         if (!RustStore.writeDoc(docName, JSONObject().put("items", arr))) {
@@ -1474,7 +1526,11 @@ class BrowserRepository(
                             savedPathOrUri = obj.optString("savedPathOrUri", ""),
                             errorMessage = obj.optString("errorMessage", ""),
                             requestHeaders = headerMap,
-                            isPrivate = obj.optBoolean("isPrivate", false)
+                            isPrivate = obj.optBoolean("isPrivate", false),
+                            mirrorUrls = obj.optJSONArray("mirrorUrls")?.let { arr ->
+                                List(arr.length()) { arr.optString(it) }.filter { it.isNotBlank() }
+                            } ?: emptyList(),
+                            waitingForSchedule = obj.optBoolean("waitingForSchedule", false)
                         )
                     )
                 }

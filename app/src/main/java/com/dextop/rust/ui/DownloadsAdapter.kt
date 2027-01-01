@@ -75,7 +75,11 @@ class DownloadsAdapter(
             }
 
             val subtitle = when (item.status) {
-                DownloadStatus.QUEUED -> "Starting… • $threadsLabel"
+                DownloadStatus.QUEUED -> if (item.waitingForSchedule) {
+                    "Waiting for schedule • $threadsLabel"
+                } else {
+                    "Queued • $threadsLabel"
+                }
                 DownloadStatus.RUNNING -> {
                     val speed = DownloadRangePlanner.formatSpeed(item.speedBytesPerSec)
                     val remaining = (item.totalBytes - item.downloadedBytes).coerceAtLeast(0L)

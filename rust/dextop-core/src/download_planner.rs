@@ -227,7 +227,10 @@ pub fn is_unexpected_html_response(
 }
 
 pub fn is_transient_http_status(code: i64) -> bool {
-    code == 408 || code == 429 || (500..=504).contains(&code)
+    // 410 Gone joins the transient set: an expired signed link refreshes by
+    // re-probing the original URL (and failing over to mirrors) on retry
+    // instead of failing the download outright.
+    code == 408 || code == 410 || code == 429 || (500..=504).contains(&code)
 }
 
 pub fn retry_delay_ms(attempt: i64) -> i64 {
@@ -476,6 +479,156 @@ pub fn next_unique_id(prev: i64, now_ms: i64) -> i64 {
     (prev + 1).max(now_ms)
 }
 
+/// Whether `now_min` (minutes since midnight; any sign accepted, normalized)
+/// falls inside the scheduler window `[start_min, end_min)`.
+/// A negative start or end disables the scheduler (always inside);
+/// `start == end` is a 24h window (always inside); `start > end` wraps
+/// overnight (e.g. 22:00-06:00). Adopted from Mister Download Manager's
+/// queue/scheduler behavior, implemented clean-room.
+pub fn in_scheduler_window(now_min: i64, start_min: i64, end_min: i64) -> bool {
+    if start_min < 0 || end_min < 0 {
+        return true;
+    }
+    let now = now_min.rem_euclid(1440);
+    let start = start_min.rem_euclid(1440);
+    let end = end_min.rem_euclid(1440);
+    if start == end {
+        return true;
+    }
+    if start < end {
+        now >= start && now < end
+    } else {
+        now >= start || now < end
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueDecision {
+    Start,
+    WaitForSlot,
+    WaitForWindow,
+}
+
+/// Admission decision for starting one more download. `max_concurrent <= 0`
+/// means unlimited slots (scheduler window still applies).
+pub fn queue_admission(running: i64, max_concurrent: i64, in_window: bool) -> QueueDecision {
+    if !in_window {
+        return QueueDecision::WaitForWindow;
+    }
+    if max_concurrent > 0 && running >= max_concurrent {
+        return QueueDecision::WaitForSlot;
+    }
+    QueueDecision::Start
+}
+
+/// Category folder name for a completed download, by extension first, then
+/// MIME top-level type. Mirrors Mister Download Manager's file-type
+/// categories (clean-room reimplementation).
+pub fn download_category(filename: &str, mime: &str) -> &'static str {
+    let lower_name = filename.to_ascii_lowercase();
+    let ext = match lower_name.rsplit_once('.') {
+        Some((_, e)) if !e.is_empty() => e,
+        _ => "",
+    };
+    match ext {
+        "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" | "3gp" | "ts" | "wmv" | "flv" | "mpg"
+        | "mpeg" | "m2ts" => return "Videos",
+        "mp3" | "flac" | "wav" | "ogg" | "oga" | "m4a" | "aac" | "opus" | "wma" | "aiff" => {
+            return "Music"
+        }
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "avif" | "svg" | "heic" | "heif"
+        | "ico" | "tif" | "tiff" => return "Images",
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "rtf" | "csv" | "md"
+        | "epub" | "odt" | "ods" | "odp" => return "Documents",
+        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "lz4" | "cab" | "iso" => {
+            return "Archives"
+        }
+        "apk" | "exe" | "msi" | "dmg" | "deb" | "rpm" | "appimage" => return "Programs",
+        _ => {}
+    }
+    let m = mime.trim().to_ascii_lowercase();
+    if m.starts_with("text/html") {
+        return "Other";
+    }
+    match m.split_once('/') {
+        Some(("video", _)) => "Videos",
+        Some(("audio", _)) => "Music",
+        Some(("image", _)) => "Images",
+        Some(("text", _)) => "Documents",
+        _ => "Other",
+    }
+}
+
+/// Same-file identity check before mixing segments across mirror sources:
+/// totals must agree when both sides know them, and ETags must agree when
+/// both sides present one (weak-validator prefix `W/` ignored).
+pub fn mirrors_are_same_file(
+    primary_total: i64,
+    primary_etag: &str,
+    cand_total: i64,
+    cand_etag: &str,
+) -> bool {
+    if primary_total > 0 && cand_total > 0 && primary_total != cand_total {
+        return false;
+    }
+    fn norm(e: &str) -> &str {
+        let t = e.trim();
+        t.strip_prefix("W/").unwrap_or(t)
+    }
+    let (p, c) = (norm(primary_etag), norm(cand_etag));
+    if !p.is_empty() && !c.is_empty() && p != c {
+        return false;
+    }
+    true
+}
+
+/// Token-bucket rate limiter state machine with injected time (pure).
+/// `acquire` borrows `bytes` against the bucket (debt allowed) and returns
+/// how many milliseconds the caller should sleep before proceeding.
+/// Capacity is one second of rate (at least the borrowed chunk size);
+/// a fresh bucket starts full so the first burst is not delayed.
+#[derive(Debug, Clone)]
+pub struct RateBucket {
+    tokens: i64,
+    last_ms: i64,
+}
+
+impl RateBucket {
+    pub const fn new() -> RateBucket {
+        RateBucket {
+            tokens: 0,
+            last_ms: 0,
+        }
+    }
+
+    pub fn acquire(&mut self, now_ms: i64, bytes: i64, rate_bps: i64) -> i64 {
+        if rate_bps <= 0 || bytes <= 0 {
+            return 0;
+        }
+        if self.last_ms == 0 {
+            self.tokens = rate_bps.max(bytes);
+            self.last_ms = now_ms;
+        }
+        let elapsed = (now_ms - self.last_ms).max(0);
+        self.last_ms = now_ms;
+        let refill = elapsed.saturating_mul(rate_bps) / 1000;
+        let capacity = rate_bps.max(bytes);
+        self.tokens = self.tokens.saturating_add(refill).min(capacity);
+        self.tokens -= bytes;
+        if self.tokens >= 0 {
+            0
+        } else {
+            ((-self.tokens).saturating_mul(1000) + rate_bps - 1) / rate_bps
+        }
+    }
+}
+
+impl Default for RateBucket {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -637,5 +790,72 @@ mod tests {
             extract_content_disposition_filename(Some("attachment; xfilename=\"evil.exe\"")),
             None
         );
+    }
+
+    #[test]
+    fn scheduler_window_cases() {
+        // Disabled scheduler: negative bounds always inside.
+        assert!(in_scheduler_window(100, -1, -1));
+        assert!(in_scheduler_window(100, -1, 500));
+        // Same-day window 09:00-17:00, end exclusive.
+        assert!(in_scheduler_window(540, 540, 1020));
+        assert!(in_scheduler_window(1019, 540, 1020));
+        assert!(!in_scheduler_window(1020, 540, 1020));
+        assert!(!in_scheduler_window(539, 540, 1020));
+        // Overnight wrap 22:00-06:00.
+        assert!(in_scheduler_window(1320, 1320, 360));
+        assert!(in_scheduler_window(0, 1320, 360));
+        assert!(in_scheduler_window(359, 1320, 360));
+        assert!(!in_scheduler_window(360, 1320, 360));
+        assert!(!in_scheduler_window(1200, 1320, 360));
+        // start == end: 24h window.
+        assert!(in_scheduler_window(700, 600, 600));
+        // Out-of-range minutes normalize into the day.
+        assert!(in_scheduler_window(1440 + 540, 540, 1020));
+        assert!(in_scheduler_window(-60, 1320, 360));
+    }
+
+    #[test]
+    fn queue_admission_cases() {
+        assert_eq!(queue_admission(0, 3, true), QueueDecision::Start);
+        assert_eq!(queue_admission(2, 3, true), QueueDecision::Start);
+        assert_eq!(queue_admission(3, 3, true), QueueDecision::WaitForSlot);
+        assert_eq!(queue_admission(99, 0, true), QueueDecision::Start);
+        assert_eq!(queue_admission(0, 3, false), QueueDecision::WaitForWindow);
+    }
+
+    #[test]
+    fn rate_bucket_cases() {
+        let mut b = RateBucket::new();
+        // First burst free up to capacity (1s of rate).
+        assert_eq!(b.acquire(1_000, 1_000, 1_000), 0);
+        // Borrowing another 1s of bytes at the same instant waits 1s.
+        assert_eq!(b.acquire(1_000, 1_000, 1_000), 1_000);
+        // 1s later the refill restores the debt; 500 more bytes wait 500ms.
+        assert_eq!(b.acquire(2_000, 500, 1_000), 500);
+        // Unlimited rate never waits.
+        assert_eq!(b.acquire(2_000, 10_000_000, 0), 0);
+        // Long idle does not overflow and caps at capacity.
+        assert_eq!(b.acquire(2_000 + 86_400_000, 1_000, 1_000), 0);
+    }
+
+    #[test]
+    fn category_and_mirror_identity_cases() {
+        assert_eq!(download_category("movie.MP4", ""), "Videos");
+        assert_eq!(download_category("song.flac", "audio/flac"), "Music");
+        assert_eq!(download_category("photo", "image/png"), "Images");
+        assert_eq!(download_category("doc.pdf", "application/pdf"), "Documents");
+        assert_eq!(download_category("backup.tar.gz", "application/gzip"), "Archives");
+        assert_eq!(
+            download_category("app.apk", "application/vnd.android.package-archive"),
+            "Programs"
+        );
+        assert_eq!(download_category("data.bin", "application/octet-stream"), "Other");
+        assert_eq!(download_category("page", "text/html; charset=utf-8"), "Other");
+        assert_eq!(download_category("notes", "text/plain"), "Documents");
+        assert!(mirrors_are_same_file(100, "\"abc\"", 100, "W/\"abc\""));
+        assert!(!mirrors_are_same_file(100, "", 200, ""));
+        assert!(!mirrors_are_same_file(100, "\"a\"", 100, "\"b\""));
+        assert!(mirrors_are_same_file(-1, "", -1, ""));
     }
 }

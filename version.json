@@ -1,11 +1,11 @@
 {
-  "versionName": "1.25.4",
-  "versionCode": 66,
-  "tag": "v1.25.4",
+  "versionName": "1.25.5",
+  "versionCode": 67,
+  "tag": "v1.25.5",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.4/DextopRust-v1.25.4-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.4/DextopRust-v1.25.4-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.4/DextopRust-v1.25.4-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.25.4 — Fix mouse side-button Back/Forward (URL-only desync & closing app in DeX) and fix restored tab instant zoom-in after closing/reopening the app. (1) Intercept MotionEvent ACTION_BUTTON_PRESS/RELEASE for BUTTON_BACK and BUTTON_FORWARD before GeckoView, coalesce duplicate MotionEvent+KeyEvent/bounce triggers within 180ms (same direction only), swallow synthetic KEYCODE_BACK paired with recent mouse side-button press, and prevent Back from closing the app in Samsung DeX desktop mode. (2) Centralize navigateBack/navigateForward(userInteraction=true), skip DesktopUrlRewriter during history traversal, stop forcing canGoBack=true during BACK traversal, attach read-only HistoryDelegate for authoritative history indices, and mirror sanitized DextopNav traces to logcat. (3) Stop restoring serialized GeckoSession.SessionState zoom/resolution matrices on cold start and hibernated tab wake (always load tab URL cleanly with current viewport settings, fixing permanently zoomed-in restored tabs even across reloads). AdShield 1.0.101. Signed with standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.5/DextopRust-v1.25.5-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.5/DextopRust-v1.25.5-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.5/DextopRust-v1.25.5-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.25.5 \u2014 Mister Download Manager feature set adopted into the built-in downloader (clean-room, from documented behavior; no MDM code included). New: a download queue with a configurable concurrency cap (default 3) and oldest-first promotion; a scheduler window that holds downloads until their time (overnight windows supported, rechecked automatically); global and per-download speed limits applied in both the Gecko-executor and Rust transports; file-type category folders (Download/Dextop/Videos, Music, Images, Documents, Archives, Programs); mirror URLs per download (context menu \u2192 Download with mirrors\u2026) with same-file identity verification before segments are fetched across sources; HTTP 410 expired links now refresh by re-probing instead of failing. New controls live in Downloads \u2192 Queue & Limits. Private-tab and torrent behavior unchanged. Signed with the standard AOSP testkey.",
   "publishedAt": "2027-01-01"
 }

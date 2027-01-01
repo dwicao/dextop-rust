@@ -10,8 +10,9 @@
 
 use crate::download_planner::{
     compute_chunks, header_ignore_case, is_unexpected_html_response, is_valid_resume_chunk_set,
-    parse_content_range_strict, parse_content_range_total, redirect_decision, sum_downloaded_bytes,
-    DownloadChunk, RedirectDecision, DEFAULT_MAX_CONNECTIONS, MIN_CHUNK_SIZE_BYTES,
+    mirrors_are_same_file, parse_content_range_strict, parse_content_range_total, redirect_decision,
+    sum_downloaded_bytes, DownloadChunk, RateBucket, RedirectDecision, DEFAULT_MAX_CONNECTIONS,
+    MIN_CHUNK_SIZE_BYTES,
 };
 use crate::http_io::{
     parse_body_framing, parse_chunk_size_strict_u64, parse_url, read_connect_response_unbuffered,
@@ -117,6 +118,12 @@ pub struct StartArgs {
     pub proxy_port: u16,
     pub proxy_type: String,
     pub default_user_agent: String,
+    /// Global speed cap (bytes/sec, 0 = unlimited), shared across jobs.
+    pub speed_limit_bps: i64,
+    /// Per-download speed cap (bytes/sec, 0 = unlimited).
+    pub per_download_bps: i64,
+    /// Alternate URLs of the same file (mirrors), verified at probe time.
+    pub mirror_urls: Vec<String>,
 }
 
 pub struct Job {
@@ -131,6 +138,10 @@ pub struct Job {
     proxy_port: u16,
     proxy_type: String,
     default_user_agent: String,
+    mirror_urls: Vec<String>,
+    per_download_bps: i64,
+    per_bucket: Mutex<RateBucket>,
+    sources: Mutex<Vec<String>>,
 
     control: AtomicU8,
     state: Mutex<JobState>,
@@ -156,6 +167,10 @@ pub struct Job {
 type AtomicBool2 = std::sync::atomic::AtomicBool;
 
 static JOBS: Mutex<Option<FxHashMap<i64, Arc<Job>>>> = Mutex::new(None);
+
+/// Shared global speed limiter state (rate set from the latest `start`).
+static GLOBAL_RATE_BPS: AtomicI64 = AtomicI64::new(0);
+static GLOBAL_BUCKET: Mutex<RateBucket> = Mutex::new(RateBucket::new());
 static META_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn with_jobs<R>(f: impl FnOnce(&mut FxHashMap<i64, Arc<Job>>) -> R) -> R {
@@ -302,6 +317,7 @@ impl Job {
 }
 
 pub fn start(args: StartArgs) -> Result<(), String> {
+    GLOBAL_RATE_BPS.store(args.speed_limit_bps, Ordering::SeqCst);
     if let Some(old) = with_jobs(|m| m.remove(&args.id)) {
         old.control.store(CTRL_CANCEL, Ordering::SeqCst);
         old.shutdown_sockets();
@@ -319,6 +335,10 @@ pub fn start(args: StartArgs) -> Result<(), String> {
         proxy_port: args.proxy_port,
         proxy_type: args.proxy_type,
         default_user_agent: args.default_user_agent,
+        mirror_urls: args.mirror_urls,
+        per_download_bps: args.per_download_bps,
+        per_bucket: Mutex::new(RateBucket::new()),
+        sources: Mutex::new(Vec::new()),
         control: AtomicU8::new(CTRL_RUN),
         state: Mutex::new(JobState::Running),
         error: Mutex::new(None),
@@ -905,6 +925,15 @@ impl BodyReader {
     }
 }
 
+/// Sleep in short slices so pause/cancel stay responsive while throttled.
+fn sleep_throttled(job: &Job, mut wait_ms: i64) {
+    while wait_ms > 0 && job.is_running() {
+        let slice = wait_ms.min(25);
+        std::thread::sleep(Duration::from_millis(slice as u64));
+        wait_ms -= slice;
+    }
+}
+
 fn stream_to_file(
     job: &Job,
     reader: &mut BodyReader,
@@ -961,6 +990,23 @@ fn stream_to_file(
         let n = reader.read_body(&mut buf[..read_cap])?;
         if n == 0 {
             break;
+        }
+        // Speed limits: shared global bucket + per-download bucket.
+        let mut wait_ms: i64 = 0;
+        let global_rate = GLOBAL_RATE_BPS.load(Ordering::SeqCst);
+        if global_rate > 0 {
+            let mut bucket = lock_ok(&GLOBAL_BUCKET);
+            wait_ms += bucket.acquire(now_ms(), n as i64, global_rate);
+        }
+        if job.per_download_bps > 0 {
+            let mut bucket = lock_ok(&job.per_bucket);
+            wait_ms += bucket.acquire(now_ms(), n as i64, job.per_download_bps);
+        }
+        if wait_ms > 0 {
+            sleep_throttled(job, wait_ms);
+            if !job.is_running() {
+                break;
+            }
         }
         if stage.len() + n > STAGE_CAP {
             flush_stage(file, &mut stage, &mut stage_start_offset, written_total)?;
@@ -1287,17 +1333,33 @@ fn open_part_file(path: &Path) -> Result<std::fs::File, DlError> {
         .map_err(|e| DlError::io(&e))
 }
 
+/// Probe one mirror URL with a 1-byte Range request. Returns
+/// `(final_url, total, etag)` only for a Range-capable (206) response;
+/// anything else (dead mirror, no Range support) is skipped by the caller.
+fn probe_mirror(job: &Job, url: &str) -> Option<(String, i64, String)> {
+    let opened = open_stream(job, url, Some("bytes=0-0")).ok()?;
+    let sock = opened.sock_id;
+    if opened.status == 206 {
+        let total = parse_content_range_total(opened.header("content-range").as_deref());
+        let etag = opened.header("etag").unwrap_or_default();
+        let final_url = opened.final_url.clone();
+        drop(opened);
+        job.unregister_socket(sock);
+        if total > 0 {
+            return Some((final_url, total, etag));
+        }
+    } else {
+        drop(opened);
+        job.unregister_socket(sock);
+    }
+    None
+}
+
 fn run_chunk(job: &Arc<Job>, seed: &DownloadChunk) -> Result<(), DlError> {
     if seed.is_complete() {
         return Ok(());
     }
-    let supports = job.supports_range.load(Ordering::SeqCst);
-    let range = if supports && seed.end_byte >= seed.current_byte {
-        Some(format!("bytes={}-{}", seed.current_byte, seed.end_byte))
-    } else {
-        None
-    };
-    let final_url = {
+    let primary = {
         let f = lock_ok(&job.final_url);
         if f.is_empty() {
             job.url.clone()
@@ -1305,7 +1367,35 @@ fn run_chunk(job: &Arc<Job>, seed: &DownloadChunk) -> Result<(), DlError> {
             f.clone()
         }
     };
-    let opened = open_stream(job, &final_url, range.as_deref())?;
+    let source = {
+        let sources = lock_ok(&job.sources);
+        if sources.is_empty() {
+            primary.clone()
+        } else {
+            sources[(seed.index as usize) % sources.len()].clone()
+        }
+    };
+    match run_chunk_at(job, seed, &source) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // A failed mirror segment retries once against the primary.
+            if source != primary && job.control() == CTRL_RUN {
+                run_chunk_at(job, seed, &primary)
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+fn run_chunk_at(job: &Job, seed: &DownloadChunk, url: &str) -> Result<(), DlError> {
+    let supports = job.supports_range.load(Ordering::SeqCst);
+    let range = if supports && seed.end_byte >= seed.current_byte {
+        Some(format!("bytes={}-{}", seed.current_byte, seed.end_byte))
+    } else {
+        None
+    };
+    let opened = open_stream(job, url, range.as_deref())?;
     let code = opened.status;
     if supports && code != 206 && code != 200 {
         let s = opened.sock_id;
@@ -1388,6 +1478,21 @@ fn run_job(job: Arc<Job>) {
     let result: Result<(), DlError> = (|| {
         let (probe_outcome, stream) = probe(&job)?;
         let (chunks, resuming) = decide_chunks(&job, &probe_outcome);
+        // Verified mirror sources (primary first) for chunked downloads:
+        // a mirror joins only when its probed identity matches the primary.
+        if stream.is_none() && probe_outcome.supports_range && !job.mirror_urls.is_empty() {
+            let primary_final = lock_ok(&job.final_url).clone();
+            let primary_etag = lock_ok(&job.etag).clone();
+            let mut sources = vec![primary_final];
+            for m in &job.mirror_urls {
+                if let Some((final_url, total, etag)) = probe_mirror(&job, m) {
+                    if mirrors_are_same_file(probe_outcome.total, &primary_etag, total, &etag) {
+                        sources.push(final_url);
+                    }
+                }
+            }
+            *lock_ok(&job.sources) = sources;
+        }
         *lock_ok(&job.chunks) = chunks.clone();
         job.connections.store(chunks.len() as i64, Ordering::SeqCst);
         job.meta_decided.store(true, Ordering::SeqCst);
@@ -1659,6 +1764,9 @@ mod tests {
             proxy_port: 0,
             proxy_type: String::new(),
             default_user_agent: "dextop-test".to_string(),
+            speed_limit_bps: 0,
+            per_download_bps: 0,
+            mirror_urls: Vec::new(),
         })
     }
 

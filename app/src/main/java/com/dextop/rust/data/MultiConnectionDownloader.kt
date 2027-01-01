@@ -257,6 +257,14 @@ class MultiConnectionDownloader(
     val downloads: StateFlow<List<DownloadRecord>> = _downloads.asStateFlow()
 
     private val activeControls = ConcurrentHashMap<Long, ActiveControl>()
+
+    /** Shared global speed-limit bucket (rate re-read from settings per acquire). */
+    private val globalRateBucket = DownloadRangePlanner.RateBucket()
+    private val promotionScheduled = AtomicBoolean(false)
+    private val promotionRunnable = Runnable {
+        promotionScheduled.set(false)
+        tryPromoteQueued()
+    }
     private val pendingStreams = ConcurrentHashMap<Long, InitialStreamSource>()
     private val completionCallbacks = ConcurrentHashMap<Long, (DownloadRecord) -> Unit>()
     private val lastId = AtomicLong(System.currentTimeMillis())
@@ -276,6 +284,8 @@ class MultiConnectionDownloader(
         headers: Map<String, String> = emptyMap(),
         isPrivate: Boolean = false,
         initialStream: InitialStreamSource? = null,
+        mirrorUrls: List<String> = emptyList(),
+        // onComplete stays last: existing callers pass it as a trailing lambda.
         onComplete: ((DownloadRecord) -> Unit)? = null
     ): DownloadRecord {
         val safeName = sanitizeFilename(filename)
@@ -295,7 +305,8 @@ class MultiConnectionDownloader(
             speedBytesPerSec = 0L,
             localPartPath = partFile.absolutePath,
             requestHeaders = headers,
-            isPrivate = isPrivate
+            isPrivate = isPrivate,
+            mirrorUrls = mirrorUrls.filter { it.isNotBlank() }
         )
 
         if (initialStream != null) {
@@ -308,7 +319,12 @@ class MultiConnectionDownloader(
             downloadProfiles[id] = repository.activeProfileId
         }
         persistAndEmit(record)
-        startWorker(id)
+        if (initialStream != null) {
+            // Live Gecko body streams cannot wait in the queue; start now.
+            startWorker(id)
+        } else {
+            tryPromoteQueued()
+        }
         return record
     }
 
@@ -340,10 +356,11 @@ class MultiConnectionDownloader(
             existing.copy(
                 status = DownloadStatus.QUEUED,
                 errorMessage = "",
-                speedBytesPerSec = 0L
+                speedBytesPerSec = 0L,
+                waitingForSchedule = false
             )
         )
-        startWorker(id)
+        tryPromoteQueued()
     }
 
     fun remove(id: Long) {
@@ -370,7 +387,97 @@ class MultiConnectionDownloader(
         }
     }
 
+    /** Re-evaluate queue admission after enqueue/resume/finish/settings changes. */
+    fun onLimitsChanged() = tryPromoteQueued()
+
+    private fun nowMinOfDay(): Int {
+        val cal = java.util.Calendar.getInstance()
+        return cal.get(java.util.Calendar.HOUR_OF_DAY) * 60 + cal.get(java.util.Calendar.MINUTE)
+    }
+
+    /**
+     * Promote QUEUED downloads (oldest first) while a concurrency slot is
+     * free and the scheduler window (if configured) is open. Records that
+     * cannot start yet stay QUEUED; outside the window they are flagged
+     * [DownloadRecord.waitingForSchedule] and a recheck is armed so they
+     * start when the window opens even without further user action.
+     */
+    private fun tryPromoteQueued() {
+        val inWindow = DownloadRangePlanner.inSchedulerWindow(
+            nowMinOfDay(),
+            repository.downloadScheduleStartMin,
+            repository.downloadScheduleEndMin
+        )
+        val maxConcurrent = repository.maxConcurrentDownloads.let {
+            if (it <= 0) Int.MAX_VALUE else it
+        }
+        val toStart = mutableListOf<Long>()
+        var hasWaiting = false
+        synchronized(recordLock) {
+            val all = _downloads.value
+            var running = all.count { it.status == DownloadStatus.RUNNING }
+            val queued = all.filter { it.status == DownloadStatus.QUEUED }.sortedBy { it.timestamp }
+            for (rec in queued) {
+                if (!inWindow) {
+                    hasWaiting = true
+                    if (!rec.waitingForSchedule) {
+                        persistAndEmit(rec.copy(waitingForSchedule = true))
+                    }
+                    continue
+                }
+                if (rec.waitingForSchedule) {
+                    persistAndEmit(rec.copy(waitingForSchedule = false))
+                }
+                if (running >= maxConcurrent) {
+                    hasWaiting = true
+                    continue
+                }
+                if (activeControls.containsKey(rec.id)) continue
+                toStart.add(rec.id)
+                running++
+            }
+        }
+        toStart.forEach { startWorker(it) }
+        if (hasWaiting && !inWindow) {
+            schedulePromotionRecheck()
+        }
+    }
+
+    private fun schedulePromotionRecheck() {
+        if (promotionScheduled.compareAndSet(false, true)) {
+            mainHandler.postDelayed(promotionRunnable, 30_000L)
+        }
+    }
+
+    private suspend fun throttleBytes(bytes: Int, perDownload: DownloadRangePlanner.RateBucket?) {
+        if (bytes <= 0) return
+        val globalRate = repository.downloadSpeedLimitBps
+        val perRate = repository.downloadPerDownloadLimitBps
+        if (globalRate <= 0L && (perRate <= 0L || perDownload == null)) return
+        val now = System.currentTimeMillis()
+        var waitMs = 0L
+        if (globalRate > 0L) {
+            waitMs += synchronized(globalRateBucket) {
+                globalRateBucket.acquire(now, bytes.toLong(), globalRate)
+            }
+        }
+        if (perRate > 0L && perDownload != null) {
+            waitMs += synchronized(perDownload) {
+                perDownload.acquire(now, bytes.toLong(), perRate)
+            }
+        }
+        if (waitMs > 0L) delay(waitMs)
+    }
+
     private fun startWorker(id: Long) {
+        // Promotion races with pause/remove: never (re)start a settled record.
+        val current = _downloads.value.firstOrNull { it.id == id }
+        if (current == null || current.status == DownloadStatus.PAUSED ||
+            current.status == DownloadStatus.COMPLETED || current.status == DownloadStatus.FAILED ||
+            current.status == DownloadStatus.CANCELED
+        ) {
+            return
+        }
         val previousCtrl = activeControls[id]
         previousCtrl?.cancelRequested?.set(true)
         previousCtrl?.cancelResources()
@@ -419,6 +526,8 @@ class MultiConnectionDownloader(
             } finally {
                 ctrl.cancelResources()
                 activeControls.remove(id, ctrl)
+                // A slot may have freed up (or the scheduler window opened).
+                tryPromoteQueued()
             }
         }
     }
@@ -586,6 +695,40 @@ class MultiConnectionDownloader(
             }
         }
 
+        // Verified mirror sources for chunked downloads (primary first):
+        // a mirror joins only when its probed identity (total + ETag when
+        // both sides present one) matches the primary probe and it can
+        // serve Range requests.
+        val verifiedSources: List<String> = if (
+            probe.openStream == null && probe.supportsRange && initial.mirrorUrls.isNotEmpty()
+        ) {
+            val sources = mutableListOf(probe.finalUrl)
+            for (mirror in initial.mirrorUrls) {
+                val mp = try {
+                    probeUrl(
+                        rawUrl = mirror,
+                        headers = initial.requestHeaders,
+                        isPrivate = initial.isPrivate,
+                        expectedFilename = initial.filename,
+                        expectedMimeType = initial.mimeType,
+                        ctrl = ctrl
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    null
+                } ?: continue
+                val ok = mp.supportsRange && DownloadRangePlanner.mirrorsAreSameFile(
+                    probe.totalBytes, probe.etag, mp.totalBytes, mp.etag
+                )
+                if (ok) sources.add(mp.finalUrl)
+                mp.openStream?.let { runCatching { it.close() } }
+            }
+            sources
+        } else {
+            listOf(probe.finalUrl)
+        }
+
         val activeMime = initial.mimeType.takeIf {
             it.isNotBlank() && it != "application/octet-stream"
         } ?: probe.contentType
@@ -599,11 +742,13 @@ class MultiConnectionDownloader(
                 supportsRange = probe.supportsRange,
                 mimeType = activeMime,
                 localPartPath = partFile.absolutePath,
-                errorMessage = ""
+                errorMessage = "",
+                waitingForSchedule = false
             )
         }
 
         val sessionBytesCounter = AtomicLong(0L)
+        val perDownloadBucket = DownloadRangePlanner.RateBucket()
         val speedLock = Any()
         var lastSampleTimeMs = System.currentTimeMillis()
         var lastSampleBytesVal = 0L
@@ -667,6 +812,7 @@ class MultiConnectionDownloader(
                     partFile = partFile,
                     chunk = singleChunk,
                     ctrl = ctrl,
+                    rateBucket = perDownloadBucket,
                     onBytesWritten = { written ->
                         sessionBytesCounter.addAndGet(written.toLong())
                         publishProgress(false)
@@ -677,21 +823,50 @@ class MultiConnectionDownloader(
                     val jobs = chunks.map { chunk ->
                         async(Dispatchers.IO) {
                             if (chunk.isComplete) return@async
-                            downloadChunk(
-                                url = probe.finalUrl,
-                                headers = initial.requestHeaders,
-                                isPrivate = initial.isPrivate,
-                                expectedFilename = initial.filename,
-                                expectedMimeType = activeMime,
-                                partFile = partFile,
-                                chunk = chunk,
-                                supportsRange = probe.supportsRange,
-                                ctrl = ctrl,
-                                onBytesWritten = { written ->
-                                    sessionBytesCounter.addAndGet(written.toLong())
-                                    publishProgress(false)
+                            val sourceUrl = verifiedSources[chunk.index % verifiedSources.size]
+                            try {
+                                downloadChunk(
+                                    url = sourceUrl,
+                                    headers = initial.requestHeaders,
+                                    isPrivate = initial.isPrivate,
+                                    expectedFilename = initial.filename,
+                                    expectedMimeType = activeMime,
+                                    partFile = partFile,
+                                    chunk = chunk,
+                                    supportsRange = probe.supportsRange,
+                                    ctrl = ctrl,
+                                    rateBucket = perDownloadBucket,
+                                    onBytesWritten = { written ->
+                                        sessionBytesCounter.addAndGet(written.toLong())
+                                        publishProgress(false)
+                                    }
+                                )
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (err: Throwable) {
+                                // A failed mirror segment retries once on the primary.
+                                if (sourceUrl == probe.finalUrl || ctrl.pauseRequested.get() ||
+                                    ctrl.cancelRequested.get()
+                                ) {
+                                    throw err
                                 }
-                            )
+                                downloadChunk(
+                                    url = probe.finalUrl,
+                                    headers = initial.requestHeaders,
+                                    isPrivate = initial.isPrivate,
+                                    expectedFilename = initial.filename,
+                                    expectedMimeType = activeMime,
+                                    partFile = partFile,
+                                    chunk = chunk,
+                                    supportsRange = probe.supportsRange,
+                                    ctrl = ctrl,
+                                    rateBucket = perDownloadBucket,
+                                    onBytesWritten = { written ->
+                                        sessionBytesCounter.addAndGet(written.toLong())
+                                        publishProgress(false)
+                                    }
+                                )
+                            }
                         }
                     }
                     jobs.awaitAll()
@@ -797,6 +972,9 @@ class MultiConnectionDownloader(
                     "defaultUserAgent",
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:${com.dextop.rust.BuildConfig.FIREFOX_VERSION}) Gecko/20100101 Firefox/${com.dextop.rust.BuildConfig.FIREFOX_VERSION}"
                 )
+                .put("speedLimitBps", repository.downloadSpeedLimitBps)
+                .put("perDownloadBps", repository.downloadPerDownloadLimitBps)
+                .put("mirrorUrls", JSONArray(initial.mirrorUrls))
         ) ?: throw IOException("Rust download engine unavailable")
         try {
             while (true) {
@@ -897,6 +1075,7 @@ class MultiConnectionDownloader(
         partFile: File,
         chunk: DownloadChunk,
         ctrl: ActiveControl,
+        rateBucket: DownloadRangePlanner.RateBucket?,
         onBytesWritten: (Int) -> Unit
     ) = coroutineScope {
         ctrl.trackStream(stream)
@@ -909,6 +1088,7 @@ class MultiConnectionDownloader(
                         val read = resp.body.read(buffer)
                         if (read == -1) break
                         if (read > 0) {
+                            throttleBytes(read, rateBucket)
                             raf.write(buffer, 0, read)
                             chunk.currentByte += read
                             onBytesWritten(read)
@@ -931,6 +1111,7 @@ class MultiConnectionDownloader(
         chunk: DownloadChunk,
         supportsRange: Boolean,
         ctrl: ActiveControl,
+        rateBucket: DownloadRangePlanner.RateBucket?,
         onBytesWritten: (Int) -> Unit
     ) = coroutineScope {
         val rangeHeader = if (supportsRange && chunk.endByte >= chunk.currentByte) {
@@ -973,6 +1154,7 @@ class MultiConnectionDownloader(
                         val read = resp.body.read(buffer, 0, toRead)
                         if (read == -1) break
                         if (read > 0) {
+                            throttleBytes(read, rateBucket)
                             raf.write(buffer, 0, read)
                             chunk.currentByte += read
                             onBytesWritten(read)
@@ -1317,11 +1499,25 @@ class MultiConnectionDownloader(
             return targetApk.absolutePath
         }
 
+        // Category subfolder (Download/Dextop/<Category>); null keeps the
+        // legacy flat destination exactly as before categories existed.
+        val categoryRelPath: String? = if (repository.downloadCategoriesEnabled) {
+            val c = DownloadRangePlanner.downloadCategory(filename, mimeType)
+            if (c != "Other") "Dextop/$c" else "Dextop"
+        } else {
+            null
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val uri = writeToMediaStoreDownloads(partFile, filename, mimeType)
+            val uri = writeToMediaStoreDownloads(partFile, filename, mimeType, categoryRelPath)
             if (uri != null) return uri.toString()
-            val fallbackDir = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+            val fallbackBase = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
                 ?: throw java.io.IOException("MediaStore Downloads unavailable")
+            val fallbackDir = if (categoryRelPath != null) {
+                File(fallbackBase, categoryRelPath)
+            } else {
+                fallbackBase
+            }
             fallbackDir.mkdirs()
             val dest = uniqueFile(fallbackDir, filename)
             FileInputStream(partFile).use { input ->
@@ -1333,7 +1529,12 @@ class MultiConnectionDownloader(
         }
 
         @Suppress("DEPRECATION")
-        val publicDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val publicBase = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val publicDownloads = if (categoryRelPath != null) {
+            File(publicBase, categoryRelPath)
+        } else {
+            publicBase
+        }
         publicDownloads.mkdirs()
         val dest = uniqueFile(publicDownloads, filename)
         FileInputStream(partFile).use { input ->
@@ -1344,13 +1545,21 @@ class MultiConnectionDownloader(
         return dest.absolutePath
     }
 
-    private fun writeToMediaStoreDownloads(source: File, filename: String, mimeType: String): Uri? {
+    private fun writeToMediaStoreDownloads(
+        source: File,
+        filename: String,
+        mimeType: String,
+        relativePath: String? = null
+    ): Uri? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
         val resolver = appContext.contentResolver
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, filename)
             put(MediaStore.Downloads.MIME_TYPE, mimeType)
             put(MediaStore.Downloads.IS_PENDING, 1)
+            if (relativePath != null) {
+                put(MediaStore.Downloads.RELATIVE_PATH, "Download/$relativePath")
+            }
         }
         val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
         return try {

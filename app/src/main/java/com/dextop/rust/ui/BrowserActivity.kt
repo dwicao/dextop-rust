@@ -6646,6 +6646,43 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                     Toast.makeText(this, "Downloading ${record.filename}", Toast.LENGTH_SHORT).show()
                 }
             }
+            actions += "Download with mirrors…" to {
+                val mirrorInput = EditText(this).apply {
+                    hint = "Mirror URLs, one per line"
+                    minLines = 3
+                }
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("Download with mirrors")
+                    .setMessage(
+                        "Primary: $linkUri\n" +
+                            "Add alternate URLs of the same file, one per line. " +
+                            "Segments are fetched across sources after an identity check."
+                    )
+                    .setView(mirrorInput)
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Download") { _, _ ->
+                        val mirrors = mirrorInput.text?.toString().orEmpty()
+                            .lineSequence()
+                            .map { it.trim() }
+                            .filter { it.isNotBlank() }
+                            .toList()
+                        val record = DownloadHelper.enqueueDirectUrl(
+                            context = this,
+                            url = linkUri,
+                            refererUrl = tab.url,
+                            isPrivate = tab.isPrivate,
+                            mirrorUrls = mirrors
+                        )
+                        if (record != null) {
+                            Toast.makeText(
+                                this,
+                                "Downloading ${record.filename} (+${mirrors.size} mirrors)",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                    .show()
+            }
         }
 
         if (!srcUri.isNullOrBlank()) {

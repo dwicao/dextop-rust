@@ -15,6 +15,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.LifecycleCoroutineScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.dextop.rust.DextopApp
+import com.dextop.rust.data.DownloadRangePlanner
 import com.dextop.rust.data.DownloadRecord
 import com.dextop.rust.data.DownloadStatus
 import com.dextop.rust.data.ReadingListItem
@@ -381,9 +382,15 @@ class LibraryUiController(
                 if (opened) return
             }
         }
+        val categorySuffix = if (app.repository.downloadCategoriesEnabled) {
+            val c = DownloadRangePlanner.downloadCategory(record.filename, record.mimeType)
+            if (c != "Other") "$c/" else ""
+        } else {
+            ""
+        }
         Toast.makeText(
             activity,
-            "Saved in Downloads/Dextop/${record.filename}",
+            "Saved in Downloads/Dextop/$categorySuffix${record.filename}",
             Toast.LENGTH_LONG
         ).show()
         runCatching {
@@ -457,11 +464,132 @@ class LibraryUiController(
                 }
             }
             .setPositiveButton("Close", null)
+            .setNegativeButton("Queue & Limits") { _, _ -> showDownloadSettingsDialog() }
             .setOnDismissListener {
                 observerJob.cancel()
             }
             .show()
         ResponsiveDialog.apply(downloadsDialog)
+    }
+
+    private fun showDownloadSettingsDialog() {
+        fun formatBps(bps: Long): String = when {
+            bps <= 0L -> "Off"
+            bps < 1024L * 1024L -> "${bps / 1024} KB/s"
+            else -> "${bps / (1024L * 1024L)} MB/s"
+        }
+        fun scheduleLabel(): String {
+            val s = app.repository.downloadScheduleStartMin
+            val e = app.repository.downloadScheduleEndMin
+            fun two(n: Int) = n.toString().padStart(2, '0')
+            return if (s < 0 || e < 0) "Off" else "${two(s / 60)}:${two(s % 60)}–${two(e / 60)}:${two(e % 60)}"
+        }
+        val options = arrayOf(
+            "Max concurrent downloads: ${
+                app.repository.maxConcurrentDownloads.let { if (it <= 0) "Unlimited" else it.toString() }
+            }",
+            "Global speed limit: ${formatBps(app.repository.downloadSpeedLimitBps)}",
+            "Per-download speed limit: ${formatBps(app.repository.downloadPerDownloadLimitBps)}",
+            "Schedule: ${scheduleLabel()}",
+            "Category folders: ${if (app.repository.downloadCategoriesEnabled) "On" else "Off"}"
+        )
+        MaterialAlertDialogBuilder(activity)
+            .setTitle("Queue, schedule & limits")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> pickDownloadIntOption(
+                        title = "Max concurrent downloads",
+                        labels = listOf("1", "2", "3", "5", "8", "Unlimited"),
+                        values = listOf(1, 2, 3, 5, 8, 0),
+                        current = app.repository.maxConcurrentDownloads
+                    ) { app.repository.maxConcurrentDownloads = it }
+                    1 -> pickDownloadSpeedOption("Global speed limit", app.repository.downloadSpeedLimitBps) {
+                        app.repository.downloadSpeedLimitBps = it
+                    }
+                    2 -> pickDownloadSpeedOption(
+                        "Per-download speed limit",
+                        app.repository.downloadPerDownloadLimitBps
+                    ) {
+                        app.repository.downloadPerDownloadLimitBps = it
+                    }
+                    3 -> pickDownloadScheduleOption()
+                    4 -> {
+                        app.repository.downloadCategoriesEnabled =
+                            !app.repository.downloadCategoriesEnabled
+                        app.downloader.onLimitsChanged()
+                        showDownloadSettingsDialog()
+                    }
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun pickDownloadIntOption(
+        title: String,
+        labels: List<String>,
+        values: List<Int>,
+        current: Int,
+        onPick: (Int) -> Unit
+    ) {
+        MaterialAlertDialogBuilder(activity)
+            .setTitle(title)
+            .setSingleChoiceItems(
+                labels.toTypedArray(),
+                values.indexOf(current).coerceAtLeast(0)
+            ) { dialog, which ->
+                onPick(values[which])
+                dialog.dismiss()
+                app.downloader.onLimitsChanged()
+                showDownloadSettingsDialog()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun pickDownloadSpeedOption(title: String, currentBps: Long, onPick: (Long) -> Unit) {
+        val labels = listOf("Off", "256 KB/s", "512 KB/s", "1 MB/s", "2 MB/s", "5 MB/s", "10 MB/s")
+        val values = listOf(
+            0L, 256L * 1024, 512L * 1024, 1024L * 1024,
+            2L * 1024 * 1024, 5L * 1024 * 1024, 10L * 1024 * 1024
+        )
+        MaterialAlertDialogBuilder(activity)
+            .setTitle(title)
+            .setSingleChoiceItems(
+                labels.toTypedArray(),
+                values.indexOf(currentBps).coerceAtLeast(0)
+            ) { dialog, which ->
+                onPick(values[which])
+                dialog.dismiss()
+                app.downloader.onLimitsChanged()
+                showDownloadSettingsDialog()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun pickDownloadScheduleOption() {
+        val labels = listOf(
+            "Off", "Nights 22:00–06:00", "Early 00:00–06:00",
+            "Mornings 06:00–12:00", "Daytime 08:00–18:00"
+        )
+        val windows = listOf(-1 to -1, 1320 to 360, 0 to 360, 360 to 720, 480 to 1080)
+        val cur = app.repository.downloadScheduleStartMin to app.repository.downloadScheduleEndMin
+        MaterialAlertDialogBuilder(activity)
+            .setTitle("Download schedule")
+            .setSingleChoiceItems(
+                labels.toTypedArray(),
+                windows.indexOf(cur).coerceAtLeast(0)
+            ) { dialog, which ->
+                val (s, e) = windows[which]
+                app.repository.downloadScheduleStartMin = s
+                app.repository.downloadScheduleEndMin = e
+                dialog.dismiss()
+                app.downloader.onLimitsChanged()
+                showDownloadSettingsDialog()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun openCompletedDownload(record: DownloadRecord) {

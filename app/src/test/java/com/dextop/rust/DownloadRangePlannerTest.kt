@@ -138,4 +138,62 @@ class DownloadRangePlannerTest {
         assertTrue(com.dextop.rust.data.DownloadHelper.isTorrentDownload("https://example.com/dl", null, "attachment; filename=\"linux.torrent\""))
         assertFalse(com.dextop.rust.data.DownloadHelper.isTorrentDownload("https://example.com/file.zip", "application/zip", null))
     }
+
+    @Test
+    fun inSchedulerWindow_handlesDisabledSameDayAndOvernightWindows() {
+        assertTrue(DownloadRangePlanner.inSchedulerWindow(100, -1, -1))
+        assertTrue(DownloadRangePlanner.inSchedulerWindow(540, 540, 1020))
+        assertTrue(DownloadRangePlanner.inSchedulerWindow(1019, 540, 1020))
+        assertFalse(DownloadRangePlanner.inSchedulerWindow(1020, 540, 1020))
+        assertFalse(DownloadRangePlanner.inSchedulerWindow(539, 540, 1020))
+        assertTrue(DownloadRangePlanner.inSchedulerWindow(1320, 1320, 360))
+        assertTrue(DownloadRangePlanner.inSchedulerWindow(0, 1320, 360))
+        assertTrue(DownloadRangePlanner.inSchedulerWindow(359, 1320, 360))
+        assertFalse(DownloadRangePlanner.inSchedulerWindow(360, 1320, 360))
+        assertFalse(DownloadRangePlanner.inSchedulerWindow(1200, 1320, 360))
+        assertTrue(DownloadRangePlanner.inSchedulerWindow(700, 600, 600))
+    }
+
+    @Test
+    fun rateBucket_burstThenDebtWaitMatchesSharedMath() {
+        val bucket = DownloadRangePlanner.RateBucket()
+        assertEquals(0L, bucket.acquire(1_000L, 1_000L, 1_000L))
+        assertEquals(1_000L, bucket.acquire(1_000L, 1_000L, 1_000L))
+        assertEquals(500L, bucket.acquire(2_000L, 500L, 1_000L))
+        assertEquals(0L, bucket.acquire(2_000L, 10_000_000L, 0L))
+    }
+
+    @Test
+    fun downloadCategory_classifiesByExtensionThenMime() {
+        assertEquals("Videos", DownloadRangePlanner.downloadCategory("movie.MP4", ""))
+        assertEquals("Music", DownloadRangePlanner.downloadCategory("song.flac", "audio/flac"))
+        assertEquals("Images", DownloadRangePlanner.downloadCategory("photo", "image/png"))
+        assertEquals("Documents", DownloadRangePlanner.downloadCategory("doc.pdf", "application/pdf"))
+        assertEquals("Archives", DownloadRangePlanner.downloadCategory("backup.tar.gz", "application/gzip"))
+        assertEquals(
+            "Programs",
+            DownloadRangePlanner.downloadCategory("app.apk", "application/vnd.android.package-archive")
+        )
+        assertEquals("Other", DownloadRangePlanner.downloadCategory("data.bin", "application/octet-stream"))
+        assertEquals("Other", DownloadRangePlanner.downloadCategory("page", "text/html; charset=utf-8"))
+    }
+
+    @Test
+    fun mirrorsAreSameFile_requiresCompatibleTotalsAndEtags() {
+        assertTrue(DownloadRangePlanner.mirrorsAreSameFile(100L, "\"abc\"", 100L, "W/\"abc\""))
+        assertFalse(DownloadRangePlanner.mirrorsAreSameFile(100L, "", 200L, ""))
+        assertFalse(DownloadRangePlanner.mirrorsAreSameFile(100L, "\"a\"", 100L, "\"b\""))
+        assertTrue(DownloadRangePlanner.mirrorsAreSameFile(-1L, "", -1L, ""))
+    }
+
+    @Test
+    fun transientStatus_includesExpiredLinkGone() {
+        assertTrue(DownloadRangePlanner.isTransientHttpStatus(410))
+        assertTrue(
+            DownloadRangePlanner.isRetryableException(
+                IOException("HTTP 410"),
+                isResumableHttpUrl = true
+            )
+        )
+    }
 }

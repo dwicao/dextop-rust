@@ -110,6 +110,10 @@ data class DownloadRecord(
     val errorMessage: String = "",
     val requestHeaders: Map<String, String> = emptyMap(),
     val isPrivate: Boolean = false,
+    /** Alternate URLs of the same file; segments may be fetched across sources. */
+    val mirrorUrls: List<String> = emptyList(),
+    /** True while QUEUED outside the download scheduler window. */
+    val waitingForSchedule: Boolean = false,
     /** True for rows synthesized from torrent sessions in the Downloads list. */
     val torrentKind: Boolean = false,
     val torrentInfoHash: String = "",

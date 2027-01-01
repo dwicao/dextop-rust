@@ -144,6 +144,100 @@ object DownloadRangePlanner {
         )
     }
 
+    /** Token-bucket rate limiter (stateful; synchronize on the instance). */
+    class RateBucket {
+        private var tokens: Long = 0L
+        private var lastMs: Long = 0L
+
+        fun acquire(nowMs: Long, bytes: Long, rateBps: Long): Long {
+            if (rateBps <= 0L || bytes <= 0L) return 0L
+            if (lastMs == 0L) {
+                tokens = maxOf(rateBps, bytes)
+                lastMs = nowMs
+            }
+            val elapsed = (nowMs - lastMs).coerceAtLeast(0L)
+            lastMs = nowMs
+            // Refill beyond ~1 minute is capped by bucket capacity anyway.
+            val refill = minOf(elapsed, 60_000L) * rateBps / 1000L
+            val capacity = maxOf(rateBps, bytes)
+            tokens = minOf(tokens + refill, capacity)
+            tokens -= bytes
+            return if (tokens >= 0L) 0L else ((-tokens) * 1000L + rateBps - 1L) / rateBps
+        }
+    }
+
+    fun inSchedulerWindow(nowMin: Int, startMin: Int, endMin: Int): Boolean {
+        if (RustCore.available) {
+            return RustCore.callBool(
+                "download.inSchedulerWindow",
+                JSONObject()
+                    .put("nowMin", nowMin)
+                    .put("startMin", startMin)
+                    .put("endMin", endMin)
+            )
+        }
+        if (startMin < 0 || endMin < 0) return true
+        val now = ((nowMin % 1440) + 1440) % 1440
+        val start = ((startMin % 1440) + 1440) % 1440
+        val end = ((endMin % 1440) + 1440) % 1440
+        if (start == end) return true
+        return if (start < end) now >= start && now < end else now >= start || now < end
+    }
+
+    fun downloadCategory(filename: String, mimeType: String): String {
+        if (RustCore.available) {
+            return RustCore.callString(
+                "download.category",
+                JSONObject().put("filename", filename).put("mimeType", mimeType),
+                "result"
+            )
+        }
+        val ext = filename.substringAfterLast('.', "").lowercase()
+        when (ext) {
+            "mp4", "mkv", "webm", "avi", "mov", "m4v", "3gp", "ts", "wmv", "flv", "mpg", "mpeg", "m2ts" -> return "Videos"
+            "mp3", "flac", "wav", "ogg", "oga", "m4a", "aac", "opus", "wma", "aiff" -> return "Music"
+            "jpg", "jpeg", "png", "gif", "webp", "bmp", "avif", "svg", "heic", "heif", "ico", "tif", "tiff" -> return "Images"
+            "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf", "csv", "md", "epub", "odt", "ods", "odp" -> return "Documents"
+            "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst", "lz4", "cab", "iso" -> return "Archives"
+            "apk", "exe", "msi", "dmg", "deb", "rpm", "appimage" -> return "Programs"
+        }
+        val m = mimeType.trim().lowercase()
+        if (m.startsWith("text/html")) return "Other"
+        return when (m.substringBefore('/')) {
+            "video" -> "Videos"
+            "audio" -> "Music"
+            "image" -> "Images"
+            "text" -> "Documents"
+            else -> "Other"
+        }
+    }
+
+    fun mirrorsAreSameFile(
+        primaryTotal: Long,
+        primaryEtag: String,
+        candidateTotal: Long,
+        candidateEtag: String
+    ): Boolean {
+        if (RustCore.available) {
+            return RustCore.callBool(
+                "download.mirrorsSameFile",
+                JSONObject()
+                    .put("primaryTotal", primaryTotal)
+                    .put("primaryEtag", primaryEtag)
+                    .put("candidateTotal", candidateTotal)
+                    .put("candidateEtag", candidateEtag)
+            )
+        }
+        if (primaryTotal > 0L && candidateTotal > 0L && primaryTotal != candidateTotal) return false
+        fun norm(e: String): String {
+            val t = e.trim()
+            return if (t.startsWith("W/")) t.substring(2) else t
+        }
+        val p = norm(primaryEtag)
+        val c = norm(candidateEtag)
+        return !(p.isNotEmpty() && c.isNotEmpty() && p != c)
+    }
+
     fun isRetryableException(err: Throwable, isResumableHttpUrl: Boolean): Boolean {
         if (!isResumableHttpUrl) return false
         var current: Throwable? = err

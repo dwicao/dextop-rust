@@ -687,6 +687,38 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         "download.isRetryableMessage" => Ok(json!({
             "result": download_planner::is_retryable_message(&arg_str(args, "message")?)
         })),
+        "download.inSchedulerWindow" => Ok(json!({
+            "result": download_planner::in_scheduler_window(
+                arg_i64(args, "nowMin")?,
+                arg_i64(args, "startMin")?,
+                arg_i64(args, "endMin")?,
+            )
+        })),
+        "download.queueAdmission" => Ok(json!({
+            "result": match download_planner::queue_admission(
+                arg_i64(args, "running")?,
+                arg_i64(args, "maxConcurrent")?,
+                arg_bool(args, "inWindow"),
+            ) {
+                download_planner::QueueDecision::Start => "START",
+                download_planner::QueueDecision::WaitForSlot => "WAIT_SLOT",
+                download_planner::QueueDecision::WaitForWindow => "WAIT_WINDOW",
+            }
+        })),
+        "download.category" => Ok(json!({
+            "result": download_planner::download_category(
+                &arg_str(args, "filename")?,
+                &arg_str(args, "mimeType").unwrap_or_default(),
+            )
+        })),
+        "download.mirrorsSameFile" => Ok(json!({
+            "result": download_planner::mirrors_are_same_file(
+                arg_i64(args, "primaryTotal")?,
+                &arg_str(args, "primaryEtag").unwrap_or_default(),
+                arg_i64(args, "candidateTotal")?,
+                &arg_str(args, "candidateEtag").unwrap_or_default(),
+            )
+        })),
         "download.start" => {
             let headers = args
                 .get("headers")
@@ -714,6 +746,23 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 proxy_port: arg_u16_port(args, "proxyPort", Some(0), true)?,
                 proxy_type: arg_str(args, "proxyType").unwrap_or_default(),
                 default_user_agent: arg_str(args, "defaultUserAgent").unwrap_or_default(),
+                speed_limit_bps: args
+                    .get("speedLimitBps")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0),
+                per_download_bps: args
+                    .get("perDownloadBps")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0),
+                mirror_urls: args
+                    .get("mirrorUrls")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             })?;
             Ok(json!({"ok": true}))
         }
