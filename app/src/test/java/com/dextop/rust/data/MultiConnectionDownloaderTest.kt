@@ -83,4 +83,53 @@ class MultiConnectionDownloaderTest {
         )
         assertEquals("https://secure.example.com/page?tab=1", sameOrigin["Referer"])
     }
+
+    @Test
+    fun expandWorkBlocks_tilesRangesAndPreservesProgress() {
+        val mib = 1024 * 1024L
+        val total = 16 * mib
+        val chunks = listOf(
+            DownloadChunk(0, 0L, 8 * mib - 1, 0L),
+            DownloadChunk(1, 8 * mib, total - 1, 8 * mib + 1000L)
+        )
+        val blocks = DownloadRangePlanner.expandWorkBlocks(chunks, total, 8)
+        assertTrue(blocks.size > chunks.size)
+        val sorted = blocks.sortedBy { it.startByte }
+        assertEquals(0L, sorted.first().startByte)
+        for (i in 1 until sorted.size) {
+            assertEquals(sorted[i - 1].endByte + 1, sorted[i].startByte)
+        }
+        assertEquals(total - 1, sorted.last().endByte)
+        assertEquals(blocks.size, blocks.map { it.index }.toSet().size)
+        assertEquals(1000L, blocks.sumOf { it.bytesCompleted })
+    }
+
+    @Test
+    fun expandWorkBlocks_singleChunkUnchanged() {
+        val single = listOf(DownloadChunk(0, 0L, 99L, 0L))
+        assertEquals(single, DownloadRangePlanner.expandWorkBlocks(single, 100L, 8))
+    }
+
+    @Test
+    fun shouldUseProbedMultiConnection_truthTable() {
+        fun decide(
+            supports: Boolean = true,
+            probeTotal: Long = 1000L,
+            hasStream: Boolean = false,
+            streamTotal: Long = 1000L,
+            identity: Boolean = true
+        ) = DownloadRangePlanner.shouldUseProbedMultiConnection(
+            probeSupportsRange = supports,
+            probeTotalBytes = probeTotal,
+            probeHasStream = hasStream,
+            streamTotalBytes = streamTotal,
+            identityMatches = identity
+        )
+        assertTrue(decide())
+        assertFalse(decide(supports = false))
+        assertFalse(decide(hasStream = true))
+        assertFalse(decide(probeTotal = 999L))
+        assertFalse(decide(streamTotal = 0L))
+        assertFalse(decide(identity = false))
+    }
 }

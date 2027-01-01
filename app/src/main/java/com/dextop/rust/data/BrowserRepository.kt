@@ -110,6 +110,7 @@ class BrowserRepository(
         private const val KEY_DL_MAX_CONCURRENT = "dl_max_concurrent"
         private const val KEY_DL_SPEED_LIMIT_BPS = "dl_speed_limit_bps"
         private const val KEY_DL_PER_DOWNLOAD_BPS = "dl_per_download_bps"
+        private const val KEY_DL_CONNECTIONS = "dl_connections_per_download"
         private const val KEY_DL_SCHED_START_MIN = "dl_sched_start_min"
         private const val KEY_DL_SCHED_END_MIN = "dl_sched_end_min"
         private const val KEY_DL_CATEGORIES_ENABLED = "dl_categories_enabled"
@@ -255,6 +256,13 @@ class BrowserRepository(
         get() = prefs.getLong(KEY_DL_PER_DOWNLOAD_BPS, 0L)
         set(value) {
             prefs.edit().putLong(KEY_DL_PER_DOWNLOAD_BPS, value).apply()
+        }
+
+    /** Parallel connections per Range download; clamped 1..=32. Default 8. */
+    var downloadConnectionsPerDownload: Int
+        get() = prefs.getInt(KEY_DL_CONNECTIONS, 8).coerceIn(1, 32)
+        set(value) {
+            prefs.edit().putInt(KEY_DL_CONNECTIONS, value.coerceIn(1, 32)).apply()
         }
 
     /** Scheduler window start, minutes since midnight; -1 = disabled. */

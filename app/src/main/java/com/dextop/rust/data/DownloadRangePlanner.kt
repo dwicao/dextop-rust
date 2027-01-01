@@ -21,8 +21,12 @@ import javax.net.ssl.SSLHandshakeException
  */
 object DownloadRangePlanner {
 
-    const val DEFAULT_MAX_CONNECTIONS = 4
+    const val DEFAULT_MAX_CONNECTIONS = 8
     const val MIN_CHUNK_SIZE_BYTES = 262_144L // 256 KiB
+
+    private const val BLOCKS_PER_CONNECTION = 8L
+    private const val MAX_BLOCK_BYTES = 16 * 1024 * 1024L
+    private const val MAX_BLOCKS = 4096L
 
     fun computeChunks(
         totalBytes: Long,
@@ -59,6 +63,64 @@ object DownloadRangePlanner {
             )
         }
     }
+
+    /**
+     * Block expansion mirror of Rust `expand_work_blocks`: splits each
+     * chunk's remaining range into pull-able work blocks (sized
+     * ~total/(connections*8), clamped [256 KiB, 16 MiB], at most ~4096
+     * blocks) so executor workers claim the next block when free. A
+     * partially-downloaded chunk keeps its completed prefix as one
+     * complete row. Pure Kotlin (no RustCore) so it is unit-testable.
+     */
+    fun expandWorkBlocks(
+        chunks: List<DownloadChunk>,
+        totalBytes: Long,
+        maxConnections: Int
+    ): List<DownloadChunk> {
+        if (chunks.size <= 1 || totalBytes <= 0L) return chunks
+        val conns = maxConnections.coerceIn(1, 32).toLong()
+        var block = (totalBytes / (conns * BLOCKS_PER_CONNECTION).coerceAtLeast(1L))
+            .coerceIn(MIN_CHUNK_SIZE_BYTES, MAX_BLOCK_BYTES)
+        if (totalBytes / block + 1L > MAX_BLOCKS) {
+            block = maxOf(block, totalBytes / MAX_BLOCKS + 1L)
+        }
+        val out = ArrayList<DownloadChunk>()
+        var nextIndex = 0
+        for (c in chunks.sortedBy { it.startByte }) {
+            if (c.endByte < c.startByte) {
+                out += DownloadChunk(nextIndex++, c.startByte, c.endByte, c.currentByte)
+                continue
+            }
+            val remStart = c.currentByte.coerceIn(c.startByte, c.endByte + 1L)
+            if (remStart > c.startByte) {
+                out += DownloadChunk(nextIndex++, c.startByte, remStart - 1L, remStart)
+            }
+            var s = remStart
+            while (s <= c.endByte) {
+                val e = minOf(s + block - 1L, c.endByte)
+                out += DownloadChunk(nextIndex++, s, e, s)
+                s = e + 1L
+            }
+        }
+        return out
+    }
+
+    /**
+     * Whether a live Gecko stream may be discarded in favour of the
+     * probed multi-connection path: only when the probe found Range
+     * support with a known total equal to the stream's total and the
+     * identity check passed. Anything else keeps draining the live
+     * stream (single connection, no behaviour change).
+     */
+    fun shouldUseProbedMultiConnection(
+        probeSupportsRange: Boolean,
+        probeTotalBytes: Long,
+        probeHasStream: Boolean,
+        streamTotalBytes: Long,
+        identityMatches: Boolean
+    ): Boolean =
+        probeSupportsRange && !probeHasStream && probeTotalBytes > 0L &&
+            streamTotalBytes > 0L && probeTotalBytes == streamTotalBytes && identityMatches
 
     private fun chunksToJson(chunks: List<DownloadChunk>): JSONArray =
         JSONArray().apply {

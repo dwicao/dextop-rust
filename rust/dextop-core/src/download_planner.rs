@@ -3,7 +3,7 @@
 //! detection). The multi-connection transport itself stays in the Kotlin
 //! shell (Android storage/MediaStore); planning and formatting live here.
 
-pub const DEFAULT_MAX_CONNECTIONS: i64 = 4;
+pub const DEFAULT_MAX_CONNECTIONS: i64 = 8;
 pub const MIN_CHUNK_SIZE_BYTES: i64 = 262_144; // 256 KiB
 
 #[derive(Debug, Clone, PartialEq)]
@@ -71,26 +71,100 @@ pub fn compute_chunks(
     out
 }
 
+/// Block-expansion for dynamic scheduling: splits each chunk's
+/// remaining range into work blocks sized ~total/(connections*8)
+/// (clamped to [256 KiB, 16 MiB], at most ~4096 blocks) so executor
+/// workers can pull the next block when free instead of owning a fixed
+/// segment. A partially-downloaded chunk keeps its completed prefix as
+/// one complete row. Output tiles the same ranges, renumbered in start
+/// order; `is_valid_resume_chunk_set` accepts the result (and any
+/// permutation of it). Single-chunk/unknown-total inputs pass through.
+pub fn expand_work_blocks(
+    chunks: &[DownloadChunk],
+    total_bytes: i64,
+    max_connections: i64,
+) -> Vec<DownloadChunk> {
+    if chunks.len() <= 1 || total_bytes <= 0 {
+        return chunks.to_vec();
+    }
+    const BLOCKS_PER_CONNECTION: i64 = 8;
+    const MAX_BLOCK_BYTES: i64 = 16 * 1024 * 1024;
+    const MAX_BLOCKS: i64 = 4096;
+    let conns = max_connections.clamp(1, 32);
+    let target_blocks = conns.saturating_mul(BLOCKS_PER_CONNECTION).max(1);
+    let mut block = (total_bytes / target_blocks).clamp(MIN_CHUNK_SIZE_BYTES, MAX_BLOCK_BYTES);
+    if total_bytes / block + 1 > MAX_BLOCKS {
+        block = (total_bytes / MAX_BLOCKS + 1).max(block);
+    }
+    let mut sorted: Vec<DownloadChunk> = chunks.to_vec();
+    sorted.sort_by_key(|c| c.start_byte);
+    let mut out: Vec<DownloadChunk> = Vec::new();
+    let mut next_index: i64 = 0;
+    for c in &sorted {
+        if c.end_byte < c.start_byte {
+            out.push(DownloadChunk {
+                index: next_index,
+                ..c.clone()
+            });
+            next_index += 1;
+            continue;
+        }
+        let rem_start = c.current_byte.clamp(c.start_byte, c.end_byte + 1);
+        if rem_start > c.start_byte {
+            out.push(DownloadChunk {
+                index: next_index,
+                start_byte: c.start_byte,
+                end_byte: rem_start - 1,
+                current_byte: rem_start,
+            });
+            next_index += 1;
+        }
+        let mut s = rem_start;
+        while s <= c.end_byte {
+            let e = s.saturating_add(block - 1).min(c.end_byte);
+            out.push(DownloadChunk {
+                index: next_index,
+                start_byte: s,
+                end_byte: e,
+                current_byte: s,
+            });
+            next_index += 1;
+            s = e + 1;
+        }
+    }
+    out
+}
+
 pub fn is_valid_resume_chunk_set(chunks: &[DownloadChunk], total_bytes: i64) -> bool {
     if chunks.is_empty() || total_bytes <= 0 {
         return false;
     }
-    let mut expected_offset: i64 = 0;
-    for (i, c) in chunks.iter().enumerate() {
-        if c.index != i as i64 {
-            return false;
-        }
-        if c.start_byte != expected_offset {
-            return false;
-        }
+    // Order-insensitive tiling validation: work blocks may be stored in
+    // any order (dynamic scheduling expands/renumbers them), so the set
+    // is valid when indices are unique, progress stays within its
+    // range, and ranges tile [0, total_bytes) exactly once sorted by
+    // start. Legacy positional sets remain valid under this rule.
+    let mut indices: Vec<i64> = chunks.iter().map(|c| c.index).collect();
+    indices.sort_unstable();
+    if indices.windows(2).any(|w| w[0] == w[1]) {
+        return false;
+    }
+    for c in chunks {
         if c.end_byte < c.start_byte || c.end_byte >= i64::MAX {
             return false;
         }
-        let end_plus_one = c.end_byte + 1;
-        if c.current_byte < c.start_byte || c.current_byte > end_plus_one {
+        if c.current_byte < c.start_byte || c.current_byte > c.end_byte + 1 {
             return false;
         }
-        expected_offset = end_plus_one;
+    }
+    let mut sorted: Vec<&DownloadChunk> = chunks.iter().collect();
+    sorted.sort_by_key(|c| c.start_byte);
+    let mut expected_offset: i64 = 0;
+    for c in sorted {
+        if c.start_byte != expected_offset {
+            return false;
+        }
+        expected_offset = c.end_byte + 1;
     }
     expected_offset == total_bytes
 }
@@ -857,5 +931,55 @@ mod tests {
         assert!(!mirrors_are_same_file(100, "", 200, ""));
         assert!(!mirrors_are_same_file(100, "\"a\"", 100, "\"b\""));
         assert!(mirrors_are_same_file(-1, "", -1, ""));
+    }
+
+    #[test]
+    fn resume_validator_accepts_any_order_and_expanded_blocks() {
+        let total = MIN_CHUNK_SIZE_BYTES * 16;
+        let chunks = compute_chunks(total, true, 4, MIN_CHUNK_SIZE_BYTES);
+        assert!(is_valid_resume_chunk_set(&chunks, total));
+        // Stored order no longer matters (blocks may be renumbered).
+        let mut shuffled = chunks.clone();
+        shuffled.reverse();
+        assert!(is_valid_resume_chunk_set(&shuffled, total));
+        // Expanded work blocks validate and preserve progress bytes.
+        let mut progressed = chunks.clone();
+        progressed[1].current_byte = progressed[1].start_byte + 1000;
+        let before = sum_downloaded_bytes(&progressed);
+        let blocks = expand_work_blocks(&progressed, total, 8);
+        assert!(blocks.len() > chunks.len());
+        assert_eq!(sum_downloaded_bytes(&blocks), before);
+        assert!(is_valid_resume_chunk_set(&blocks, total));
+    }
+
+    #[test]
+    fn resume_validator_rejects_gaps_duplicates_and_overflow() {
+        let total = MIN_CHUNK_SIZE_BYTES * 3;
+        let chunks = compute_chunks(total, true, 3, MIN_CHUNK_SIZE_BYTES);
+        let mut gapped = chunks.clone();
+        gapped[1].end_byte -= 1;
+        assert!(!is_valid_resume_chunk_set(&gapped, total));
+        let mut dup = chunks.clone();
+        dup[1].index = dup[0].index;
+        assert!(!is_valid_resume_chunk_set(&dup, total));
+        let mut over = chunks.clone();
+        over[0].current_byte = over[0].end_byte + 2;
+        assert!(!is_valid_resume_chunk_set(&over, total));
+    }
+
+    #[test]
+    fn expand_work_blocks_caps_blocks_and_passes_single_through() {
+        let total: i64 = 1 << 40;
+        let chunks = compute_chunks(total, true, 32, MIN_CHUNK_SIZE_BYTES);
+        let blocks = expand_work_blocks(&chunks, total, 32);
+        assert!(blocks.len() <= 4096 + 32);
+        assert!(is_valid_resume_chunk_set(&blocks, total));
+        let single = vec![DownloadChunk {
+            index: 0,
+            start_byte: 0,
+            end_byte: 99,
+            current_byte: 0,
+        }];
+        assert_eq!(expand_work_blocks(&single, 100, 8), single);
     }
 }

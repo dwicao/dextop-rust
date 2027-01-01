@@ -491,7 +491,8 @@ class LibraryUiController(
             "Global speed limit: ${formatBps(app.repository.downloadSpeedLimitBps)}",
             "Per-download speed limit: ${formatBps(app.repository.downloadPerDownloadLimitBps)}",
             "Schedule: ${scheduleLabel()}",
-            "Category folders: ${if (app.repository.downloadCategoriesEnabled) "On" else "Off"}"
+            "Category folders: ${if (app.repository.downloadCategoriesEnabled) "On" else "Off"}",
+            "Connections per download: ${app.repository.downloadConnectionsPerDownload}"
         )
         MaterialAlertDialogBuilder(activity)
             .setTitle("Queue, schedule & limits")
@@ -519,6 +520,12 @@ class LibraryUiController(
                         app.downloader.onLimitsChanged()
                         showDownloadSettingsDialog()
                     }
+                    5 -> pickDownloadIntOption(
+                        title = "Connections per download",
+                        labels = listOf("1", "2", "4", "8", "16", "32"),
+                        values = listOf(1, 2, 4, 8, 16, 32),
+                        current = app.repository.downloadConnectionsPerDownload
+                    ) { app.repository.downloadConnectionsPerDownload = it }
                 }
             }
             .setNegativeButton("Close", null)

@@ -14,6 +14,7 @@ import androidx.core.app.NotificationCompat
 import com.dextop.rust.R
 import com.dextop.rust.RustCore
 import com.dextop.rust.crash.CrashLogger
+import com.dextop.rust.crash.WebDebugLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -557,6 +558,19 @@ class MultiConnectionDownloader(
         }
     }
 
+    /**
+     * Connections-per-download snapshot from settings, sanity-capped
+     * so concurrent downloads cannot exhaust file descriptors (total
+     * sockets bounded to ~96, matching the proxy listener cap).
+     */
+    private fun effectiveConnectionsPerDownload(): Int {
+        val setting = repository.downloadConnectionsPerDownload.coerceIn(1, 32)
+        val concurrent = repository.maxConcurrentDownloads
+        if (concurrent <= 0) return setting
+        val capByQueue = (96 / concurrent).coerceAtLeast(1)
+        return minOf(setting, capByQueue)
+    }
+
     private suspend fun executeDownload(id: Long, ctrl: ActiveControl) {
         val pending = pendingStreams.remove(id)
         val initial = _downloads.value.firstOrNull { it.id == id }
@@ -576,6 +590,7 @@ class MultiConnectionDownloader(
         }
 
         val metaFile = metaFileFor(id)
+        val effectiveConnections = effectiveConnectionsPerDownload()
 
         // Routing (v1.15.3): public http(s) downloads with no session
         // dependency run in the Rust engine even when Gecko is attached
@@ -617,37 +632,89 @@ class MultiConnectionDownloader(
                 runCatching { pending.stream.close() }
                 throw IOException("HTTP ${pending.statusCode}")
             }
-            val streamResp = StreamResponse(
-                finalUrl = initial.url,
-                statusCode = if (pending.statusCode == 0) HttpURLConnection.HTTP_OK else pending.statusCode,
-                contentLength = pending.totalBytes,
-                contentType = pending.contentType,
-                etag = pending.etag,
-                acceptRanges = if (pending.supportsRange) "bytes" else "",
-                contentRange = "",
-                body = pending.stream,
-                closer = null
-            )
-            probe = ProbeResult(
-                finalUrl = initial.url,
-                totalBytes = pending.totalBytes,
-                supportsRange = pending.supportsRange,
-                etag = pending.etag,
-                contentType = pending.contentType,
-                openStream = streamResp
-            )
-            if (partFile.exists()) {
-                partFile.delete()
-            }
-            val singleEnd = if (pending.totalBytes > 0L) pending.totalBytes - 1L else -1L
-            chunks = mutableListOf(
-                DownloadChunk(index = 0, startByte = 0L, endByte = singleEnd, currentByte = 0L)
-            )
-            if (pending.supportsRange && pending.totalBytes > 0L) {
-                RandomAccessFile(partFile, "rw").use { raf ->
-                    raf.setLength(pending.totalBytes)
+            // A live Gecko stream normally pins the download to one
+            // connection. When the original response advertised Range
+            // support, probe first through the Gecko executor (session
+            // cookies apply) while the stream stays open and unread;
+            // only an identity-confirmed multi-connection probe lets us
+            // discard the stream. Any failure/mismatch drains the live
+            // stream exactly as before.
+            val probed = if (pending.supportsRange && pending.totalBytes > 0L) {
+                try {
+                    probeUrl(
+                        rawUrl = initial.url,
+                        headers = initial.requestHeaders,
+                        isPrivate = initial.isPrivate,
+                        expectedFilename = initial.filename,
+                        expectedMimeType = initial.mimeType,
+                        ctrl = ctrl
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    null
                 }
-                saveChunkMeta(metaFile, probe.finalUrl, probe.etag, chunks)
+            } else {
+                null
+            }
+            val identityOk = probed != null && DownloadRangePlanner.mirrorsAreSameFile(
+                pending.totalBytes, pending.etag, probed.totalBytes, probed.etag
+            )
+            if (probed != null && DownloadRangePlanner.shouldUseProbedMultiConnection(
+                    probeSupportsRange = probed.supportsRange,
+                    probeTotalBytes = probed.totalBytes,
+                    probeHasStream = probed.openStream != null,
+                    streamTotalBytes = pending.totalBytes,
+                    identityMatches = identityOk
+                )
+            ) {
+                runCatching { pending.stream.close() }
+                WebDebugLogger.log(
+                    "download",
+                    "live stream discarded for multi-connection id=$id total=${probed.totalBytes}",
+                    force = true
+                )
+                probe = probed
+                chunks = buildChunksFromProbe(probe, partFile, metaFile, effectiveConnections)
+            } else {
+                probed?.openStream?.let { runCatching { it.close() } }
+                WebDebugLogger.log(
+                    "download",
+                    "live stream kept single-connection id=$id supportsRange=${pending.supportsRange}",
+                    force = true
+                )
+                val streamResp = StreamResponse(
+                    finalUrl = initial.url,
+                    statusCode = if (pending.statusCode == 0) HttpURLConnection.HTTP_OK else pending.statusCode,
+                    contentLength = pending.totalBytes,
+                    contentType = pending.contentType,
+                    etag = pending.etag,
+                    acceptRanges = if (pending.supportsRange) "bytes" else "",
+                    contentRange = "",
+                    body = pending.stream,
+                    closer = null
+                )
+                probe = ProbeResult(
+                    finalUrl = initial.url,
+                    totalBytes = pending.totalBytes,
+                    supportsRange = pending.supportsRange,
+                    etag = pending.etag,
+                    contentType = pending.contentType,
+                    openStream = streamResp
+                )
+                if (partFile.exists()) {
+                    partFile.delete()
+                }
+                val singleEnd = if (pending.totalBytes > 0L) pending.totalBytes - 1L else -1L
+                chunks = mutableListOf(
+                    DownloadChunk(index = 0, startByte = 0L, endByte = singleEnd, currentByte = 0L)
+                )
+                if (pending.supportsRange && pending.totalBytes > 0L) {
+                    RandomAccessFile(partFile, "rw").use { raf ->
+                        raf.setLength(pending.totalBytes)
+                    }
+                    saveChunkMeta(metaFile, probe.finalUrl, probe.etag, chunks)
+                }
             }
         } else {
             val isHttpResume = initial.url.startsWith("http://", ignoreCase = true) ||
@@ -663,36 +730,7 @@ class MultiConnectionDownloader(
                 expectedMimeType = initial.mimeType,
                 ctrl = ctrl
             )
-            val existingChunks = loadChunkMeta(metaFile, probe.finalUrl, probe.etag)
-            val isResumingValidChunks = probe.openStream == null &&
-                probe.supportsRange &&
-                partFile.exists() &&
-                probe.totalBytes > 0L &&
-                partFile.length() == probe.totalBytes &&
-                DownloadRangePlanner.isValidResumeChunkSet(existingChunks, probe.totalBytes)
-
-            if (isResumingValidChunks) {
-                chunks = existingChunks.toMutableList()
-            } else {
-                if (partFile.exists() && (!probe.supportsRange || probe.openStream != null || probe.totalBytes <= 0L)) {
-                    partFile.delete()
-                }
-                chunks = if (probe.openStream != null) {
-                    val end = if (probe.totalBytes > 0L) probe.totalBytes - 1L else -1L
-                    mutableListOf(DownloadChunk(index = 0, startByte = 0L, endByte = end, currentByte = 0L))
-                } else {
-                    DownloadRangePlanner.computeChunks(
-                        totalBytes = probe.totalBytes,
-                        supportsRange = probe.supportsRange
-                    ).toMutableList()
-                }
-                if (probe.openStream == null && probe.totalBytes > 0L) {
-                    RandomAccessFile(partFile, "rw").use { raf ->
-                        raf.setLength(probe.totalBytes)
-                    }
-                    saveChunkMeta(metaFile, probe.finalUrl, probe.etag, chunks)
-                }
-            }
+            chunks = buildChunksFromProbe(probe, partFile, metaFile, effectiveConnections)
         }
 
         // Verified mirror sources for chunked downloads (primary first):
@@ -738,7 +776,10 @@ class MultiConnectionDownloader(
                 totalBytes = probe.totalBytes,
                 downloadedBytes = DownloadRangePlanner.sumDownloadedBytes(chunks),
                 status = DownloadStatus.RUNNING,
-                connections = chunks.size,
+                connections = if (probe.openStream != null) 1 else minOf(
+                    effectiveConnections,
+                    chunks.count { !it.isComplete }
+                ).coerceAtLeast(1),
                 supportsRange = probe.supportsRange,
                 mimeType = activeMime,
                 localPartPath = partFile.absolutePath,
@@ -819,53 +860,70 @@ class MultiConnectionDownloader(
                     }
                 )
             } else {
+                // Block-pull scheduling: workers claim the next
+                // incomplete block instead of owning a fixed segment,
+                // so connections never idle behind a lagging range.
                 coroutineScope {
-                    val jobs = chunks.map { chunk ->
+                    val claimed = mutableSetOf<Int>()
+                    val workerCount = minOf(
+                        effectiveConnections,
+                        chunks.count { !it.isComplete }
+                    ).coerceAtLeast(1)
+                    val jobs = (0 until workerCount).map {
                         async(Dispatchers.IO) {
-                            if (chunk.isComplete) return@async
-                            val sourceUrl = verifiedSources[chunk.index % verifiedSources.size]
-                            try {
-                                downloadChunk(
-                                    url = sourceUrl,
-                                    headers = initial.requestHeaders,
-                                    isPrivate = initial.isPrivate,
-                                    expectedFilename = initial.filename,
-                                    expectedMimeType = activeMime,
-                                    partFile = partFile,
-                                    chunk = chunk,
-                                    supportsRange = probe.supportsRange,
-                                    ctrl = ctrl,
-                                    rateBucket = perDownloadBucket,
-                                    onBytesWritten = { written ->
-                                        sessionBytesCounter.addAndGet(written.toLong())
-                                        publishProgress(false)
+                            while (isActive) {
+                                val chunk = synchronized(chunks) {
+                                    chunks.firstOrNull { !it.isComplete && it.index !in claimed }
+                                        ?.also { claimed.add(it.index) }
+                                } ?: break
+                                try {
+                                    val sourceUrl = verifiedSources[chunk.index % verifiedSources.size]
+                                    try {
+                                        downloadChunk(
+                                            url = sourceUrl,
+                                            headers = initial.requestHeaders,
+                                            isPrivate = initial.isPrivate,
+                                            expectedFilename = initial.filename,
+                                            expectedMimeType = activeMime,
+                                            partFile = partFile,
+                                            chunk = chunk,
+                                            supportsRange = probe.supportsRange,
+                                            ctrl = ctrl,
+                                            rateBucket = perDownloadBucket,
+                                            onBytesWritten = { written ->
+                                                sessionBytesCounter.addAndGet(written.toLong())
+                                                publishProgress(false)
+                                            }
+                                        )
+                                    } catch (ce: CancellationException) {
+                                        throw ce
+                                    } catch (err: Throwable) {
+                                        // A failed mirror segment retries once on the primary.
+                                        if (sourceUrl == probe.finalUrl || ctrl.pauseRequested.get() ||
+                                            ctrl.cancelRequested.get()
+                                        ) {
+                                            throw err
+                                        }
+                                        downloadChunk(
+                                            url = probe.finalUrl,
+                                            headers = initial.requestHeaders,
+                                            isPrivate = initial.isPrivate,
+                                            expectedFilename = initial.filename,
+                                            expectedMimeType = activeMime,
+                                            partFile = partFile,
+                                            chunk = chunk,
+                                            supportsRange = probe.supportsRange,
+                                            ctrl = ctrl,
+                                            rateBucket = perDownloadBucket,
+                                            onBytesWritten = { written ->
+                                                sessionBytesCounter.addAndGet(written.toLong())
+                                                publishProgress(false)
+                                            }
+                                        )
                                     }
-                                )
-                            } catch (ce: CancellationException) {
-                                throw ce
-                            } catch (err: Throwable) {
-                                // A failed mirror segment retries once on the primary.
-                                if (sourceUrl == probe.finalUrl || ctrl.pauseRequested.get() ||
-                                    ctrl.cancelRequested.get()
-                                ) {
-                                    throw err
+                                } finally {
+                                    synchronized(chunks) { claimed.remove(chunk.index) }
                                 }
-                                downloadChunk(
-                                    url = probe.finalUrl,
-                                    headers = initial.requestHeaders,
-                                    isPrivate = initial.isPrivate,
-                                    expectedFilename = initial.filename,
-                                    expectedMimeType = activeMime,
-                                    partFile = partFile,
-                                    chunk = chunk,
-                                    supportsRange = probe.supportsRange,
-                                    ctrl = ctrl,
-                                    rateBucket = perDownloadBucket,
-                                    onBytesWritten = { written ->
-                                        sessionBytesCounter.addAndGet(written.toLong())
-                                        publishProgress(false)
-                                    }
-                                )
                             }
                         }
                     }
@@ -974,6 +1032,7 @@ class MultiConnectionDownloader(
                 )
                 .put("speedLimitBps", repository.downloadSpeedLimitBps)
                 .put("perDownloadBps", repository.downloadPerDownloadLimitBps)
+                .put("maxConnections", effectiveConnectionsPerDownload())
                 .put("mirrorUrls", JSONArray(initial.mirrorUrls))
         ) ?: throw IOException("Rust download engine unavailable")
         try {
@@ -1616,6 +1675,55 @@ class MultiConnectionDownloader(
                 tmpFile.delete()
             }
         }
+    }
+
+    /**
+     * Chunk/block construction from a probe outcome, shared by the
+     * probed paths. Resumes a valid saved chunk set when present;
+     * otherwise plans fresh chunks. Either way the result is expanded
+     * into pull-able work blocks for dynamic scheduling; the fresh
+     * case also preallocates the part file and persists meta.
+     */
+    private fun buildChunksFromProbe(
+        probe: ProbeResult,
+        partFile: File,
+        metaFile: File,
+        maxConnections: Int
+    ): MutableList<DownloadChunk> {
+        val existingChunks = loadChunkMeta(metaFile, probe.finalUrl, probe.etag)
+        val isResumingValidChunks = probe.openStream == null &&
+            probe.supportsRange &&
+            partFile.exists() &&
+            probe.totalBytes > 0L &&
+            partFile.length() == probe.totalBytes &&
+            DownloadRangePlanner.isValidResumeChunkSet(existingChunks, probe.totalBytes)
+
+        if (isResumingValidChunks) {
+            return DownloadRangePlanner.expandWorkBlocks(
+                existingChunks, probe.totalBytes, maxConnections
+            ).toMutableList()
+        }
+        if (partFile.exists() && (!probe.supportsRange || probe.openStream != null || probe.totalBytes <= 0L)) {
+            partFile.delete()
+        }
+        val base = if (probe.openStream != null) {
+            val end = if (probe.totalBytes > 0L) probe.totalBytes - 1L else -1L
+            listOf(DownloadChunk(index = 0, startByte = 0L, endByte = end, currentByte = 0L))
+        } else {
+            DownloadRangePlanner.computeChunks(
+                totalBytes = probe.totalBytes,
+                supportsRange = probe.supportsRange,
+                maxConnections = maxConnections
+            )
+        }
+        val expanded = DownloadRangePlanner.expandWorkBlocks(base, probe.totalBytes, maxConnections)
+        if (probe.openStream == null && probe.totalBytes > 0L) {
+            RandomAccessFile(partFile, "rw").use { raf ->
+                raf.setLength(probe.totalBytes)
+            }
+            saveChunkMeta(metaFile, probe.finalUrl, probe.etag, expanded)
+        }
+        return expanded.toMutableList()
     }
 
     private fun loadChunkMeta(

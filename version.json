@@ -1,11 +1,11 @@
 {
-  "versionName": "1.25.6",
-  "versionCode": 68,
-  "tag": "v1.25.6",
+  "versionName": "1.25.7",
+  "versionCode": 69,
+  "tag": "v1.25.7",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.6/DextopRust-v1.25.6-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.6/DextopRust-v1.25.6-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.6/DextopRust-v1.25.6-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.25.6 — network adblocking now runs on Brave's adblock-rust engine (MPL-2.0) inside the Rust core as the primary decision path, with the previous hand-rolled matcher kept as automatic fallback. Same filter lists and same block/allow decision contract; the engine compiles once per list update, caches a serialized form on disk, and answers lookups from any thread. The cosmetic filtering pipeline is unchanged this release. Adds THIRD_PARTY_NOTICES.md with MPL attribution. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.7/DextopRust-v1.25.7-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.7/DextopRust-v1.25.7-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.7/DextopRust-v1.25.7-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.25.7 — downloads now actually use multiple connections, IDM-style. Page downloads that arrive with a live stream are no longer pinned to a single connection: the engine probes Range support first (session cookies applied) and only switches to parallel chunks when the probe confirms the same file (total + ETag); on any mismatch it keeps draining the live stream. Both the Rust engine and the Gecko-executor transport now schedule dynamically — connections pull the next work block instead of owning a fixed segment, so a slow segment no longer stalls the tail. New setting: connections per download (1/2/4/8/16/32, default 8) under Downloads → Queue, schedule & limits. Burst/queue/schedule/speed-limit behavior from v1.25.5 is unchanged, and resume still accepts chunk metadata written by older versions. The unknown-total Range case (206 with /* total) stays single-connection for now and is deferred to a later release. Signed with the standard AOSP testkey.",
   "publishedAt": "2027-01-02"
 }

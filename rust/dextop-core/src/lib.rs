@@ -755,6 +755,10 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                     .get("perDownloadBps")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0),
+                max_connections: args
+                    .get("maxConnections")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(download_planner::DEFAULT_MAX_CONNECTIONS),
                 mirror_urls: args
                     .get("mirrorUrls")
                     .and_then(|v| v.as_array())

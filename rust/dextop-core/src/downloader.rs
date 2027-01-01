@@ -9,10 +9,10 @@
 //! attached (the path that previously fell back to HttpURLConnection).
 
 use crate::download_planner::{
-    compute_chunks, header_ignore_case, is_unexpected_html_response, is_valid_resume_chunk_set,
-    mirrors_are_same_file, parse_content_range_strict, parse_content_range_total, redirect_decision,
-    sum_downloaded_bytes, DownloadChunk, RateBucket, RedirectDecision, DEFAULT_MAX_CONNECTIONS,
-    MIN_CHUNK_SIZE_BYTES,
+    compute_chunks, expand_work_blocks, header_ignore_case, is_unexpected_html_response,
+    is_valid_resume_chunk_set, mirrors_are_same_file, parse_content_range_strict,
+    parse_content_range_total, redirect_decision, sum_downloaded_bytes, DownloadChunk, RateBucket,
+    RedirectDecision, MIN_CHUNK_SIZE_BYTES,
 };
 use crate::http_io::{
     parse_body_framing, parse_chunk_size_strict_u64, parse_url, read_connect_response_unbuffered,
@@ -124,6 +124,8 @@ pub struct StartArgs {
     pub per_download_bps: i64,
     /// Alternate URLs of the same file (mirrors), verified at probe time.
     pub mirror_urls: Vec<String>,
+    /// Parallel connections per download (clamped 1..=32 in start()).
+    pub max_connections: i64,
 }
 
 pub struct Job {
@@ -141,6 +143,7 @@ pub struct Job {
     mirror_urls: Vec<String>,
     per_download_bps: i64,
     per_bucket: Mutex<RateBucket>,
+    max_connections: i64,
     sources: Mutex<Vec<String>>,
 
     control: AtomicU8,
@@ -338,6 +341,7 @@ pub fn start(args: StartArgs) -> Result<(), String> {
         mirror_urls: args.mirror_urls,
         per_download_bps: args.per_download_bps,
         per_bucket: Mutex::new(RateBucket::new()),
+        max_connections: args.max_connections.clamp(1, 32),
         sources: Mutex::new(Vec::new()),
         control: AtomicU8::new(CTRL_RUN),
         state: Mutex::new(JobState::Running),
@@ -1298,7 +1302,10 @@ fn decide_chunks(job: &Job, probe: &ProbeOutcome) -> (Vec<DownloadChunk>, bool) 
         && part_len == probe.total
         && is_valid_resume_chunk_set(&existing, probe.total);
     if resuming {
-        return (existing, true);
+        return (
+            expand_work_blocks(&existing, probe.total, job.max_connections),
+            true,
+        );
     }
     if part_exists && (!probe.supports_range || probe.has_stream || probe.total <= 0) {
         let _ = std::fs::remove_file(&job.part_path);
@@ -1311,11 +1318,15 @@ fn decide_chunks(job: &Job, probe: &ProbeOutcome) -> (Vec<DownloadChunk>, bool) 
             current_byte: 0,
         }]
     } else {
-        compute_chunks(
+        expand_work_blocks(
+            &compute_chunks(
+                probe.total,
+                probe.supports_range,
+                job.max_connections,
+                MIN_CHUNK_SIZE_BYTES,
+            ),
             probe.total,
-            probe.supports_range,
-            DEFAULT_MAX_CONNECTIONS,
-            MIN_CHUNK_SIZE_BYTES,
+            job.max_connections,
         )
     };
     (chunks, false)
@@ -1516,21 +1527,55 @@ fn run_job(job: Arc<Job>) {
                 let _ = file.sync_data();
             }
             None => {
+                // Block-pull worker pool: `chunks` are expanded work
+                // blocks (see expand_work_blocks); each worker claims
+                // the next incomplete block so fast connections never
+                // idle behind a lagging fixed segment.
+                use std::collections::VecDeque;
+                let queue: Arc<Mutex<VecDeque<i64>>> = Arc::new(Mutex::new(
+                    chunks
+                        .iter()
+                        .filter(|c| !c.is_complete())
+                        .map(|c| c.index)
+                        .collect(),
+                ));
+                let queued = lock_ok(&queue).len();
+                let worker_count = (job.max_connections as usize).min(queued).max(1);
+                job.connections
+                    .store(worker_count as i64, Ordering::SeqCst);
                 let mut handles = Vec::new();
                 let mut spawn_err: Option<DlError> = None;
-                for chunk in &chunks {
-                    if chunk.is_complete() {
-                        continue;
-                    }
+                for _ in 0..worker_count {
                     let worker_job = job.clone();
-                    let seed = chunk.clone();
+                    let queue = queue.clone();
                     match std::thread::Builder::new()
-                        .name(format!("dextop-download-{}-chunk", job.id))
-                        .spawn(move || {
+                        .name(format!("dextop-download-{}-worker", job.id))
+                        .spawn(move || loop {
+                            if worker_job.control() != CTRL_RUN {
+                                break;
+                            }
+                            if lock_ok(&worker_job.error).is_some() {
+                                break;
+                            }
+                            let claim = lock_ok(&queue).pop_front();
+                            let Some(index) = claim else {
+                                break;
+                            };
+                            let seed = {
+                                let cs = lock_ok(&worker_job.chunks);
+                                match cs.iter().find(|c| c.index == index) {
+                                    Some(c) => c.clone(),
+                                    None => continue,
+                                }
+                            };
+                            if seed.is_complete() {
+                                continue;
+                            }
                             if let Err(e) = run_chunk(&worker_job, &seed) {
                                 if worker_job.control() == CTRL_RUN {
                                     worker_job.set_error(e);
                                 }
+                                break;
                             }
                         }) {
                         Ok(handle) => handles.push(handle),
@@ -1767,6 +1812,7 @@ mod tests {
             speed_limit_bps: 0,
             per_download_bps: 0,
             mirror_urls: Vec::new(),
+            max_connections: 8,
         })
     }
 
