@@ -1,6 +1,7 @@
 (function () {
   const ABP_GENERIC_STYLE_ID = "dextop-adshield-abp-generic";
   const ABP_SITE_STYLE_ID = "dextop-adshield-abp-site";
+  const BRAVE_DYNAMIC_STYLE_ID = "dextop-brave-cosmetic-dynamic";
   const ANTI_FOUC_STYLE_ID = "dextop-anti-fouc";
   const SELECTION_STYLE_ID = "dextop-selection-highlight";
   const PERF_CONTAINMENT_STYLE_ID = "dextop-perf-containment";
@@ -275,6 +276,127 @@
     return "";
   }
 
+  function injectScriptText(js) {
+    try {
+      const el = document.createElement("script");
+      el.textContent = js;
+      const target = document.head || document.documentElement;
+      if (!target) return;
+      target.appendChild(el);
+      el.remove();
+    } catch (e) {}
+  }
+
+  function appendBraveDynamicCss(css) {
+    if (!css) return;
+    const attach = () => {
+      let el = document.getElementById(BRAVE_DYNAMIC_STYLE_ID);
+      if (!el) {
+        const target = document.head || document.documentElement;
+        if (!target) return false;
+        el = document.createElement("style");
+        el.id = BRAVE_DYNAMIC_STYLE_ID;
+        target.appendChild(el);
+      }
+      if (el.textContent.length < 1048576) el.textContent += css;
+      return true;
+    };
+    if (!attach()) {
+      document.addEventListener("DOMContentLoaded", attach, { once: true });
+    }
+  }
+
+  let braveObserver = null;
+
+  // Brave dynamic cosmetic contract: feed class/id tokens found on the
+  // page (initial scan + mutations) to the engine, inject returned
+  // stylesheets. Skipped entirely under generichide (info.generichide).
+  function startBraveCosmeticObserver(info) {
+    if (braveObserver || !info || info.generichide) return;
+    const exceptions = Array.isArray(info.exceptions) ? info.exceptions : [];
+    const sentClasses = new Set();
+    const sentIds = new Set();
+    let pendingClasses = new Set();
+    let pendingIds = new Set();
+    let timer = null;
+    let totalSent = 0;
+    const MAX_TOTAL = 30000;
+    const schedule = () => {
+      if (!timer) timer = setTimeout(flush, 200);
+    };
+    const flush = () => {
+      timer = null;
+      if (!pendingClasses.size && !pendingIds.size) return;
+      const classes = [...pendingClasses].slice(0, 1000);
+      const ids = [...pendingIds].slice(0, 1000);
+      pendingClasses = new Set([...pendingClasses].slice(classes.length));
+      pendingIds = new Set([...pendingIds].slice(ids.length));
+      totalSent += classes.length + ids.length;
+      for (const c of classes) sentClasses.add(c);
+      for (const id of ids) sentIds.add(id);
+      try {
+        browser.runtime
+          .sendMessage({ type: "braveHiddenSelectors", classes, ids, exceptions })
+          .then((res) => {
+            if (res && res.css) appendBraveDynamicCss(res.css);
+          }, () => {});
+      } catch (e) {}
+      if (pendingClasses.size || pendingIds.size) schedule();
+    };
+    const collect = (root) => {
+      if (totalSent >= MAX_TOTAL || !root || !root.querySelectorAll) return;
+      let nodes;
+      try {
+        nodes = root.querySelectorAll("[class],[id]");
+      } catch (e) {
+        return;
+      }
+      const cap = Math.min(nodes.length, 3000);
+      for (let i = 0; i < cap; i++) {
+        const el = nodes[i];
+        if (el.classList) {
+          for (const c of el.classList) {
+            if (!sentClasses.has(c)) pendingClasses.add(c);
+          }
+        }
+        if (el.id && !sentIds.has(el.id)) pendingIds.add(el.id);
+        if (pendingClasses.size + pendingIds.size >= 2000) break;
+      }
+      if (pendingClasses.size || pendingIds.size) schedule();
+    };
+    collect(document);
+    // Chatty app pages churn classes constantly; one-shot scan only.
+    if (isHeavyAiChatHost()) return;
+    try {
+      braveObserver = new MutationObserver((mutations) => {
+        for (const m of mutations) {
+          if (m.type === "attributes") {
+            const el = m.target;
+            if (m.attributeName === "class" && el.classList) {
+              for (const c of el.classList) {
+                if (!sentClasses.has(c)) pendingClasses.add(c);
+              }
+            } else if (m.attributeName === "id" && el.id && !sentIds.has(el.id)) {
+              pendingIds.add(el.id);
+            }
+          } else {
+            for (const node of m.addedNodes) {
+              if (node.nodeType === 1) collect(node);
+            }
+          }
+          if (pendingClasses.size + pendingIds.size >= 2000) break;
+        }
+        if (pendingClasses.size || pendingIds.size) schedule();
+      });
+      braveObserver.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["class", "id"]
+      });
+    } catch (e) {}
+  }
+
   function injectStyle(id, css) {
     const attach = () => {
       if (document.getElementById(id)) return;
@@ -448,11 +570,22 @@
           }
         }
         if (res && res.active) {
-          if (res.genericCss) {
-            injectStyle(ABP_GENERIC_STYLE_ID, res.genericCss);
-          }
-          if (res.siteCss) {
-            injectStyle(ABP_SITE_STYLE_ID, res.siteCss);
+          const brave = res.braveCosmetic;
+          if (brave && brave.enabled) {
+            if (brave.hideCss) {
+              injectStyle(ABP_SITE_STYLE_ID, brave.hideCss);
+            }
+            if (brave.injectedScript) {
+              injectScriptText(brave.injectedScript);
+            }
+            startBraveCosmeticObserver(brave);
+          } else {
+            if (res.genericCss) {
+              injectStyle(ABP_GENERIC_STYLE_ID, res.genericCss);
+            }
+            if (res.siteCss) {
+              injectStyle(ABP_SITE_STYLE_ID, res.siteCss);
+            }
           }
         }
         // Cosmetic CSS is now in place (or none was needed): reveal in the

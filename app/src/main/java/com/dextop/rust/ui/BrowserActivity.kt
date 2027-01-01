@@ -4582,17 +4582,31 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             View.MeasureSpec.makeMeasureSpec(dpToPx(276), View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(resources.displayMetrics.heightPixels, View.MeasureSpec.AT_MOST)
         )
-        val popupH = mBinding.root.measuredHeight
+        val desiredH = mBinding.root.measuredHeight
         val popupW = dpToPx(276)
         val loc = IntArray(2)
         anchor.getLocationOnScreen(loc)
-        val maxY = resources.displayMetrics.heightPixels - dpToPx(12)
-        val xOff = (anchor.width - popupW).coerceAtMost(0)
-        if (loc[1] + anchor.height + popupH > maxY && loc[1] - popupH > dpToPx(24)) {
-            popup.showAsDropDown(anchor, xOff, -(anchor.height + popupH + dpToPx(6)))
-        } else {
-            popup.showAsDropDown(anchor, xOff, dpToPx(4))
+        // Always fit on screen: on short displays the menu opens above
+        // the bottom-bar anchor with height clamped to the available
+        // space (the layout's ScrollView then scrolls) instead of
+        // hanging off-screen below the anchor showing only one row.
+        val placement = computePopupPlacement(
+            anchorTopPx = loc[1],
+            anchorHeightPx = anchor.height,
+            screenHeightPx = resources.displayMetrics.heightPixels,
+            desiredHeightPx = desiredH,
+            marginPx = dpToPx(12),
+            gapPx = dpToPx(6)
+        )
+        if (placement.heightPx < desiredH) {
+            mBinding.root.measure(
+                View.MeasureSpec.makeMeasureSpec(dpToPx(276), View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(placement.heightPx, View.MeasureSpec.AT_MOST)
+            )
         }
+        popup.height = placement.heightPx
+        val xOff = (anchor.width - popupW).coerceAtMost(0)
+        popup.showAsDropDown(anchor, xOff, placement.yOffsetPx)
     }
 
     private fun showPageToolsDialog() {

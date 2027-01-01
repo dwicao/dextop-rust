@@ -597,6 +597,10 @@ const siteCosmeticCache = new Map();
 const MAX_SITE_COSMETIC_CACHE = 150;
 const pendingSiteCosmeticRequests = new Map();
 let siteCosmeticReqCounter = 1;
+const pendingBraveCosmeticRequests = new Map();
+const pendingBraveHiddenRequests = new Map();
+let braveCosmeticReqCounter = 1;
+let braveHiddenReqCounter = 1;
 let activePullState = null;
 
 // One-time cleanup of legacy v1.16.0 storage.local filter caches.
@@ -669,6 +673,38 @@ function sendAbpMatchWithTimeout(payload, timeoutMs = ABP_MATCH_TIMEOUT_MS) {
       finish(4);
     }
   });
+}
+
+function sendAbpMatchDetailWithTimeout(payload, timeoutMs = ABP_MATCH_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (detail) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(detail || { code: 4 });
+    };
+    const timer = setTimeout(() => finish({ code: 4 }), timeoutMs);
+    try {
+      browser.runtime.sendNativeMessage("dextopAdblock", payload).then(
+        (res) => finish(parseNativeJsonReply(res)),
+        () => finish({ code: 4 })
+      );
+    } catch (e) {
+      finish({ code: 4 });
+    }
+  });
+}
+
+function buildRedirectDataUrl(detail) {
+  const body = detail && typeof detail.redirectBody === "string" ? detail.redirectBody : null;
+  if (body === null || body.length > 524288) return null;
+  const mime =
+    typeof detail.redirectMime === "string" && detail.redirectMime
+      ? detail.redirectMime
+      : "text/plain";
+  if (mime === "image/gif") return `data:image/gif;base64,${body}`;
+  return `data:${mime},${encodeURIComponent(body)}`;
 }
 
 function parseNativeJsonReply(res) {
@@ -844,6 +880,52 @@ function fetchSiteCosmeticFromNative(host, includeFilteredGeneric = false) {
       clearTimeout(timer);
       pendingSiteCosmeticRequests.delete(reqId);
       resolve({ siteCss: "", genericCss: "", excludedSelectors: [] });
+    }
+  });
+}
+
+function fetchBraveCosmeticFromNative(url) {
+  if (!url || filterRevision === "empty" || !nativePort) {
+    return Promise.resolve({ enabled: false });
+  }
+  const reqId = `bc_${braveCosmeticReqCounter++}`;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingBraveCosmeticRequests.delete(reqId);
+      resolve({ enabled: false });
+    }, 350);
+    pendingBraveCosmeticRequests.set(reqId, { resolve, timer });
+    try {
+      nativePort.postMessage({ type: "getBraveCosmetic", requestId: reqId, url });
+    } catch (e) {
+      clearTimeout(timer);
+      pendingBraveCosmeticRequests.delete(reqId);
+      resolve({ enabled: false });
+    }
+  });
+}
+
+function fetchBraveHiddenFromNative(classes, ids, exceptions) {
+  if (!nativePort) return Promise.resolve("");
+  const reqId = `bh_${braveHiddenReqCounter++}`;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingBraveHiddenRequests.delete(reqId);
+      resolve("");
+    }, 1000);
+    pendingBraveHiddenRequests.set(reqId, { resolve, timer });
+    try {
+      nativePort.postMessage({
+        type: "getBraveHiddenSelectors",
+        requestId: reqId,
+        classes,
+        ids,
+        exceptions
+      });
+    } catch (e) {
+      clearTimeout(timer);
+      pendingBraveHiddenRequests.delete(reqId);
+      resolve("");
     }
   });
 }
@@ -1368,17 +1450,21 @@ function evaluateRequestBlocking(details, knownReqHost) {
   const reqRev = filterRevision;
   let matchPromise = cacheable ? inFlightAbpMatch.get(cacheKey) : undefined;
   if (!matchPromise) {
-    matchPromise = sendAbpMatchWithTimeout({
-      type: "abpMatch",
+    matchPromise = sendAbpMatchDetailWithTimeout({
+      type: "abpMatchDetail",
       u: url,
       h: reqHost,
       o: originHost || "",
       t: reqType
-    }).then((act) => {
-      if (cacheable && reqRev === filterRevision && act !== 4) {
+    }).then((detail) => {
+      const act = detail && typeof detail.code === "number" ? detail.code : 0;
+      // Redirect/rewrite outcomes are per-response; never cache them
+      // as plain block/allow decisions.
+      if (cacheable && reqRev === filterRevision && act !== 4 &&
+          !detail.redirectName && !detail.rewrittenUrl) {
         cacheDecision(cacheKey, act);
       }
-      return act;
+      return detail;
     });
     if (cacheable) {
       inFlightAbpMatch.set(cacheKey, matchPromise);
@@ -1390,7 +1476,20 @@ function evaluateRequestBlocking(details, knownReqHost) {
     }
   }
   return matchPromise
-    .then((act) => {
+    .then((detail) => {
+      const act = detail && typeof detail.code === "number" ? detail.code : 0;
+      if (detail && detail.redirectName) {
+        const redirectUrl = buildRedirectDataUrl(detail);
+        if (redirectUrl) {
+          notifyBlocked(details, reqHost);
+          sendWebDebugLog(
+            "ADBLOCK",
+            `REDIRECT ${detail.redirectName} ${reqType} ${url} (origin=${details.originUrl || details.documentUrl || ""})`,
+            isDetailsPrivate(details, null)
+          );
+          return { redirectUrl };
+        }
+      }
       if (act === 2 || act === 3) {
         notifyBlocked(details, reqHost);
         sendWebDebugLog(
@@ -1399,6 +1498,9 @@ function evaluateRequestBlocking(details, knownReqHost) {
           isDetailsPrivate(details, null)
         );
         return { cancel: true };
+      }
+      if (detail && typeof detail.rewrittenUrl === "string" && detail.rewrittenUrl) {
+        return { redirectUrl: detail.rewrittenUrl };
       }
       if (isMainFrame && details.tabId >= 0) tabOriginHosts.set(details.tabId, reqHost);
       maybeAttachPostMatchFilters(details, originHost);
@@ -1654,6 +1756,27 @@ function connectNativeBridge() {
             siteCosmeticCache.set(entry.cacheKey, { siteCss, excludedSelectors });
           }
           entry.resolve({ siteCss, genericCss, excludedSelectors });
+        }
+      } else if (msg.type === "braveCosmeticResponse" && msg.requestId) {
+        const entry = pendingBraveCosmeticRequests.get(String(msg.requestId));
+        if (entry) {
+          clearTimeout(entry.timer);
+          pendingBraveCosmeticRequests.delete(String(msg.requestId));
+          entry.resolve({
+            enabled: Boolean(msg.enabled),
+            hideCss: typeof msg.hideCss === "string" ? msg.hideCss : "",
+            exceptions: Array.isArray(msg.exceptions) ? msg.exceptions.map((s) => String(s)) : [],
+            injectedScript: typeof msg.injectedScript === "string" ? msg.injectedScript : "",
+            generichide: Boolean(msg.generichide),
+            proceduralCount: Number(msg.proceduralCount) || 0
+          });
+        }
+      } else if (msg.type === "braveHiddenSelectorsResponse" && msg.requestId) {
+        const entry = pendingBraveHiddenRequests.get(String(msg.requestId));
+        if (entry) {
+          clearTimeout(entry.timer);
+          pendingBraveHiddenRequests.delete(String(msg.requestId));
+          entry.resolve(typeof msg.css === "string" ? msg.css : "");
         }
       } else if (msg.type === "exportCookies" && msg.requestId) {
         const requestId = String(msg.requestId);
@@ -2418,7 +2541,7 @@ browser.runtime.onMessage.addListener((message, sender) => {
     const active = siteProtected && state.cosmeticEnabled;
     const targetCosmeticHost = host || topHost;
     const perfPolicy = resolveHeavyPagePolicy(host || topHost, pathname);
-    const buildPayload = (siteCss, genericCss) => ({
+    const buildPayload = (siteCss, genericCss, braveCosmetic) => ({
       active,
       enabled: siteProtected,
       indonesianEnabled: siteProtected && state.indonesianEnabled,
@@ -2435,12 +2558,16 @@ browser.runtime.onMessage.addListener((message, sender) => {
       debugLoggingEnabled: state.debugLoggingEnabled && !isDetailsPrivate(null, sender),
       siteCss: active ? siteCss : "",
       genericCss: active && !perfPolicy.skipGeneric ? genericCss : "",
-      containmentCss: perfPolicy.containmentCss || ""
+      containmentCss: perfPolicy.containmentCss || "",
+      braveCosmetic: braveCosmetic || null
     });
 
     if (!active || !targetCosmeticHost || filterRevision === "empty") {
       return Promise.resolve(buildPayload("", ""));
     }
+
+    const cosmeticUrl =
+      sender && sender.url ? sender.url : `https://${targetCosmeticHost}${pathname || "/"}`;
 
     // Predict upfront via excludedGenericDomainSet so sites with cosmetic
     // exclusions fetch filtered generic CSS in a single round-trip under anti-FOUC.
@@ -2449,7 +2576,11 @@ browser.runtime.onMessage.addListener((message, sender) => {
       excludedGenericDomainSet.size > 0 &&
       matchesDomainSet(targetCosmeticHost, excludedGenericDomainSet);
     const wantGenericInline = !perfPolicy.skipGeneric && (!sharedGenericCssActive || predictedExcluded);
-    return fetchSiteCosmeticFromNative(targetCosmeticHost, wantGenericInline).then((siteRes) => {
+    return fetchBraveCosmeticFromNative(cosmeticUrl).then((braveRes) => {
+      if (braveRes && braveRes.enabled) {
+        return buildPayload("", "", braveRes);
+      }
+      return fetchSiteCosmeticFromNative(targetCosmeticHost, wantGenericInline).then((siteRes) => {
       if (perfPolicy.skipGeneric) {
         return buildPayload((siteRes && siteRes.siteCss) || "", "");
       }
@@ -2469,13 +2600,26 @@ browser.runtime.onMessage.addListener((message, sender) => {
       if (!hasExclusions) {
         return buildPayload((siteRes && siteRes.siteCss) || "", "");
       }
-      return fetchSiteCosmeticFromNative(targetCosmeticHost, true).then((fullRes) =>
-        buildPayload(
-          (fullRes && fullRes.siteCss) || "",
-          (fullRes && fullRes.genericCss) || ""
-        )
-      );
+        return fetchSiteCosmeticFromNative(targetCosmeticHost, true).then((fullRes) =>
+          buildPayload(
+            (fullRes && fullRes.siteCss) || "",
+            (fullRes && fullRes.genericCss) || ""
+          )
+        );
+      });
     });
+  }
+
+  if (message.type === "braveHiddenSelectors") {
+    const classes = Array.isArray(message.classes) ? message.classes.slice(0, 1000).map(String) : [];
+    const ids = Array.isArray(message.ids) ? message.ids.slice(0, 1000).map(String) : [];
+    const exceptions = Array.isArray(message.exceptions)
+      ? message.exceptions.slice(0, 2000).map(String)
+      : [];
+    if (!classes.length && !ids.length) {
+      return Promise.resolve({ css: "" });
+    }
+    return fetchBraveHiddenFromNative(classes, ids, exceptions).then((css) => ({ css: css || "" }));
   }
 
   if (message.type === "getDarkModeConfig") {

@@ -302,6 +302,7 @@ class AdblockManager(context: Context) {
         private const val PREFS_NAME = "dextop_adblock_prefs"
         private const val KEY_GLOBAL_ENABLED = "global_enabled"
         private const val KEY_COSMETIC_ENABLED = "cosmetic_enabled"
+        private const val KEY_BRAVE_COSMETIC_ENABLED = "brave_cosmetic_enabled"
         private const val KEY_INDONESIAN_ENABLED = "indonesian_enabled"
         private const val KEY_SPONSORBLOCK_ENABLED = "sponsorblock_enabled"
         private const val KEY_BLOCK_YOUTUBE_SHORTS = "block_youtube_shorts"
@@ -1478,6 +1479,21 @@ class AdblockManager(context: Context) {
                                 )
                                 GeckoResult.fromValue(code as Any)
                             }
+                            "abpMatchDetail" -> {
+                                if (!filterListRepository.rustHeldActive || !RustCore.available) {
+                                    return GeckoResult.fromValue(
+                                        JSONObject().put("code", 4).toString() as Any
+                                    )
+                                }
+                                val args = JSONObject()
+                                    .put("url", json.optString("u"))
+                                    .put("reqHost", json.optString("h"))
+                                    .put("originHost", json.optString("o"))
+                                    .put("reqType", json.optString("t", "other"))
+                                val res = RustCore.callOrNull("abp.matchDetail", args)
+                                    ?: JSONObject().put("code", 4)
+                                GeckoResult.fromValue(serializeMessageReply(res) as Any)
+                            }
                             "fetchSponsorBlock" -> {
                                 val out = GeckoResult<Any>()
                                 if (!RustCore.available) {
@@ -1815,6 +1831,81 @@ class AdblockManager(context: Context) {
                 if (w > 0 && h > 0) {
                     notifyVideoDimensionsChanged(w, h)
                 }
+            }
+            "getBraveCosmetic" -> {
+                val requestId = json.optString("requestId")
+                val url = json.optString("url")
+                if (requestId.isBlank()) return
+                val disabled = !prefs.getBoolean(KEY_BRAVE_COSMETIC_ENABLED, true) ||
+                    !filterListRepository.rustHeldActive || !RustCore.available || url.isBlank()
+                if (disabled) {
+                    postToExtensionPort(
+                        JSONObject()
+                            .put("type", "braveCosmeticResponse")
+                            .put("requestId", requestId)
+                            .put("enabled", false)
+                    )
+                    return
+                }
+                val res = RustCore.callOrNull(
+                    "abp.braveCosmetic",
+                    JSONObject().put("url", url)
+                )
+                if (res == null) {
+                    postToExtensionPort(
+                        JSONObject()
+                            .put("type", "braveCosmeticResponse")
+                            .put("requestId", requestId)
+                            .put("enabled", false)
+                    )
+                    return
+                }
+                val hideSelectors = res.optJSONArray("hideSelectors") ?: JSONArray()
+                val css = StringBuilder()
+                for (i in 0 until hideSelectors.length()) {
+                    val sel = hideSelectors.optString(i)
+                    if (sel.isNotBlank()) {
+                        css.append(sel).append(" { display: none !important; }\n")
+                    }
+                }
+                val customCss = buildCustomCosmeticCssForHost(
+                    AdblockRuleMatcher.normalizeHost(url) ?: ""
+                )
+                if (customCss.isNotBlank()) css.append(customCss)
+                postToExtensionPort(
+                    JSONObject()
+                        .put("type", "braveCosmeticResponse")
+                        .put("requestId", requestId)
+                        .put("enabled", true)
+                        .put("hideCss", css.toString())
+                        .put("exceptions", res.optJSONArray("exceptions") ?: JSONArray())
+                        .put("injectedScript", res.optString("injectedScript"))
+                        .put("generichide", res.optBoolean("generichide"))
+                        .put("proceduralCount", res.optInt("proceduralCount"))
+                )
+            }
+            "getBraveHiddenSelectors" -> {
+                val requestId = json.optString("requestId")
+                if (requestId.isBlank()) return
+                var css = ""
+                if (prefs.getBoolean(KEY_BRAVE_COSMETIC_ENABLED, true) &&
+                    filterListRepository.rustHeldActive && RustCore.available
+                ) {
+                    val res = RustCore.callOrNull(
+                        "abp.braveHiddenSelectors",
+                        JSONObject()
+                            .put("classes", json.optJSONArray("classes") ?: JSONArray())
+                            .put("ids", json.optJSONArray("ids") ?: JSONArray())
+                            .put("exceptions", json.optJSONArray("exceptions") ?: JSONArray())
+                    )
+                    css = res?.optString("css").orEmpty()
+                }
+                postToExtensionPort(
+                    JSONObject()
+                        .put("type", "braveHiddenSelectorsResponse")
+                        .put("requestId", requestId)
+                        .put("css", css)
+                )
             }
             "getSiteCosmetic" -> {
                 val requestId = json.optString("requestId")

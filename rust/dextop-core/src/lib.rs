@@ -1680,6 +1680,48 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 "css": "",
             })),
         },
+        "abp.matchDetail" => {
+            let d = abp_engine::held_match_detail(
+                &arg_str(args, "url").unwrap_or_default(),
+                &arg_str(args, "reqHost").unwrap_or_default(),
+                &arg_str(args, "originHost").unwrap_or_default(),
+                &arg_str(args, "reqType").unwrap_or_default(),
+            );
+            Ok(json!({
+                "code": d.code,
+                "redirectName": d.redirect_name,
+                "redirectMime": d.redirect_mime,
+                "redirectBody": d.redirect_body,
+                "rewrittenUrl": d.rewritten_url,
+            }))
+        }
+        "abp.braveCosmetic" => {
+            let url = arg_str(args, "url").unwrap_or_default();
+            match brave_engine::cosmetic_for_held(&url) {
+                Some(info) => Ok(json!({
+                    "hideSelectors": info.hide_selectors,
+                    "exceptions": info.exceptions,
+                    "injectedScript": info.injected_script,
+                    "generichide": info.generichide,
+                    "proceduralCount": info.procedural_count,
+                })),
+                None => Ok(json!({
+                    "hideSelectors": [],
+                    "exceptions": [],
+                    "injectedScript": "",
+                    "generichide": false,
+                    "proceduralCount": 0,
+                })),
+            }
+        }
+        "abp.braveHiddenSelectors" => {
+            let classes = arg_str_vec(args, "classes");
+            let ids = arg_str_vec(args, "ids");
+            let exceptions = arg_str_vec(args, "exceptions");
+            Ok(json!({
+                "css": brave_engine::hidden_css_for_held(&classes, &ids, &exceptions),
+            }))
+        }
         "abp.setRejectedGeneric" => {
             let revision = arg_str(args, "revision").unwrap_or_default();
             let rejected = arg_str_vec(args, "rejected");

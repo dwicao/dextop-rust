@@ -1544,6 +1544,34 @@ pub fn held_match_request(
     crate::abp_matcher::MATCH_EMPTY
 }
 
+/// Rich network decision (action code + Brave redirect/rewrite detail).
+/// Falls back to the legacy NetMatcher code when no Brave engine is
+/// held for the snapshot revision.
+pub fn held_match_detail(
+    raw_url: &str,
+    req_host: &str,
+    origin_host: &str,
+    req_type: &str,
+) -> crate::brave_engine::DetailDecision {
+    if let Ok(g) = HELD_SNAPSHOT.read() {
+        if let Some(h) = g.as_ref() {
+            if let Some(d) = crate::brave_engine::match_detail_for_revision(
+                &h.revision,
+                raw_url,
+                origin_host,
+                req_type,
+            ) {
+                return d;
+            }
+            return crate::brave_engine::DetailDecision::legacy(
+                h.net_matcher
+                    .match_request(raw_url, req_host, origin_host, req_type),
+            );
+        }
+    }
+    crate::brave_engine::DetailDecision::legacy(crate::abp_matcher::MATCH_EMPTY)
+}
+
 pub fn held_generic_css() -> Option<(String, String)> {
     let g = HELD_SNAPSHOT.read().ok()?;
     let h = g.as_ref()?;

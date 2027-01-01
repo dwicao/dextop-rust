@@ -1,11 +1,11 @@
 {
-  "versionName": "1.25.7",
-  "versionCode": 69,
-  "tag": "v1.25.7",
+  "versionName": "1.25.8",
+  "versionCode": 70,
+  "tag": "v1.25.8",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.7/DextopRust-v1.25.7-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.7/DextopRust-v1.25.7-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.7/DextopRust-v1.25.7-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.25.7 — downloads now actually use multiple connections, IDM-style. Page downloads that arrive with a live stream are no longer pinned to a single connection: the engine probes Range support first (session cookies applied) and only switches to parallel chunks when the probe confirms the same file (total + ETag); on any mismatch it keeps draining the live stream. Both the Rust engine and the Gecko-executor transport now schedule dynamically — connections pull the next work block instead of owning a fixed segment, so a slow segment no longer stalls the tail. New setting: connections per download (1/2/4/8/16/32, default 8) under Downloads → Queue, schedule & limits. Burst/queue/schedule/speed-limit behavior from v1.25.5 is unchanged, and resume still accepts chunk metadata written by older versions. The unknown-total Range case (206 with /* total) stays single-connection for now and is deferred to a later release. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.8/DextopRust-v1.25.8-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.8/DextopRust-v1.25.8-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.8/DextopRust-v1.25.8-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.25.8 — Brave adblock-rust adoption completed to near 1:1. Cosmetic filtering now runs on the Brave engine: per-page hide selectors with generichide/exceptions at document start, plus dynamically discovered class/id selectors streamed from the page as they appear; the previous generic-CSS pipeline remains as automatic fallback. Network decisions gained Brave redirect and removeparam-rewrite outcomes: $redirect rules serve bundled noop resources (noop.js/txt/html, 1x1.gif) instead of a hard block, and $removeparam rewrites the URL. Scriptlet plumbing is wired (injected script reaches the page) but no third-party scriptlet bodies are bundled yet, and procedural cosmetic actions are counted but not executed this release. The legacy compiler/matcher stays as fallback pending on-device cosmetic verification. Also fixes the mobile 3-dot menu showing only one row on short screens: the popup is now always placed fully on-screen (above the bottom bar when needed) with height clamped and content scrolling. Signed with the standard AOSP testkey.",
   "publishedAt": "2027-01-02"
 }
