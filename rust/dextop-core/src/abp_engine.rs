@@ -1443,6 +1443,20 @@ pub fn load_and_hold(revision: &str) -> Option<HeldMeta> {
     if revision.is_empty() {
         return None;
     }
+    // Single-engine primary path: load Brave FlatBuffer directly without requiring abpcache_.
+    if let Some(bm) = crate::brave_engine::load_and_hold(revision) {
+        return Some(HeldMeta {
+            revision: bm.revision,
+            network_rule_count: bm.network_rule_count,
+            generic_cosmetic_count: bm.generic_cosmetic_count,
+            specific_cosmetic_count: bm.specific_cosmetic_count,
+            format_version: SNAPSHOT_FORMAT_VERSION,
+            raw_network_rules: bm.network_rule_count,
+            fallback_count: 0,
+            plain_fallback_count: 0,
+            css_validated: true,
+        });
+    }
     if let Ok(g) = HELD_SNAPSHOT.read() {
         if let Some(h) = g.as_ref() {
             if h.revision == revision {
@@ -1452,8 +1466,6 @@ pub fn load_and_hold(revision: &str) -> Option<HeldMeta> {
     }
     let compiled = load_snapshot_cache(revision)?;
     let meta = hold_snapshot(revision, compiled);
-    // Warm the Brave engine from its serialized cache for this revision.
-    let _ = crate::brave_engine::load_and_hold(revision);
     Some(meta)
 }
 
@@ -1528,6 +1540,7 @@ pub fn held_match_request(
     origin_host: &str,
     req_type: &str,
 ) -> u8 {
+    // If a legacy snapshot is explicitly held (unit tests), respect its revision boundary.
     if let Ok(g) = HELD_SNAPSHOT.read() {
         if let Some(h) = g.as_ref() {
             if let Some(code) = crate::brave_engine::match_for_revision(
@@ -1541,17 +1554,31 @@ pub fn held_match_request(
             return h.net_matcher.match_request(raw_url, req_host, origin_host, req_type);
         }
     }
+    // Production single-engine path: Brave adblock-rust is the sole held engine.
+    if let Some(code) = crate::brave_engine::match_for_held(raw_url, origin_host, req_type) {
+        return code;
+    }
     crate::abp_matcher::MATCH_EMPTY
 }
 
 /// Rich network decision (action code + Brave redirect/rewrite detail).
-/// Falls back to the legacy NetMatcher code when no Brave engine is
-/// held for the snapshot revision.
+/// Prefers Brave engine directly in production; respects HELD_SNAPSHOT in legacy unit tests.
 pub fn held_match_detail(
     raw_url: &str,
     req_host: &str,
     origin_host: &str,
     req_type: &str,
+) -> crate::brave_engine::DetailDecision {
+    held_match_detail_full(raw_url, "", req_host, origin_host, req_type, "")
+}
+
+pub fn held_match_detail_full(
+    raw_url: &str,
+    source_url: &str,
+    req_host: &str,
+    origin_host: &str,
+    req_type: &str,
+    http_method: &str,
 ) -> crate::brave_engine::DetailDecision {
     if let Ok(g) = HELD_SNAPSHOT.read() {
         if let Some(h) = g.as_ref() {
@@ -1568,6 +1595,15 @@ pub fn held_match_detail(
                     .match_request(raw_url, req_host, origin_host, req_type),
             );
         }
+    }
+    if let Some(d) = crate::brave_engine::match_detail_for_held_full(
+        raw_url,
+        source_url,
+        origin_host,
+        req_type,
+        http_method,
+    ) {
+        return d;
     }
     crate::brave_engine::DetailDecision::legacy(crate::abp_matcher::MATCH_EMPTY)
 }
@@ -1697,13 +1733,32 @@ pub fn compile_from_store_and_gz_and_hold(
             sources.push((id.clone(), text.clone()));
         }
     }
-    // Brave engine (MPL-2.0, see brave_engine) built from the same texts;
-    // held_match_request prefers it and falls back to the legacy
-    // NetMatcher compiled below.
+    // Single-engine cutover: compile ONLY Brave adblock-rust (MPL-2.0) and skip
+    // legacy abp_engine::parse_and_compile + abpcache_ disk/RAM duplication.
     let brave_texts: Vec<String> = sources.iter().map(|(_, t)| t.clone()).collect();
-    crate::brave_engine::build_and_hold(revision, &brave_texts);
-    let compiled = parse_and_compile(&sources, revision);
     drop(sources);
+    if let Some(bm) = crate::brave_engine::build_and_hold(revision, &brave_texts) {
+        if let Ok(mut g) = HELD_SNAPSHOT.write() {
+            *g = None;
+        }
+        return HeldMeta {
+            revision: bm.revision,
+            network_rule_count: bm.network_rule_count,
+            generic_cosmetic_count: bm.generic_cosmetic_count,
+            specific_cosmetic_count: bm.specific_cosmetic_count,
+            format_version: SNAPSHOT_FORMAT_VERSION,
+            raw_network_rules: bm.network_rule_count,
+            fallback_count: 0,
+            plain_fallback_count: 0,
+            css_validated: true,
+        };
+    }
+    let fallback_sources: Vec<(String, String)> = brave_texts
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| (format!("list{i}"), t))
+        .collect();
+    let compiled = parse_and_compile(&fallback_sources, revision);
     save_snapshot_cache(revision, &compiled);
     hold_snapshot(revision, compiled)
 }

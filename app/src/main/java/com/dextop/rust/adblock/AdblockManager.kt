@@ -1487,9 +1487,11 @@ class AdblockManager(context: Context) {
                                 }
                                 val args = JSONObject()
                                     .put("url", json.optString("u"))
+                                    .put("sourceUrl", json.optString("s"))
                                     .put("reqHost", json.optString("h"))
                                     .put("originHost", json.optString("o"))
                                     .put("reqType", json.optString("t", "other"))
+                                    .put("method", json.optString("m"))
                                 val res = RustCore.callOrNull("abp.matchDetail", args)
                                     ?: JSONObject().put("code", 4)
                                 GeckoResult.fromValue(serializeMessageReply(res) as Any)
@@ -1500,7 +1502,11 @@ class AdblockManager(context: Context) {
                                         JSONObject().put("csp", "").toString() as Any
                                     )
                                 }
-                                val args = JSONObject().put("url", json.optString("u"))
+                                val args = JSONObject()
+                                    .put("url", json.optString("u"))
+                                    .put("sourceUrl", json.optString("s"))
+                                    .put("reqType", json.optString("t", "document"))
+                                    .put("method", json.optString("m", "get"))
                                 val res = RustCore.callOrNull("abp.braveCsp", args)
                                     ?: JSONObject().put("csp", "")
                                 GeckoResult.fromValue(serializeMessageReply(res) as Any)

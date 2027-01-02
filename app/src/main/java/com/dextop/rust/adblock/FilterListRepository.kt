@@ -707,6 +707,9 @@ class FilterListRepository(
 
         var anyChanged = false
         var firstError: String? = null
+        val braveResourcesTask = scope.async {
+            syncBraveResourcesIfNeeded(force = force)
+        }
         val results = due.map { item ->
             scope.async {
                 val prevMeta = meta[item.id]
@@ -718,6 +721,9 @@ class FilterListRepository(
                 item to outcome
             }
         }.awaitAll()
+        if (braveResourcesTask.await()) {
+            anyChanged = true
+        }
 
         val mergedMeta = synchronized(metaLock) {
             val latestMeta = readAllMeta()
@@ -788,6 +794,41 @@ class FilterListRepository(
         data class UpdatedInStore(val etag: String) : DownloadOutcome()
         data object NotModified : DownloadOutcome()
         data class Failed(val reason: String) : DownloadOutcome()
+    }
+
+    private fun syncBraveResourcesIfNeeded(force: Boolean): Boolean {
+        if (!RustCore.available) return false
+        val resUrl = "https://raw.githubusercontent.com/brave/adblock-resources/master/dist/resources.json"
+        val resStoreKey = "brave_resources_json"
+        val etagKey = "brave_resources_etag"
+        val prevEtag = if (force) "" else prefs.getString(etagKey, "").orEmpty()
+        val args = JSONObject()
+            .put("url", resUrl)
+            .put("storeKey", resStoreKey)
+            .put("etag", prevEtag)
+            .put("maxBytes", 8L * 1024L * 1024L)
+            .put("connectTimeoutMs", CONNECT_TIMEOUT_MS)
+            .put("readTimeoutMs", READ_TIMEOUT_MS)
+        val activeProxy = localProxyProvider?.invoke()?.first
+        if (activeProxy?.isEnabled == true && activeProxy.host.isNotBlank() && activeProxy.port in 1..65535) {
+            args.put(
+                "proxy",
+                JSONObject()
+                    .put("type", activeProxy.type.name)
+                    .put("host", activeProxy.host)
+                    .put("port", activeProxy.port)
+                    .put("username", activeProxy.username)
+                    .put("password", activeProxy.password)
+            )
+        }
+        val res = RustCore.callOrNull("filterrepo.downloadToStore", args) ?: return false
+        return if (res.optString("status") == "updated") {
+            val nextEtag = res.optString("etag")
+            prefs.edit().putString(etagKey, nextEtag).apply()
+            true
+        } else {
+            false
+        }
     }
 
     private fun downloadFilterList(itemId: String, url: String, etag: String): DownloadOutcome {

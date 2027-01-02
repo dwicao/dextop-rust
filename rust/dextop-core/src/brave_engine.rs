@@ -27,29 +27,61 @@
 //! - CNAME uncloaking: no crate API (caller/DNS layer); accepted gap.
 
 use adblock::{
-    lists::{FilterSet, ParseOptions},
+    lists::{FilterFormat, FilterSet, ParseOptions, RuleTypes},
     request::Request,
-    resources::{MimeType, Resource, ResourceType},
+    resources::{MimeType, PermissionMask, Resource, ResourceType},
     Engine,
 };
 use std::collections::HashSet;
 use std::sync::RwLock;
 
+#[derive(Debug, Clone)]
+pub struct BraveEngineMeta {
+    pub revision: String,
+    pub resources_count: usize,
+    pub resources_rev: String,
+    pub serialized_bytes: usize,
+    pub source_count: usize,
+    pub network_rule_count: i64,
+    pub generic_cosmetic_count: i64,
+    pub specific_cosmetic_count: i64,
+}
+
 struct HeldEngine {
     revision: String,
     engine: Engine,
+    meta: BraveEngineMeta,
 }
 
 static HELD: RwLock<Option<HeldEngine>> = RwLock::new(None);
 
-const CACHE_PREFIX: &str = "abpbrave_";
+const CACHE_PREFIX: &str = "abpbrave_v2_";
+const LEGACY_BRAVE_PREFIX: &str = "abpbrave_";
+const LEGACY_ABP_PREFIX: &str = "abpcache_";
+pub const RESOURCES_STORE_KEY: &str = "brave_resources_json";
 const MAX_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_RESOURCES_BYTES: u64 = 16 * 1024 * 1024;
 
-fn cache_name(revision: &str) -> Option<String> {
-    if revision.is_empty() || revision.len() > 180 {
+fn short_hash_str(bytes: &[u8]) -> String {
+    // Stable FNV-1a 64-bit hash for cache key tagging (not cryptographic).
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+fn cache_name(revision: &str, resources_rev: &str) -> Option<String> {
+    if revision.is_empty() || revision.len() > 160 {
         return None;
     }
-    Some(format!("{CACHE_PREFIX}{revision}"))
+    let tag = if resources_rev.is_empty() {
+        "stub"
+    } else {
+        resources_rev
+    };
+    Some(format!("{CACHE_PREFIX}{tag}_{revision}"))
 }
 
 /// Minimal bundled resource subset (original stubs written for
@@ -221,17 +253,102 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-/// Builds an Engine from raw list texts (pure; tests use this too).
-pub fn build_engine(texts: &[String]) -> Engine {
-    let mut filter_set = FilterSet::new(false);
-    for text in texts {
-        if !text.trim().is_empty() {
-            filter_set.add_filter_list(text.clone(), ParseOptions::default());
+/// Loads official `brave/adblock-resources` JSON from `store` (if synced) and
+/// merges any missing stub fallbacks from `SUBSET_META` so basic no-op redirects
+/// always work even offline before first resource sync.
+pub fn load_resources_merged() -> (Vec<Resource>, String) {
+    let mut out = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut rev = "stub".to_string();
+    if let Ok(Some(bytes)) = crate::store::bytes_read_capped(RESOURCES_STORE_KEY, MAX_RESOURCES_BYTES) {
+        if let Ok(parsed) = serde_json::from_slice::<Vec<Resource>>(&bytes) {
+            if !parsed.is_empty() {
+                rev = short_hash_str(&bytes);
+                for r in parsed {
+                    if !r.name.is_empty() && seen_names.insert(r.name.clone()) {
+                        out.push(r);
+                    }
+                }
+            }
         }
     }
+    for stub in subset_resources() {
+        if seen_names.insert(stub.name.clone()) {
+            out.push(stub);
+        }
+    }
+    (out, rev)
+}
+
+/// Counts active network, generic cosmetic, and specific cosmetic lines cheaply
+/// without running the legacy dual compiler.
+pub fn count_rule_breakdown(texts: &[String]) -> (i64, i64, i64) {
+    let mut net = 0i64;
+    let mut gen_cos = 0i64;
+    let mut spec_cos = 0i64;
+    for text in texts {
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
+                continue;
+            }
+            if let Some(idx) = line.find("##") {
+                if idx == 0 {
+                    gen_cos += 1;
+                } else {
+                    spec_cos += 1;
+                }
+            } else if line.contains("#@#") || line.contains("#?#") {
+                spec_cos += 1;
+            } else {
+                net += 1;
+            }
+        }
+    }
+    (net, gen_cos, spec_cos)
+}
+
+/// Builds an Engine from raw list texts (pure; tests use this too).
+pub fn build_engine(texts: &[String]) -> Engine {
+    let entries: Vec<(String, bool)> = texts.iter().map(|t| (t.clone(), true)).collect();
+    build_engine_with_trust(&entries, subset_resources())
+}
+
+/// Builds an Engine honoring per-list trust (`PermissionMask`):
+/// trusted built-in lists can authorize privileged scriptlets, whereas
+/// untrusted user-added custom lists are limited to `PermissionMask::from_bits(0)`.
+pub fn build_engine_with_trust(texts_and_trust: &[(String, bool)], resources: Vec<Resource>) -> Engine {
+    let mut filter_set = FilterSet::new(false);
+    for (text, trusted) in texts_and_trust {
+        if text.trim().is_empty() {
+            continue;
+        }
+        let opts = ParseOptions {
+            format: FilterFormat::Standard,
+            rule_types: RuleTypes::All,
+            permissions: if *trusted {
+                PermissionMask::from_bits(u8::MAX)
+            } else {
+                PermissionMask::from_bits(0)
+            },
+        };
+        filter_set.add_filter_list(text.clone(), opts);
+    }
     let mut engine = Engine::new_with_filter_set(filter_set);
-    engine.use_resources(subset_resources());
+    engine.use_resources(resources);
     engine
+}
+
+fn resolve_source_url(source_url: &str, origin_host: &str) -> String {
+    let trimmed = source_url.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return trimmed.to_string();
+    }
+    if origin_host.is_empty() {
+        String::new()
+    } else {
+        format!("https://{origin_host}/")
+    }
 }
 
 /// Pure decision mapping (Dextop action codes: 0=none, 1=allow/exception,
@@ -240,11 +357,7 @@ pub fn build_engine(texts: &[String]) -> Engine {
 /// `origin_host` is a bare host ("" = first-party/unknown); the request's
 /// source URL is reconstructed as `https://{origin_host}/`.
 pub fn check(engine: &Engine, url: &str, origin_host: &str, req_type: &str) -> u8 {
-    let source_url = if origin_host.is_empty() {
-        String::new()
-    } else {
-        format!("https://{origin_host}/")
-    };
+    let source_url = resolve_source_url("", origin_host);
     let request = match Request::new(url, &source_url, req_type, "") {
         Ok(r) => r,
         Err(_) => return 0,
@@ -262,14 +375,15 @@ pub fn check(engine: &Engine, url: &str, origin_host: &str, req_type: &str) -> u
 }
 
 /// Rich decision for one request: action code plus Brave's redirect /
-/// rewrite outcomes, with redirect bodies mapped back to the bundled
-/// subset resource that produced them (name + MIME + body, for the JS
-/// shim to build a data: redirect URL).
+/// rewrite outcomes. `redirect_data_url` carries the exact data URL returned
+/// by `adblock-rust` so distinct JS/HTML/JSON/media redirects never collapse
+/// by MIME type.
 pub struct DetailDecision {
     pub code: u8,
     pub redirect_name: Option<String>,
     pub redirect_mime: Option<String>,
     pub redirect_body: Option<String>,
+    pub redirect_data_url: Option<String>,
     pub rewritten_url: Option<String>,
 }
 
@@ -280,17 +394,18 @@ impl DetailDecision {
             redirect_name: None,
             redirect_mime: None,
             redirect_body: None,
+            redirect_data_url: None,
             rewritten_url: None,
         }
     }
 }
 
-fn subset_for_redirect_body(body: &str) -> Option<&'static SubsetMeta> {
-    // The engine returns a full data URL ("data:<mime>;base64,<data>"),
-    // so the subset resource is identified by its MIME type.
-    let rest = body.strip_prefix("data:")?;
-    let (mime, _data) = rest.split_once(";base64,")?;
-    SUBSET_META.iter().find(|m| m.mime_str == mime)
+fn match_subset_by_exact_data_url(data_url: &str) -> Option<&'static SubsetMeta> {
+    let rest = data_url.strip_prefix("data:")?;
+    let (mime, payload) = rest.split_once(";base64,")?;
+    SUBSET_META
+        .iter()
+        .find(|m| m.mime_str == mime && subset_content_b64(m) == payload)
 }
 
 pub fn check_detail(
@@ -299,12 +414,20 @@ pub fn check_detail(
     origin_host: &str,
     req_type: &str,
 ) -> DetailDecision {
-    let source_url = if origin_host.is_empty() {
-        String::new()
-    } else {
-        format!("https://{origin_host}/")
-    };
-    let request = match Request::new(url, &source_url, req_type, "") {
+    check_detail_full(engine, url, "", origin_host, req_type, "")
+}
+
+pub fn check_detail_full(
+    engine: &Engine,
+    url: &str,
+    source_url: &str,
+    origin_host: &str,
+    req_type: &str,
+    http_method: &str,
+) -> DetailDecision {
+    let resolved_src = resolve_source_url(source_url, origin_host);
+    let method_lc = http_method.trim().to_ascii_lowercase();
+    let request = match Request::new(url, &resolved_src, req_type, &method_lc) {
         Ok(r) => r,
         Err(_) => return DetailDecision::legacy(0),
     };
@@ -318,23 +441,37 @@ pub fn check_detail(
     } else {
         0
     };
-    let (redirect_name, redirect_mime, redirect_body) = match &result.redirect {
-        Some(body) => match subset_for_redirect_body(body) {
-            Some(meta) => (
-                Some(meta.name.to_string()),
-                Some(meta.mime_str.to_string()),
-                Some(subset_redirect_body(meta)),
-            ),
-            None => (None, None, None),
-        },
-        None => (None, None, None),
+    let (redirect_name, redirect_mime, redirect_body, redirect_data_url) = match &result.redirect {
+        Some(data_url) if !data_url.is_empty() => {
+            if let Some(meta) = match_subset_by_exact_data_url(data_url) {
+                (
+                    Some(meta.name.to_string()),
+                    Some(meta.mime_str.to_string()),
+                    Some(subset_redirect_body(meta)),
+                    Some(data_url.clone()),
+                )
+            } else {
+                let mime = data_url
+                    .strip_prefix("data:")
+                    .and_then(|r| r.split_once(';'))
+                    .map(|(m, _)| m.to_string());
+                (Some("brave-resource".to_string()), mime, None, Some(data_url.clone()))
+            }
+        }
+        _ => (None, None, None, None),
     };
+    // Prevent infinite $removeparam redirect loops when rewritten URL equals original URL.
+    let rewritten_url = result
+        .rewritten_url
+        .clone()
+        .filter(|u| !u.is_empty() && u != url);
     DetailDecision {
         code,
         redirect_name,
         redirect_mime,
         redirect_body,
-        rewritten_url: result.rewritten_url.clone(),
+        redirect_data_url,
+        rewritten_url,
     }
 }
 
@@ -350,6 +487,28 @@ pub fn match_detail_for_revision(
         return None;
     }
     Some(check_detail(&h.engine, url, origin_host, req_type))
+}
+
+pub fn match_detail_for_held_full(
+    url: &str,
+    source_url: &str,
+    origin_host: &str,
+    req_type: &str,
+    http_method: &str,
+) -> Option<DetailDecision> {
+    let g = HELD.read().ok()?;
+    let h = g.as_ref()?;
+    Some(check_detail_full(&h.engine, url, source_url, origin_host, req_type, http_method))
+}
+
+pub fn match_for_held(url: &str, origin_host: &str, req_type: &str) -> Option<u8> {
+    let g = HELD.read().ok()?;
+    let h = g.as_ref()?;
+    Some(check(&h.engine, url, origin_host, req_type))
+}
+
+pub fn held_meta() -> Option<BraveEngineMeta> {
+    HELD.read().ok()?.as_ref().map(|h| h.meta.clone())
 }
 
 /// Static cosmetic resources for a page URL (Brave contract): selectors
@@ -392,17 +551,51 @@ fn wrap_selector(selector: &str) -> String {
     }
 }
 
-/// CSP directives for a document request from `$csp` rules (None when
+/// CSP directives for a document/subdocument request from `$csp` rules (None when
 /// no directive matches).
 pub fn csp_directives(engine: &Engine, url: &str) -> Option<String> {
-    let request = Request::new(url, url, "document", "get").ok()?;
+    csp_directives_full(engine, url, url, "document", "get")
+}
+
+pub fn csp_directives_full(
+    engine: &Engine,
+    url: &str,
+    source_url: &str,
+    req_type: &str,
+    http_method: &str,
+) -> Option<String> {
+    let src = if source_url.trim().is_empty() {
+        url
+    } else {
+        source_url.trim()
+    };
+    let ty = if req_type.trim().is_empty() {
+        "document"
+    } else {
+        req_type.trim()
+    };
+    let method = if http_method.trim().is_empty() {
+        "get"
+    } else {
+        http_method.trim()
+    };
+    let request = Request::new(url, src, ty, &method.to_ascii_lowercase()).ok()?;
     engine.get_csp_directives(&request)
 }
 
 pub fn csp_for_held(url: &str) -> Option<String> {
+    csp_for_held_full(url, url, "document", "get")
+}
+
+pub fn csp_for_held_full(
+    url: &str,
+    source_url: &str,
+    req_type: &str,
+    http_method: &str,
+) -> Option<String> {
     let g = HELD.read().ok()?;
     let h = g.as_ref()?;
-    csp_directives(&h.engine, url)
+    csp_directives_full(&h.engine, url, source_url, req_type, http_method)
 }
 
 pub fn cosmetic_for_held(url: &str) -> Option<CosmeticInfo> {
@@ -436,69 +629,108 @@ pub fn hidden_css_for_held(classes: &[String], ids: &[String], exceptions: &[Str
         .join("\n")
 }
 
-/// Builds an engine from `texts` and holds it as the current engine for
-/// `revision`; also writes the serialized form to the store cache so the
-/// next cold start can `load_and_hold` without recompiling. Best-effort:
-/// cache failure never fails the build. Returns true when held.
-pub fn build_and_hold(revision: &str, texts: &[String]) -> bool {
-    let engine = build_engine(texts);
-    if let Some(name) = cache_name(revision) {
-        let bytes = engine.serialize();
+/// Builds an engine from `texts` (all trusted) and holds it as the current engine
+/// for `revision`; persists serialized FlatBuffer cache + purges stale caches.
+pub fn build_and_hold(revision: &str, texts: &[String]) -> Option<BraveEngineMeta> {
+    let trusted: Vec<(String, bool)> = texts.iter().map(|t| (t.clone(), true)).collect();
+    build_and_hold_with_trust(revision, &trusted)
+}
+
+pub fn build_and_hold_with_trust(
+    revision: &str,
+    texts_and_trust: &[(String, bool)],
+) -> Option<BraveEngineMeta> {
+    let plain_texts: Vec<String> = texts_and_trust.iter().map(|(t, _)| t.clone()).collect();
+    let (net_cnt, gen_cos_cnt, spec_cos_cnt) = count_rule_breakdown(&plain_texts);
+    drop(plain_texts);
+
+    let (resources, resources_rev) = load_resources_merged();
+    let resources_count = resources.len();
+    let engine = build_engine_with_trust(texts_and_trust, resources);
+    let bytes = engine.serialize();
+    let serialized_bytes = bytes.len();
+
+    if let Some(name) = cache_name(revision, &resources_rev) {
         if crate::store::bytes_write(&name, &bytes).unwrap_or(false) {
-            if let Ok(entries) = crate::store::list_prefix(CACHE_PREFIX) {
+            if let Ok(entries) = crate::store::list_prefix(LEGACY_BRAVE_PREFIX) {
                 for entry in entries {
                     if entry != name {
                         let _ = crate::store::delete(&entry);
                     }
                 }
             }
-        }
-    }
-    if let Ok(mut g) = HELD.write() {
-        *g = Some(HeldEngine {
-            revision: revision.to_string(),
-            engine,
-        });
-        true
-    } else {
-        false
-    }
-}
-
-/// Loads the serialized cache for `revision` (no-op if already held for
-/// it). Returns true when an engine for `revision` is held afterwards.
-pub fn load_and_hold(revision: &str) -> bool {
-    if let Ok(g) = HELD.read() {
-        if let Some(h) = g.as_ref() {
-            if h.revision == revision {
-                return true;
+            if let Ok(legacy_entries) = crate::store::list_prefix(LEGACY_ABP_PREFIX) {
+                for entry in legacy_entries {
+                    let _ = crate::store::delete(&entry);
+                }
             }
         }
     }
-    let Some(name) = cache_name(revision) else {
-        return false;
+
+    let meta = BraveEngineMeta {
+        revision: revision.to_string(),
+        resources_count,
+        resources_rev,
+        serialized_bytes,
+        source_count: texts_and_trust.len(),
+        network_rule_count: net_cnt,
+        generic_cosmetic_count: gen_cos_cnt,
+        specific_cosmetic_count: spec_cos_cnt,
     };
-    let Some(bytes) = crate::store::bytes_read_capped(&name, MAX_CACHE_BYTES)
-        .ok()
-        .flatten()
-    else {
-        return false;
-    };
-    let mut engine = Engine::new_with_filter_set(FilterSet::new(false));
-    if engine.deserialize(&bytes).is_err() {
-        return false;
-    }
-    // Resources may not survive serialization; re-applying the same
-    // subset is idempotent (storage is replaced wholesale).
-    engine.use_resources(subset_resources());
     if let Ok(mut g) = HELD.write() {
         *g = Some(HeldEngine {
             revision: revision.to_string(),
             engine,
+            meta: meta.clone(),
         });
-        true
+        Some(meta)
     } else {
-        false
+        None
+    }
+}
+
+/// Loads the serialized cache for `revision` matching the current `resources_rev`
+/// (no-op if already held for it). Returns `Some(BraveEngineMeta)` on cache hit.
+pub fn load_and_hold(revision: &str) -> Option<BraveEngineMeta> {
+    let (resources, resources_rev) = load_resources_merged();
+    let resources_count = resources.len();
+    if let Ok(g) = HELD.read() {
+        if let Some(h) = g.as_ref() {
+            if h.revision == revision && h.meta.resources_rev == resources_rev {
+                return Some(h.meta.clone());
+            }
+        }
+    }
+    let name = cache_name(revision, &resources_rev)?;
+    let bytes = crate::store::bytes_read_capped(&name, MAX_CACHE_BYTES)
+        .ok()
+        .flatten()?;
+    let serialized_bytes = bytes.len();
+    let mut engine = Engine::new_with_filter_set(FilterSet::new(false));
+    if engine.deserialize(&bytes).is_err() {
+        return None;
+    }
+    // Resources may not survive serialization; re-applying the same set is idempotent.
+    engine.use_resources(resources);
+    let meta = BraveEngineMeta {
+        revision: revision.to_string(),
+        resources_count,
+        resources_rev,
+        serialized_bytes,
+        source_count: 0,
+        network_rule_count: 0,
+        generic_cosmetic_count: 0,
+        specific_cosmetic_count: 0,
+    };
+    if let Ok(mut g) = HELD.write() {
+        *g = Some(HeldEngine {
+            revision: revision.to_string(),
+            engine,
+            meta: meta.clone(),
+        });
+        Some(meta)
+    } else {
+        None
     }
 }
 
@@ -743,5 +975,74 @@ example.com##.promo:has-text(Sponsored)\n";
         assert_eq!(m.redirect_name.as_deref(), Some("noopmp4-1s"));
         assert_eq!(m.redirect_mime.as_deref(), Some("video/mp4"));
         assert!(m.redirect_body.unwrap_or_default().starts_with("AAAAHGZ0eXB"));
+    }
+
+    #[test]
+    fn distinct_js_redirects_do_not_collapse_by_mime() {
+        let res_a = Resource {
+            name: "alpha.js".to_string(),
+            aliases: vec![],
+            kind: ResourceType::Mime(MimeType::ApplicationJavascript),
+            content: base64_encode(b"window.__alpha = 1;"),
+            dependencies: vec![],
+            permission: PermissionMask::default(),
+        };
+        let res_b = Resource {
+            name: "beta.js".to_string(),
+            aliases: vec![],
+            kind: ResourceType::Mime(MimeType::ApplicationJavascript),
+            content: base64_encode(b"window.__beta = 2;"),
+            dependencies: vec![],
+            permission: PermissionMask::default(),
+        };
+        let rules = "\
+||a.example.com/a.js$script,redirect=alpha.js\n\
+||b.example.com/b.js$script,redirect=beta.js\n";
+        let engine = build_engine_with_trust(&[(rules.to_string(), true)], vec![res_a, res_b]);
+        let da = check_detail_full(&engine, "https://a.example.com/a.js", "https://news.site/p", "news.site", "script", "GET");
+        let db = check_detail_full(&engine, "https://b.example.com/b.js", "https://news.site/p", "news.site", "script", "GET");
+        let ua = da.redirect_data_url.expect("alpha data url");
+        let ub = db.redirect_data_url.expect("beta data url");
+        assert_ne!(ua, ub, "distinct JS redirects must not collapse into noop.js");
+        assert!(ua.contains(&base64_encode(b"window.__alpha = 1;")));
+        assert!(ub.contains(&base64_encode(b"window.__beta = 2;")));
+    }
+
+    #[test]
+    fn permission_mask_blocks_privileged_scriptlet_from_untrusted_list() {
+        let priv_res = Resource {
+            name: "priv-test.js".to_string(),
+            aliases: vec![],
+            kind: ResourceType::Template,
+            content: base64_encode(b"window.__priv = true;"),
+            dependencies: vec![],
+            permission: PermissionMask::from_bits(1),
+        };
+        let rule = "example.com##+js(priv-test)\n";
+        let untrusted = build_engine_with_trust(&[(rule.to_string(), false)], vec![priv_res.clone()]);
+        assert!(
+            cosmetic_info(&untrusted, "https://example.com/").injected_script.is_empty(),
+            "untrusted list must not inject privileged scriptlet"
+        );
+        let trusted = build_engine_with_trust(&[(rule.to_string(), true)], vec![priv_res]);
+        assert!(
+            trusted.url_cosmetic_resources("https://example.com/").injected_script.contains("__priv"),
+            "trusted list should inject scriptlet"
+        );
+    }
+
+    #[test]
+    fn csp_subframe_and_removeparam_loop_guard() {
+        // adblock-rust rejects $csp combined with content-type options (CspWithContentType);
+        // $csp implicitly applies to document and subdocument/sub_frame requests only.
+        let rules = "\
+||embed.example.com^$csp=default-src 'none'\n\
+||p.example.com^$removeparam=utm_source\n";
+        let engine = build_engine(&[rules.to_string()]);
+        let csp = csp_directives_full(&engine, "https://embed.example.com/f", "https://news.site/", "sub_frame", "GET");
+        assert!(csp.unwrap_or_default().contains("default-src"));
+        assert!(csp_directives_full(&engine, "https://embed.example.com/f.js", "https://news.site/", "script", "GET").is_none());
+        let clean = check_detail_full(&engine, "https://p.example.com/a?keep=1", "https://p.example.com/", "p.example.com", "document", "GET");
+        assert!(clean.rewritten_url.is_none(), "unchanged URL must not self-redirect");
     }
 }

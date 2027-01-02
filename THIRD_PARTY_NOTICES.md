@@ -24,6 +24,15 @@ under their own licenses.
 > License, v. 2.0. If a copy of the MPL was not distributed with this
 > file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+## Brave adblock-resources (`resources.json`)
+
+- Component: official redirect and scriptlet resource bundle fetched at
+  runtime from <https://github.com/brave/adblock-resources> (`dist/resources.json`,
+  not vendored into this repository).
+- License: Mozilla Public License, Version 2.0 (MPL-2.0).
+- Use in Dextop: loaded into `brave/adblock-rust` via `Engine::use_resources(...)`
+  for `$redirect` shims and `##+js(...)` scriptlet injection.
+
 ## Rust crates (general)
 
 Additional crates are pulled in by Cargo as declared in

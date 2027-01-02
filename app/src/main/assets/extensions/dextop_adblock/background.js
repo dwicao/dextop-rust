@@ -696,7 +696,7 @@ function sendAbpMatchDetailWithTimeout(payload, timeoutMs = ABP_MATCH_TIMEOUT_MS
   });
 }
 
-function sendAbpCspWithTimeout(url, timeoutMs = 500) {
+function sendAbpCspWithTimeout(url, sourceUrl = "", reqType = "document", method = "GET", timeoutMs = 500) {
   return new Promise((resolve) => {
     let settled = false;
     const finish = (csp) => {
@@ -707,7 +707,13 @@ function sendAbpCspWithTimeout(url, timeoutMs = 500) {
     };
     const timer = setTimeout(() => finish(null), timeoutMs);
     try {
-      browser.runtime.sendNativeMessage("dextopAdblock", { type: "abpCsp", u: url }).then(
+      browser.runtime.sendNativeMessage("dextopAdblock", {
+        type: "abpCsp",
+        u: url,
+        s: sourceUrl || "",
+        t: reqType || "document",
+        m: method || "GET"
+      }).then(
         (res) => {
           const parsed = parseNativeJsonReply(res);
           finish(parsed && parsed.csp);
@@ -1446,7 +1452,9 @@ function evaluateRequestBlocking(details, knownReqHost) {
   }
 
   const reqType = details.type || "other";
-  const cacheable = true;
+  const reqMethod = String(details.method || "GET").toUpperCase();
+  const sourceUrl = details.originUrl || details.documentUrl || "";
+  const cacheable = reqMethod === "GET";
   const cacheUrlPart = url.length <= MAX_CACHE_URL_LEN ? url : hashCacheUrl(url);
   const cacheKey = reqType + "\u0001" + (originHost || "") + "\u0001" + reqHost + "\u0001" + cacheUrlPart;
 
@@ -1477,15 +1485,17 @@ function evaluateRequestBlocking(details, knownReqHost) {
     matchPromise = sendAbpMatchDetailWithTimeout({
       type: "abpMatchDetail",
       u: url,
+      s: sourceUrl,
       h: reqHost,
       o: originHost || "",
-      t: reqType
+      t: reqType,
+      m: reqMethod
     }).then((detail) => {
       const act = detail && typeof detail.code === "number" ? detail.code : 0;
       // Redirect/rewrite outcomes are per-response; never cache them
       // as plain block/allow decisions.
       if (cacheable && reqRev === filterRevision && act !== 4 &&
-          !detail.redirectName && !detail.rewrittenUrl) {
+          !detail.redirectName && !detail.redirectDataUrl && !detail.rewrittenUrl) {
         cacheDecision(cacheKey, act);
       }
       return detail;
@@ -1502,13 +1512,16 @@ function evaluateRequestBlocking(details, knownReqHost) {
   return matchPromise
     .then((detail) => {
       const act = detail && typeof detail.code === "number" ? detail.code : 0;
-      if (detail && detail.redirectName) {
-        const redirectUrl = buildRedirectDataUrl(detail);
+      if (detail && (detail.redirectDataUrl || detail.redirectName)) {
+        const redirectUrl =
+          typeof detail.redirectDataUrl === "string" && detail.redirectDataUrl.startsWith("data:")
+            ? detail.redirectDataUrl
+            : buildRedirectDataUrl(detail);
         if (redirectUrl) {
           notifyBlocked(details, reqHost);
           sendWebDebugLog(
             "ADBLOCK",
-            `REDIRECT ${detail.redirectName} ${reqType} ${url} (origin=${details.originUrl || details.documentUrl || ""})`,
+            `REDIRECT ${detail.redirectName || "resource"} ${reqType} ${url} (origin=${sourceUrl})`,
             isDetailsPrivate(details, null)
           );
           return { redirectUrl };
@@ -1518,12 +1531,12 @@ function evaluateRequestBlocking(details, knownReqHost) {
         notifyBlocked(details, reqHost);
         sendWebDebugLog(
           "ADBLOCK",
-          `CANCEL ${reqType} ${url} (origin=${details.originUrl || details.documentUrl || ""})`,
+          `CANCEL ${reqType} ${url} (origin=${sourceUrl})`,
           isDetailsPrivate(details, null)
         );
         return { cancel: true };
       }
-      if (detail && typeof detail.rewrittenUrl === "string" && detail.rewrittenUrl) {
+      if (detail && typeof detail.rewrittenUrl === "string" && detail.rewrittenUrl && detail.rewrittenUrl !== url) {
         return { redirectUrl: detail.rewrittenUrl };
       }
       if (isMainFrame && details.tabId >= 0) tabOriginHosts.set(details.tabId, reqHost);
@@ -2301,7 +2314,12 @@ try {
       if (details.type !== "main_frame" && details.type !== "sub_frame") return {};
       const url = details.url || "";
       if (!url.startsWith("http://") && !url.startsWith("https://")) return {};
-      return sendAbpCspWithTimeout(url).then((directives) => {
+      return sendAbpCspWithTimeout(
+        url,
+        details.originUrl || details.documentUrl || "",
+        details.type || "main_frame",
+        details.method || "GET"
+      ).then((directives) => {
         if (!directives) return {};
         const headers = Array.isArray(details.responseHeaders)
           ? details.responseHeaders.slice()
@@ -2674,6 +2692,60 @@ browser.runtime.onMessage.addListener((message, sender) => {
     });
   }
 
+  if (message.type === "registerBraveScriptlet") {
+    const host = extractHost(message.host || (sender && sender.url) || "");
+    const code = typeof message.code === "string" ? message.code : "";
+    const isPriv = isDetailsPrivate(null, sender);
+    if (
+      !host ||
+      !/^[a-z0-9.-]+$/i.test(host) ||
+      !code ||
+      code.length > 512 * 1024 ||
+      isPriv ||
+      !state.enabled ||
+      !state.cosmeticEnabled ||
+      isPageAllowlisted(host) ||
+      typeof browser === "undefined" ||
+      !browser.contentScripts ||
+      typeof browser.contentScripts.register !== "function"
+    ) {
+      return Promise.resolve({ ok: false });
+    }
+    const existing = registeredBraveScriptlets.get(host);
+    if (existing && existing.code === code) {
+      return Promise.resolve({ ok: true, cached: true });
+    }
+    if (existing && existing.handle && typeof existing.handle.unregister === "function") {
+      try { existing.handle.unregister(); } catch (e) {}
+    }
+    registeredBraveScriptlets.delete(host);
+    while (registeredBraveScriptlets.size >= MAX_BRAVE_SCRIPTLET_HOSTS) {
+      const oldestKey = registeredBraveScriptlets.keys().next().value;
+      if (!oldestKey) break;
+      const old = registeredBraveScriptlets.get(oldestKey);
+      registeredBraveScriptlets.delete(oldestKey);
+      if (old && old.handle && typeof old.handle.unregister === "function") {
+        try { old.handle.unregister(); } catch (e) {}
+      }
+    }
+    const safeMatch = `*://*.${host}/*`;
+    return browser.contentScripts
+      .register({
+        matches: [safeMatch],
+        js: [{ code }],
+        runAt: "document_start",
+        world: "MAIN",
+        allFrames: false
+      })
+      .then(
+        (handle) => {
+          registeredBraveScriptlets.set(host, { code, handle });
+          return { ok: true };
+        },
+        () => ({ ok: false })
+      );
+  }
+
   if (message.type === "braveHiddenSelectors") {
     const classes = Array.isArray(message.classes) ? message.classes.slice(0, 1000).map(String) : [];
     const ids = Array.isArray(message.ids) ? message.ids.slice(0, 1000).map(String) : [];
@@ -2874,5 +2946,7 @@ browser.runtime.onMessage.addListener((message, sender) => {
 });
 
 const pendingSiteBoosts = new Map();
+const registeredBraveScriptlets = new Map();
+const MAX_BRAVE_SCRIPTLET_HOSTS = 32;
 
 connectNativeBridge();

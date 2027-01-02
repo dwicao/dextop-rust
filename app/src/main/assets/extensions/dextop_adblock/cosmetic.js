@@ -287,8 +287,23 @@
     } catch (e) {}
   }
 
+  const seenBraveDynamicSelectors = new Set();
+  const MAX_BRAVE_DYNAMIC_SEEN = 8000;
+
   function appendBraveDynamicCss(css) {
     if (!css) return;
+    const deduped = [];
+    for (const rawLine of String(css).split("\n")) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (seenBraveDynamicSelectors.has(line)) continue;
+      if (seenBraveDynamicSelectors.size < MAX_BRAVE_DYNAMIC_SEEN) {
+        seenBraveDynamicSelectors.add(line);
+      }
+      deduped.push(line);
+    }
+    if (!deduped.length) return;
+    const chunk = deduped.join("\n") + "\n";
     const attach = () => {
       let el = document.getElementById(BRAVE_DYNAMIC_STYLE_ID);
       if (!el) {
@@ -298,7 +313,7 @@
         el.id = BRAVE_DYNAMIC_STYLE_ID;
         target.appendChild(el);
       }
-      if (el.textContent.length < 1048576) el.textContent += css;
+      if (el.textContent.length < 1048576) el.textContent += chunk;
       return true;
     };
     if (!attach()) {
@@ -492,16 +507,62 @@
             return false;
           }
         });
+      } else if (type === "matches-path") {
+        const curPath = (window.location.pathname || "") + (window.location.search || "");
+        const re = parseProceduralRegex(arg);
+        const ok = re ? re.test(curPath) : curPath.includes(arg);
+        if (!ok) return;
+      } else if (type === "xpath") {
+        if (!elements) return;
+        const matched = [];
+        const MAX_XPATH_NODES = 200;
+        for (const el of elements) {
+          try {
+            const snap = document.evaluate(
+              arg,
+              el,
+              null,
+              typeof XPathResult !== "undefined" ? XPathResult.ORDERED_NODE_SNAPSHOT_TYPE : 7,
+              null
+            );
+            const lim = Math.min(snap.snapshotLength, MAX_XPATH_NODES - matched.length);
+            for (let k = 0; k < lim; k++) {
+              const node = snap.snapshotItem(k);
+              if (node && node.nodeType === 1) matched.push(node);
+            }
+          } catch (e) {
+            return;
+          }
+          if (matched.length >= MAX_XPATH_NODES) break;
+        }
+        elements = matched;
       } else if (type === "upward") {
-        const depth = Math.max(1, parseInt(arg, 10) || 1);
+        const isInt = /^\d+$/.test(arg.trim());
         const seen = new Set();
         const up = [];
-        for (const el of elements) {
-          let cur = el;
-          for (let i = 0; i < depth && cur; i++) cur = cur.parentElement;
-          if (cur && !seen.has(cur)) {
-            seen.add(cur);
-            up.push(cur);
+        if (isInt) {
+          const depth = Math.max(1, parseInt(arg, 10) || 1);
+          for (const el of elements) {
+            let cur = el;
+            for (let i = 0; i < depth && cur; i++) cur = cur.parentElement;
+            if (cur && !seen.has(cur)) {
+              seen.add(cur);
+              up.push(cur);
+            }
+          }
+        } else if (arg.trim()) {
+          for (const el of elements) {
+            try {
+              const anc = el.parentElement && el.parentElement.closest
+                ? el.parentElement.closest(arg)
+                : null;
+              if (anc && !seen.has(anc)) {
+                seen.add(anc);
+                up.push(anc);
+              }
+            } catch (e) {
+              return;
+            }
           }
         }
         elements = up;
@@ -722,6 +783,17 @@
               injectStyle(ABP_SITE_STYLE_ID, brave.hideCss);
             }
             if (brave.injectedScript) {
+              // Register CSP-bypassing MAIN-world scriptlet for subsequent document_start loads
+              // on this host, plus attempt immediate injection for the current document.
+              try {
+                browser.runtime
+                  .sendMessage({
+                    type: "registerBraveScriptlet",
+                    host: window.location.hostname || "",
+                    code: brave.injectedScript
+                  })
+                  .catch(() => {});
+              } catch (e) {}
               injectScriptText(brave.injectedScript);
             }
             startBraveCosmeticObserver(brave);

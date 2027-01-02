@@ -1,11 +1,11 @@
 {
-  "versionName": "1.25.9",
-  "versionCode": 71,
-  "tag": "v1.25.9",
+  "versionName": "1.26.0",
+  "versionCode": 72,
+  "tag": "v1.26.0",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.9/DextopRust-v1.25.9-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.9/DextopRust-v1.25.9-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.25.9/DextopRust-v1.25.9-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.25.9 — capability audit of the Brave adblock-rust adoption, with the confirmed gaps closed. Dynamic cosmetic filtering was producing bare selectors instead of CSS rules; selectors from the engine are now wrapped as hide rules (entries that are already full CSS rules, e.g. pure-CSS :style() rules, pass through unchanged). Procedural cosmetic filters now execute in the page (css-selector, has-text incl. /regex/, matches-attr, matches-css/before/after, min-text-length, upward; hide/remove/style/remove-attr/remove-class actions). $csp rules are wired: directives computed by the Brave engine are merged into document response headers. Redirect resources expanded with the names real filter lists use (noopjs, noopjson, nooptext, chartbeat.js, googletagmanager_gtm.js, fingerprint2.js aliases and a generated minimal noopmp4-1s). Still explicitly not 1:1: scriptlet bodies are not bundled (92 bundled-list rules inject nothing yet; AdGuard scriptlets need their build pipeline, deferred to a dedicated cycle), procedural operators xpath/matches-path are skipped, $rewrite (abp-resource:) is unsupported by the crate parser, and CNAME uncloaking has no crate API. The legacy engine remains as fallback pending on-device verification. Signed with the standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.26.0/DextopRust-v1.26.0-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.26.0/DextopRust-v1.26.0-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.26.0/DextopRust-v1.26.0-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.26.0 — Full 1:1 brave/adblock-rust 0.14.0 Adoption (Waves 1-3): (1) Wave 1: Fixed redirect MIME-collapse bug by passing exact Engine data: URLs directly; threaded full sourceUrl, httpMethod, and sub_frame context into abp.matchDetail and $csp; added $removeparam self-redirect loop guard; skipped caching for non-GET requests; completed all 10/10 procedural cosmetic operators (added matches-path, xpath, and CSS-selector upward) plus dynamic CSS deduplication. (2) Wave 2: Added runtime sync of official MPL-2.0 brave/adblock-resources (dist/resources.json) into RustStore with offline stub fallbacks; added per-list ParseOptions/PermissionMask trust isolation; added CSP-safe MAIN-world scriptlet registration (contentScripts.register world:MAIN on GeckoView 162) with scripting permission. (3) Wave 3: Single-engine cutover — Brave adblock-rust is now the sole held/compiled production engine (skipping duplicate abp_engine compile & abpcache_ disk/RAM overhead), versioned abpbrave_v2_<resRev>_<listRev> cache with automatic stale cache cleanup, and abp.braveDebugInfo RPC. AdShield 1.0.107. Signed with standard AOSP testkey.",
   "publishedAt": "2027-01-02"
 }

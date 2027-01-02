@@ -1681,20 +1681,37 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             })),
         },
         "abp.matchDetail" => {
-            let d = abp_engine::held_match_detail(
+            let d = abp_engine::held_match_detail_full(
                 &arg_str(args, "url").unwrap_or_default(),
+                &arg_str(args, "sourceUrl").unwrap_or_default(),
                 &arg_str(args, "reqHost").unwrap_or_default(),
                 &arg_str(args, "originHost").unwrap_or_default(),
                 &arg_str(args, "reqType").unwrap_or_default(),
+                &arg_str(args, "method").unwrap_or_default(),
             );
             Ok(json!({
                 "code": d.code,
                 "redirectName": d.redirect_name,
                 "redirectMime": d.redirect_mime,
                 "redirectBody": d.redirect_body,
+                "redirectDataUrl": d.redirect_data_url,
                 "rewrittenUrl": d.rewritten_url,
             }))
         }
+        "abp.braveDebugInfo" => match brave_engine::held_meta() {
+            Some(m) => Ok(json!({
+                "active": true,
+                "revision": m.revision,
+                "resourcesCount": m.resources_count,
+                "resourcesRev": m.resources_rev,
+                "serializedBytes": m.serialized_bytes,
+                "sourceCount": m.source_count,
+                "networkRuleCount": m.network_rule_count,
+                "genericCosmeticCount": m.generic_cosmetic_count,
+                "specificCosmeticCount": m.specific_cosmetic_count,
+            })),
+            None => Ok(json!({ "active": false })),
+        },
         "abp.braveCosmetic" => {
             let url = arg_str(args, "url").unwrap_or_default();
             match brave_engine::cosmetic_for_held(&url) {
@@ -1724,7 +1741,12 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         }
         "abp.braveCsp" => {
             let url = arg_str(args, "url").unwrap_or_default();
-            Ok(json!({ "csp": brave_engine::csp_for_held(&url) }))
+            let source_url = arg_str(args, "sourceUrl").unwrap_or_default();
+            let req_type = arg_str(args, "reqType").unwrap_or_else(|_| "document".to_string());
+            let method = arg_str(args, "method").unwrap_or_else(|_| "get".to_string());
+            Ok(json!({
+                "csp": brave_engine::csp_for_held_full(&url, &source_url, &req_type, &method)
+            }))
         }
         "abp.setRejectedGeneric" => {
             let revision = arg_str(args, "revision").unwrap_or_default();
