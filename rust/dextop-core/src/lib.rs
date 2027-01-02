@@ -30,6 +30,9 @@ pub mod http_io;
 pub mod logging;
 pub mod mcp;
 pub mod mcp_listener;
+pub mod media_dash;
+pub mod media_hls;
+pub mod media_yt;
 pub mod perf;
 pub mod upcall;
 pub mod profile;
@@ -649,6 +652,52 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 Some(b) => Ok(json!({ "ok": true, "branding": b })),
                 None => Ok(json!({ "ok": true, "branding": Value::Null })),
             }
+        }
+        "media.ytExtract" => {
+            let url = arg_str(args, "url")?;
+            let cookie = arg_opt_str(args, "cookie").unwrap_or_default();
+            let res = media_yt::extract(&url, &cookie)?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+        "media.hlsParse" => {
+            let url = arg_str(args, "url")?;
+            let hdrs = parse_header_pairs(args);
+            let res = media_hls::fetch_and_parse(&url, &hdrs)?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+        "media.hlsDownload" => {
+            let url = arg_str(args, "url")?;
+            let out_path = arg_str(args, "outputPath")?;
+            let hdrs = parse_header_pairs(args);
+            let (segs, bytes) = media_hls::download_hls(&url, &out_path, &hdrs)?;
+            Ok(json!({ "ok": true, "segments": segs, "bytes": bytes }))
+        }
+        "media.dashParse" => {
+            let url = arg_str(args, "url")?;
+            let hdrs = parse_header_pairs(args);
+            let res = media_dash::fetch_and_parse(&url, &hdrs)?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+        "media.dashDownload" => {
+            let track_v = args.get("track").ok_or_else(|| "missing `track`".to_string())?;
+            let out_path = arg_str(args, "outputPath")?;
+            let hdrs = parse_header_pairs(args);
+            let track = media_dash::DashTrack {
+                id: track_v.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                mime_type: track_v.get("mime_type").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                codecs: track_v.get("codecs").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                width: track_v.get("width").and_then(|v| v.as_i64()).unwrap_or(0),
+                height: track_v.get("height").and_then(|v| v.as_i64()).unwrap_or(0),
+                bandwidth: track_v.get("bandwidth").and_then(|v| v.as_i64()).unwrap_or(0),
+                base_url: track_v.get("base_url").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                init_url: track_v.get("init_url").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                media_template: track_v.get("media_template").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                start_number: track_v.get("start_number").and_then(|v| v.as_i64()).unwrap_or(1),
+                label: track_v.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            };
+            let max_segs = args.get("maxSegments").and_then(|v| v.as_u64()).unwrap_or(600) as usize;
+            let bytes = media_dash::download_track(&track, &out_path, &hdrs, max_segs)?;
+            Ok(json!({ "ok": true, "bytes": bytes }))
         }
         "torrent.dhtGetPeers" => {
             let hex = arg_str(args, "infoHashHex")?;
@@ -3930,6 +3979,22 @@ fn i64_array_arg(args: &Value, key: &str) -> Vec<i64> {
     args.get(key)
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+        .unwrap_or_default()
+}
+
+fn parse_header_pairs(args: &Value) -> Vec<(String, String)> {
+    args.get("headers")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|pair| {
+                    let p = pair.as_array()?;
+                    let k = p.first()?.as_str()?;
+                    let v = p.get(1)?.as_str()?;
+                    Some((k.to_string(), v.to_string()))
+                })
+                .collect()
+        })
         .unwrap_or_default()
 }
 

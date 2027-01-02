@@ -1555,6 +1555,24 @@ class AdblockManager(context: Context) {
                                     ?: JSONObject().put("isDarkSite", false)
                                 GeckoResult.fromValue(serializeMessageReply(res) as Any)
                             }
+                            "mediaDetected" -> {
+                                val mediaUrl = json.optString("url")
+                                if (mediaUrl.startsWith("http://", true) || mediaUrl.startsWith("https://", true)) {
+                                    val mime = json.optString("mimeType")
+                                    com.dextop.rust.media.MediaSnifferStore.record(
+                                        com.dextop.rust.media.SniffedMediaItem(
+                                            url = mediaUrl,
+                                            pageUrl = json.optString("pageUrl"),
+                                            mimeType = mime,
+                                            contentLength = json.optLong("contentLength", -1L),
+                                            referer = json.optString("referer"),
+                                            userAgent = json.optString("userAgent"),
+                                            kind = com.dextop.rust.media.MediaSnifferStore.classifyKind(mediaUrl, mime)
+                                        )
+                                    )
+                                }
+                                GeckoResult.fromValue(JSONObject().put("ok", true).toString() as Any)
+                            }
                             "fetchRydVotes" -> {
                                 val out = GeckoResult<Any>()
                                 if (!RustCore.available) {

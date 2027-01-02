@@ -2349,6 +2349,55 @@ try {
   );
 } catch (e) {}
 
+// All-site non-blocking media sniffer: captures live video/audio/HLS/DASH/YT streams
+// with exact page URL and headers for the Download Media / Video sheet (never persisted).
+try {
+  const MEDIA_EXT_RE = /\.(mp4|webm|m4a|mp3|ogg|wav|flac|mkv|mov|m3u8|mpd)(\?|$|#)/i;
+  const seenMediaByTab = new Map();
+  browser.webRequest.onHeadersReceived.addListener(
+    (details) => {
+      try {
+        const url = details.url || "";
+        if (!url.startsWith("http://") && !url.startsWith("https://")) return;
+        const headers = Array.isArray(details.responseHeaders) ? details.responseHeaders : [];
+        let ct = "";
+        let cl = -1;
+        for (let i = 0; i < headers.length; i++) {
+          const n = String((headers[i] && headers[i].name) || "").toLowerCase();
+          if (n === "content-type") ct = String(headers[i].value || "").split(";")[0].trim().toLowerCase();
+          else if (n === "content-length") cl = parseInt(headers[i].value, 10) || -1;
+        }
+        const isYtVideo = url.includes("googlevideo.com/videoplayback") && !url.includes("mime=image");
+        const isHls = ct.includes("mpegurl") || /\.m3u8(\?|$|#)/i.test(url);
+        const isDash = ct.includes("dash+xml") || /\.mpd(\?|$|#)/i.test(url);
+        const isDirect = ct.startsWith("video/") || ct.startsWith("audio/") || MEDIA_EXT_RE.test(url);
+        if (!isYtVideo && !isHls && !isDash && !isDirect) return;
+        // Skip tiny UI click/notification sounds (<16 KiB) unless it's a manifest.
+        if (!isHls && !isDash && cl > 0 && cl < 16384) return;
+        const tabId = typeof details.tabId === "number" ? details.tabId : -1;
+        const key = `${tabId}:${url.slice(0, 180)}`;
+        if (seenMediaByTab.has(key)) return;
+        if (seenMediaByTab.size > 256) seenMediaByTab.clear();
+        seenMediaByTab.set(key, true);
+        sendNativeJsonWithTimeout(
+          {
+            type: "mediaDetected",
+            url,
+            pageUrl: details.documentUrl || details.originUrl || "",
+            mimeType: ct,
+            contentLength: cl,
+            referer: details.originUrl || details.documentUrl || "",
+            userAgent: (typeof navigator !== "undefined" && navigator.userAgent) || ""
+          },
+          1500
+        ).catch(() => {});
+      } catch (e) {}
+    },
+    { urls: ["http://*/*", "https://*/*"] },
+    ["responseHeaders"]
+  );
+} catch (e) {}
+
 const DEFAULT_SB_CATEGORIES = [
   "sponsor",
   "selfpromo",

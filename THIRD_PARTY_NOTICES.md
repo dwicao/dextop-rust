@@ -79,6 +79,10 @@ under their own licenses.
 - License: Apache-2.0 OR MIT · Source: <https://github.com/WanzenBug/rqrr>
 - Use: Cargo dependency for QR code decoding in `rust/dextop-core/src/qr.rs`.
 
+## YouTube & Media Extraction (`NewPipeExtractor`, `yt-dlp`, `vsd`, `dash-mpd-cli`)
+- Clean-room pure-Rust InnerTube client profiles (`media_yt.rs`), HLS `.m3u8` parser (`media_hls.rs`), and DASH `.mpd` parser (`media_dash.rs`).
+- Licenses: GPL-3.0 / Unlicense / Apache-2.0 / MIT. Zero external `ffmpeg` or `python` binaries bundled (adaptive MP4+AAC muxing uses Android's built-in `MediaMuxer`).
+
 ## Rust crates (general)
 
 Additional crates are pulled in by Cargo as declared in

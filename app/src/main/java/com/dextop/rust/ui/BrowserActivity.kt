@@ -4616,6 +4616,7 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         val darkOv = app.repository.getSiteDarkOverride(activeUrl)
         val darkLabel = "Smart Dark Mode: ${darkOv.label}…"
         val items = mutableListOf(
+            "Download Media / Video…",
             "Reader Mode",
             "Save to Reading List",
             darkLabel,
@@ -4642,8 +4643,16 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             .setTitle("Page Tools")
             .setItems(items.toTypedArray()) { _, which ->
                 when (which) {
-                    0 -> showReaderModeDialog()
-                    1 -> {
+                    0 -> MediaDownloadDialog.show(
+                        activity = this,
+                        app = app,
+                        scope = lifecycleScope,
+                        pageUrl = activeUrl,
+                        pageTitle = activeTab?.title.orEmpty(),
+                        isPrivate = activeTab?.isPrivate == true
+                    )
+                    1 -> showReaderModeDialog()
+                    2 -> {
                         if (activeTab != null && activeUrl.startsWith("http", ignoreCase = true)) {
                             val added = app.repository.addToReadingList(activeTab.title, activeUrl)
                             Toast.makeText(
@@ -4655,23 +4664,23 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                             Toast.makeText(this, "Open a web page first", Toast.LENGTH_SHORT).show()
                         }
                     }
-                    2 -> {
+                    3 -> {
                         if (activeHost != null) {
                             showSiteDarkModeDialog(activeUrl)
                         } else {
                             Toast.makeText(this, "Open a web page first", Toast.LENGTH_SHORT).show()
                         }
                     }
-                    3 -> showVideoSpeedDialog()
-                    4 -> translateCurrentPage()
-                    5 -> copyCleanCurrentUrl()
-                    6 -> showQrShareDialog(activeUrl)
-                    7 -> saveActivePageAsPdf()
-                    8 -> enterPictureInPictureModeIfSupported(silent = false)
-                    9 -> handleShortcut(BrowserShortcut.TOGGLE_FULLSCREEN)
-                    10 -> showPageSecurityDialog()
-                    11 -> tabManager.loadInActiveTab(app.repository.homeUrl)
-                    12 -> activeHost?.let { showSiteDesktopOverrideDialog(it) }
+                    4 -> showVideoSpeedDialog()
+                    5 -> translateCurrentPage()
+                    6 -> copyCleanCurrentUrl()
+                    7 -> showQrShareDialog(activeUrl)
+                    8 -> saveActivePageAsPdf()
+                    9 -> enterPictureInPictureModeIfSupported(silent = false)
+                    10 -> handleShortcut(BrowserShortcut.TOGGLE_FULLSCREEN)
+                    11 -> showPageSecurityDialog()
+                    12 -> tabManager.loadInActiveTab(app.repository.homeUrl)
+                    13 -> activeHost?.let { showSiteDesktopOverrideDialog(it) }
                 }
             }
             .setNegativeButton("Close", null)
@@ -4751,6 +4760,10 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         entries += CommandPaletteEntry("ACTION", "Bookmarks", "Manage saved bookmarks") { libraryUiController.showBookmarksDialog() }
         entries += CommandPaletteEntry("ACTION", "History", "Browse visit history", "Ctrl+H") { libraryUiController.showHistoryDialog() }
         entries += CommandPaletteEntry("ACTION", "Downloads", "Manage downloads", "Ctrl+J") { libraryUiController.showDownloadsDialog() }
+        entries += CommandPaletteEntry("ACTION", "Download Media / Video", "Extract YouTube, HLS, DASH & page videos") {
+            val t = tabManager.activeTab()
+            MediaDownloadDialog.show(this, app, lifecycleScope, t?.url.orEmpty(), t?.title.orEmpty(), t?.isPrivate == true)
+        }
         entries += CommandPaletteEntry("ACTION", "Settings", "Searchable categorized settings") { showSettingsDialog() }
 
         tabManager.tabs.value.forEach { tab ->

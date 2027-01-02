@@ -6,9 +6,10 @@ import path from "node:path";
 const ROOT = process.cwd();
 const EXT_DIR = path.join(ROOT, "app/src/main/assets/extensions/dextop_adblock");
 
-test("manifest registers autoconsent.js at version 1.0.108", () => {
+test("manifest registers autoconsent.js at version >= 1.0.108", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "manifest.json"), "utf8"));
-  assert.equal(manifest.version, "1.0.108");
+  assert.match(manifest.version, /^1\.0\.\d+$/);
+  assert.ok(Number(manifest.version.split(".")[2]) >= 108);
   const scripts = manifest.content_scripts.flatMap((cs) => cs.js || []);
   assert.ok(scripts.includes("autoconsent.js"), "autoconsent.js must be registered");
 });

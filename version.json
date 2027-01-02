@@ -1,11 +1,11 @@
 {
-  "versionName": "1.28.0",
-  "versionCode": 74,
-  "tag": "v1.28.0",
+  "versionName": "1.29.0",
+  "versionCode": 75,
+  "tag": "v1.29.0",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.28.0/DextopRust-v1.28.0-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.28.0/DextopRust-v1.28.0-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.28.0/DextopRust-v1.28.0-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.28.0 — Open-Source Ecosystem Mega Pack (Bundles A-D, 9 projects): (1) ClearURLs/Rules (LGPL-3.0): runtime-synced data.minify.json provider rules, referral stripping, redirect unwrap & exceptions in Rust (clearurls.rs). (2) DuckDuckGo Autoconsent (MPL-2.0): opt-in CMP auto-reject content script (autoconsent.js) clearing scroll-locks across 20+ CMPs. (3) Mozilla Readability (Apache-2.0): bundled official Readability.js for Firefox-grade Reader View with graceful fallback. (4) uBlockOrigin/uAssets & AdguardTeam/AdguardFilters (GPL-3.0): 5 curated opt-in subscriptions running natively on brave/adblock-rust 0.14.0. (5) Dark Reader (MIT): runtime-synced dark-sites.config & dynamic-theme-fixes.config parser (dark_fixes.rs) complementing OKLab Smart Dark. (6) Return YouTube Dislike & DeArrow (GPL-3.0): K-anonymous SHA-256 prefix4 API lookups & TTL cache (yt_enhance.rs). (7) BitTorrent Pro (btdht/rqbit/MDM, Apache-2.0/GPL-3.0): pure-Rust BEP-5 KRPC DHT client (torrent_dht.rs), BEP-11 PEX, BEP-19 WebSeed, IP blocklist enforcement, public trackers, watched folder scanner & RSS regex parser (torrent_extras.rs). (8) KeePass-rs (MIT): pure-Rust .kdbx 3/4 vault reader + RFC 6238 TOTP (vault.rs). (9) rqrr (Apache-2.0/MIT): pure-Rust QR code decoder (qr.rs qr.decode). AdShield 1.0.108. Signed with standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.29.0/DextopRust-v1.29.0-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.29.0/DextopRust-v1.29.0-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.29.0/DextopRust-v1.29.0-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.29.0 — Universal Media & YouTube Downloader (Zero ffmpeg bloat): (1) Pure-Rust YouTube InnerTube extractor (media_yt.rs) aligned with yt-dlp 2026/2027 client profiles (ANDROID_VR 1.65.10 -> IOS 21.26.4 -> ANDROID 21.26.364 -> TVHTML5) supporting progressive MP4, HD adaptive MP4+AAC, audio-only M4A/WebM, and HLS. (2) Pure-Rust HLS (.m3u8) parser & downloader (media_hls.rs) with master variant picker, fMP4 EXT-X-MAP support, and DRM refusal. (3) Pure-Rust DASH (.mpd) parser & downloader (media_dash.rs) with BaseURL/SegmentTemplate and DRM refusal. (4) Built-in Android MediaExtractor + MediaMuxer (AndroidMediaMuxer.kt) merging adaptive video + audio into playable MP4 with zero APK binary overhead. (5) All-site non-blocking media sniffer in background.js (video/*, audio/*, .m3u8, .mpd, googlevideo) + in-memory Private-safe MediaSnifferStore + unified MediaDownloadDialog in Page Tools & Command Palette. AdShield 1.0.109. Signed with standard AOSP testkey.",
   "publishedAt": "2027-01-02"
 }
