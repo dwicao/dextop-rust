@@ -1,11 +1,11 @@
 {
-  "versionName": "1.26.0",
-  "versionCode": 72,
-  "tag": "v1.26.0",
+  "versionName": "1.27.0",
+  "versionCode": 73,
+  "tag": "v1.27.0",
   "geckoviewVersion": "162.0.20261204170453",
-  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.26.0/DextopRust-v1.26.0-release.apk",
-  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.26.0/DextopRust-v1.26.0-release.apk.sha256",
-  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.26.0/DextopRust-v1.26.0-mapping.txt",
-  "releaseNotes": "Dextop Rust v1.26.0 — Full 1:1 brave/adblock-rust 0.14.0 Adoption (Waves 1-3): (1) Wave 1: Fixed redirect MIME-collapse bug by passing exact Engine data: URLs directly; threaded full sourceUrl, httpMethod, and sub_frame context into abp.matchDetail and $csp; added $removeparam self-redirect loop guard; skipped caching for non-GET requests; completed all 10/10 procedural cosmetic operators (added matches-path, xpath, and CSS-selector upward) plus dynamic CSS deduplication. (2) Wave 2: Added runtime sync of official MPL-2.0 brave/adblock-resources (dist/resources.json) into RustStore with offline stub fallbacks; added per-list ParseOptions/PermissionMask trust isolation; added CSP-safe MAIN-world scriptlet registration (contentScripts.register world:MAIN on GeckoView 162) with scripting permission. (3) Wave 3: Single-engine cutover — Brave adblock-rust is now the sole held/compiled production engine (skipping duplicate abp_engine compile & abpcache_ disk/RAM overhead), versioned abpbrave_v2_<resRev>_<listRev> cache with automatic stale cache cleanup, and abp.braveDebugInfo RPC. AdShield 1.0.107. Signed with standard AOSP testkey.",
+  "apkUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.27.0/DextopRust-v1.27.0-release.apk",
+  "sha256Url": "https://github.com/dwicao/dextop-rust/releases/download/v1.27.0/DextopRust-v1.27.0-release.apk.sha256",
+  "mappingUrl": "https://github.com/dwicao/dextop-rust/releases/download/v1.27.0/DextopRust-v1.27.0-mapping.txt",
+  "releaseNotes": "Dextop Rust v1.27.0 — Full 1:1 Mister Download Manager (MDM) Adoption (Waves 1-3): (1) Wave 1: Dynamic segmentation planner (spread, preempt_after, speed-proportional splits, ALIGN=4096, stall_after with disk_wait exclusion, absorb_next, sequential Preview mode); live Condvar/era speed limiter (global + per-download updates apply immediately with no restart); strict mirror verification (strips Cookie/Authorization/Referer/Origin/custom headers, 3x16 KiB byte sampling, TRIES=3 drop policy); versioned ResumeState v1 with If-Range, Last-Modified, temp-dir StateLock, and 64-byte overlap check enabling safe no-ETag resume. (2) Wave 2: Whole-file checksum verification (CRC32, MD5, SHA-1, SHA-256, SHA-512; Digest/Repr-Digest/Content-MD5/x-goog-hash; transformed guard; strict User/Published fail vs Server warn); Content-Encoding post-download decode (gzip/deflate with Chromium .gz exception); smart naming + safe magic-byte sniffing; pure-Rust ZIP CRC32 integrity checker + targeted damaged-range repair; Refresh Expired Download Address. (3) Wave 3: MDM-style Downloads UI with status filter chips (All/Downloading/Unfinished/Finished/Failed), live SegmentProgressView canvas, Download Details sheet, and Batch Download / Link Grabber. AdShield 1.0.107. Signed with standard AOSP testkey.",
   "publishedAt": "2027-01-02"
 }

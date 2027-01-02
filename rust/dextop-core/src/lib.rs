@@ -12,6 +12,14 @@ pub mod brave_engine;
 pub mod adblock;
 pub mod dark_mode;
 pub mod dex;
+pub mod dl_coding;
+pub mod dl_limiter;
+pub mod dl_mirrors;
+pub mod dl_naming;
+pub mod dl_planner;
+pub mod dl_repair;
+pub mod dl_state;
+pub mod dl_verify;
 pub mod download_planner;
 pub mod downloader;
 pub mod files;
@@ -768,9 +776,118 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                             .collect()
                     })
                     .unwrap_or_default(),
+                expected_hash: arg_opt_str(args, "expectedHash").unwrap_or_default(),
+                sequential: args
+                    .get("sequential")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
             })?;
             Ok(json!({"ok": true}))
         }
+        "download.setGlobalLimit" => {
+            downloader::set_global_limit(args.get("bps").and_then(|v| v.as_i64()).unwrap_or(0));
+            Ok(json!({"ok": true}))
+        }
+        "download.setJobLimit" => Ok(json!({
+            "ok": downloader::set_job_limit(
+                arg_i64(args, "id")?,
+                args.get("bps").and_then(|v| v.as_i64()).unwrap_or(0),
+            )
+        })),
+        "download.setSequential" => Ok(json!({
+            "ok": downloader::set_sequential(
+                arg_i64(args, "id")?,
+                args.get("on").and_then(|v| v.as_bool()).unwrap_or(false),
+            )
+        })),
+        "download.addMirror" => Ok(json!({
+            "accepted": downloader::add_mirror(arg_i64(args, "id")?, &arg_str(args, "url")?)?
+        })),
+        "download.refreshUrl" => downloader::refresh_url(
+            &arg_str(args, "metaPath")?,
+            &arg_str(args, "partPath")?,
+            &arg_str(args, "newUrl")?,
+        ),
+        "download.parseHash" => {
+            let text = arg_str(args, "text")?;
+            Ok(match dl_verify::Hash::parse(&text) {
+                Some(h) => json!({
+                    "valid": true,
+                    "algo": h.algo.name(),
+                    "display": h.display(),
+                }),
+                None => json!({"valid": false}),
+            })
+        }
+        "download.verify" => {
+            let path_s = arg_str(args, "path")?;
+            let hash_s = arg_str(args, "expectedHash")?;
+            let h = dl_verify::Hash::parse(&hash_s)
+                .ok_or_else(|| "invalid checksum format".to_string())?;
+            let (ok, actual) = dl_verify::verify_file(std::path::Path::new(&path_s), &h)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "ok": ok,
+                "expected": h.display(),
+                "actual": actual,
+                "algo": h.algo.name(),
+            }))
+        }
+        "download.repairZip" => {
+            let path_s = arg_str(args, "path")?;
+            let p = std::path::Path::new(&path_s);
+            let report = dl_repair::check_zip_entries(p).map_err(|e| e.to_string())?;
+            let apply = args
+                .get("prepareRepair")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut prepared = false;
+            if apply && !report.valid {
+                let meta_s = arg_str(args, "metaPath")?;
+                let part_s = arg_str(args, "partPath")?;
+                let size = std::fs::metadata(p).map_err(|e| e.to_string())?.len();
+                let bad: Vec<(u64, u64)> =
+                    report.damaged.iter().map(|d| (d.start, d.end)).collect();
+                if let Some(segs) = dl_repair::default_repair_segments(size, &bad) {
+                    let meta_p = std::path::Path::new(&meta_s);
+                    let mut st = dl_state::load_state(meta_p).unwrap_or(dl_state::ResumeState {
+                        version: dl_state::STATE_VERSION,
+                        url: arg_opt_str(args, "url").unwrap_or_default(),
+                        final_url: arg_opt_str(args, "finalUrl").unwrap_or_default(),
+                        size,
+                        validators: dl_state::Validators::default(),
+                        segments: segs.clone(),
+                        content_type: "application/zip".to_string(),
+                        content_encoding: String::new(),
+                        expected_hash: String::new(),
+                        hash_origin: String::new(),
+                        sequential: false,
+                    });
+                    st.segments = segs;
+                    st.size = size;
+                    if p != std::path::Path::new(&part_s) {
+                        std::fs::copy(p, &part_s).map_err(|e| e.to_string())?;
+                    }
+                    dl_state::save_state(meta_p, &st, true).map_err(|e| e.to_string())?;
+                    prepared = true;
+                }
+            }
+            Ok(json!({
+                "entries": report.entries,
+                "valid": report.valid,
+                "damaged": report.damaged,
+                "prepared": prepared,
+            }))
+        }
+        "download.answerName" => Ok(json!({
+            "name": dl_naming::answer_name(
+                &arg_str(args, "url")?,
+                arg_opt_str(args, "contentDisposition").as_deref(),
+                arg_opt_str(args, "contentType").as_deref(),
+                &[],
+                arg_opt_str(args, "pageTitle").as_deref(),
+            )
+        })),
         "download.status" => Ok(downloader::status(arg_i64(args, "id")?)
             .ok_or_else(|| "unknown download job".to_string())?),
         "download.pause" => {

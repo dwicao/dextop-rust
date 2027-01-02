@@ -10,7 +10,7 @@ engines implemented in **Rust**.
 | Property | Value |
 |---|---|
 | **Application ID** | `com.dextop.rust` *(installs side-by-side with `com.dextop.browser`)* |
-| **Current Version** | `v1.26.0` (`versionCode = 72`) |
+| **Current Version** | `v1.27.0` (`versionCode = 73`) |
 | **GeckoView Engine** | `162.0.20261204170453` (`geckoview-omni`) |
 | **Built-in AdShield** | `adblock@dextop.browser` (`1.0.107`) |
 | **Android SDK / ABI** | `minSdk 26` · `compileSdk 37` · `targetSdk 37` · `arm64-v8a` only |

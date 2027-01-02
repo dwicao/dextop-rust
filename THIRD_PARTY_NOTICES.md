@@ -33,6 +33,16 @@ under their own licenses.
 - Use in Dextop: loaded into `brave/adblock-rust` via `Engine::use_resources(...)`
   for `$redirect` shims and `##+js(...)` scriptlet injection.
 
+## Mister Download Manager (`anefzaoui/misterdownloadmanager`)
+
+- Component: clean-room 1:1 Rust ports of download engine algorithms
+  (`dl_planner.rs`, `dl_limiter.rs`, `dl_mirrors.rs`, `dl_state.rs`,
+  `dl_verify.rs`, `dl_coding.rs`, `dl_naming.rs`, `dl_repair.rs`) and
+  associated UI patterns in `rust/dextop-core` and `app/`.
+- License: GNU General Public License, Version 3 (GPL-3.0), compatible
+  with Dextop Rust's `GPL-3.0-or-later`.
+- Source: <https://github.com/anefzaoui/misterdownloadmanager>
+
 ## Rust crates (general)
 
 Additional crates are pulled in by Cargo as declared in

@@ -114,6 +114,17 @@ data class DownloadRecord(
     val mirrorUrls: List<String> = emptyList(),
     /** True while QUEUED outside the download scheduler window. */
     val waitingForSchedule: Boolean = false,
+    /** MDM 1:1 fields (checksums, coding, sequential mode, live segments, mirrors). */
+    val expectedHash: String = "",
+    val verifyStatus: String = "",
+    val verifyWarning: String = "",
+    val contentEncoding: String = "",
+    val sequentialMode: Boolean = false,
+    val segmentsJson: String = "",
+    val mirrorsJson: String = "",
+    val validatorEtag: String = "",
+    val validatorLastModified: String = "",
+    val perDownloadLimitBps: Long = 0L,
     /** True for rows synthesized from torrent sessions in the Downloads list. */
     val torrentKind: Boolean = false,
     val torrentInfoHash: String = "",

@@ -14,7 +14,8 @@ import com.dextop.rust.databinding.ItemDownloadRowBinding
 class DownloadsAdapter(
     items: List<DownloadRecord>,
     private val onPrimaryAction: (DownloadRecord) -> Unit,
-    private val onRemove: (DownloadRecord) -> Unit
+    private val onRemove: (DownloadRecord) -> Unit,
+    private val onRowClick: ((DownloadRecord) -> Unit)? = null
 ) : ListAdapter<DownloadRecord, DownloadsAdapter.DownloadViewHolder>(DIFF) {
 
     init {
@@ -52,6 +53,9 @@ class DownloadsAdapter(
             }
             binding.btnDownloadRemove.setOnClickListener {
                 currentItemAt(this)?.let(onRemove)
+            }
+            binding.root.setOnClickListener {
+                currentItemAt(this)?.let { rec -> onRowClick?.invoke(rec) }
             }
             binding.root.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES)
             binding.root.apply { if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) setScreenReaderFocusable(true) }
@@ -96,38 +100,66 @@ class DownloadsAdapter(
                 DownloadStatus.FAILED -> "Failed: ${item.errorMessage.ifBlank { "Network error" }} • $sizeText"
                 DownloadStatus.CANCELED -> "Canceled"
             }
-            binding.tvDownloadMeta.text =
-                if (item.torrentKind && item.errorMessage.isNotBlank()) item.errorMessage else subtitle
+            val verifyBadge = when (item.verifyStatus) {
+                "ok" -> "✓ Hash OK"
+                "warn" -> "⚠ Hash mismatch (kept)"
+                "mismatch" -> "✗ Hash mismatch"
+                else -> ""
+            }
+            val metaParts = mutableListOf<String>()
+            metaParts += if (item.torrentKind && item.errorMessage.isNotBlank()) item.errorMessage else subtitle
+            if (item.sequentialMode && item.status == DownloadStatus.RUNNING) metaParts += "Preview"
+            if (verifyBadge.isNotEmpty()) metaParts += verifyBadge
+            binding.tvDownloadMeta.text = metaParts.joinToString(" • ")
 
+            val hasSegments = !item.torrentKind && item.totalBytes > 0L && item.segmentsJson.length > 4
             when (item.status) {
                 DownloadStatus.QUEUED -> {
+                    binding.spvDownloadSegments.visibility = View.GONE
                     binding.pbDownloadProgress.visibility = View.VISIBLE
                     binding.pbDownloadProgress.isIndeterminate = true
                     binding.btnDownloadPrimary.text = "Pause"
                 }
                 DownloadStatus.RUNNING -> {
-                    binding.pbDownloadProgress.visibility = View.VISIBLE
-                    binding.pbDownloadProgress.isIndeterminate = item.totalBytes <= 0L
-                    binding.pbDownloadProgress.progress = item.progressPercent
+                    if (hasSegments) {
+                        binding.pbDownloadProgress.visibility = View.GONE
+                        binding.spvDownloadSegments.visibility = View.VISIBLE
+                        binding.spvDownloadSegments.update(item.totalBytes, item.segmentsJson)
+                    } else {
+                        binding.spvDownloadSegments.visibility = View.GONE
+                        binding.pbDownloadProgress.visibility = View.VISIBLE
+                        binding.pbDownloadProgress.isIndeterminate = item.totalBytes <= 0L
+                        binding.pbDownloadProgress.progress = item.progressPercent
+                    }
                     binding.btnDownloadPrimary.text = "Pause"
                 }
                 DownloadStatus.PAUSED -> {
-                    binding.pbDownloadProgress.visibility = View.VISIBLE
-                    binding.pbDownloadProgress.isIndeterminate = false
-                    binding.pbDownloadProgress.progress = item.progressPercent
+                    if (hasSegments) {
+                        binding.pbDownloadProgress.visibility = View.GONE
+                        binding.spvDownloadSegments.visibility = View.VISIBLE
+                        binding.spvDownloadSegments.update(item.totalBytes, item.segmentsJson)
+                    } else {
+                        binding.spvDownloadSegments.visibility = View.GONE
+                        binding.pbDownloadProgress.visibility = View.VISIBLE
+                        binding.pbDownloadProgress.isIndeterminate = false
+                        binding.pbDownloadProgress.progress = item.progressPercent
+                    }
                     binding.btnDownloadPrimary.text = "Resume"
                 }
                 DownloadStatus.FAILED -> {
+                    binding.spvDownloadSegments.visibility = View.GONE
                     binding.pbDownloadProgress.visibility = View.VISIBLE
                     binding.pbDownloadProgress.isIndeterminate = false
                     binding.pbDownloadProgress.progress = item.progressPercent
                     binding.btnDownloadPrimary.text = "Retry"
                 }
                 DownloadStatus.COMPLETED -> {
+                    binding.spvDownloadSegments.visibility = View.GONE
                     binding.pbDownloadProgress.visibility = View.GONE
                     binding.btnDownloadPrimary.text = "Open"
                 }
                 DownloadStatus.CANCELED -> {
+                    binding.spvDownloadSegments.visibility = View.GONE
                     binding.pbDownloadProgress.visibility = View.GONE
                     binding.btnDownloadPrimary.text = "Retry"
                 }

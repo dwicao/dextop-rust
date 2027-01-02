@@ -400,10 +400,21 @@ class LibraryUiController(
 
     fun showDownloadsDialog() {
         val panelBinding = DialogListPanelBinding.inflate(layoutInflater)
+        var activeFilter = "ALL"
+        fun filterItems(all: List<DownloadRecord>): List<DownloadRecord> = when (activeFilter) {
+            "ACTIVE" -> all.filter { it.status == DownloadStatus.RUNNING || it.status == DownloadStatus.QUEUED }
+            "UNFINISHED" -> all.filter { it.status == DownloadStatus.PAUSED || it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.RUNNING }
+            "DONE" -> all.filter { it.status == DownloadStatus.COMPLETED }
+            "FAILED" -> all.filter { it.status == DownloadStatus.FAILED || it.status == DownloadStatus.CANCELED }
+            else -> all
+        }
+
         val adapter = DownloadsAdapter(
-            items = mergedDownloadItems(
-                app.downloader.downloads.value,
-                app.torrentManager.torrents.value
+            items = filterItems(
+                mergedDownloadItems(
+                    app.downloader.downloads.value,
+                    app.torrentManager.torrents.value
+                )
             ),
             onPrimaryAction = { record ->
                 if (record.torrentKind) {
@@ -429,16 +440,61 @@ class LibraryUiController(
                         }
                     }
                     .show()
+            },
+            onRowClick = { record ->
+                if (!record.torrentKind) showDownloadDetailsDialog(record)
             }
         )
+
+        // MDM-style filter bar (All / Downloading / Unfinished / Finished / Failed).
+        val filterScroll = android.widget.HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+            setPadding(24, 0, 24, 8)
+        }
+        val chipGroup = com.google.android.material.chip.ChipGroup(activity).apply {
+            isSingleSelection = true
+            isSelectionRequired = true
+        }
+        val chipDefs = listOf(
+            "ALL" to "All",
+            "ACTIVE" to "Downloading",
+            "UNFINISHED" to "Unfinished",
+            "DONE" to "Finished",
+            "FAILED" to "Failed"
+        )
+        val chipMap = LinkedHashMap<String, com.google.android.material.chip.Chip>()
+        chipDefs.forEach { (key, label) ->
+            val chip = com.google.android.material.chip.Chip(activity).apply {
+                text = label
+                isCheckable = true
+                isChecked = key == "ALL"
+                setOnClickListener {
+                    activeFilter = key
+                    val merged = mergedDownloadItems(
+                        app.downloader.downloads.value,
+                        app.torrentManager.torrents.value
+                    )
+                    val shown = filterItems(merged)
+                    adapter.updateItems(shown)
+                    panelBinding.tvEmptyList.visibility = if (shown.isEmpty()) View.VISIBLE else View.GONE
+                }
+            }
+            chipMap[key] = chip
+            chipGroup.addView(chip)
+        }
+        filterScroll.addView(chipGroup)
+        (panelBinding.root as? android.widget.LinearLayout)?.addView(filterScroll, 0)
+
         panelBinding.panelRecyclerView.layoutManager = LinearLayoutManager(activity)
         panelBinding.panelRecyclerView.setHasFixedSize(true)
         panelBinding.panelRecyclerView.itemAnimator = null
         panelBinding.panelRecyclerView.adapter = adapter
         panelBinding.tvEmptyList.visibility =
-            if (mergedDownloadItems(
-                    app.downloader.downloads.value,
-                    app.torrentManager.torrents.value
+            if (filterItems(
+                    mergedDownloadItems(
+                        app.downloader.downloads.value,
+                        app.torrentManager.torrents.value
+                    )
                 ).isEmpty()
             ) {
                 View.VISIBLE
@@ -449,20 +505,22 @@ class LibraryUiController(
         val observerJob = lifecycleScope.launch {
             combine(app.downloader.downloads, app.torrentManager.torrents) { http, torrents ->
                 mergedDownloadItems(http, torrents)
-            }.collect { list ->
-                adapter.updateItems(list)
-                panelBinding.tvEmptyList.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
+            }.collect { all ->
+                chipMap["ALL"]?.text = "All (${all.size})"
+                chipMap["ACTIVE"]?.text = "Downloading (${all.count { it.status == DownloadStatus.RUNNING || it.status == DownloadStatus.QUEUED }})"
+                chipMap["UNFINISHED"]?.text = "Unfinished (${all.count { it.status == DownloadStatus.PAUSED || it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.RUNNING }})"
+                chipMap["DONE"]?.text = "Finished (${all.count { it.status == DownloadStatus.COMPLETED }})"
+                chipMap["FAILED"]?.text = "Failed (${all.count { it.status == DownloadStatus.FAILED || it.status == DownloadStatus.CANCELED }})"
+                val shown = filterItems(all)
+                adapter.updateItems(shown)
+                panelBinding.tvEmptyList.visibility = if (shown.isEmpty()) View.VISIBLE else View.GONE
             }
         }
 
         val downloadsDialog = MaterialAlertDialogBuilder(activity)
-            .setTitle("Downloads (Multi-Connection • Ctrl+J)")
+            .setTitle("Downloads • MDM Engine (Ctrl+J)")
             .setView(panelBinding.root)
-            .setNeutralButton("System Downloads") { _, _ ->
-                runCatching {
-                    activity.startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS))
-                }
-            }
+            .setNeutralButton("Batch / Grabber") { _, _ -> showBatchDownloadDialog() }
             .setPositiveButton("Close", null)
             .setNegativeButton("Queue & Limits") { _, _ -> showDownloadSettingsDialog() }
             .setOnDismissListener {
@@ -470,6 +528,189 @@ class LibraryUiController(
             }
             .show()
         ResponsiveDialog.apply(downloadsDialog)
+    }
+
+    private fun showBatchDownloadDialog() {
+        val input = android.widget.EditText(activity).apply {
+            hint = "Paste one HTTP(S) URL per line…"
+            minLines = 5
+            maxLines = 12
+            gravity = android.view.Gravity.TOP or android.view.Gravity.START
+        }
+        val wrap = android.widget.FrameLayout(activity).apply {
+            setPadding(48, 24, 48, 0)
+            addView(input)
+        }
+        MaterialAlertDialogBuilder(activity)
+            .setTitle("Batch Download / Link Grabber")
+            .setView(wrap)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Queue All") { _, _ ->
+                val urls = input.text?.toString().orEmpty().lines()
+                val added = app.downloader.enqueueBatch(urls)
+                Toast.makeText(activity, "Queued $added download(s)", Toast.LENGTH_SHORT).show()
+                showDownloadsDialog()
+            }
+            .show()
+    }
+
+    private fun showDownloadDetailsDialog(initial: DownloadRecord) {
+        val rec = app.downloader.downloads.value.firstOrNull { it.id == initial.id } ?: initial
+        val lines = mutableListOf<String>()
+        lines += "Status: ${rec.status.name}"
+        lines += "Size: ${DownloadRangePlanner.formatBytes(rec.downloadedBytes)} / ${DownloadRangePlanner.formatBytes(rec.totalBytes)}"
+        lines += "Connections: ${rec.connections} • Range: ${if (rec.supportsRange) "Yes" else "No"}"
+        if (rec.contentEncoding.isNotBlank()) lines += "Encoding: ${rec.contentEncoding}"
+        if (rec.validatorEtag.isNotBlank()) lines += "ETag: ${rec.validatorEtag}"
+        if (rec.validatorLastModified.isNotBlank()) lines += "Last-Modified: ${rec.validatorLastModified}"
+        if (rec.expectedHash.isNotBlank()) lines += "Checksum: ${rec.expectedHash} (${rec.verifyStatus.ifBlank { "pending" }})"
+        if (rec.verifyWarning.isNotBlank()) lines += "Note: ${rec.verifyWarning}"
+        if (rec.sequentialMode) lines += "Order: Sequential (Preview)"
+        if (rec.mirrorUrls.isNotEmpty()) lines += "Mirrors: ${rec.mirrorUrls.size}"
+
+        val actions = arrayOf(
+            "Verify / Set checksum",
+            "Toggle Sequential mode (${if (rec.sequentialMode) "On" else "Off"})",
+            "Refresh download address",
+            "Add mirror URL",
+            "Per-download speed limit (${if (rec.perDownloadLimitBps <= 0L) "Default" else DownloadRangePlanner.formatSpeed(rec.perDownloadLimitBps)})",
+            "Verify & Repair ZIP",
+            "Copy URL"
+        )
+        val container = android.widget.LinearLayout(activity).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(48, 24, 48, 8)
+        }
+        val infoView = android.widget.TextView(activity).apply {
+            text = lines.joinToString("\n")
+            textSize = 12.5f
+        }
+        container.addView(infoView)
+        if (rec.totalBytes > 0L && rec.segmentsJson.length > 4) {
+            val spv = SegmentProgressView(activity).apply {
+                layoutParams = android.widget.LinearLayout.LayoutParams(
+                    android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                    (12 * activity.resources.displayMetrics.density).toInt()
+                ).apply { topMargin = 20; bottomMargin = 12 }
+                update(rec.totalBytes, rec.segmentsJson)
+            }
+            container.addView(spv)
+        }
+        val actView = android.widget.ListView(activity).apply {
+            adapter = android.widget.ArrayAdapter(activity, android.R.layout.simple_list_item_1, actions)
+        }
+        container.addView(actView)
+
+        val dlg = MaterialAlertDialogBuilder(activity)
+            .setTitle(rec.filename)
+            .setView(container)
+            .setPositiveButton("Close", null)
+            .show()
+
+        actView.setOnItemClickListener { _, _, which, _ ->
+            dlg.dismiss()
+            when (which) {
+                0 -> promptInput(
+                    title = "Verify / Set checksum",
+                    hint = "sha256:..., md5:..., crc32:..., or raw hex",
+                    initial = rec.expectedHash
+                ) { hash ->
+                    app.downloader.verifyChecksum(rec.id, hash) { res ->
+                        val msg = res.fold(
+                            onSuccess = { (ok, actual) -> if (ok) "Checksum verified!" else "Mismatch! Actual: $actual" },
+                            onFailure = { it.message ?: "Verify failed" }
+                        )
+                        Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
+                    }
+                }
+                1 -> {
+                    app.downloader.setSequentialMode(rec.id, !rec.sequentialMode)
+                    Toast.makeText(
+                        activity,
+                        if (!rec.sequentialMode) "Sequential mode enabled (Preview)" else "Dynamic parallel mode enabled",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                2 -> promptInput(
+                    title = "Refresh download address",
+                    hint = "New HTTP(S) URL for the same file",
+                    initial = rec.url
+                ) { newUrl ->
+                    app.downloader.refreshDownloadUrl(rec.id, newUrl) { res ->
+                        val msg = res.fold(
+                            onSuccess = { "URL refreshed — tap Resume to continue" },
+                            onFailure = { it.message ?: "Refresh failed" }
+                        )
+                        Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
+                    }
+                }
+                3 -> promptInput(
+                    title = "Add mirror URL",
+                    hint = "Alternate HTTP(S) mirror URL",
+                    initial = ""
+                ) { mUrl ->
+                    app.downloader.addMirror(rec.id, mUrl) { accepted ->
+                        Toast.makeText(
+                            activity,
+                            if (accepted) "Mirror verified and added" else "Mirror rejected or saved for next start",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+                4 -> pickDownloadSpeedOption(
+                    "Speed limit for ${rec.filename}",
+                    rec.perDownloadLimitBps,
+                    reopenSettings = false
+                ) { bps ->
+                    app.downloader.setJobLimitLive(rec.id, bps)
+                    Toast.makeText(
+                        activity,
+                        if (bps <= 0L) "Per-download speed limit cleared" else "Speed limit set to ${DownloadRangePlanner.formatSpeed(bps)}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                5 -> app.downloader.repairZip(rec.id, true) { res ->
+                    val msg = res.fold(
+                        onSuccess = { o ->
+                            if (o.optBoolean("valid", true)) {
+                                "ZIP OK (${o.optInt("entries")} entries checked)"
+                            } else {
+                                val count = o.optJSONArray("damaged")?.length() ?: 0
+                                "Found $count damaged entry(ies). Repair prepared — tap Resume."
+                            }
+                        },
+                        onFailure = { it.message ?: "ZIP check failed" }
+                    )
+                    Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
+                }
+                6 -> {
+                    val cm = activity.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("Download URL", rec.url))
+                    Toast.makeText(activity, "URL copied", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun promptInput(title: String, hint: String, initial: String, onSubmit: (String) -> Unit) {
+        val input = android.widget.EditText(activity).apply {
+            this.hint = hint
+            setText(initial)
+            setSingleLine(false)
+        }
+        val wrap = android.widget.FrameLayout(activity).apply {
+            setPadding(48, 24, 48, 0)
+            addView(input)
+        }
+        MaterialAlertDialogBuilder(activity)
+            .setTitle(title)
+            .setView(wrap)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("OK") { _, _ ->
+                val v = input.text?.toString().orEmpty().trim()
+                if (v.isNotEmpty()) onSubmit(v)
+            }
+            .show()
     }
 
     private fun showDownloadSettingsDialog() {
@@ -554,7 +795,12 @@ class LibraryUiController(
             .show()
     }
 
-    private fun pickDownloadSpeedOption(title: String, currentBps: Long, onPick: (Long) -> Unit) {
+    private fun pickDownloadSpeedOption(
+        title: String,
+        currentBps: Long,
+        reopenSettings: Boolean = true,
+        onPick: (Long) -> Unit
+    ) {
         val labels = listOf("Off", "256 KB/s", "512 KB/s", "1 MB/s", "2 MB/s", "5 MB/s", "10 MB/s")
         val values = listOf(
             0L, 256L * 1024, 512L * 1024, 1024L * 1024,
@@ -569,7 +815,7 @@ class LibraryUiController(
                 onPick(values[which])
                 dialog.dismiss()
                 app.downloader.onLimitsChanged()
-                showDownloadSettingsDialog()
+                if (reopenSettings) showDownloadSettingsDialog()
             }
             .setNegativeButton("Cancel", null)
             .show()

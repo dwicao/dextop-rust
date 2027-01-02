@@ -1057,6 +1057,14 @@ class BrowserRepository(
                     put("mirrorUrls", JSONArray(item.mirrorUrls))
                 }
                 put("waitingForSchedule", item.waitingForSchedule)
+                if (item.expectedHash.isNotEmpty()) put("expectedHash", item.expectedHash)
+                if (item.verifyStatus.isNotEmpty()) put("verifyStatus", item.verifyStatus)
+                if (item.verifyWarning.isNotEmpty()) put("verifyWarning", item.verifyWarning)
+                if (item.contentEncoding.isNotEmpty()) put("contentEncoding", item.contentEncoding)
+                if (item.sequentialMode) put("sequentialMode", true)
+                if (item.validatorEtag.isNotEmpty()) put("validatorEtag", item.validatorEtag)
+                if (item.validatorLastModified.isNotEmpty()) put("validatorLastModified", item.validatorLastModified)
+                if (item.perDownloadLimitBps > 0L) put("perDownloadLimitBps", item.perDownloadLimitBps)
             })
         }
         if (!RustStore.writeDoc(docName, JSONObject().put("items", arr))) {
@@ -1538,7 +1546,15 @@ class BrowserRepository(
                             mirrorUrls = obj.optJSONArray("mirrorUrls")?.let { arr ->
                                 List(arr.length()) { arr.optString(it) }.filter { it.isNotBlank() }
                             } ?: emptyList(),
-                            waitingForSchedule = obj.optBoolean("waitingForSchedule", false)
+                            waitingForSchedule = obj.optBoolean("waitingForSchedule", false),
+                            expectedHash = obj.optString("expectedHash", ""),
+                            verifyStatus = obj.optString("verifyStatus", ""),
+                            verifyWarning = obj.optString("verifyWarning", ""),
+                            contentEncoding = obj.optString("contentEncoding", ""),
+                            sequentialMode = obj.optBoolean("sequentialMode", false),
+                            validatorEtag = obj.optString("validatorEtag", ""),
+                            validatorLastModified = obj.optString("validatorLastModified", ""),
+                            perDownloadLimitBps = obj.optLong("perDownloadLimitBps", 0L)
                         )
                     )
                 }

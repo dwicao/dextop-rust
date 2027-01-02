@@ -132,4 +132,40 @@ class MultiConnectionDownloaderTest {
         assertFalse(decide(streamTotal = 0L))
         assertFalse(decide(identity = false))
     }
+
+    @Test
+    fun downloadRecord_mdmDefaultsAreBackwardCompatible() {
+        val rec = DownloadRecord(
+            id = 42L,
+            filename = "archive.zip",
+            url = "https://example.com/archive.zip",
+            mimeType = "application/zip"
+        )
+        assertEquals("", rec.expectedHash)
+        assertEquals("", rec.verifyStatus)
+        assertEquals("", rec.verifyWarning)
+        assertEquals("", rec.contentEncoding)
+        assertFalse(rec.sequentialMode)
+        assertEquals("", rec.segmentsJson)
+        assertEquals("", rec.mirrorsJson)
+        assertEquals(0L, rec.perDownloadLimitBps)
+    }
+
+    @Test
+    fun segmentProgressView_parsesValidAndIgnoresDegenerateSegments() {
+        val json = """[
+            {"start":0,"cursor":50,"reserved":75,"end":100,"active":true,"receiving":true},
+            {"start":100,"cursor":100,"reserved":100,"end":100,"active":false,"receiving":false},
+            {"start":100,"cursor":120,"reserved":150,"end":200,"active":true,"receiving":false}
+        ]"""
+        val bars = com.dextop.rust.ui.SegmentProgressView.parseSegments(json)
+        assertEquals(2, bars.size)
+        assertEquals(0L, bars[0].start)
+        assertEquals(50L, bars[0].cursor)
+        assertEquals(75L, bars[0].reserved)
+        assertTrue(bars[0].receiving)
+        assertEquals(100L, bars[1].start)
+        assertFalse(bars[1].receiving)
+        assertTrue(com.dextop.rust.ui.SegmentProgressView.parseSegments("").isEmpty())
+    }
 }

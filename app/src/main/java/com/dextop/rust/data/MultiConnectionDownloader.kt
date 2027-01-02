@@ -389,7 +389,195 @@ class MultiConnectionDownloader(
     }
 
     /** Re-evaluate queue admission after enqueue/resume/finish/settings changes. */
-    fun onLimitsChanged() = tryPromoteQueued()
+    fun onLimitsChanged() {
+        runCatching {
+            RustCore.callOrNull(
+                "download.setGlobalLimit",
+                JSONObject().put("bps", repository.downloadSpeedLimitBps)
+            )
+        }
+        tryPromoteQueued()
+    }
+
+    /** MDM 1:1: live per-download speed limit (no restart required). */
+    fun setJobLimitLive(id: Long, bps: Long) {
+        updateRecord(id) { it.copy(perDownloadLimitBps = bps.coerceAtLeast(0L)) }
+        runCatching {
+            RustCore.callOrNull(
+                "download.setJobLimit",
+                JSONObject().put("id", id).put("bps", bps.coerceAtLeast(0L))
+            )
+        }
+    }
+
+    /** MDM 1:1: toggle sequential Preview-while-downloading order live. */
+    fun setSequentialMode(id: Long, on: Boolean) {
+        updateRecord(id) { it.copy(sequentialMode = on) }
+        runCatching {
+            RustCore.callOrNull(
+                "download.setSequential",
+                JSONObject().put("id", id).put("on", on)
+            )
+        }
+    }
+
+    /** MDM 1:1: add & byte-verify a mirror URL on an active download. */
+    fun addMirror(id: Long, mirrorUrl: String, onDone: (Boolean) -> Unit) {
+        val clean = mirrorUrl.trim()
+        if (clean.isEmpty()) {
+            onDone(false)
+            return
+        }
+        updateRecord(id) { rec ->
+            if (rec.mirrorUrls.contains(clean)) rec
+            else rec.copy(mirrorUrls = rec.mirrorUrls + clean)
+        }
+        scope.launch {
+            val accepted = RustCore.callOrNull(
+                "download.addMirror",
+                JSONObject().put("id", id).put("url", clean)
+            )?.optBoolean("accepted", false) ?: false
+            withContext(Dispatchers.Main) { onDone(accepted) }
+        }
+    }
+
+    /** MDM 1:1: swap expired download URL after verifying same-file size/validators/overlap. */
+    fun refreshDownloadUrl(id: Long, newUrl: String, onDone: (Result<String>) -> Unit) {
+        val rec = _downloads.value.firstOrNull { it.id == id } ?: run {
+            onDone(Result.failure(IllegalArgumentException("Download not found")))
+            return
+        }
+        val partFile = File(baseDir, "$id.part")
+        val metaFile = metaFileFor(id)
+        scope.launch {
+            val res = RustCore.callOrNull(
+                "download.refreshUrl",
+                JSONObject()
+                    .put("metaPath", metaFile.absolutePath)
+                    .put("partPath", partFile.absolutePath)
+                    .put("newUrl", newUrl.trim())
+            )
+            withContext(Dispatchers.Main) {
+                if (res != null && res.optBoolean("ok", false)) {
+                    updateRecord(id) {
+                        it.copy(
+                            url = newUrl.trim(),
+                            validatorEtag = res.optString("etag", it.validatorEtag),
+                            validatorLastModified = res.optString("lastModified", it.validatorLastModified),
+                            errorMessage = ""
+                        )
+                    }
+                    onDone(Result.success(res.optString("finalUrl", newUrl.trim())))
+                } else {
+                    onDone(Result.failure(IOException("New URL did not match the existing partial download")))
+                }
+            }
+        }
+    }
+
+    /** MDM 1:1: verify checksum of a completed/partial download via Rust core. */
+    fun verifyChecksum(id: Long, expectedHash: String, onDone: (Result<Pair<Boolean, String>>) -> Unit) {
+        val rec = _downloads.value.firstOrNull { it.id == id } ?: run {
+            onDone(Result.failure(IllegalArgumentException("Download not found")))
+            return
+        }
+        val path = when {
+            rec.savedPathOrUri.isNotBlank() && File(rec.savedPathOrUri).exists() -> rec.savedPathOrUri
+            rec.localPartPath.isNotBlank() && File(rec.localPartPath).exists() -> rec.localPartPath
+            else -> ""
+        }
+        if (path.isEmpty()) {
+            onDone(Result.failure(IOException("Local file not accessible for checksum verification")))
+            return
+        }
+        updateRecord(id) { it.copy(expectedHash = expectedHash.trim()) }
+        scope.launch {
+            val res = RustCore.callOrNull(
+                "download.verify",
+                JSONObject().put("path", path).put("expectedHash", expectedHash.trim())
+            )
+            withContext(Dispatchers.Main) {
+                if (res != null) {
+                    val ok = res.optBoolean("ok", false)
+                    val actual = res.optString("actual", "")
+                    updateRecord(id) {
+                        it.copy(
+                            verifyStatus = if (ok) "ok" else "mismatch",
+                            verifyWarning = if (ok) "" else "Mismatch: $actual"
+                        )
+                    }
+                    onDone(Result.success(ok to actual))
+                } else {
+                    onDone(Result.failure(IOException("Invalid checksum format or file read error")))
+                }
+            }
+        }
+    }
+
+    /** MDM 1:1: verify ZIP CRC32 entries and optionally prepare targeted byte-range repair. */
+    fun repairZip(id: Long, prepareRepair: Boolean, onDone: (Result<JSONObject>) -> Unit) {
+        val rec = _downloads.value.firstOrNull { it.id == id } ?: run {
+            onDone(Result.failure(IllegalArgumentException("Download not found")))
+            return
+        }
+        val path = when {
+            rec.savedPathOrUri.isNotBlank() && File(rec.savedPathOrUri).exists() -> rec.savedPathOrUri
+            rec.localPartPath.isNotBlank() && File(rec.localPartPath).exists() -> rec.localPartPath
+            else -> ""
+        }
+        if (path.isEmpty()) {
+            onDone(Result.failure(IOException("Local ZIP file not directly readable")))
+            return
+        }
+        val partFile = File(baseDir, "$id.part")
+        val metaFile = metaFileFor(id)
+        scope.launch {
+            val res = RustCore.callOrNull(
+                "download.repairZip",
+                JSONObject()
+                    .put("path", path)
+                    .put("prepareRepair", prepareRepair)
+                    .put("partPath", partFile.absolutePath)
+                    .put("metaPath", metaFile.absolutePath)
+                    .put("url", rec.url)
+                    .put("finalUrl", rec.url)
+            )
+            withContext(Dispatchers.Main) {
+                if (res != null) {
+                    if (res.optBoolean("prepared", false)) {
+                        updateRecord(id) {
+                            it.copy(
+                                status = DownloadStatus.PAUSED,
+                                localPartPath = partFile.absolutePath,
+                                errorMessage = "Repair ready — tap Resume to re-fetch damaged bytes"
+                            )
+                        }
+                    }
+                    onDone(Result.success(res))
+                } else {
+                    onDone(Result.failure(IOException("ZIP integrity check failed")))
+                }
+            }
+        }
+    }
+
+    /** Enqueue a batch of pasted URLs (MDM Link Grabber lite). */
+    fun enqueueBatch(urls: List<String>): Int {
+        var added = 0
+        for (raw in urls) {
+            val u = raw.trim()
+            if (!(u.startsWith("http://", true) || u.startsWith("https://", true))) continue
+            val smartName = RustCore.callOrNull(
+                "download.answerName",
+                JSONObject().put("url", u)
+            )?.optString("name").orEmpty().ifBlank {
+                u.substringBefore('?').substringAfterLast('/').ifBlank { "download.bin" }
+            }
+            enqueue(url = u, filename = smartName)
+            added++
+        }
+        return added
+    }
 
     private fun nowMinOfDay(): Int {
         val cal = java.util.Calendar.getInstance()
@@ -1031,17 +1219,43 @@ class MultiConnectionDownloader(
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:${com.dextop.rust.BuildConfig.FIREFOX_VERSION}) Gecko/20100101 Firefox/${com.dextop.rust.BuildConfig.FIREFOX_VERSION}"
                 )
                 .put("speedLimitBps", repository.downloadSpeedLimitBps)
-                .put("perDownloadBps", repository.downloadPerDownloadLimitBps)
+                .put(
+                    "perDownloadBps",
+                    if (initial.perDownloadLimitBps > 0L) initial.perDownloadLimitBps
+                    else repository.downloadPerDownloadLimitBps
+                )
                 .put("maxConnections", effectiveConnectionsPerDownload())
                 .put("mirrorUrls", JSONArray(initial.mirrorUrls))
+                .put("expectedHash", initial.expectedHash)
+                .put("sequential", initial.sequentialMode)
         ) ?: throw IOException("Rust download engine unavailable")
         try {
             while (true) {
                 val st = RustCore.callOrNull("download.status", JSONObject().put("id", id))
                     ?: throw IOException("Rust download status unavailable")
                 when (st.optString("state")) {
-                    "DONE" -> break
+                    "DONE" -> {
+                        updateRecord(id) { rec ->
+                            rec.copy(
+                                verifyStatus = st.optString("verifyStatus", rec.verifyStatus),
+                                verifyWarning = st.optString("verifyWarning", rec.verifyWarning),
+                                contentEncoding = st.optString("contentEncoding", rec.contentEncoding),
+                                validatorEtag = st.optString("etag", rec.validatorEtag),
+                                validatorLastModified = st.optString("lastModified", rec.validatorLastModified),
+                                segmentsJson = st.optJSONArray("segments")?.toString() ?: rec.segmentsJson,
+                                mirrorsJson = st.optJSONArray("mirrors")?.toString() ?: rec.mirrorsJson
+                            )
+                        }
+                        break
+                    }
                     "FAILED" -> {
+                        updateRecord(id) { rec ->
+                            rec.copy(
+                                verifyStatus = st.optString("verifyStatus", rec.verifyStatus),
+                                verifyWarning = st.optString("verifyWarning", rec.verifyWarning),
+                                mirrorsJson = st.optJSONArray("mirrors")?.toString() ?: rec.mirrorsJson
+                            )
+                        }
                         val msg = st.optString("error").ifBlank { "Download failed" }
                         throw when (st.optString("errorKind")) {
                             "timeout" -> SocketTimeoutException(msg)
@@ -1058,7 +1272,9 @@ class MultiConnectionDownloader(
                             it.copy(
                                 downloadedBytes = st.optLong("downloadedBytes"),
                                 status = DownloadStatus.PAUSED,
-                                speedBytesPerSec = 0L
+                                speedBytesPerSec = 0L,
+                                segmentsJson = st.optJSONArray("segments")?.toString() ?: it.segmentsJson,
+                                mirrorsJson = st.optJSONArray("mirrors")?.toString() ?: it.mirrorsJson
                             )
                         }
                         return
@@ -1078,6 +1294,15 @@ class MultiConnectionDownloader(
                                     probedType.isNotBlank() -> probedType
                                     else -> rec.mimeType
                                 },
+                                contentEncoding = st.optString("contentEncoding", rec.contentEncoding),
+                                validatorEtag = st.optString("etag", rec.validatorEtag),
+                                validatorLastModified = st.optString("lastModified", rec.validatorLastModified),
+                                expectedHash = st.optString("expectedHash").ifBlank { rec.expectedHash },
+                                verifyStatus = st.optString("verifyStatus", rec.verifyStatus),
+                                verifyWarning = st.optString("verifyWarning", rec.verifyWarning),
+                                sequentialMode = st.optBoolean("sequential", rec.sequentialMode),
+                                segmentsJson = st.optJSONArray("segments")?.toString() ?: rec.segmentsJson,
+                                mirrorsJson = st.optJSONArray("mirrors")?.toString() ?: rec.mirrorsJson,
                                 localPartPath = partFile.absolutePath,
                                 errorMessage = ""
                             )
