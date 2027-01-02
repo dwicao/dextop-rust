@@ -670,6 +670,38 @@
     fetchAndDispatchSponsorBlock(videoId);
   });
 
+  window.addEventListener("dextop-ryd-fetch", (ev) => {
+    const detail = parseEventDetail(ev);
+    const videoId = detail && detail.videoId;
+    if (!videoId) return;
+    try {
+      browser.runtime
+        .sendMessage({ type: "fetchRydVotes", videoId })
+        .then((res) => {
+          if (res && typeof res === "object") {
+            dispatchBridgeEvent("dextop-ryd-result", Object.assign({ videoId }, res));
+          }
+        })
+        .catch(() => {});
+    } catch (e) {}
+  });
+
+  window.addEventListener("dextop-dearrow-fetch", (ev) => {
+    const detail = parseEventDetail(ev);
+    const videoId = detail && detail.videoId;
+    if (!videoId) return;
+    try {
+      browser.runtime
+        .sendMessage({ type: "fetchDeArrow", videoId })
+        .then((res) => {
+          if (res && typeof res === "object") {
+            dispatchBridgeEvent("dextop-dearrow-result", Object.assign({ videoId }, res));
+          }
+        })
+        .catch(() => {});
+    } catch (e) {}
+  });
+
   window.addEventListener("dextop-fp-blocked", (ev) => {
     const detail = parseEventDetail(ev);
     try {

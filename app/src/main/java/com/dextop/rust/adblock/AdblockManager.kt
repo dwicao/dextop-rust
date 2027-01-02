@@ -2080,6 +2080,12 @@ class AdblockManager(context: Context) {
                 val host = json.optString("host")
                 clearCustomCosmeticRulesForHost(host)
             }
+            "searchFilterRuleAdded" -> {
+                val rule = json.optString("rule")
+                if (rule.isNotBlank()) {
+                    com.dextop.rust.ui.SearchFilterDialog.appendSearchFilterRule(appContext, rule)
+                }
+            }
             "getSiteBoost" -> {
                 val requestId = json.optString("requestId")
                 val host = json.optString("host")
@@ -2093,6 +2099,15 @@ class AdblockManager(context: Context) {
                 )
             }
         }
+    }
+
+    fun pushSearchFilterConfig(enabled: Boolean, rules: String) {
+        postToExtensionPort(
+            JSONObject()
+                .put("type", "setSearchFilterRules")
+                .put("enabled", enabled)
+                .put("rules", rules)
+        )
     }
 
     fun recordNativeBlock(pageUrl: String?, blockedUrl: String) {

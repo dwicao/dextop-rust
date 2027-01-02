@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Dextop AdShield",
-  "version": "1.0.109",
+  "version": "1.0.110",
   "description": "Built-in Brave-style ad, tracker, Indonesian filter, SponsorBlock, Desktop spoof, YouTube JSON-prune, Privacy Shield, Multi-Profile Cookie Manager, Smart Dark Mode, and cosmetic element blocker for Dextop Browser.",
   "browser_specific_settings": {
     "gecko": {
@@ -59,6 +59,20 @@
       "js": [
         "zapper.js",
         "autoconsent.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "*://*.google.com/search*",
+        "*://*.google.co.id/search*",
+        "*://duckduckgo.com/*",
+        "*://search.brave.com/search*",
+        "*://*.bing.com/search*"
+      ],
+      "js": [
+        "serp_filter.js"
       ],
       "run_at": "document_idle",
       "all_frames": false

@@ -523,6 +523,30 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             }
         }
 
+    private val pickVaultLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            restorePipAutoEnter()
+            if (uri == null) return@registerForActivityResult
+            val active = tabManager.activeTab()
+            val host = AdblockRuleMatcher.normalizeHost(active?.url.orEmpty()).orEmpty()
+            VaultDialog.showUnlockForUri(
+                activity = this,
+                scope = lifecycleScope,
+                uri = uri,
+                initialQuery = host,
+                isPrivate = active?.isPrivate == true
+            )
+        }
+
+    private val pickQrImageLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            restorePipAutoEnter()
+            if (uri == null) return@registerForActivityResult
+            QrDecodeHelper.decodeFromUri(this, lifecycleScope, uri) { target ->
+                tabManager.loadInActiveTab(target)
+            }
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -4624,7 +4648,11 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
             "Translate Page",
             "Copy Clean Link",
             "Share as QR Code…",
+            "Scan QR from Image…",
+            "Save Offline Single-HTML…",
             "Save Page as PDF",
+            "KeePass Vault (.kdbx)…",
+            "Search Filter & Indie Wiki…",
             "Picture-in-Picture (PiP)",
             "Toggle Fullscreen",
             "Site Info & Permissions…",
@@ -4675,12 +4703,26 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
                     5 -> translateCurrentPage()
                     6 -> copyCleanCurrentUrl()
                     7 -> showQrShareDialog(activeUrl)
-                    8 -> saveActivePageAsPdf()
-                    9 -> enterPictureInPictureModeIfSupported(silent = false)
-                    10 -> handleShortcut(BrowserShortcut.TOGGLE_FULLSCREEN)
-                    11 -> showPageSecurityDialog()
-                    12 -> tabManager.loadInActiveTab(app.repository.homeUrl)
-                    13 -> activeHost?.let { showSiteDesktopOverrideDialog(it) }
+                    8 -> {
+                        suppressPipAutoEnter()
+                        pickQrImageLauncher.launch(arrayOf("image/*"))
+                    }
+                    9 -> PageArchiveDialog.show(this, lifecycleScope, activeUrl, activeTab?.title.orEmpty())
+                    10 -> saveActivePageAsPdf()
+                    11 -> {
+                        if (activeTab?.isPrivate == true) {
+                            Toast.makeText(this, "KeePass Vault is disabled in Private tabs", Toast.LENGTH_LONG).show()
+                        } else {
+                            suppressPipAutoEnter()
+                            pickVaultLauncher.launch(arrayOf("*/*"))
+                        }
+                    }
+                    12 -> SearchFilterDialog.show(this, app)
+                    13 -> enterPictureInPictureModeIfSupported(silent = false)
+                    14 -> handleShortcut(BrowserShortcut.TOGGLE_FULLSCREEN)
+                    15 -> showPageSecurityDialog()
+                    16 -> tabManager.loadInActiveTab(app.repository.homeUrl)
+                    17 -> activeHost?.let { showSiteDesktopOverrideDialog(it) }
                 }
             }
             .setNegativeButton("Close", null)
@@ -4763,6 +4805,28 @@ class BrowserActivity : AppCompatActivity(), TabSessionCallbacks, ExtensionManag
         entries += CommandPaletteEntry("ACTION", "Download Media / Video", "Extract YouTube, HLS, DASH & page videos") {
             val t = tabManager.activeTab()
             MediaDownloadDialog.show(this, app, lifecycleScope, t?.url.orEmpty(), t?.title.orEmpty(), t?.isPrivate == true)
+        }
+        entries += CommandPaletteEntry("ACTION", "Save Offline Single-HTML", "Archive page with inline CSS/images (monolith)") {
+            val t = tabManager.activeTab()
+            PageArchiveDialog.show(this, lifecycleScope, t?.url.orEmpty(), t?.title.orEmpty())
+        }
+        entries += CommandPaletteEntry("ACTION", "Scan QR Code from Image", "Decode QR offline via pure-Rust rqrr") {
+            suppressPipAutoEnter()
+            pickQrImageLauncher.launch(arrayOf("image/*"))
+        }
+        entries += CommandPaletteEntry("ACTION", "KeePass Vault (.kdbx)", "Unlock local password & TOTP vault") {
+            if (tabManager.activeTab()?.isPrivate == true) {
+                Toast.makeText(this, "KeePass Vault is disabled in Private tabs", Toast.LENGTH_LONG).show()
+            } else {
+                suppressPipAutoEnter()
+                pickVaultLauncher.launch(arrayOf("*/*"))
+            }
+        }
+        entries += CommandPaletteEntry("ACTION", "Search Filter & Indie Wiki", "uBlacklist SERP blocker & Indie Wiki Buddy") {
+            SearchFilterDialog.show(this, app)
+        }
+        entries += CommandPaletteEntry("ACTION", "BitTorrent Pro Tools", "DHT lookup, IP blocklist, RSS & trackers") {
+            TorrentDialogs.showTorrentToolsDialog(this, lifecycleScope)
         }
         entries += CommandPaletteEntry("ACTION", "Settings", "Searchable categorized settings") { showSettingsDialog() }
 

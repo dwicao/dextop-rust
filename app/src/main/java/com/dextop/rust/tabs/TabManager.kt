@@ -2708,6 +2708,24 @@ class TabManager(
                     pendingAtMs = pendingNav?.second ?: 0L,
                     nowMs = android.os.SystemClock.elapsedRealtime()
                 )
+                if (isHttpOrHttps &&
+                    !request.isRedirect &&
+                    !isHistoryTraversal &&
+                    request.target != GeckoSession.NavigationDelegate.TARGET_WINDOW_NEW
+                ) {
+                    val indieMatch = com.dextop.rust.ui.SearchFilterDialog.resolveIndieWikiIfEnabled(appContext, uri)
+                    if (indieMatch != null) {
+                        val (target, _) = indieMatch
+                        val now = System.currentTimeMillis()
+                        val last = recentDesktopRewrites[tabId]
+                        if (last == null || last.first != target || now - last.second > 4_000L) {
+                            recentDesktopRewrites[tabId] = target to now
+                            session.loadUri(target)
+                            return GeckoResult.deny()
+                        }
+                    }
+                }
+
                 if (currentTab?.isDesktopMode == true &&
                     isHttpOrHttps &&
                     !request.isRedirect &&

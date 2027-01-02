@@ -36,6 +36,8 @@ rqrr = "0.12"
 # Pure-Rust KeePass .kdbx 3/4 vault parser (MIT; see THIRD_PARTY_NOTICES.md).
 # default-features = false skips parallel-argon2/rayon and CLI/USB deps.
 keepass = { version = "0.20", default-features = false }
+# Pure-Rust Helix fuzzy matcher for Command Palette / tabs (MPL-2.0; depends only on memchr).
+nucleo-matcher = "0.3"
 
 [profile.release]
 opt-level = 3

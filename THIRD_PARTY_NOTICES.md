@@ -83,6 +83,26 @@ under their own licenses.
 - Clean-room pure-Rust InnerTube client profiles (`media_yt.rs`), HLS `.m3u8` parser (`media_hls.rs`), and DASH `.mpd` parser (`media_dash.rs`).
 - Licenses: GPL-3.0 / Unlicense / Apache-2.0 / MIT. Zero external `ffmpeg` or `python` binaries bundled (adaptive MP4+AAC muxing uses Android's built-in `MediaMuxer`).
 
+## HaGeZi DNS Blocklists, URLhaus Filter & Phishing Army
+- Licenses: GPL-3.0 (`hagezi/dns-blocklists`, `drego85/PhishingArmyCore`), MIT (`curbengh/urlhaus-filter`).
+- Use: opt-in subscriptions fetched at runtime by `FilterListRepository.kt` and evaluated natively by `brave/adblock-rust`.
+
+## Single-HTML Offline Archiver (`Y2Z/monolith`)
+- License: 0BSD · Source: <https://github.com/Y2Z/monolith>
+- Use: clean-room pure-Rust single-file HTML archiver in `rust/dextop-core/src/archiver.rs`.
+
+## Search Result Blocker (`iorate/ublacklist`)
+- License: MIT · Source: <https://github.com/iorate/ublacklist>
+- Use: clean-room pattern parser/matcher in `rust/dextop-core/src/search_filter.rs` + SERP content script `app/src/main/assets/extensions/dextop_adblock/serp_filter.js`.
+
+## Helix Nucleo Fuzzy Matcher (`nucleo-matcher` crate)
+- License: MPL-2.0 · Source: <https://github.com/helix-editor/nucleo>
+- Use: Cargo dependency (depends only on `memchr`) powering Command Palette fuzzy scoring in `rust/dextop-core/src/tabs.rs`.
+
+## Indie Wiki Buddy (`IndieWikiBuddy/indie-wiki-buddy`)
+- License: MIT · Source: <https://github.com/IndieWikiBuddy/indie-wiki-buddy>
+- Use: clean-room Fandom-to-independent-wiki mapping in `rust/dextop-core/src/indie_wiki.rs`.
+
 ## Rust crates (general)
 
 Additional crates are pulled in by Cargo as declared in

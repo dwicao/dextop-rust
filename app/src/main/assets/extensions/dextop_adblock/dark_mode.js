@@ -38,6 +38,7 @@
     active: false,
     effectiveState: "AUTO_OFF",
     externalFetched: false,
+    darkSiteFixQueried: false,
     lastReportedKey: ""
   };
 
@@ -827,6 +828,21 @@
       .then((cfg) => {
         if (!cfg) return;
         applyConfig(cfg, document.readyState !== "loading");
+        if (!state.darkSiteFixQueried && host) {
+          state.darkSiteFixQueried = true;
+          browser.runtime
+            .sendMessage({ type: "getDarkSiteFix", host })
+            .then((fix) => {
+              if (fix && fix.isDarkSite && !state.cachedNativeDark) {
+                state.cachedNativeDark = true;
+                if (state.siteOverride === "AUTO" && state.globalPolicy === "AUTO") {
+                  deactivateDark("NATIVE_DARK");
+                  reportState();
+                }
+              }
+            })
+            .catch(() => {});
+        }
         if (document.readyState === "loading") {
           document.addEventListener("DOMContentLoaded", () => {
             if (wantsDarkBeforeDetection()) startRootThemeObserver();

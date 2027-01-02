@@ -91,6 +91,34 @@ enum class BuiltinFilterList(
         description = "Cookie notices, app-install nags & widgets (GPL-3.0)",
         url = "https://filters.adtidy.org/extension/ublock/filters/14.txt",
         defaultEnabled = false
+    ),
+    HAGEZI_PRO(
+        id = "hagezi_pro",
+        label = "HaGeZi Multi Pro",
+        description = "Broad ad, tracker & native telemetry protection (GPL-3.0)",
+        url = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.txt",
+        defaultEnabled = false
+    ),
+    HAGEZI_TIF(
+        id = "hagezi_tif",
+        label = "HaGeZi Threat Intelligence",
+        description = "Phishing, malware, scam & cryptojacking domains (GPL-3.0)",
+        url = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/tif.txt",
+        defaultEnabled = false
+    ),
+    URLHAUS_MALWARE(
+        id = "urlhaus_malware",
+        label = "URLhaus Malware Filter",
+        description = "Active malware distribution URLs from abuse.ch (MIT)",
+        url = "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-online.txt",
+        defaultEnabled = false
+    ),
+    PHISHING_ARMY(
+        id = "phishing_army",
+        label = "Phishing Army",
+        description = "Low-FP community phishing blocklist (GPL-3.0)",
+        url = "https://phishing.army/download/phishing_army_blocklist.txt",
+        defaultEnabled = false
     );
 
     companion object {

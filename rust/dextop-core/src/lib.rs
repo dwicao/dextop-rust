@@ -8,6 +8,7 @@
 
 pub mod abp_engine;
 pub mod abp_matcher;
+pub mod archiver;
 pub mod brave_engine;
 pub mod adblock;
 pub mod clearurls;
@@ -27,6 +28,7 @@ pub mod downloader;
 pub mod files;
 pub mod fingerprint;
 pub mod http_io;
+pub mod indie_wiki;
 pub mod logging;
 pub mod mcp;
 pub mod mcp_listener;
@@ -40,6 +42,7 @@ pub mod proxy_listener;
 pub mod qr;
 pub mod relay_listener;
 pub mod repo;
+pub mod search_filter;
 pub mod sha1;
 pub mod sha256;
 pub mod sponsorblock;
@@ -755,6 +758,53 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             match vault::totp_from_otp_field(&otp, now) {
                 Some((code, remaining)) => Ok(json!({ "ok": true, "code": code, "remainingSec": remaining })),
                 None => Ok(json!({ "ok": false })),
+            }
+        }
+        "archive.saveSingleHtml" => {
+            let url = arg_str(args, "url")?;
+            let html_override = arg_opt_str(args, "html");
+            let strip_scripts = args.get("stripScripts").and_then(|v| v.as_bool()).unwrap_or(true);
+            let res = archiver::archive_page(&url, html_override.as_deref(), strip_scripts)?;
+            Ok(json!({
+                "ok": true,
+                "url": res.url,
+                "html": res.html,
+                "bytes": res.bytes,
+                "assetsInlined": res.assets_inlined,
+                "assetsSkipped": res.assets_skipped
+            }))
+        }
+        "search.validateRules" => {
+            let text = arg_str(args, "text")?;
+            let rules = search_filter::parse_rules(&text);
+            Ok(json!({ "ok": true, "count": rules.len() }))
+        }
+        "search.filterUrls" => {
+            let text = arg_str(args, "text")?;
+            let urls: Vec<String> = args
+                .get("urls")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let rules = search_filter::parse_rules(&text);
+            let decisions = rules.evaluate_batch(&urls);
+            Ok(json!({ "ok": true, "decisions": decisions }))
+        }
+        "wiki.resolveIndie" => {
+            let url = arg_str(args, "url")?;
+            let bw = arg_opt_str(args, "breezeWikiHost");
+            match indie_wiki::resolve_indie_wiki(&url, bw.as_deref()) {
+                Some(m) => Ok(json!({
+                    "matched": true,
+                    "targetUrl": m.target_url,
+                    "targetName": m.target_name,
+                    "originalHost": m.original_host
+                })),
+                None => Ok(json!({ "matched": false })),
             }
         }
         "url.buildSuggestions" => {

@@ -309,14 +309,17 @@ pub fn filter_tab_indices(titles: &[String], urls: &[String], query: &str) -> Ve
         .collect()
 }
 
-/// Computes fuzzy subsequence/prefix/substring ranking for the Command Palette.
-/// Returns indices sorted by descending score (deterministic tie-break by input order).
+/// Computes Helix-style Unicode-aware fuzzy ranking (`nucleo-matcher`, MPL-2.0)
+/// for the Command Palette. Returns indices sorted by descending score
+/// (deterministic tie-break by input order).
 pub fn score_command_palette_entries(
     titles: &[String],
     subtitles: &[String],
     query: &str,
     max_results: usize,
 ) -> Vec<usize> {
+    use nucleo_matcher::{Config, Matcher, Utf32Str};
+
     let n = titles.len().min(subtitles.len());
     if n == 0 || max_results == 0 {
         return Vec::new();
@@ -330,51 +333,9 @@ pub fn score_command_palette_entries(
         return (0..n).take(max_results).collect();
     }
 
-    let subseq_score = |haystack: &str, needle: &str| -> Option<i64> {
-        if needle.is_empty() {
-            return Some(0);
-        }
-        if haystack.starts_with(needle) {
-            return Some(120 - (haystack.len() as i64).min(40));
-        }
-        if let Some(pos) = haystack.find(needle) {
-            let word_bonus = if pos == 0 || !haystack.as_bytes()[pos - 1].is_ascii_alphanumeric() {
-                30
-            } else {
-                0
-            };
-            return Some(80 + word_bonus - (pos as i64).min(30));
-        }
-        let mut h_chars = haystack.char_indices();
-        let mut first_pos: Option<usize> = None;
-        let mut prev_pos: Option<usize> = None;
-        let mut streak: i64 = 0;
-        let mut bonus: i64 = 0;
-        for nc in needle.chars() {
-            let mut matched = None;
-            for (pos, hc) in h_chars.by_ref() {
-                if hc == nc {
-                    matched = Some(pos);
-                    break;
-                }
-            }
-            let pos = matched?;
-            if first_pos.is_none() {
-                first_pos = Some(pos);
-            }
-            if let Some(p) = prev_pos {
-                if pos == p + 1 {
-                    streak += 1;
-                    bonus += streak * 4;
-                } else {
-                    streak = 0;
-                }
-            }
-            prev_pos = Some(pos);
-        }
-        let span = prev_pos.unwrap_or(0).saturating_sub(first_pos.unwrap_or(0)) as i64;
-        Some((45 + bonus - span.min(35)).max(1))
-    };
+    let mut matcher = Matcher::new(Config::DEFAULT);
+    let mut h_buf: Vec<char> = Vec::with_capacity(64);
+    let mut n_buf: Vec<char> = Vec::with_capacity(32);
 
     let mut scored: Vec<(i64, usize)> = Vec::new();
     for i in 0..n {
@@ -383,8 +344,13 @@ pub fn score_command_palette_entries(
         let mut total: i64 = 0;
         let mut all_match = true;
         for tok in &tokens {
-            let ts = subseq_score(&t, tok).map(|v| v * 2);
-            let ss = subseq_score(&s, tok);
+            let needle = Utf32Str::new(tok, &mut n_buf);
+            let ts = matcher
+                .fuzzy_match(Utf32Str::new(&t, &mut h_buf), needle)
+                .map(|v| (v as i64) * 2);
+            let ss = matcher
+                .fuzzy_match(Utf32Str::new(&s, &mut h_buf), needle)
+                .map(|v| v as i64);
             match (ts, ss) {
                 (Some(a), Some(b)) => total += a.max(b) + (a.min(b) / 4),
                 (Some(a), None) => total += a,

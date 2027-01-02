@@ -1908,6 +1908,13 @@ function connectNativeBridge() {
             })
             .catch(() => {});
         } catch (e) {}
+      } else if (msg.type === "setSearchFilterRules") {
+        browser.storage.local
+          .set({
+            dextop_search_filter_enabled: Boolean(msg.enabled),
+            dextop_search_filter_rules: String(msg.rules || "")
+          })
+          .catch(() => {});
       } else if (msg.type === "siteBoostResponse" && msg.requestId) {
         const pending = pendingSiteBoosts.get(msg.requestId);
         if (pending) {
@@ -3002,6 +3009,43 @@ browser.runtime.onMessage.addListener((message, sender) => {
       } catch (e) {}
     }
     return Promise.resolve({ ok: true, persisted: !incognito && message.persist !== false });
+  }
+
+  if (message.type === "getSearchFilterRules") {
+    return browser.storage.local
+      .get(["dextop_search_filter_enabled", "dextop_search_filter_rules"])
+      .then((res) => ({
+        enabled: res.dextop_search_filter_enabled !== false,
+        rules: String(res.dextop_search_filter_rules || "")
+      }))
+      .catch(() => ({ enabled: false, rules: "" }));
+  }
+
+  if (message.type === "addSearchFilterRule") {
+    const isPriv = Boolean(sender && sender.tab && sender.tab.incognito);
+    if (isPriv) return Promise.resolve({ ok: false });
+    const rule = String(message.rule || "").trim();
+    if (!rule) return Promise.resolve({ ok: false });
+    return browser.storage.local
+      .get(["dextop_search_filter_rules"])
+      .then((res) => {
+        const cur = String(res.dextop_search_filter_rules || "").trim();
+        const lines = cur ? cur.split(/\r?\n/) : [];
+        if (!lines.includes(rule)) lines.push(rule);
+        const next = lines.join("\n");
+        return browser.storage.local.set({
+          dextop_search_filter_enabled: true,
+          dextop_search_filter_rules: next
+        }).then(() => {
+          if (nativePort) {
+            try {
+              nativePort.postMessage({ type: "searchFilterRuleAdded", rule });
+            } catch (e) {}
+          }
+          return { ok: true, rules: next };
+        });
+      })
+      .catch(() => ({ ok: false }));
   }
 
   if (message.type === "getSiteBoost") {

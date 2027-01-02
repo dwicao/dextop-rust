@@ -775,8 +775,95 @@
       releaseSbMute();
       clearSponsorBarMarkers();
       requestSponsorBlockSegments(true);
+      requestYtEnhancements(vid);
     }
   }
+
+  let ytEnhanceVideoId = "";
+  let ytRydVotes = null;
+  let ytDeArrowTitle = "";
+
+  function requestYtEnhancements(vid) {
+    if (!vid || vid === ytEnhanceVideoId) return;
+    ytEnhanceVideoId = vid;
+    ytRydVotes = null;
+    ytDeArrowTitle = "";
+    dispatchBridgeEvent("dextop-ryd-fetch", { videoId: vid });
+    dispatchBridgeEvent("dextop-dearrow-fetch", { videoId: vid });
+  }
+
+  function applyRydOverlay() {
+    if (!ytRydVotes || ytEnhanceVideoId !== sbState.videoId) return;
+    const dislikeBtn =
+      document.querySelector("dislike-button-view-model button") ||
+      document.querySelector("#segmented-dislike-button button") ||
+      document.querySelector("button[aria-label*='dislike' i]");
+    if (!dislikeBtn) return;
+    let label = dislikeBtn.querySelector("[data-dextop-ryd-count]");
+    if (!label) {
+      label = document.createElement("span");
+      label.setAttribute("data-dextop-ryd-count", "1");
+      label.style.cssText = "margin-left:5px;font-size:12px;font-weight:500;opacity:0.9;";
+      dislikeBtn.appendChild(label);
+    }
+    label.textContent = String(ytRydVotes.dislikes_label || ytRydVotes.dislikes || "");
+
+    const total = Number(ytRydVotes.likes || 0) + Number(ytRydVotes.dislikes || 0);
+    if (total > 0) {
+      const container = dislikeBtn.closest("#top-level-buttons-computed, ytd-segmented-like-dislike-button-renderer, segmented-like-dislike-button-view-model");
+      if (container) {
+        let bar = container.querySelector("[data-dextop-ryd-bar]");
+        if (!bar) {
+          bar = document.createElement("div");
+          bar.setAttribute("data-dextop-ryd-bar", "1");
+          bar.style.cssText = "position:relative;height:2px;width:100%;background:rgba(128,128,128,0.35);border-radius:2px;margin-top:2px;overflow:hidden;";
+          const fill = document.createElement("div");
+          fill.setAttribute("data-dextop-ryd-fill", "1");
+          fill.style.cssText = "height:100%;background:currentColor;opacity:0.85;";
+          bar.appendChild(fill);
+          container.appendChild(bar);
+        }
+        const pct = Math.max(0, Math.min(100, (Number(ytRydVotes.likes || 0) / total) * 100));
+        const fillEl = bar.querySelector("[data-dextop-ryd-fill]");
+        if (fillEl) fillEl.style.width = `${pct.toFixed(1)}%`;
+      }
+    }
+  }
+
+  function applyDeArrowTitle() {
+    if (!ytDeArrowTitle || ytEnhanceVideoId !== sbState.videoId) return;
+    const h1 =
+      document.querySelector("ytd-watch-metadata h1 yt-formatted-string") ||
+      document.querySelector("#title h1 yt-formatted-string") ||
+      document.querySelector("h1.slim-video-information-title");
+    if (!h1) return;
+    if (!h1.getAttribute("data-dextop-orig-title")) {
+      h1.setAttribute("data-dextop-orig-title", h1.textContent || "");
+      h1.setAttribute("title", `Original: ${h1.textContent || ""}`);
+    }
+    if (h1.textContent !== ytDeArrowTitle) {
+      h1.textContent = ytDeArrowTitle;
+    }
+  }
+
+  window.addEventListener("dextop-ryd-result", (ev) => {
+    const detail = parseEventDetail(ev);
+    if (!detail || !detail.ok || !detail.votes || detail.videoId !== sbState.videoId) return;
+    ytRydVotes = detail.votes;
+    setTimeout(applyRydOverlay, 400);
+    setTimeout(applyRydOverlay, 1600);
+  });
+
+  window.addEventListener("dextop-dearrow-result", (ev) => {
+    const detail = parseEventDetail(ev);
+    const title = detail && detail.branding && detail.branding.title;
+    if (!detail || !detail.ok || !title || detail.videoId !== sbState.videoId) return;
+    ytDeArrowTitle = String(title).trim();
+    if (ytDeArrowTitle) {
+      setTimeout(applyDeArrowTitle, 400);
+      setTimeout(applyDeArrowTitle, 1600);
+    }
+  });
 
   function sweepSponsorBlockPlayback() {
     if (isPageActuallyHidden()) return;

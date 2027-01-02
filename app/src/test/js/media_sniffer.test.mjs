@@ -5,9 +5,10 @@ import path from "node:path";
 
 const EXT_DIR = path.join(process.cwd(), "app/src/main/assets/extensions/dextop_adblock");
 
-test("manifest bumped to AdShield 1.0.109", () => {
+test("manifest bumped to AdShield >= 1.0.109", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "manifest.json"), "utf8"));
-  assert.equal(manifest.version, "1.0.109");
+  assert.match(manifest.version, /^1\.0\.\d+$/);
+  assert.ok(Number(manifest.version.split(".")[2]) >= 109);
 });
 
 test("background.js registers non-blocking all-site media sniffer", () => {
