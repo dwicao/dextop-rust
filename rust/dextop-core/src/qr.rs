@@ -326,6 +326,33 @@ pub fn encode_packed(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Decode one or more QR codes from an 8-bit greyscale image buffer using
+/// pure-Rust `rqrr` (`WanzenBug/rqrr`, Apache-2.0 / MIT).
+pub fn decode_luma(width: usize, height: usize, luma: &[u8]) -> Result<Vec<String>, String> {
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return Err("invalid image dimensions".to_string());
+    }
+    let expected = width
+        .checked_mul(height)
+        .ok_or_else(|| "image dimension overflow".to_string())?;
+    if luma.len() < expected {
+        return Err("image buffer smaller than width * height".to_string());
+    }
+    let mut img = rqrr::PreparedImage::prepare_from_greyscale(width, height, |x, y| {
+        luma[y * width + x]
+    });
+    let grids = img.detect_grids();
+    let mut out = Vec::new();
+    for grid in grids {
+        if let Ok((_meta, content)) = grid.decode() {
+            if !content.is_empty() {
+                out.push(content);
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,5 +406,30 @@ mod tests {
             assert!(size >= 21 && (size - 21) % 4 == 0);
         }
         assert!(encode_matrix(&"x".repeat(193)).is_none());
+    }
+
+    #[test]
+    fn encode_then_decode_luma_round_trip() {
+        let payload = "https://github.com/dwicao/dextop-rust";
+        let (size, grid) = encode_matrix(payload).unwrap();
+        let quiet = 4usize;
+        let scale = 4usize;
+        let dim = (size + quiet * 2) * scale;
+        let mut luma = vec![255u8; dim * dim];
+        for r in 0..size {
+            for c in 0..size {
+                if grid[r * size + c] != 0 {
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            let y = (r + quiet) * scale + dy;
+                            let x = (c + quiet) * scale + dx;
+                            luma[y * dim + x] = 0;
+                        }
+                    }
+                }
+            }
+        }
+        let decoded = decode_luma(dim, dim, &luma).unwrap();
+        assert_eq!(decoded, vec![payload.to_string()]);
     }
 }

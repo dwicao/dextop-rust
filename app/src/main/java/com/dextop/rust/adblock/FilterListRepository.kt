@@ -710,6 +710,33 @@ class FilterListRepository(
         val braveResourcesTask = scope.async {
             syncBraveResourcesIfNeeded(force = force)
         }
+        val clearUrlsTask = scope.async {
+            syncAuxJsonToStore(
+                url = "https://rules2.clearurls.xyz/data.minify.json",
+                storeKey = "clearurls_rules_json",
+                etagKey = "clearurls_rules_etag",
+                maxBytes = 4L * 1024L * 1024L,
+                force = force
+            )
+        }
+        val darkSitesTask = scope.async {
+            syncAuxJsonToStore(
+                url = "https://raw.githubusercontent.com/darkreader/darkreader/main/src/config/dark-sites.config",
+                storeKey = "darkreader_dark_sites",
+                etagKey = "darkreader_dark_sites_etag",
+                maxBytes = 1024L * 1024L,
+                force = force
+            )
+        }
+        val darkFixesTask = scope.async {
+            syncAuxJsonToStore(
+                url = "https://raw.githubusercontent.com/darkreader/darkreader/main/src/config/dynamic-theme-fixes.config",
+                storeKey = "darkreader_dynamic_fixes",
+                etagKey = "darkreader_dynamic_fixes_etag",
+                maxBytes = 4L * 1024L * 1024L,
+                force = force
+            )
+        }
         val results = due.map { item ->
             scope.async {
                 val prevMeta = meta[item.id]
@@ -723,6 +750,14 @@ class FilterListRepository(
         }.awaitAll()
         if (braveResourcesTask.await()) {
             anyChanged = true
+        }
+        if (clearUrlsTask.await()) {
+            runCatching { RustCore.callOrNull("clearurls.reload", JSONObject()) }
+        }
+        val dsChanged = darkSitesTask.await()
+        val dfChanged = darkFixesTask.await()
+        if (dsChanged || dfChanged) {
+            runCatching { RustCore.callOrNull("dark.reloadFixes", JSONObject()) }
         }
 
         val mergedMeta = synchronized(metaLock) {
@@ -796,17 +831,29 @@ class FilterListRepository(
         data class Failed(val reason: String) : DownloadOutcome()
     }
 
-    private fun syncBraveResourcesIfNeeded(force: Boolean): Boolean {
+    private fun syncBraveResourcesIfNeeded(force: Boolean): Boolean =
+        syncAuxJsonToStore(
+            url = "https://raw.githubusercontent.com/brave/adblock-resources/master/dist/resources.json",
+            storeKey = "brave_resources_json",
+            etagKey = "brave_resources_etag",
+            maxBytes = 8L * 1024L * 1024L,
+            force = force
+        )
+
+    private fun syncAuxJsonToStore(
+        url: String,
+        storeKey: String,
+        etagKey: String,
+        maxBytes: Long,
+        force: Boolean
+    ): Boolean {
         if (!RustCore.available) return false
-        val resUrl = "https://raw.githubusercontent.com/brave/adblock-resources/master/dist/resources.json"
-        val resStoreKey = "brave_resources_json"
-        val etagKey = "brave_resources_etag"
         val prevEtag = if (force) "" else prefs.getString(etagKey, "").orEmpty()
         val args = JSONObject()
-            .put("url", resUrl)
-            .put("storeKey", resStoreKey)
+            .put("url", url)
+            .put("storeKey", storeKey)
             .put("etag", prevEtag)
-            .put("maxBytes", 8L * 1024L * 1024L)
+            .put("maxBytes", maxBytes)
             .put("connectTimeoutMs", CONNECT_TIMEOUT_MS)
             .put("readTimeoutMs", READ_TIMEOUT_MS)
         val activeProxy = localProxyProvider?.invoke()?.first

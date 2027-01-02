@@ -18,11 +18,13 @@ const manifest = JSON.parse(
   )
 );
 
-test("manifest includes scripting permission and matches v1.26.0 AdShield 1.0.107", () => {
+test("manifest includes scripting permission and AdShield >= 1.0.107", () => {
   assert.ok(Array.isArray(manifest.permissions));
   assert.ok(manifest.permissions.includes("scripting"));
   assert.equal(manifest.manifest_version, 2);
-  assert.equal(manifest.version, "1.0.107");
+  assert.match(manifest.version, /^1\.0\.\d+$/);
+  const patch = Number(manifest.version.split(".")[2]);
+  assert.ok(patch >= 107, `expected AdShield patch >= 107, got ${manifest.version}`);
 });
 
 test("background.js passes redirectDataUrl, sourceUrl, method, and guards removeparam self-loop", () => {

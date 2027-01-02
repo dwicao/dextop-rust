@@ -31,6 +31,11 @@ webpki-roots = "0.26"
 # breaking those rules), but NOT single-thread, so Engine is Send+Sync and
 # can live behind a process-wide RwLock.
 adblock = { version = "0.14", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling", "css-validation"] }
+# Pure-Rust QR code decoder (Apache-2.0 / MIT; see THIRD_PARTY_NOTICES.md).
+rqrr = "0.12"
+# Pure-Rust KeePass .kdbx 3/4 vault parser (MIT; see THIRD_PARTY_NOTICES.md).
+# default-features = false skips parallel-argon2/rayon and CLI/USB deps.
+keepass = { version = "0.20", default-features = false }
 
 [profile.release]
 opt-level = 3

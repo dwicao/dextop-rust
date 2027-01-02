@@ -734,9 +734,44 @@ class AdblockManager(context: Context) {
         preferActive: Boolean? = null,
         targetIncognito: Boolean? = null
     ): JSONObject {
+        val readabilityJs = runCatching {
+            appContext.assets.open("reader/Readability.js").bufferedReader().use { it.readText() }
+        }.getOrDefault("")
         val code = """
             (function() {
               try {
+                // Prefer official mozilla/readability (Apache-2.0) when bundled.
+                if (!window.Readability && ${if (readabilityJs.isNotEmpty()) "true" else "false"}) {
+                  try {
+                    var module = { exports: {} };
+                    (function() {
+                      $readabilityJs
+                    })();
+                    if (typeof module.exports === "function") {
+                      window.Readability = module.exports;
+                    }
+                  } catch (re) {}
+                }
+                if (typeof window.Readability === "function") {
+                  try {
+                    var docClone = document.cloneNode(true);
+                    var article = new window.Readability(docClone).parse();
+                    if (article && article.textContent && article.textContent.trim().length > 80) {
+                      var cleanText = article.textContent.replace(/\n{3,}/g, "\n\n").trim();
+                      var wc = cleanText.split(/\s+/).length;
+                      return JSON.stringify({
+                        ok: true,
+                        engine: "readability",
+                        title: article.title || document.title || "",
+                        byline: (article.byline || "").slice(0, 120),
+                        siteName: (article.siteName || "").slice(0, 80),
+                        wordCount: wc,
+                        estMinutes: Math.max(1, Math.round(wc / 220)),
+                        text: cleanText.slice(0, 40000)
+                      });
+                    }
+                  } catch (rpe) {}
+                }
                 var clone = document.body ? document.body.cloneNode(true) : null;
                 if (!clone) return JSON.stringify({ ok: false, error: "Empty document" });
                 var removeSel = "script,style,noscript,iframe,svg,canvas,nav,header,footer,aside,form,button,input,select,textarea,[role='navigation'],[role='banner'],[role='complementary'],[aria-hidden='true'],.ad,.ads,.advert,.sidebar,.comments,.related,.share,.newsletter,.cookie,.popup,.modal";
@@ -1510,6 +1545,47 @@ class AdblockManager(context: Context) {
                                 val res = RustCore.callOrNull("abp.braveCsp", args)
                                     ?: JSONObject().put("csp", "")
                                 GeckoResult.fromValue(serializeMessageReply(res) as Any)
+                            }
+                            "getDarkSiteFix" -> {
+                                if (!RustCore.available) {
+                                    return GeckoResult.fromValue(JSONObject().put("isDarkSite", false).toString() as Any)
+                                }
+                                val host = json.optString("host")
+                                val res = RustCore.callOrNull("dark.siteFix", JSONObject().put("host", host))
+                                    ?: JSONObject().put("isDarkSite", false)
+                                GeckoResult.fromValue(serializeMessageReply(res) as Any)
+                            }
+                            "fetchRydVotes" -> {
+                                val out = GeckoResult<Any>()
+                                if (!RustCore.available) {
+                                    out.complete(JSONObject().put("ok", false).toString())
+                                    return out
+                                }
+                                val vid = json.optString("videoId")
+                                sponsorBlockExecutor.execute {
+                                    val payload = runCatching {
+                                        RustCore.call("yt.rydVotes", JSONObject().put("videoId", vid))
+                                    }.getOrElse { JSONObject().put("ok", false).put("votes", JSONObject.NULL) }
+                                    val serialized = serializeMessageReply(payload)
+                                    mainLooperHandler.post { out.complete(serialized) }
+                                }
+                                out
+                            }
+                            "fetchDeArrow" -> {
+                                val out = GeckoResult<Any>()
+                                if (!RustCore.available) {
+                                    out.complete(JSONObject().put("ok", false).toString())
+                                    return out
+                                }
+                                val vid = json.optString("videoId")
+                                sponsorBlockExecutor.execute {
+                                    val payload = runCatching {
+                                        RustCore.call("yt.dearrowBranding", JSONObject().put("videoId", vid))
+                                    }.getOrElse { JSONObject().put("ok", false).put("branding", JSONObject.NULL) }
+                                    val serialized = serializeMessageReply(payload)
+                                    mainLooperHandler.post { out.complete(serialized) }
+                                }
+                                out
                             }
                             "fetchSponsorBlock" -> {
                                 val out = GeckoResult<Any>()

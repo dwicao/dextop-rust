@@ -56,6 +56,41 @@ enum class BuiltinFilterList(
         description = "Opt-in: hide cookie consent banners (may break scroll-locked sites)",
         url = "https://secure.fanboy.co.nz/fanboy-cookiemonster.txt",
         defaultEnabled = false
+    ),
+    UBLOCK_FILTERS(
+        id = "ublock_filters",
+        label = "uBlock Origin Filters",
+        description = "uAssets core anti-adblock & web annoyance fixes (GPL-3.0)",
+        url = "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt",
+        defaultEnabled = false
+    ),
+    UBLOCK_QUICK_FIXES(
+        id = "ublock_quick_fixes",
+        label = "uBlock Quick Fixes",
+        description = "uAssets rapid site-breakage patches (GPL-3.0)",
+        url = "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/quick-fixes.txt",
+        defaultEnabled = false
+    ),
+    UBLOCK_ANNOYANCES(
+        id = "ublock_annoyances",
+        label = "uBlock Annoyances",
+        description = "uAssets overlays, popups & nags (GPL-3.0)",
+        url = "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/annoyances-others.txt",
+        defaultEnabled = false
+    ),
+    ADGUARD_MOBILE_ADS(
+        id = "adguard_mobile",
+        label = "AdGuard Mobile Ads",
+        description = "Mobile web ads & floating banners (GPL-3.0)",
+        url = "https://filters.adtidy.org/extension/ublock/filters/11.txt",
+        defaultEnabled = false
+    ),
+    ADGUARD_ANNOYANCES(
+        id = "adguard_annoyances",
+        label = "AdGuard Annoyances",
+        description = "Cookie notices, app-install nags & widgets (GPL-3.0)",
+        url = "https://filters.adtidy.org/extension/ublock/filters/14.txt",
+        defaultEnabled = false
     );
 
     companion object {

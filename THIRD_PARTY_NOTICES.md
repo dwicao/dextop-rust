@@ -43,6 +43,42 @@ under their own licenses.
   with Dextop Rust's `GPL-3.0-or-later`.
 - Source: <https://github.com/anefzaoui/misterdownloadmanager>
 
+## ClearURLs (`ClearURLs/Rules`)
+- License: LGPL-3.0 · Source: <https://github.com/ClearURLs/Rules>
+- Use: runtime-synced `data.minify.json` provider rules parsed by `rust/dextop-core/src/clearurls.rs`.
+
+## DuckDuckGo Autoconsent (`duckduckgo/autoconsent`)
+- License: MPL-2.0 · Source: <https://github.com/duckduckgo/autoconsent>
+- Use: opt-in CMP reject-all patterns in `app/src/main/assets/extensions/dextop_adblock/autoconsent.js`.
+
+## Mozilla Readability (`mozilla/readability`)
+- License: Apache-2.0 · Source: <https://github.com/mozilla/readability>
+- Use: official `Readability.js` bundled at `app/src/main/assets/reader/Readability.js`.
+
+## uBlock Origin uAssets & AdGuard Filters
+- Licenses: GPL-3.0 · Sources: <https://github.com/uBlockOrigin/uAssets>, <https://github.com/AdguardTeam/AdguardFilters>
+- Use: opt-in filter subscriptions fetched at runtime by `FilterListRepository.kt`.
+
+## Dark Reader (`darkreader/darkreader`)
+- License: MIT · Source: <https://github.com/darkreader/darkreader>
+- Use: runtime-synced `dark-sites.config` and `dynamic-theme-fixes.config` parsed by `rust/dextop-core/src/dark_fixes.rs`.
+
+## Return YouTube Dislike & DeArrow
+- Licenses: GPL-3.0 · Sources: <https://github.com/Anarios/return-youtube-dislike>, <https://github.com/ajayyy/DeArrow>
+- Use: opt-in K-anonymous/API lookups in `rust/dextop-core/src/yt_enhance.rs`.
+
+## BitTorrent DHT (`equalitie/btdht`) & `rqbit` (`ikatson/rqbit`)
+- Licenses: Apache-2.0 · Sources: <https://github.com/equalitie/btdht>, <https://github.com/ikatson/rqbit>
+- Use: clean-room BEP-5 DHT (`torrent_dht.rs`), BEP-11 PEX, BEP-19 WebSeed, IP blocklist, and RSS parser (`torrent_extras.rs`).
+
+## KeePass-rs (`sseemayer/keepass-rs` / `keepass` crate)
+- License: MIT · Source: <https://github.com/sseemayer/keepass-rs>
+- Use: Cargo dependency (`default-features = false`) for `.kdbx` vault parsing in `rust/dextop-core/src/vault.rs`.
+
+## rqrr (`WanzenBug/rqrr` / `rqrr` crate)
+- License: Apache-2.0 OR MIT · Source: <https://github.com/WanzenBug/rqrr>
+- Use: Cargo dependency for QR code decoding in `rust/dextop-core/src/qr.rs`.
+
 ## Rust crates (general)
 
 Additional crates are pulled in by Cargo as declared in

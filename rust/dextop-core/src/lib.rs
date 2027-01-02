@@ -10,6 +10,8 @@ pub mod abp_engine;
 pub mod abp_matcher;
 pub mod brave_engine;
 pub mod adblock;
+pub mod clearurls;
+pub mod dark_fixes;
 pub mod dark_mode;
 pub mod dex;
 pub mod dl_coding;
@@ -42,11 +44,15 @@ pub mod store;
 pub mod tabs;
 pub mod timezones;
 pub mod torrent;
+pub mod torrent_dht;
+pub mod torrent_extras;
 pub mod torrent_session;
 pub mod update;
 pub mod url_resolver;
 pub mod url_rewriter;
+pub mod vault;
 pub mod workspace;
+pub mod yt_enhance;
 
 pub const CORE_VERSION: &str = "1.15.6";
 
@@ -602,9 +608,106 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         "url.isBlankNewTab" => Ok(json!({
             "result": url_resolver::is_blank_new_tab_url(arg_opt_str(args, "url").as_deref())
         })),
-        "url.stripTrackingParams" => Ok(json!({
-            "url": url_resolver::strip_tracking_params(&arg_str(args, "url")?)
+        "url.stripTrackingParams" => {
+            let (cleaned, _) = clearurls::clean_url(&arg_str(args, "url")?, true);
+            Ok(json!({ "url": cleaned }))
+        }
+        "clearurls.reload" => Ok(json!({ "providers": clearurls::reload_from_store() })),
+        "clearurls.stats" => Ok(clearurls::stats()),
+        "clearurls.clean" => {
+            let strip_ref = args
+                .get("stripReferrals")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let (cleaned, removed) = clearurls::clean_url(&arg_str(args, "url")?, strip_ref);
+            Ok(json!({ "url": cleaned, "removed": removed }))
+        }
+        "dark.reloadFixes" => {
+            let (sites, fixes) = dark_fixes::reload_from_store();
+            Ok(json!({ "darkSites": sites, "fixes": fixes }))
+        }
+        "dark.siteFix" => {
+            let fix = dark_fixes::lookup(&arg_str(args, "host")?);
+            Ok(json!({
+                "isDarkSite": fix.is_dark_site,
+                "invert": fix.invert,
+                "ignoreInlineStyle": fix.ignore_inline_style,
+                "ignoreImageAnalysis": fix.ignore_image_analysis,
+                "css": fix.css,
+            }))
+        }
+        "yt.rydVotes" => {
+            let vid = arg_str(args, "videoId")?;
+            match yt_enhance::fetch_ryd_votes(&vid)? {
+                Some(v) => Ok(json!({ "ok": true, "votes": v })),
+                None => Ok(json!({ "ok": true, "votes": Value::Null })),
+            }
+        }
+        "yt.dearrowBranding" => {
+            let vid = arg_str(args, "videoId")?;
+            match yt_enhance::fetch_dearrow_branding(&vid)? {
+                Some(b) => Ok(json!({ "ok": true, "branding": b })),
+                None => Ok(json!({ "ok": true, "branding": Value::Null })),
+            }
+        }
+        "torrent.dhtGetPeers" => {
+            let hex = arg_str(args, "infoHashHex")?;
+            let raw = hex_decode(&hex).ok_or_else(|| "invalid infoHashHex".to_string())?;
+            if raw.len() != 20 {
+                return Err("infoHashHex must be 20 bytes".to_string());
+            }
+            let mut ih = [0u8; 20];
+            ih.copy_from_slice(&raw);
+            let timeout_ms = args
+                .get("timeoutMs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5000)
+                .clamp(500, 15_000);
+            let peers = torrent_dht::get_peers(&ih, std::time::Duration::from_millis(timeout_ms))?;
+            Ok(json!({
+                "peers": peers.into_iter().map(|(ip, port)| json!({"ip": ip, "port": port})).collect::<Vec<_>>()
+            }))
+        }
+        "torrent.blocklistLoad" => Ok(json!({
+            "ranges": torrent_extras::load_blocklist_text(&arg_str(args, "text")?)
         })),
+        "torrent.blocklistCheck" => Ok(json!({
+            "blocked": torrent_extras::is_ip_blocked(&arg_str(args, "ip")?)
+        })),
+        "torrent.publicTrackers" => Ok(json!({
+            "trackers": torrent_extras::PUBLIC_TRACKERS
+        })),
+        "torrent.parseRss" => {
+            let xml = arg_str(args, "xml")?;
+            let filter = arg_opt_str(args, "filterRegex");
+            Ok(json!({
+                "items": torrent_extras::parse_rss_items(&xml, filter.as_deref())
+            }))
+        }
+        "torrent.scanWatchDir" => {
+            let dir = arg_str(args, "dir")?;
+            Ok(json!({
+                "files": torrent_extras::scan_watch_dir(std::path::Path::new(&dir))
+            }))
+        }
+        "vault.openAndQuery" => {
+            let path = arg_str(args, "path")?;
+            let password = arg_str(args, "password")?;
+            let query = arg_opt_str(args, "query").unwrap_or_default();
+            let entries = vault::open_and_query(&path, &password, &query)?;
+            Ok(json!({ "entries": entries }))
+        }
+        "vault.totp" => {
+            let otp = arg_str(args, "otp")?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            match vault::totp_from_otp_field(&otp, now) {
+                Some((code, remaining)) => Ok(json!({ "ok": true, "code": code, "remainingSec": remaining })),
+                None => Ok(json!({ "ok": false })),
+            }
+        }
         "url.buildSuggestions" => {
             let to_inputs = |key: &str| -> Vec<url_resolver::SuggestionInput> {
                 args.get(key)
@@ -3401,6 +3504,12 @@ pub fn dispatch_binary(method: &str, args: &Value, payload: &[u8]) -> Result<Vec
             let text = arg_str(args, "text")?;
             crate::qr::encode_packed(&text)
                 .ok_or_else(|| "URL empty or too long for QR (max 192 bytes)".to_string())
+        }
+        "qr.decode" => {
+            let w = arg_i64(args, "width")? as usize;
+            let h = arg_i64(args, "height")? as usize;
+            let results = crate::qr::decode_luma(w, h, payload)?;
+            Ok(json!({ "codes": results }).to_string().into_bytes())
         }
         "peer.buildHandshake" => {
             let info_hash = hex_decode(&arg_str(args, "infoHashHex")?)

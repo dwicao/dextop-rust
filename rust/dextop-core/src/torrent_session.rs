@@ -1247,6 +1247,9 @@ impl SessionInner {
     }
 
     pub fn add_peer_endpoint(self: &Arc<Self>, host: String, port: u16) {
+        if crate::torrent_extras::is_ip_blocked(&host) {
+            return;
+        }
         let key = format!("{host}:{port}");
         {
             let mut known = lock_ok(&self.known_endpoints);

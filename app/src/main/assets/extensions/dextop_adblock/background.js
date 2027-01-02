@@ -2842,6 +2842,43 @@ browser.runtime.onMessage.addListener((message, sender) => {
     }));
   }
 
+  if (message.type === "getAutoconsentState") {
+    const isPriv = Boolean(sender && sender.tab && sender.tab.incognito);
+    const host = extractHost(message.url || (sender && sender.url) || "").toLowerCase();
+    const allowed = !isPriv && state.enabled && state.autoconsentEnabled !== false && !isPageAllowlisted(host);
+    return Promise.resolve({ enabled: allowed });
+  }
+
+  if (message.type === "getDarkSiteFix") {
+    const host = (message.host || extractHost(sender && sender.url || "")).toLowerCase();
+    if (!host) return Promise.resolve({ isDarkSite: false });
+    return sendNativeJsonWithTimeout({ type: "getDarkSiteFix", host }, 2000)
+      .then((res) => res || { isDarkSite: false })
+      .catch(() => ({ isDarkSite: false }));
+  }
+
+  if (message.type === "fetchRydVotes") {
+    const isPriv = Boolean(sender && sender.tab && sender.tab.incognito);
+    const host = extractHost((sender && sender.url) || "").toLowerCase();
+    if (isPriv || !state.enabled || isPageAllowlisted(host)) {
+      return Promise.resolve({ ok: false, votes: null });
+    }
+    return sendNativeJsonWithTimeout({ type: "fetchRydVotes", videoId: String(message.videoId || "") }, 8000)
+      .then((res) => res || { ok: false, votes: null })
+      .catch(() => ({ ok: false, votes: null }));
+  }
+
+  if (message.type === "fetchDeArrow") {
+    const isPriv = Boolean(sender && sender.tab && sender.tab.incognito);
+    const host = extractHost((sender && sender.url) || "").toLowerCase();
+    if (isPriv || !state.enabled || isPageAllowlisted(host)) {
+      return Promise.resolve({ ok: false, branding: null });
+    }
+    return sendNativeJsonWithTimeout({ type: "fetchDeArrow", videoId: String(message.videoId || "") }, 8000)
+      .then((res) => res || { ok: false, branding: null })
+      .catch(() => ({ ok: false, branding: null }));
+  }
+
   if (message.type === "scriptletBlocked") {
     const isPriv = Boolean(sender && sender.tab && sender.tab.incognito);
     if (!isPriv) {
